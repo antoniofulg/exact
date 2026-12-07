@@ -200,53 +200,46 @@ extension NavigationHost {
     static let exactBackActionID = UIAction.Identifier("exact.navigation.back")
 
     /// Route UIKit's navigation-bar Back tap through Exact before UIKit pops:
-    /// track Back eligibility apart from bar visibility so a visibility-only
-    /// round trip preserves a hatch-cleared or hatch-owned `backAction`, while
-    /// clearing only Exact's own action when hidden or ineligible. Returns
-    /// whether `navigationItem.backAction` changed so `routeHatch` runs again.
+    /// track Back eligibility (`canGoBack`) apart from stack/split posture (`ownsBack`)
+    /// and bar visibility so visibility round trips and split expand/collapse preserve
+    /// a hatch-cleared or hatch-owned `backAction`, while a genuine `canGoBack` change
+    /// projects again. Clears only Exact's own action and returns whether
+    /// `navigationItem.backAction` changed so `routeHatch` runs again.
     @discardableResult
-    func projectBackAction(_ route: RouteController, eligible: Bool, visible: Bool) -> Bool {
+    func projectBackAction(_ route: RouteController, canGoBack: Bool, ownsBack: Bool) -> Bool {
         let existing = route.navigationItem.backAction
-        if !eligible {
-            guard route.projectedBackAction != .ineligible else { return false }
-            route.projectedBackAction = .ineligible
-            if existing?.identifier == Self.exactBackActionID {
-                route.navigationItem.backAction = nil
-                route.projected = nil
-                return true
-            }
+        let active = canGoBack && ownsBack
+        var state = route.projectedBackAction
+
+        if let prev = state, prev.active, prev.allowed == canGoBack,
+           existing?.identifier != Self.exactBackActionID {
+            state?.overriddenByHatch = true
+        }
+        if let prev = state, prev.allowed != canGoBack {
+            state?.overriddenByHatch = false
+        }
+        if let prev = state, prev.allowed == canGoBack, prev.active == active {
+            route.projectedBackAction = state
             return false
         }
-        if !visible {
-            switch route.projectedBackAction {
-            case .clearedByHatch, .hiddenWhileEligible:
-                return false
-            case .installed where existing?.identifier != Self.exactBackActionID:
-                route.projectedBackAction = .clearedByHatch
-                return false
-            case .installed, .ineligible, nil:
-                route.projectedBackAction = .hiddenWhileEligible
-                if existing?.identifier == Self.exactBackActionID {
-                    route.navigationItem.backAction = nil
-                    route.projected = nil
-                    return true
-                }
-                return false
-            }
-        }
-        switch route.projectedBackAction {
-        case .installed, .clearedByHatch:
-            return false
-        case .ineligible, .hiddenWhileEligible, nil:
-            route.projectedBackAction = .installed
-            guard existing == nil else { return false }
+
+        let overridden = state?.overriddenByHatch ?? false
+        route.projectedBackAction = ProjectedBackAction(allowed: canGoBack, active: active, overriddenByHatch: overridden)
+
+        if active {
+            guard !overridden, existing == nil else { return false }
             route.navigationItem.backAction = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
                 guard let self, presenter != nil, let route else { return }
                 self.backActionTriggered(from: route)
             }
             route.projected = nil
             return true
+        } else if existing?.identifier == Self.exactBackActionID {
+            route.navigationItem.backAction = nil
+            route.projected = nil
+            return true
         }
+        return false
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

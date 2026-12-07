@@ -4,11 +4,10 @@ import UIKit
 import ExactKit
 
 #if os(iOS)
-enum ProjectedBackAction: Equatable {
-    case ineligible
-    case installed
-    case hiddenWhileEligible
-    case clearedByHatch
+struct ProjectedBackAction: Equatable {
+    var allowed: Bool
+    var active: Bool
+    var overriddenByHatch = false
 }
 #endif
 
@@ -27,13 +26,15 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var projectedSource: BarSource?, projected: HatchSource?
     #if os(iOS)
     var backHistory: BackHistory?
-    /// Exact's last projected `backAction` state; tracks Back eligibility apart from bar visibility.
+    /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
     #endif
     #if !os(tvOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.
     var projectedHidesBack: Bool?
     #endif
+    /// Last observed `shape?.authoredBack` while the bar was visible, kept across hidden-bar round trips.
+    var lastAuthoredBack = false
     /// `projectedSource` with every item's enabling left out: an item that is only enabled or disabled changes
     /// in place, on the item kept for it (`NavigationHost.enable`, `barItemsMade`).
     var projectedFaces: BarSource?

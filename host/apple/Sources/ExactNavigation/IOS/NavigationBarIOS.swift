@@ -531,11 +531,12 @@ extension NavigationHost {
                     }
                 }
             }
+            if shows { c.lastAuthoredBack = shape?.authoredBack == true }
+            let authoredBack = shows ? shape?.authoredBack == true : c.lastAuthoredBack
             // Let a root under More go back: UIKit's Back returns to More's list
-            let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && shape?.authoredBack != true
+            let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && !authoredBack
             #if os(iOS)
-            let eligible = routerOwnsBack(at: index, in: columns) && canGoBack
-            projectBackAction(c, eligible: eligible, visible: shows)
+            projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
             projectBottomToolbar(c, in: nav)
             #endif
             let scroll = contentScrollView(of: c)
@@ -602,7 +603,8 @@ extension NavigationHost {
             hatchRoute(c, in: stack, source: source, scroll: scroll) {
                 #if os(iOS)
                 if let family {
-                    self.reapplyHeaderFamilyAfterHatch(family, shape: shape, for: c, in: nav, color: color, fonts: fonts, transparent: transparent)
+                    c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
+                                            color: color, fonts: fonts, transparent: transparent, afterHatch: true)
                 }
                 #endif
             }
@@ -624,40 +626,28 @@ extension NavigationHost {
         #if os(iOS)
         for (index, c) in columns.detailRoutes.enumerated() {
             guard controllers[c.node.id] === c, presenter.views[c.node.id] === c.node, routeIDs.contains(c.node.id) else {
-                projectBackAction(c, eligible: false, visible: false)
+                projectBackAction(c, canGoBack: false, ownsBack: false)
                 continue
             }
             let (shape, bar) = barShape(of: c, in: columns.detail)
             let shows = bar != .hidden
-            let eligible = routerOwnsBack(at: index, in: columns) && canInvokeBack(from: c.node) && shape?.authoredBack != true
-            if projectBackAction(c, eligible: eligible, visible: shows), c.hatched, let source = c.projectedSource {
+            if shows { c.lastAuthoredBack = shape?.authoredBack == true }
+            let authoredBack = shows ? shape?.authoredBack == true : c.lastAuthoredBack
+            let canGoBack = canInvokeBack(from: c.node) && !authoredBack
+            if projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns)),
+               c.hatched, let source = c.projectedSource {
                 hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
-                    if shows, shape?.family != nil, let family = shape.flatMap(HeaderFamily.init) {
-                        self.reapplyHeaderFamilyAfterHatch(family, shape: shape, for: c, in: columns.detail,
-                                                           color: shape?.heading?.ownUIColor("text_color"),
-                                                           fonts: self.barFonts(of: shape, in: c),
-                                                           transparent: RouteGeometry.transparentBar(c.node))
+                    if shows, let family = shape.flatMap(HeaderFamily.init) {
+                        c.titleInk.updateFamily(family, shape: shape, route: c, bar: columns.detail.navigationBar,
+                                                color: shape?.heading?.ownUIColor("text_color"),
+                                                fonts: self.barFonts(of: shape, in: c),
+                                                transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
                     }
                 }
             }
         }
         #endif
     }
-
-    #if os(iOS)
-    private func reapplyHeaderFamilyAfterHatch(
-        _ family: HeaderFamily,
-        shape: HeaderShape?,
-        for c: RouteController,
-        in nav: UINavigationController?,
-        color: UIColor?,
-        fonts: NavigationTitleInk.Fonts?,
-        transparent: Bool
-    ) {
-        c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar, color: color, fonts: fonts,
-                                transparent: transparent, afterHatch: true)
-    }
-    #endif
 
     /// Whether Back from the route at `index` of a stack is the router's: any pushed route's, and the detail column's
     /// first route's while N0's pop of it is its own Back (LLP 1127 D9, D11)
@@ -797,10 +787,12 @@ extension NavigationHost {
             c.lifted = nil
         }
         #if !os(tvOS)
-        let hidesBack = shape?.authoredBack == true || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-        if c.projectedHidesBack != hidesBack {
-            c.projectedHidesBack = hidesBack
-            item.hidesBackButton = hidesBack
+        if shows || c.projectedHidesBack == nil {
+            let hidesBack = c.lastAuthoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+            if c.projectedHidesBack != hidesBack {
+                c.projectedHidesBack = hidesBack
+                item.hidesBackButton = hidesBack
+            }
         }
         #endif
         guard shows else {

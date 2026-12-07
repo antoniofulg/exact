@@ -195,16 +195,17 @@ extension NavigationHost {
     }
 
     #if os(iOS)
-    /// Identifier of the `UINavigationItem.backAction` Exact installs so a
-    /// `routeHatch`-owned `backAction` is neither overwritten nor cleared.
+    /// Identifier assigned to Exact's `UINavigationItem.backAction`; ownership is tracked by
+    /// stored `UIAction` object identity (`ProjectedBackAction.owns(_:)`) so a hatch-built
+    /// action reusing this identifier is neither overwritten nor cleared.
     static let exactBackActionID = UIAction.Identifier("exact.navigation.back")
 
     /// Route UIKit's navigation-bar Back tap through Exact before UIKit pops:
     /// track Back eligibility (`canGoBack`) apart from stack/split posture (`ownsBack`)
     /// and bar visibility so visibility round trips and split expand/collapse preserve
-    /// a hatch-cleared or hatch-owned `backAction`, while a genuine `canGoBack` change
-    /// projects again. Clears only Exact's own action and returns whether
-    /// `navigationItem.backAction` changed so `routeHatch` runs again.
+    /// a hatch-cleared or hatch-owned `backAction`, while a `canGoBack` change projects
+    /// again. Clears only Exact's own action and returns whether `navigationItem.backAction`
+    /// changed so `routeHatch` runs again.
     @discardableResult
     func projectBackAction(_ route: RouteController, canGoBack: Bool, ownsBack: Bool) -> Bool {
         let existing = route.navigationItem.backAction
@@ -230,24 +231,42 @@ extension NavigationHost {
                 guard let self, presenter != nil, let route else { return }
                 self.backActionTriggered(from: route)
             }
-            writeBackAction(action, on: route)
-            route.projectedBackAction?.exactAction = route.navigationItem.backAction
+            let replacedByObserver = writeBackAction(action, on: route)
+            if replacedByObserver {
+                route.projectedBackAction?.exactAction = nil
+                route.projectedBackAction?.overriddenByHatch = true
+            } else {
+                route.projectedBackAction?.exactAction = route.navigationItem.backAction
+            }
             route.projected = nil
             return true
         } else if existing != nil, state?.owns(existing) == true {
-            writeBackAction(nil, on: route)
+            let replacedByObserver = writeBackAction(nil, on: route)
             route.projectedBackAction?.exactAction = nil
+            if replacedByObserver {
+                route.projectedBackAction?.overriddenByHatch = true
+            }
             route.projected = nil
             return true
         }
         return false
     }
 
-    private func writeBackAction(_ action: UIAction?, on route: RouteController) {
+    /// Assigns `navigationItem.backAction` while suppressing `hatchRoute`'s observer on Exact's own write.
+    /// Returns `true` if a synchronous external observer re-entrantly replaced `backAction` during the setter.
+    @discardableResult
+    private func writeBackAction(_ action: UIAction?, on route: RouteController) -> Bool {
         let wasWriting = route.writingBackAction
         route.writingBackAction = true
+        route.backActionWriteEpoch &+= 1
         defer { route.writingBackAction = wasWriting }
+        var writes = 0
+        let observer = route.navigationItem.observe(\.backAction, options: []) { _, _ in
+            writes += 1
+        }
         route.navigationItem.backAction = action
+        observer.invalidate()
+        return writes > 1
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

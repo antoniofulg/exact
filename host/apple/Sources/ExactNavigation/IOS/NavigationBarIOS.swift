@@ -631,7 +631,10 @@ extension NavigationHost {
             }
             let (shape, bar) = barShape(of: c, in: columns.detail)
             let shows = bar != .hidden
-            let canGoBack = canInvokeBack(from: c.node) && !authoredBack(of: c, shape: shape)
+            // Reconcile posture against the last projected eligibility when `projectedSource` exists
+            // so a batch held during split adaptation updates `canGoBack`, `backAction`, and `hidesBackButton`
+            // together in `prepareRoutes` once `runHeldSync()` runs.
+            let canGoBack = c.projectedSource?.canGoBack ?? (canInvokeBack(from: c.node) && !authoredBack(of: c, shape: shape))
             if projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns)),
                c.hatched, let source = c.projectedSource {
                 hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
@@ -1026,17 +1029,27 @@ extension NavigationHost {
         c.projected = signature
         guard presenter.session?.natives.hatchesConnected == true else { return }
         #if os(iOS)
-        var hatchWroteBackAction = false
-        let backObserver = c.navigationItem.observe(\.backAction, options: []) { _, _ in
-            if !c.writingBackAction { hatchWroteBackAction = true }
+        let beforeBackAction = c.navigationItem.backAction
+        let beforeWriteEpoch = c.backActionWriteEpoch
+        var kvoObservedWrite = false
+        // Update `overriddenByHatch` immediately inside KVO so nil-to-nil clears while `active == false`
+        // and re-entrant projections before `routeHatch` returns see the hatch's write at once.
+        // Because Apple does not formally guarantee KVO on UIKit properties, the post-hatch identity
+        // snapshot below also catches any value change if KVO does not notify.
+        let backObserver = c.navigationItem.observe(\.backAction, options: []) { item, _ in
+            guard !c.writingBackAction else { return }
+            kvoObservedWrite = true
+            if let projected = c.projectedBackAction {
+                c.projectedBackAction?.overriddenByHatch = !projected.owns(item.backAction)
+            }
         }
-        defer { backObserver.invalidate() }
         #endif
         hatching(nav) { presenter.session?.natives.routeHatch(c.hatched ? .changed : .built, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
         #if os(iOS)
         backObserver.invalidate()
-        if hatchWroteBackAction, let projected = c.projectedBackAction {
+        if !kvoObservedWrite, c.backActionWriteEpoch == beforeWriteEpoch,
+           c.navigationItem.backAction !== beforeBackAction, let projected = c.projectedBackAction {
             c.projectedBackAction?.overriddenByHatch = !projected.owns(c.navigationItem.backAction)
         }
         #endif

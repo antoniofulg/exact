@@ -468,7 +468,6 @@ struct HeaderShape: Equatable {
     /// transitions do not flap `canGoBack` or `hidesBackButton`.
     static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
         guard let back = NavigationBack.name(back),
-              !HeaderRule.keepsAuthoredHeader(route),
               let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false),
               rule.header.style["display"]?.string != "none" else { return false }
         let (roles, authored) = Self.authoredNodes(for: rule)

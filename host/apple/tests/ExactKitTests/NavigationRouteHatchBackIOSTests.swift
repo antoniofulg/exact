@@ -237,6 +237,99 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertNil(route.navigationItem.backAction)
     }
 
+    func testDisablingBackWithSynchronousAppearanceChangeDeliversSingleChangedHatch() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        var recording = false
+        var changedCount = 0
+        stub.onRoute = { event, controller, _ in
+            guard recording, event == .changed,
+                  let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "route-detail" else { return }
+            changedCount += 1
+        }
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+        until("detail pushed with Exact backAction") {
+            nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+                && (nav.topViewController as? RouteController)?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+        let testWindow = try XCTUnwrap(window)
+        let toggleDisabled = try XCTUnwrap(node("detail-toggle-disabled"))
+
+        var traitReentryFired = false
+        let observer = detail.navigationItem.observe(\.backAction, options: []) { [weak testWindow] item, _ in
+            guard !traitReentryFired, item.backAction == nil, let testWindow else { return }
+            traitReentryFired = true
+            testWindow.overrideUserInterfaceStyle = .dark
+            testWindow.updateTraitsIfNeeded()
+        }
+        defer { observer.invalidate() }
+
+        recording = true
+        session.presenter.press(toggleDisabled.id)
+        until("disabling Back cleared backAction and hid Back button") {
+            detail.navigationItem.backAction == nil && detail.navigationItem.hidesBackButton
+        }
+        XCTAssertTrue(traitReentryFired, "app backAction observer must have re-entered appearanceChanged synchronously")
+        XCTAssertEqual(changedCount, 1, "one Back eligibility change must deliver routeHatch(.changed) once even with synchronous trait re-entry")
+    }
+
+    func testWholeHeaderAppearanceNoneWithMultipleHeadingsPreservesAuthoredBack() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        until("sessions root settled") {
+            nav.viewControllers.count == 1 && nav.transitionCoordinator == nil && !host.transitioning
+        }
+
+        let panel = try XCTUnwrap(session.presenter.views.values.first { $0.props["id"] == "panel-sessions" })
+        let appNode = try XCTUnwrap(node("app"))
+        let existingChildren = (host.logicalChildren[panel.id] ?? []).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9401, "kind": "view", "props": ["navigationKey": "multi-heading-authored"]],
+            ["op": "create", "id": 9402, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "style", "id": 9402, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "create", "id": 9403, "kind": "button", "props": ["id": "back"], "handlers": ["press"]],
+            ["op": "create", "id": 9404, "kind": "text", "props": ["text": "Primary Heading", "accessibilityRole": "heading"]],
+            ["op": "children", "id": 9402, "ids": [9403, 9404]],
+            ["op": "children", "id": 9401, "ids": [9402]],
+            ["op": "children", "id": Int(panel.id), "ids": existingChildren + [9401]],
+            ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": "multi-heading-authored"], "clear": []],
+        ]))
+        until("whole-header appearance=none route pushed") {
+            (nav.topViewController as? RouteController)?.node.id == 9401 && nav.transitionCoordinator == nil && !host.transitioning
+        }
+        let route = try XCTUnwrap(nav.topViewController as? RouteController)
+        XCTAssertTrue(nav.isNavigationBarHidden)
+        XCTAssertTrue(route.navigationItem.hidesBackButton)
+        XCTAssertNil(route.navigationItem.backAction)
+
+        // Add a second heading inside <header appearance="none">: HeaderRule returns nil, but #back stays authored.
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9405, "kind": "text", "props": ["text": "Secondary Heading", "accessibilityRole": "heading"]],
+            ["op": "children", "id": 9402, "ids": [9403, 9404, 9405]],
+        ]))
+        until("second heading mounted under opted-out header") {
+            session.presenter.views[9405]?.superview != nil
+        }
+        XCTAssertTrue(nav.isNavigationBarHidden, "opted-out header with two headings keeps navigation bar hidden")
+        XCTAssertTrue(route.navigationItem.hidesBackButton, "adding a second heading under header appearance=none must keep authored Back hiding system Back")
+        XCTAssertNil(route.navigationItem.backAction, "adding a second heading under header appearance=none must not install Exact backAction")
+        XCTAssertEqual(route.projectedSource?.authoredBack, true)
+    }
+
     func testHeldBatchDuringSplitCollapseReconcilesHeaderFamilyAndDisabledBackAtomically() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
         let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)

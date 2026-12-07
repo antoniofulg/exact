@@ -1054,7 +1054,7 @@ extension NavigationHost {
                 if c.navigationItem.backAction !== beforeBackAction {
                     c.projectedBackAction?.overriddenByHatch = !projected.owns(c.navigationItem.backAction)
                 }
-            } else if c.navigationItem.backAction !== projected.exactAction {
+            } else if projected.active ? !projected.owns(c.navigationItem.backAction) : c.navigationItem.backAction != nil {
                 c.projectedBackAction?.overriddenByHatch = true
             }
         }

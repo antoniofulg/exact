@@ -315,6 +315,7 @@ extension NavigationHost {
         if split.paired {
             presenter.groupedLists?.sync(changed: nil)
             paintSidebar(split)
+            // Paired splits reconcile Back with the rest of the split in scheduleSplitProjection -> syncSplit.
             scheduleSplitProjection()
             return
         }
@@ -331,9 +332,9 @@ extension NavigationHost {
             projectionHeld = true
         }
         paintSidebar(split)
-        // Let a held sync reconcile Back, header family, and hatches together in `syncSplit`;
-        // otherwise reconcile split Back directly for the posture change.
-        if !runHeldSync(), !syncing, !resyncOwed, !splitsAdapting, !pendingSync, self.split === split {
+        // Let a held sync or pending split-pop reconciliation reconcile Back, header family, and hatches
+        // together in `syncSplit`; otherwise reconcile split Back directly for the posture change.
+        if !runHeldSync(), !syncing, !resyncOwed, !splitsAdapting, !pendingSync, !splitRecordsPending, !splitRest.owed, self.split === split {
             syncSplitBack(split)
         }
     }

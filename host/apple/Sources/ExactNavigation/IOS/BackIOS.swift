@@ -213,12 +213,15 @@ extension NavigationHost {
             return false
         }
         var changed = projectBackActionOnce(route, canGoBack: canGoBack, ownsBack: ownsBack)
-        while let pending = route.pendingBackProjection {
+        var passes = 0
+        while passes < 8, let pending = route.pendingBackProjection {
+            passes += 1
             route.pendingBackProjection = nil
             if projectBackActionOnce(route, canGoBack: pending.canGoBack, ownsBack: pending.ownsBack) {
                 changed = true
             }
         }
+        route.pendingBackProjection = nil
         return changed
     }
 
@@ -246,6 +249,9 @@ extension NavigationHost {
                 guard let self, presenter != nil, let route else { return }
                 self.backActionTriggered(from: route)
             }
+            // Clear `projected` before writing `backAction` so a matching `hatchRoute` run synchronously
+            // inside an observer's trait update is preserved rather than invalidated and re-delivered.
+            route.projected = nil
             let replacedByObserver = writeBackAction(action, on: route)
             if replacedByObserver {
                 route.projectedBackAction?.exactAction = nil
@@ -253,15 +259,14 @@ extension NavigationHost {
             } else {
                 route.projectedBackAction?.exactAction = route.navigationItem.backAction
             }
-            route.projected = nil
             return true
         } else if existing != nil, state?.owns(existing) == true {
+            route.projected = nil
             let replacedByObserver = writeBackAction(nil, on: route)
             route.projectedBackAction?.exactAction = nil
             if replacedByObserver {
                 route.projectedBackAction?.overriddenByHatch = true
             }
-            route.projected = nil
             return true
         }
         return false

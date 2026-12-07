@@ -91,12 +91,19 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
                 && !host.splitRecordsPending && detail.navigationItem.backAction == nil
         }
 
+        testWindow.overrideUserInterfaceStyle = .light
+        testWindow.updateTraitsIfNeeded()
         var traitReentryFired = false
-        let observer = detail.navigationItem.observe(\.backAction, options: []) { [weak testWindow] item, _ in
-            guard !traitReentryFired, item.backAction != nil, let testWindow else { return }
+        var sawDeferredProjection = false
+        let observer = detail.navigationItem.observe(\.backAction, options: []) { [weak testWindow, weak detail] item, _ in
+            guard !traitReentryFired, item.backAction != nil, let testWindow, let detail else { return }
             traitReentryFired = true
+            let beforeEpoch = detail.prepareEpoch
             testWindow.overrideUserInterfaceStyle = .dark
             testWindow.updateTraitsIfNeeded()
+            if detail.prepareEpoch != beforeEpoch && detail.pendingBackProjection != nil {
+                sawDeferredProjection = true
+            }
         }
         defer { observer.invalidate() }
 
@@ -105,7 +112,8 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
                 && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
         }
-        XCTAssertTrue(traitReentryFired, "app backAction observer must have re-entered appearanceChanged synchronously")
+        XCTAssertTrue(traitReentryFired)
+        XCTAssertTrue(sawDeferredProjection, "observer trait update must have synchronously re-entered prepareRoutes and queued pendingBackProjection")
         XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false,
                        "synchronous trait-change re-entry during backAction write must not misclassify Exact's action as hatch-owned")
         XCTAssertEqual(detail.projectedBackAction?.owns(detail.navigationItem.backAction), true)
@@ -262,26 +270,146 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         let detail = try XCTUnwrap(nav.topViewController as? RouteController)
         let testWindow = try XCTUnwrap(window)
         let toggleDisabled = try XCTUnwrap(node("detail-toggle-disabled"))
+        let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
 
-        var traitReentryFired = false
-        let observer = detail.navigationItem.observe(\.backAction, options: []) { [weak testWindow] item, _ in
-            guard !traitReentryFired, item.backAction == nil, let testWindow else { return }
-            traitReentryFired = true
+        // Add a BadgeFace-painted trailing button whose `BarSource` carries `darkScheme` so any stale
+        // pre-trait `HeaderShape` on outer `prepareRoutes` would revert the bar item and fire a duplicate hatch.
+        let existingHeaderKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9451, "kind": "button", "props": ["testId": "detail-badge-pill"], "handlers": ["press"]],
+            ["op": "create", "id": 9452, "kind": "view", "style": [
+                "background_color": [[255, 0, 0, 255], [0, 0, 255, 255]],
+            ]],
+            ["op": "create", "id": 9453, "kind": "text", "props": ["text": "AB"]],
+            ["op": "children", "id": 9452, "ids": [9453]],
+            ["op": "children", "id": 9451, "ids": [9452]],
+            ["op": "children", "id": Int(detailHeader.id), "ids": existingHeaderKids + [9451]],
+        ]))
+        testWindow.overrideUserInterfaceStyle = .light
+        testWindow.updateTraitsIfNeeded()
+        until("light-mode BadgeFace trailing item projected") {
+            detail.projectedSource?.trailing.contains(where: { $0.contains("AB|") && $0.contains("|false|") }) == true
+        }
+        var changedActions: [UIAction?] = []
+        stub.onRoute = { event, controller, _ in
+            guard recording, event == .changed,
+                  let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "route-detail" else { return }
+            changedCount += 1
+            changedActions.append(vc.navigationItem.backAction)
+        }
+
+        // .prior KVO observer changes appearance before UIKit clears backAction: hatch must wait for
+        // the settled nil action, keep the fresh dark BadgeFace, and run exactly once.
+        var priorReentryVerified = false
+        let priorObserver = detail.navigationItem.observe(\.backAction, options: [.prior]) { [weak testWindow, weak detail] _, change in
+            guard change.isPrior, !priorReentryVerified, let testWindow, let detail else { return }
+            let beforeEpoch = detail.prepareEpoch
             testWindow.overrideUserInterfaceStyle = .dark
             testWindow.updateTraitsIfNeeded()
+            if detail.prepareEpoch != beforeEpoch && detail.pendingBackProjection != nil {
+                priorReentryVerified = true
+            }
         }
-        defer { observer.invalidate() }
+        defer { priorObserver.invalidate() }
 
         recording = true
         session.presenter.press(toggleDisabled.id)
         until("disabling Back cleared backAction and hid Back button") {
             detail.navigationItem.backAction == nil && detail.navigationItem.hidesBackButton
         }
-        XCTAssertTrue(traitReentryFired, "app backAction observer must have re-entered appearanceChanged synchronously")
-        XCTAssertEqual(changedCount, 1, "one Back eligibility change must deliver routeHatch(.changed) once even with synchronous trait re-entry")
+        priorObserver.invalidate()
+        XCTAssertTrue(priorReentryVerified, ".prior observer must have synchronously re-entered prepareRoutes")
+        XCTAssertEqual(changedCount, 1, "disabling Back with .prior trait re-entry must deliver routeHatch(.changed) once")
+        XCTAssertEqual(changedActions.count, 1)
+        XCTAssertNil(changedActions[0], "routeHatch(.changed) must see the cleared nil backAction, never the stale pre-clear action")
+        XCTAssertEqual(detail.projectedSource?.trailing.contains(where: { $0.contains("AB|") && $0.contains("|true|") }), true,
+                       "outer prepareRoutes must keep the dark-mode BadgeFace after synchronous trait re-entry")
+
+        // Post-KVO observer toggles back to light mode when re-enabling Back: delivers .changed once with fresh light BadgeFace.
+        changedCount = 0
+        changedActions = []
+        var postReentryVerified = false
+        let postObserver = detail.navigationItem.observe(\.backAction, options: []) { [weak testWindow, weak detail] item, _ in
+            guard !postReentryVerified, item.backAction != nil, let testWindow, let detail else { return }
+            let beforeEpoch = detail.prepareEpoch
+            testWindow.overrideUserInterfaceStyle = .light
+            testWindow.updateTraitsIfNeeded()
+            if detail.prepareEpoch != beforeEpoch && detail.pendingBackProjection != nil {
+                postReentryVerified = true
+            }
+        }
+        defer { postObserver.invalidate() }
+
+        session.presenter.press(toggleDisabled.id)
+        until("re-enabling Back restored Exact backAction") {
+            detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID && !detail.navigationItem.hidesBackButton
+        }
+        XCTAssertTrue(postReentryVerified, "post-KVO observer must have synchronously re-entered prepareRoutes")
+        XCTAssertEqual(changedCount, 1, "re-enabling Back with post-KVO trait re-entry must deliver routeHatch(.changed) once")
+        XCTAssertEqual(changedActions.first??.identifier, NavigationHost.exactBackActionID)
+        XCTAssertEqual(detail.projectedSource?.trailing.contains(where: { $0.contains("AB|") && $0.contains("|false|") }), true,
+                       "outer prepareRoutes must keep the light-mode BadgeFace after synchronous trait re-entry")
     }
 
-    func testWholeHeaderAppearanceNoneWithMultipleHeadingsPreservesAuthoredBack() throws {
+    func testPriorObserverWriteAndMultiPassOverflowPreserveOwnershipAndConvergence() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+        let stub = RouteHatchBackStub()
+        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, horizontal: .regular, natives: stub)
+        let host = session.presenter.navigationHost
+        until("expanded split settled") {
+            host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
+        }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+        until("detail shown in expanded split") {
+            columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning
+        }
+        let detail = try XCTUnwrap(columns.detailRoutes.first)
+        let testWindow = try XCTUnwrap(window)
+
+        // .prior observer writes a custom action before UIKit completes Exact's outer install;
+        // Exact's action survives so Exact must retain ownership and clear it on re-expand.
+        var priorWroteCustom = false
+        let priorWriter = detail.navigationItem.observe(\.backAction, options: [.prior]) { item, change in
+            guard change.isPrior, !priorWroteCustom else { return }
+            priorWroteCustom = true
+            item.backAction = UIAction(title: "PriorCustom") { _ in }
+        }
+        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        until("split collapsed with .prior writer") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        priorWriter.invalidate()
+        XCTAssertTrue(priorWroteCustom)
+        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false)
+        XCTAssertEqual(detail.projectedBackAction?.owns(detail.navigationItem.backAction), true)
+
+        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+        until("re-expanding cleared Exact backAction despite .prior write") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
+                && detail.navigationItem.backAction == nil
+        }
+
+        // Finite observer chain exceeding the 8-pass synchronous cap carries the final clear to the next turn.
+        var toggles = 0
+        let chainObserver = detail.navigationItem.observe(\.backAction, options: []) { [weak host, weak detail] item, _ in
+            guard toggles < 9, let host, let detail else { return }
+            toggles += 1
+            let wantActive = item.backAction == nil
+            host.projectBackAction(detail, canGoBack: true, ownsBack: wantActive)
+        }
+        host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+        until("overflow pass converged on next main-queue turn") {
+            toggles == 9 && detail.navigationItem.backAction == nil && detail.projectedBackAction?.active == false
+        }
+        chainObserver.invalidate()
+    }
+
+    func testWholeHeaderAndButtonAppearanceNoneWithMultipleHeadingsPreservesAuthoredBack() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
         let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
@@ -324,10 +452,31 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         until("second heading mounted under opted-out header") {
             session.presenter.views[9405]?.superview != nil
         }
-        XCTAssertTrue(nav.isNavigationBarHidden, "opted-out header with two headings keeps navigation bar hidden")
-        XCTAssertTrue(route.navigationItem.hidesBackButton, "adding a second heading under header appearance=none must keep authored Back hiding system Back")
-        XCTAssertNil(route.navigationItem.backAction, "adding a second heading under header appearance=none must not install Exact backAction")
+        XCTAssertTrue(nav.isNavigationBarHidden)
+        XCTAssertTrue(route.navigationItem.hidesBackButton)
+        XCTAssertNil(route.navigationItem.backAction)
         XCTAssertEqual(route.projectedSource?.authoredBack, true)
+
+        // Move appearance="none" from <header> onto #back while keeping BOTH headings (both visible and hidden bar):
+        // #back's explicit opt-out must still keep authoredBack == true, hidesBackButton == true, backAction == nil.
+        session.presenter.apply(wireBatch([
+            ["op": "style", "id": 9402, "style": ["appearance": "auto", "written": []]],
+            ["op": "style", "id": 9403, "style": ["appearance": "none", "written": ["appearance"]]],
+        ]))
+        until("two-heading header with button appearance=none synced") {
+            !nav.isNavigationBarHidden && route.projectedSource?.bar != .hidden
+        }
+        XCTAssertEqual(route.projectedSource?.authoredBack, true, "explicit appearance=none on #back must stay authored even with two headings")
+        XCTAssertTrue(route.navigationItem.hidesBackButton)
+        XCTAssertNil(route.navigationItem.backAction)
+
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": 9401, "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        until("two-heading route hid bar") { nav.isNavigationBarHidden }
+        XCTAssertEqual(route.projectedSource?.authoredBack, true)
+        XCTAssertTrue(route.navigationItem.hidesBackButton)
+        XCTAssertNil(route.navigationItem.backAction)
     }
 
     func testHeldBatchDuringSplitCollapseReconcilesHeaderFamilyAndDisabledBackAtomically() throws {

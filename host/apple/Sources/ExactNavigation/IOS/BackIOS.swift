@@ -202,12 +202,27 @@ extension NavigationHost {
 
     /// Route UIKit's navigation-bar Back tap through Exact before UIKit pops:
     /// track Back eligibility (`canGoBack`) apart from stack/split posture (`ownsBack`)
-    /// and bar visibility so visibility round trips and split expand/collapse preserve
-    /// a hatch-cleared or hatch-owned `backAction`, while a `canGoBack` change projects
-    /// again. Clears only Exact's own action and returns whether `navigationItem.backAction`
-    /// changed so `routeHatch` runs again.
+    /// so split expand/collapse preserves a hatch-cleared or hatch-owned `backAction`,
+    /// while a `canGoBack` change projects again. Clears only Exact's own action and
+    /// returns whether `navigationItem.backAction` changed so `routeHatch` runs again.
     @discardableResult
     func projectBackAction(_ route: RouteController, canGoBack: Bool, ownsBack: Bool) -> Bool {
+        // Re-entry while UIKit's `backAction` setter is notifying observers is kept and replayed once `exactAction` is recorded.
+        if route.writingBackAction {
+            route.pendingBackProjection = (canGoBack, ownsBack)
+            return false
+        }
+        var changed = projectBackActionOnce(route, canGoBack: canGoBack, ownsBack: ownsBack)
+        while let pending = route.pendingBackProjection {
+            route.pendingBackProjection = nil
+            if projectBackActionOnce(route, canGoBack: pending.canGoBack, ownsBack: pending.ownsBack) {
+                changed = true
+            }
+        }
+        return changed
+    }
+
+    private func projectBackActionOnce(_ route: RouteController, canGoBack: Bool, ownsBack: Bool) -> Bool {
         let existing = route.navigationItem.backAction
         let active = canGoBack && ownsBack
         var state = route.projectedBackAction
@@ -264,8 +279,8 @@ extension NavigationHost {
         let observer = route.navigationItem.observe(\.backAction, options: []) { _, _ in
             writes += 1
         }
+        defer { observer.invalidate() }
         route.navigationItem.backAction = action
-        observer.invalidate()
         return writes > 1
     }
 

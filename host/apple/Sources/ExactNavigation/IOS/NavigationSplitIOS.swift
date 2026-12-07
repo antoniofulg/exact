@@ -309,7 +309,6 @@ extension NavigationHost {
     func splitChanged() {
         guard let split else { return }
         syncSplitPlaceholder(split)
-        syncSplitBack(split)
         #if os(iOS)
         reconcileBackHistory(in: split.list)
         reconcileBackHistory(in: split.detail)
@@ -332,7 +331,11 @@ extension NavigationHost {
             projectionHeld = true
         }
         paintSidebar(split)
-        runHeldSync()
+        // Let a held sync reconcile Back, header family, and hatches together in `syncSplit`;
+        // otherwise reconcile split Back directly for the posture change.
+        if !runHeldSync(), !syncing, !resyncOwed, !splitsAdapting, !pendingSync, self.split === split {
+            syncSplitBack(split)
+        }
     }
 
     /// The selected visit the expanded split gave to its inspector.

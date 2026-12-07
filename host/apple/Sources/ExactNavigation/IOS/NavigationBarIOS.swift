@@ -631,14 +631,14 @@ extension NavigationHost {
             }
             let (shape, bar) = barShape(of: c, in: columns.detail)
             let shows = bar != .hidden
-            // Reconcile posture against the last projected eligibility when `projectedSource` exists
-            // so a batch held during split adaptation updates `canGoBack`, `backAction`, and `hidesBackButton`
-            // together in `prepareRoutes` once `runHeldSync()` runs.
+            // Reconcile posture against the last projected eligibility so `backAction` stays aligned
+            // with `hidesBackButton` and `source` if called before `prepareRoutes`.
             let canGoBack = c.projectedSource?.canGoBack ?? (canInvokeBack(from: c.node) && !authoredBack(of: c, shape: shape))
             if projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns)),
                c.hatched, let source = c.projectedSource {
                 hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
-                    if shows, let family = shape.flatMap(HeaderFamily.init) {
+                    if shows, c.titleInk.hasHeaderFamily, source.bar != .hidden, source.family == shape?.family,
+                       let family = shape.flatMap(HeaderFamily.init) {
                         c.titleInk.updateFamily(family, shape: shape, route: c, bar: columns.detail.navigationBar,
                                                 color: shape?.heading?.ownUIColor("text_color"),
                                                 fonts: self.barFonts(of: shape, in: c),
@@ -1043,14 +1043,20 @@ extension NavigationHost {
                 c.projectedBackAction?.overriddenByHatch = !projected.owns(item.backAction)
             }
         }
+        defer { backObserver.invalidate() }
         #endif
         hatching(nav) { presenter.session?.natives.routeHatch(c.hatched ? .changed : .built, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
         #if os(iOS)
         backObserver.invalidate()
-        if !kvoObservedWrite, c.backActionWriteEpoch == beforeWriteEpoch,
-           c.navigationItem.backAction !== beforeBackAction, let projected = c.projectedBackAction {
-            c.projectedBackAction?.overriddenByHatch = !projected.owns(c.navigationItem.backAction)
+        if !kvoObservedWrite, let projected = c.projectedBackAction {
+            if c.backActionWriteEpoch == beforeWriteEpoch {
+                if c.navigationItem.backAction !== beforeBackAction {
+                    c.projectedBackAction?.overriddenByHatch = !projected.owns(c.navigationItem.backAction)
+                }
+            } else if c.navigationItem.backAction !== projected.exactAction {
+                c.projectedBackAction?.overriddenByHatch = true
+            }
         }
         #endif
         afterHatch()

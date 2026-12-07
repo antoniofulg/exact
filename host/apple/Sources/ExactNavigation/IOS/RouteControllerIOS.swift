@@ -41,6 +41,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var projectedBackAction: ProjectedBackAction?
     /// True while Exact itself assigns `navigationItem.backAction` so `hatchRoute`'s observer ignores Exact's own re-entrant writes.
     var writingBackAction = false
+    /// Latest `(canGoBack, ownsBack)` requested while `writingBackAction` is true; replayed once the setter returns.
+    var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool)?
     /// Incremented whenever Exact itself assigns `navigationItem.backAction`.
     var backActionWriteEpoch: UInt64 = 0
     #endif

@@ -356,12 +356,20 @@ struct HeaderShape: Equatable {
         // What is header-shaped is the kernel's rule, read over this route's views (`HeaderRule`, LLP 1115.001 D11).
         guard let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: projected) else { return nil }
         let buttons = rule.items + rule.unseen
-        let (roles, keptNodes) = Self.authoredNodes(for: rule)
-        let authored = projected ? keptNodes : []
+        let authored: [NodeView]
+        let authoredBack: Bool
+        if projected {
+            let (roles, keptNodes) = Self.authoredNodes(for: rule)
+            authored = keptNodes
+            authoredBack = back != nil && roles.contains { node in node.props["id"] == back && keptNodes.contains { Self.inside(node, $0) } }
+        } else {
+            authored = []
+            authoredBack = false
+        }
         self.authored = authored
         // In the authored tree: an element the bar lifted is still inside what keeps it.
         let projects = { (node: NodeView) in !authored.contains { Self.inside(node, $0) } }
-        authoredBack = back != nil && roles.contains { $0.props["id"] == back && !projects($0) }
+        self.authoredBack = authoredBack
         let heading = rule.heading.flatMap { projects($0) ? $0 : nil }, titleProjects = heading != nil
         self.heading = heading
         #if os(tvOS)
@@ -458,7 +466,8 @@ struct HeaderShape: Equatable {
                 return keeps(child) ? [child] : kept(in: child)
             }
         }
-        let authored = roles.filter(keeps) + kept(in: rule.header).filter { node in !roles.contains { $0 === node } }
+        let headerKept = keeps(rule.header) ? [rule.header] : []
+        let authored = headerKept + roles.filter(keeps) + kept(in: rule.header).filter { node in !roles.contains { $0 === node } }
         return (roles, authored)
     }
 
@@ -468,8 +477,10 @@ struct HeaderShape: Equatable {
     /// transitions do not flap `canGoBack` or `hidesBackButton`.
     static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
         guard let back = NavigationBack.name(back),
-              let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false),
-              rule.header.style["display"]?.string != "none" else { return false }
+              let header = route.childNodes.first,
+              header.props["semanticTag"] == "header",
+              header.style["display"]?.string != "none",
+              let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) else { return false }
         let (roles, authored) = Self.authoredNodes(for: rule)
         return roles.contains { node in
             node.props["id"] == back && authored.contains { Self.inside(node, $0) }

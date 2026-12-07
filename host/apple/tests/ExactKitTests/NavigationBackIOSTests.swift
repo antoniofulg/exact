@@ -1073,6 +1073,8 @@ final class NavigationBackIOSTests: XCTestCase {
         session?.destroy()
         session = nil
         window?.isHidden = true
+        window?.rootViewController = nil
+        window?.windowScene = nil
         window = nil
     }
 
@@ -1334,7 +1336,7 @@ final class NavigationBackIOSTests: XCTestCase {
     }
 }
 
-private final class RouteHatchBackStub: NativeModuleHosting {
+final class RouteHatchBackStub: NativeModuleHosting {
     var onRoute: ((RouteHatchEvent, AnyObject, String) -> Void)?
     var onNavigation: ((AnyObject, Bool, Bool, String) -> Bool)?
     weak var session: ExactSession?

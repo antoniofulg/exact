@@ -271,20 +271,22 @@ extension NavigationHost {
         retiringRoots.contains { node === $0 || node.isDescendant(of: $0) }
     }
 
-    /// Run the sync a transition or refused stack write held.
-    func runHeldSync() {
+    /// Run the sync a transition or refused stack write held. Returns whether a held sync ran.
+    @discardableResult
+    func runHeldSync() -> Bool {
         // Leave each hold for its own release while a projection is running, or for the sync owed in the next turn: UIKit
         // reports its own move of a tab's routes as a transition's end, from within the move, where a layout of the tab
         // container can leave it a More that UIKit let go, as a tab
         // While UIKit moves a split, the pass after the move runs it (`reconcileSplits`)
-        guard !syncing, !resyncOwed, !splitsAdapting else { return }
+        guard !syncing, !resyncOwed, !splitsAdapting else { return false }
         guard pendingSync || tabsHeld || stackWritesOwed else {
             settleScrollEdges()
-            return
+            return false
         }
         projectionHeld = false
         tabsHeld = false
         resync()
+        return true
     }
 
     /// Returns true when UIKit holds the requested controllers. A new

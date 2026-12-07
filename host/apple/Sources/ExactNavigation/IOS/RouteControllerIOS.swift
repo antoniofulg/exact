@@ -33,8 +33,6 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// Exact's last desired `hidesBackButton` state; a change projects it again.
     var projectedHidesBack: Bool?
     #endif
-    /// Last observed `shape?.authoredBack` while the bar was visible, kept across hidden-bar round trips.
-    var lastAuthoredBack = false
     /// `projectedSource` with every item's enabling left out: an item that is only enabled or disabled changes
     /// in place, on the item kept for it (`NavigationHost.enable`, `barItemsMade`).
     var projectedFaces: BarSource?

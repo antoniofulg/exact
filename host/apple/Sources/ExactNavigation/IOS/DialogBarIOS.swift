@@ -124,7 +124,7 @@ extension NavigationHost {
         dialogBars[dialog.id] = bar
         func barSource(_ key: (HeaderShape.Item) -> String) -> BarSource {
             BarSource(bar: .header, authored: [], placed: shape.placed.map(\.id), header: shape.header.id, heading: shape.heading?.id, title: shape.title, level: shape.level,
-                      leading: shape.leading.map(key), trailing: shape.trailing.map(key), group: shape.group?.source ?? "", canGoBack: false)
+                      leading: shape.leading.map(key), trailing: shape.trailing.map(key), group: shape.group?.source ?? "", canGoBack: false, pushed: false, authoredBack: false)
         }
         let item = controller.navigationItem
         let source = barSource(\.source)

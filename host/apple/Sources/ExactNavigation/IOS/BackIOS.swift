@@ -211,12 +211,10 @@ extension NavigationHost {
         let active = canGoBack && ownsBack
         var state = route.projectedBackAction
 
-        if let prev = state, prev.active, prev.allowed == canGoBack,
-           existing?.identifier != Self.exactBackActionID {
-            state?.overriddenByHatch = true
-        }
         if let prev = state, prev.allowed != canGoBack {
             state?.overriddenByHatch = false
+        } else if let prev = state, prev.active, existing?.identifier != Self.exactBackActionID {
+            state?.overriddenByHatch = true
         }
         if let prev = state, prev.allowed == canGoBack, prev.active == active {
             route.projectedBackAction = state

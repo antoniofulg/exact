@@ -453,6 +453,26 @@ struct HeaderShape: Equatable {
                   + (HeaderShape.presented(group, segments: segments)?.placed ?? [])).filter(projects)
     }
 
+    /// Whether `route`'s header keeps the named Back control authored (`appearance: none`),
+    /// evaluated independently of `navigationBar="none"` and `navigationHatch` `showsBar` so
+    /// hidden-to-shown transitions do not flap `canGoBack` or `hidesBackButton`.
+    static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
+        guard let back = NavigationBack.name(back),
+              !HeaderRule.keepsAuthoredHeader(route),
+              let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false),
+              rule.header.style["display"]?.string != "none" else { return false }
+        let roles = rule.items + rule.unseen + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
+        return roles.contains { node in
+            guard node.props["id"] == back else { return false }
+            let chain: [NodeView] = node.presenter.map { $0.logicalAncestry(of: node).compactMap { $0 as? NodeView } } ?? Array(node.authoredLine)
+            for ancestor in chain {
+                if ancestor === rule.header { break }
+                if ancestor.wrote("appearance"), ancestor.style["appearance"]?.string == "none" { return true }
+            }
+            return false
+        }
+    }
+
     /// Whether `node` is `box` or inside it in the authored tree, where an
     /// element the bar lifted is still in its parent (LLP 1141.004 D3).
     static func inside(_ node: NodeView, _ box: NodeView) -> Bool {

@@ -18,7 +18,8 @@ struct BarSource: Equatable {
     var family: Int? = nil
     let authored: [UInt32], placed: [UInt32]
     let header: UInt32?, heading: UInt32?, title: String, level: Int, leading: [String], trailing: [String], group: String, canGoBack: Bool
-    var pushed: Bool = false
+    var pushed: Bool
+    var authoredBack: Bool
 }
 
 /// The inputs the route hatch last ran with. A change runs it again.
@@ -531,8 +532,7 @@ extension NavigationHost {
                     }
                 }
             }
-            if shows { c.lastAuthoredBack = shape?.authoredBack == true }
-            let authoredBack = shows ? shape?.authoredBack == true : c.lastAuthoredBack
+            let authoredBack = authoredBack(of: c, shape: shape)
             // Let a root under More go back: UIKit's Back returns to More's list
             let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && !authoredBack
             #if os(iOS)
@@ -542,7 +542,7 @@ extension NavigationHost {
             let scroll = contentScrollView(of: c)
             func barSource(_ key: (HeaderShape.Item) -> String) -> BarSource {
                 BarSource(bar: bar, family: shape?.family, authored: shape?.authored.map(\.id) ?? [], placed: shape?.placed.map(\.id) ?? [], header: shape?.header.id, heading: shape?.heading?.id, title: shape?.title ?? "", level: shape?.level ?? 0, leading: shape?.leading.map(key) ?? [],
-                          trailing: shape?.trailing.map(key) ?? [], group: shape?.group?.source ?? "", canGoBack: canGoBack, pushed: c.pushed)
+                          trailing: shape?.trailing.map(key) ?? [], group: shape?.group?.source ?? "", canGoBack: canGoBack, pushed: c.pushed, authoredBack: authoredBack)
             }
             let source = barSource(\.source)
             #if os(iOS)
@@ -561,7 +561,7 @@ extension NavigationHost {
                 let faces = barSource(\.face)
                 if !(shows && c.projectedFaces == faces && shape.map { enable($0, in: c) } == true) {
                     c.projectedFaces = faces
-                    project(shape, into: c, canGoBack: canGoBack, shows: shows)
+                    project(shape, into: c, canGoBack: canGoBack, authoredBack: authoredBack, shows: shows)
                 }
             }
             #if os(iOS)
@@ -631,9 +631,7 @@ extension NavigationHost {
             }
             let (shape, bar) = barShape(of: c, in: columns.detail)
             let shows = bar != .hidden
-            if shows { c.lastAuthoredBack = shape?.authoredBack == true }
-            let authoredBack = shows ? shape?.authoredBack == true : c.lastAuthoredBack
-            let canGoBack = canInvokeBack(from: c.node) && !authoredBack
+            let canGoBack = canInvokeBack(from: c.node) && !authoredBack(of: c, shape: shape)
             if projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns)),
                c.hatched, let source = c.projectedSource {
                 hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
@@ -647,6 +645,10 @@ extension NavigationHost {
             }
         }
         #endif
+    }
+
+    private func authoredBack(of c: RouteController, shape: HeaderShape?) -> Bool {
+        shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: c.pushed)
     }
 
     /// Whether Back from the route at `index` of a stack is the router's: any pushed route's, and the detail column's
@@ -772,7 +774,7 @@ extension NavigationHost {
     /// route that shows the bar with no header of the bar's (`shape` nil)
     /// is left UIKit's Back button alone: no title and no items, the
     /// button's title read from the route beneath, as UIKit reads it.
-    private func project(_ shape: HeaderShape?, into c: RouteController, canGoBack: Bool, shows: Bool) {
+    private func project(_ shape: HeaderShape?, into c: RouteController, canGoBack: Bool, authoredBack: Bool, shows: Bool) {
         let item = c.navigationItem
         // A header the bar stops standing for shows its native buttons.
         defer { presenter.controls.syncShown() }
@@ -787,12 +789,10 @@ extension NavigationHost {
             c.lifted = nil
         }
         #if !os(tvOS)
-        if shows || c.projectedHidesBack == nil {
-            let hidesBack = c.lastAuthoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-            if c.projectedHidesBack != hidesBack {
-                c.projectedHidesBack = hidesBack
-                item.hidesBackButton = hidesBack
-            }
+        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        if c.projectedHidesBack != hidesBack {
+            c.projectedHidesBack = hidesBack
+            item.hidesBackButton = hidesBack
         }
         #endif
         guard shows else {
@@ -1025,8 +1025,21 @@ extension NavigationHost {
         guard c.projected != signature || !c.hatched else { return }
         c.projected = signature
         guard presenter.session?.natives.hatchesConnected == true else { return }
+        #if os(iOS)
+        var hatchWroteBackAction = false
+        let backObserver = c.navigationItem.observe(\.backAction, options: []) { _, _ in
+            hatchWroteBackAction = true
+        }
+        defer { backObserver.invalidate() }
+        #endif
         hatching(nav) { presenter.session?.natives.routeHatch(c.hatched ? .changed : .built, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
+        #if os(iOS)
+        backObserver.invalidate()
+        if hatchWroteBackAction {
+            c.projectedBackAction?.overriddenByHatch = c.navigationItem.backAction?.identifier != Self.exactBackActionID
+        }
+        #endif
         afterHatch()
         c.hatched = true
         c.ownedScroll = contentScroller(of: c)

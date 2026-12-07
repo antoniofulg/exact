@@ -840,7 +840,7 @@ final class NavigationBackIOSTests: XCTestCase {
         XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
                        "re-enabled Back restores Exact backAction when hatch yields")
 
-        // Expanding while Exact owns backAction must clear it and re-hatch (.changed), killing route.projected = nil mutations.
+        // Expanding while Exact owns backAction clears it and emits .changed.
         let eventsBeforeExactExpand = detailEvents.count
         testWindow.frame = CGRect(x: 0, y: 0, width: 1100, height: 800)
         testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
@@ -963,6 +963,204 @@ final class NavigationBackIOSTests: XCTestCase {
         let firstNav = try XCTUnwrap(order.firstIndex(of: "nav"))
         let firstRoute = try XCTUnwrap(order.firstIndex(of: "route:built"))
         XCTAssertLessThan(firstNav, firstRoute, "navigationHatch must run before routeHatch(.built) on cold launch")
+    }
+
+    func testHiddenBarAuthoredBackAndEligibilityChangesProjectBeforeHatch() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        var hiddenAuthoredBuilt = false
+        var permitHiddenUnhide = false
+        var didHiddenUnhide = false
+        var yieldOnReenable = false
+        stub.onRoute = { event, controller, _ in
+            guard let c = controller as? RouteController else { return }
+            if c.node.id == 9201, event == .built {
+                hiddenAuthoredBuilt = true
+                XCTAssertTrue(c.navigationItem.hidesBackButton, "initially hidden authored-Back route starts with hidesBackButton == true before .built")
+                XCTAssertNil(c.navigationItem.backAction, "initially hidden authored-Back route does not install Exact backAction")
+                c.navigationItem.hidesBackButton = false
+            } else if c.node.props["testId"] == "route-detail" {
+                if event == .built {
+                    c.navigationItem.hidesBackButton = true
+                    c.navigationItem.backAction = nil
+                } else if permitHiddenUnhide, !didHiddenUnhide, event == .changed {
+                    XCTAssertTrue(c.navigationItem.hidesBackButton, "disabling Back while hidden must project hidesBackButton == true before .changed")
+                    c.navigationItem.hidesBackButton = false
+                    didHiddenUnhide = true
+                } else if yieldOnReenable, event == .changed {
+                    // Hatch yields on re-enable; Exact's restored state stands.
+                }
+            }
+        }
+        let (session, _, nav) = try fixture(scene, natives: stub)
+
+        // 1. Disabling Back while hidden updates projectedHidesBack before .changed so hatch overrides survive reveal.
+        try pushRoute("open-detail", in: nav)
+        let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        until("detail bar hidden") { nav.isNavigationBarHidden }
+        permitHiddenUnhide = true
+        let backDetail = try XCTUnwrap(node("back-detail"))
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(backDetail.id), "set": ["disabled": "true"], "clear": []],
+        ]))
+        until("hidden disabled hatch unhid back") { didHiddenUnhide && detail.projectedBackAction?.allowed == false && !detail.navigationItem.hidesBackButton }
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "auto"], "clear": []],
+        ]))
+        until("detail revealed after hidden disable") { !nav.isNavigationBarHidden }
+        XCTAssertFalse(detail.navigationItem.hidesBackButton, "reveal must preserve hatch hidesBackButton = false applied after hidden disable")
+
+        // 2. Re-enabling Back while hidden restores both hidesBackButton = false and Exact backAction when hatch yields.
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        until("detail hidden again") { nav.isNavigationBarHidden }
+        yieldOnReenable = true
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(backDetail.id), "set": [:], "clear": ["disabled"]],
+        ]))
+        until("hidden re-enable restored backAction and hidesBackButton") {
+            detail.projectedBackAction?.allowed == true
+                && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+                && !detail.navigationItem.hidesBackButton
+        }
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "auto"], "clear": []],
+        ]))
+        until("detail visible after hidden re-enable") { !nav.isNavigationBarHidden }
+        XCTAssertFalse(detail.navigationItem.hidesBackButton)
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+
+        // 3. Initially hidden route with authored Back (appearance="none"): .built hidesBackButton = false survives first reveal.
+        let panel = try XCTUnwrap(session.presenter.views.values.first { $0.props["id"] == "panel-sessions" })
+        let appNode = try XCTUnwrap(node("app"))
+        let existingChildren = (session.presenter.navigationHost.logicalChildren[panel.id] ?? []).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9201, "kind": "view", "props": ["navigationKey": "hidden-authored", "navigationBar": "none"]],
+            ["op": "create", "id": 9202, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 9203, "kind": "button", "props": ["id": "back"], "handlers": ["press"]],
+            ["op": "style", "id": 9203, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "create", "id": 9204, "kind": "text", "props": ["text": "Hidden Authored", "accessibilityRole": "heading"]],
+            ["op": "children", "id": 9202, "ids": [9203, 9204]],
+            ["op": "children", "id": 9201, "ids": [9202]],
+            ["op": "children", "id": Int(panel.id), "ids": existingChildren + [9201]],
+            ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": "hidden-authored"], "clear": []],
+        ]))
+        until("hidden authored-Back route arrived") {
+            (nav.topViewController as? RouteController)?.node.id == 9201 && nav.isNavigationBarHidden && nav.transitionCoordinator == nil && hiddenAuthoredBuilt
+        }
+        let hiddenAuthored = try XCTUnwrap(nav.topViewController as? RouteController)
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": 9201, "set": ["navigationBar": "auto"], "clear": []],
+        ]))
+        until("hidden authored-Back route revealed") { !nav.isNavigationBarHidden && hiddenAuthored.navigationItem.title == "Hidden Authored" }
+        XCTAssertFalse(hiddenAuthored.navigationItem.hidesBackButton, "first reveal must preserve .built hidesBackButton = false on authored-Back route")
+        XCTAssertNil(hiddenAuthored.navigationItem.backAction)
+    }
+
+    func testSplitPosturePreservesBuiltOnlyClearCustomActionAndExpandedClear() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+
+        // 1. First compact split push clearing backAction ONLY on .built keeps nil after nesting.
+        do {
+            let stub = RouteHatchBackStub()
+            stub.onRoute = { event, controller, _ in
+                guard let c = controller as? RouteController, c.node.props["testId"] == "route-detail" else { return }
+                if event == .built { c.navigationItem.backAction = nil }
+            }
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, compact: true, natives: stub)
+            let host = session.presenter.navigationHost
+            until("compact root") { host.split?.list.topViewController?.viewIfLoaded?.window != nil && !host.transitioning }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("detail nested") {
+                columns.nested && columns.detailRoutes.count == 1 && columns.detail.transitionCoordinator == nil
+                    && columns.list.transitionCoordinator == nil && !host.transitioning
+            }
+            XCTAssertNil(columns.detailRoutes.first?.navigationItem.backAction,
+                         "first compact split push must preserve a .built-only backAction = nil clear")
+            session.destroy()
+            self.session = nil
+        }
+
+        // 2. Custom hatch-owned UIAction survives expand/collapse, and clearing it while expanded stays nil on collapse.
+        do {
+            let stub = RouteHatchBackStub()
+            let customID = UIAction.Identifier("test.split.custom.back")
+            var phase = 0
+            var installedCustom = false
+            var clearedWhileExpanded = false
+            stub.onRoute = { event, controller, _ in
+                guard let c = controller as? RouteController, c.node.props["testId"] == "route-detail", event != .ended else { return }
+                if phase == 1, !installedCustom, c.projectedBackAction?.active == false {
+                    c.navigationItem.backAction = UIAction(title: "Custom", identifier: customID) { _ in }
+                    installedCustom = true
+                } else if phase == 2, !clearedWhileExpanded, c.navigationItem.backAction?.identifier == customID {
+                    c.navigationItem.backAction = nil
+                    clearedWhileExpanded = true
+                }
+            }
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, compact: true, natives: stub)
+            let host = session.presenter.navigationHost
+            until("compact root 2") { host.split?.list.topViewController?.viewIfLoaded?.window != nil && !host.transitioning }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("detail nested 2") {
+                columns.nested && columns.detailRoutes.count == 1 && columns.detail.transitionCoordinator == nil
+                    && columns.list.transitionCoordinator == nil && !host.transitioning
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            let testWindow = try XCTUnwrap(window)
+            let compactFrame = testWindow.frame
+
+            // Expand -> install custom backAction -> collapse -> expand: custom backAction must survive both transitions.
+            phase = 1
+            testWindow.frame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+            testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
+            testWindow.traitOverrides.horizontalSizeClass = .regular
+            testWindow.layoutIfNeeded()
+            until("expanded with custom backAction") {
+                !columns.controller.isCollapsed && !columns.nested && !columns.adapting
+                    && installedCustom && detail.navigationItem.backAction?.identifier == customID
+            }
+            testWindow.frame = compactFrame
+            testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
+            testWindow.traitOverrides.horizontalSizeClass = .compact
+            testWindow.layoutIfNeeded()
+            until("collapsed with custom backAction preserved") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && detail.projectedBackAction?.active == true
+            }
+            XCTAssertEqual(detail.navigationItem.backAction?.identifier, customID, "hatch-owned custom backAction must survive collapse")
+
+            testWindow.frame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+            testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
+            testWindow.traitOverrides.horizontalSizeClass = .regular
+            testWindow.layoutIfNeeded()
+            until("re-expanded with custom backAction preserved") {
+                !columns.controller.isCollapsed && !columns.nested && !columns.adapting && detail.projectedBackAction?.active == false
+            }
+            XCTAssertEqual(detail.navigationItem.backAction?.identifier, customID, "hatch-owned custom backAction must survive expand")
+
+            // Clear custom backAction while expanded, then collapse: nil override must survive collapse.
+            phase = 2
+            let titleNode = try XCTUnwrap(node("split-title"))
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(titleNode.id), "set": ["text": "Updated Split Title"], "clear": []],
+            ]))
+            until("hatch cleared custom action while expanded") { clearedWhileExpanded && detail.navigationItem.backAction == nil }
+            phase = 3
+            testWindow.frame = compactFrame
+            testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
+            testWindow.traitOverrides.horizontalSizeClass = .compact
+            testWindow.layoutIfNeeded()
+            until("collapsed after expanded clear") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && detail.projectedBackAction?.active == true
+            }
+            XCTAssertNil(detail.navigationItem.backAction, "hatch clearing backAction while expanded must survive split collapse")
+        }
     }
 }
 

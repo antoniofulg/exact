@@ -200,19 +200,29 @@ extension NavigationHost {
     static let exactBackActionID = UIAction.Identifier("exact.navigation.back")
 
     /// Route UIKit's navigation-bar Back tap through Exact before UIKit pops:
-    /// install when a pushed route can go back through the router and no hatch
-    /// already owns `backAction`; clear only Exact's own action when not needed.
-    func projectBackAction(_ route: RouteController, wants: Bool) {
+    /// project when Exact's desired state changes, leaving a hatch-owned or
+    /// hatch-cleared `backAction` untouched while `wants` stays the same, and
+    /// clearing only Exact's own action when no longer needed. Returns whether
+    /// `navigationItem.backAction` changed so `routeHatch` runs again afterward.
+    @discardableResult
+    func projectBackAction(_ route: RouteController, wants: Bool) -> Bool {
+        guard route.projectedBackAction != wants else { return false }
+        route.projectedBackAction = wants
         let existing = route.navigationItem.backAction
         if wants {
-            guard existing == nil else { return }
+            guard existing == nil else { return false }
             route.navigationItem.backAction = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
                 guard let self, presenter != nil, let route else { return }
                 self.backActionTriggered(from: route)
             }
+            route.projected = nil
+            return true
         } else if existing?.identifier == Self.exactBackActionID {
             route.navigationItem.backAction = nil
+            route.projected = nil
+            return true
         }
+        return false
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

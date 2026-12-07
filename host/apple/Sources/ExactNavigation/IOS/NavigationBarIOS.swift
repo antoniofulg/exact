@@ -18,6 +18,7 @@ struct BarSource: Equatable {
     var family: Int? = nil
     let authored: [UInt32], placed: [UInt32]
     let header: UInt32?, heading: UInt32?, title: String, level: Int, leading: [String], trailing: [String], group: String, canGoBack: Bool
+    var pushed: Bool = false
 }
 
 /// The inputs the route hatch last ran with. A change runs it again.
@@ -479,7 +480,7 @@ extension NavigationHost {
         stack.hatched = true
         guard barShows(nav) != before else { return }
         showBar(nav, animated: false)
-        for case let c as RouteController in nav.viewControllers { c.projectedSource = nil; c.projectedFaces = nil }
+        for case let c as RouteController in nav.viewControllers { c.projectedSource = nil; c.projectedFaces = nil; c.projected = nil }
         presenter.session?.log("hatch navigation \(stack.label): showsBar changed after the first frame; the content moves once")
     }
 
@@ -540,7 +541,7 @@ extension NavigationHost {
             let scroll = contentScrollView(of: c)
             func barSource(_ key: (HeaderShape.Item) -> String) -> BarSource {
                 BarSource(bar: bar, family: shape?.family, authored: shape?.authored.map(\.id) ?? [], placed: shape?.placed.map(\.id) ?? [], header: shape?.header.id, heading: shape?.heading?.id, title: shape?.title ?? "", level: shape?.level ?? 0, leading: shape?.leading.map(key) ?? [],
-                          trailing: shape?.trailing.map(key) ?? [], group: shape?.group?.source ?? "", canGoBack: canGoBack)
+                          trailing: shape?.trailing.map(key) ?? [], group: shape?.group?.source ?? "", canGoBack: canGoBack, pushed: c.pushed)
             }
             let source = barSource(\.source)
             #if os(iOS)
@@ -622,7 +623,10 @@ extension NavigationHost {
         #if os(iOS)
         for (index, c) in columns.detailRoutes.enumerated() {
             let (shape, bar) = barShape(of: c, in: columns.detail)
-            projectBackAction(c, wants: bar != .hidden && routerOwnsBack(at: index, in: columns) && canInvokeBack && shape?.authoredBack != true)
+            let wants = bar != .hidden && routerOwnsBack(at: index, in: columns) && canInvokeBack && shape?.authoredBack != true
+            if projectBackAction(c, wants: wants), let source = c.projectedSource {
+                hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c))
+            }
         }
         #endif
     }
@@ -808,8 +812,15 @@ extension NavigationHost {
                 self.restAtTop(sv, in: c)
             }
         }
-        item.hidesBackButton = shape?.authoredBack == true || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-        item.leftItemsSupplementBackButton = true
+        let hidesBack = shape?.authoredBack == true || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        if c.projectedHidesBack == nil {
+            item.leftItemsSupplementBackButton = true
+        }
+        if c.projectedHidesBack != hidesBack {
+            c.projectedHidesBack = hidesBack
+            item.hidesBackButton = hidesBack
+            c.projected = nil
+        }
         #endif
         c.barPresses = []
         #if os(iOS)

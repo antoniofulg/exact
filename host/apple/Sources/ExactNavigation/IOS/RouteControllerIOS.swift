@@ -18,6 +18,12 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var projectedSource: BarSource?, projected: HatchSource?
     #if os(iOS)
     var backHistory: BackHistory?
+    /// Whether Exact last projected `exactBackActionID` onto `navigationItem.backAction`.
+    var projectedBackAction: Bool?
+    #endif
+    #if !os(tvOS)
+    /// Whether Exact last projected `navigationItem.hidesBackButton`.
+    var projectedHidesBack: Bool?
     #endif
     /// `projectedSource` with every item's enabling left out: an item that is only enabled or disabled changes
     /// in place, on the item kept for it (`NavigationHost.enable`, `barItemsMade`).

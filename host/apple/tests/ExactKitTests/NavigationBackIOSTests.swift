@@ -909,8 +909,8 @@ final class NavigationBackIOSTests: XCTestCase {
                 && secondEndedEvents.last == .ended
         }
         let eventsAfterSecondEnd = secondEndedEvents
-        secondDetail.projectedBackAction = ProjectedBackAction(allowed: true, active: true)
         secondDetail.navigationItem.backAction = UIAction(title: "", identifier: NavigationHost.exactBackActionID) { _ in }
+        secondDetail.projectedBackAction = ProjectedBackAction(allowed: true, active: true, exactAction: secondDetail.navigationItem.backAction)
         columns.detail.setViewControllers([detail, secondDetail], animated: false)
         navHost.syncSplitBack(columns)
         XCTAssertNil(secondDetail.navigationItem.backAction, "syncSplitBack liveness guard clears Exact backAction on ended route even at eligible stack index 1")
@@ -1160,6 +1160,139 @@ final class NavigationBackIOSTests: XCTestCase {
                 columns.controller.isCollapsed && columns.nested && !columns.adapting && detail.projectedBackAction?.active == true
             }
             XCTAssertNil(detail.navigationItem.backAction, "hatch clearing backAction while expanded must survive split collapse")
+        }
+    }
+
+    func testInteractiveTablistAuthoredBackPreservesOverridesAcrossVisibilityRoundTrip() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        var builtRoute = false
+        stub.onRoute = { event, controller, _ in
+            guard let c = controller as? RouteController, c.node.id == 9301, event == .built else { return }
+            builtRoute = true
+            XCTAssertTrue(c.navigationItem.hidesBackButton, "springloaded tablist named back stays authored so hidesBackButton starts true")
+            XCTAssertNil(c.navigationItem.backAction)
+            c.navigationItem.hidesBackButton = false
+            c.navigationItem.backAction = nil
+        }
+        let (session, _, nav) = try fixture(scene, natives: stub)
+        let panel = try XCTUnwrap(session.presenter.views.values.first { $0.props["id"] == "panel-sessions" })
+        let appNode = try XCTUnwrap(node("app"))
+        let existingChildren = (session.presenter.navigationHost.logicalChildren[panel.id] ?? []).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9301, "kind": "view", "props": ["navigationKey": "spring-back"]],
+            ["op": "create", "id": 9302, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 9303, "kind": "view", "props": ["id": "back", "accessibilityRole": "tablist"], "handlers": ["press"]],
+            ["op": "create", "id": 9304, "kind": "button", "props": ["accessibilityRole": "tab", "springload": "true"], "handlers": ["press"]],
+            ["op": "create", "id": 9305, "kind": "text", "props": ["text": "Tab"]],
+            ["op": "create", "id": 9306, "kind": "text", "props": ["text": "Spring Back", "accessibilityRole": "heading"]],
+            ["op": "children", "id": 9304, "ids": [9305]],
+            ["op": "children", "id": 9303, "ids": [9304]],
+            ["op": "children", "id": 9302, "ids": [9303, 9306]],
+            ["op": "children", "id": 9301, "ids": [9302]],
+            ["op": "children", "id": Int(panel.id), "ids": existingChildren + [9301]],
+            ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": "spring-back"], "clear": []],
+        ]))
+        until("spring-back route built") {
+            (nav.topViewController as? RouteController)?.node.id == 9301 && !nav.isNavigationBarHidden && nav.transitionCoordinator == nil && builtRoute
+        }
+        let route = try XCTUnwrap(nav.topViewController as? RouteController)
+        XCTAssertFalse(route.navigationItem.hidesBackButton)
+        XCTAssertNil(route.navigationItem.backAction)
+
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": 9301, "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        until("spring-back hidden") { nav.isNavigationBarHidden }
+        XCTAssertNil(route.navigationItem.backAction, "hiding bar on interactive-tablist authored back must not install Exact backAction")
+        XCTAssertFalse(route.navigationItem.hidesBackButton, "hiding bar must preserve hatch hidesBackButton = false")
+
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": 9301, "set": ["navigationBar": "auto"], "clear": []],
+        ]))
+        until("spring-back visible again") { !nav.isNavigationBarHidden }
+        XCTAssertNil(route.navigationItem.backAction, "revealing bar must keep backAction cleared")
+        XCTAssertFalse(route.navigationItem.hidesBackButton, "revealing bar must preserve hatch hidesBackButton = false")
+    }
+
+    func testSplitExpansionPreservesHatchActionReusingExactIdentifierAndIgnoresReentrantExactWrites() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+
+        // 1. Hatch replacing Exact's backAction with a new UIAction carrying exactBackActionID survives expand/collapse.
+        do {
+            let stub = RouteHatchBackStub()
+            var customFired = 0
+            var replacedAction: UIAction?
+            stub.onRoute = { event, controller, _ in
+                guard let c = controller as? RouteController, c.node.props["testId"] == "route-detail", event == .built else { return }
+                let custom = UIAction(title: "Custom", identifier: NavigationHost.exactBackActionID) { _ in
+                    customFired += 1
+                }
+                c.navigationItem.backAction = custom
+                replacedAction = c.navigationItem.backAction
+            }
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, compact: true, natives: stub)
+            let host = session.presenter.navigationHost
+            until("compact root reuse-id") { host.split?.list.topViewController?.viewIfLoaded?.window != nil && !host.transitioning }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("detail nested reuse-id") {
+                columns.nested && columns.detailRoutes.count == 1 && columns.detail.transitionCoordinator == nil
+                    && columns.list.transitionCoordinator == nil && !host.transitioning && replacedAction != nil
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            let expected = try XCTUnwrap(replacedAction)
+            XCTAssertTrue(detail.navigationItem.backAction === expected)
+
+            let testWindow = try XCTUnwrap(window)
+            let compactFrame = testWindow.frame
+            testWindow.frame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+            testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
+            testWindow.traitOverrides.horizontalSizeClass = .regular
+            testWindow.layoutIfNeeded()
+            until("expanded reuse-id") {
+                !columns.controller.isCollapsed && !columns.nested && !columns.adapting && detail.projectedBackAction?.active == false
+            }
+            XCTAssertTrue(detail.navigationItem.backAction === expected, "split expansion must not clear a hatch-owned action reusing exactBackActionID")
+
+            testWindow.frame = compactFrame
+            testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
+            testWindow.traitOverrides.horizontalSizeClass = .compact
+            testWindow.layoutIfNeeded()
+            until("collapsed reuse-id") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && detail.projectedBackAction?.active == true
+            }
+            XCTAssertTrue(detail.navigationItem.backAction === expected, "split re-collapse must not overwrite a hatch-owned action reusing exactBackActionID")
+            detail.navigationItem.backAction?.performWithSender(nil, target: nil)
+            XCTAssertEqual(customFired, 1, "preserved hatch-owned action must keep its custom handler")
+
+            session.destroy()
+            self.session = nil
+        }
+
+        // 2. Re-entrant projectBackAction write inside routeHatch must not latch overriddenByHatch = true.
+        do {
+            let stub = RouteHatchBackStub()
+            weak var hostRef: NavigationHost?
+            var triggeredReentrantClear = false
+            stub.onRoute = { event, controller, _ in
+                guard let c = controller as? RouteController, c.node.props["testId"] == "route-detail", event == .changed,
+                      !triggeredReentrantClear, let host = hostRef else { return }
+                triggeredReentrantClear = true
+                host.projectBackAction(c, canGoBack: true, ownsBack: false)
+            }
+            let (session, _, nav) = try fixture(scene, natives: stub)
+            hostRef = session.presenter.navigationHost
+            try pushRoute("open-detail", in: nav)
+            let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+            let titleNode = try XCTUnwrap(node("title-detail"))
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(titleNode.id), "set": ["text": "Trigger Reentrant"], "clear": []],
+            ]))
+            until("reentrant projectBackAction ran") { triggeredReentrantClear && detail.navigationItem.backAction == nil }
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false, "Exact's own re-entrant write inside routeHatch must not mark overriddenByHatch")
+            session.presenter.navigationHost.projectBackAction(detail, canGoBack: true, ownsBack: true)
+            XCTAssertNotNil(detail.navigationItem.backAction, "Exact must reinstall backAction once ownsBack returns true")
         }
     }
 }

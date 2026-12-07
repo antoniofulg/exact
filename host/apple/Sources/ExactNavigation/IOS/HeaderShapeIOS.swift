@@ -355,33 +355,9 @@ struct HeaderShape: Equatable {
         let back = NavigationBack.name(back)
         // What is header-shaped is the kernel's rule, read over this route's views (`HeaderRule`, LLP 1115.001 D11).
         guard let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: projected) else { return nil }
-        // Every role the header rule assigns can remain authored. In
-        // particular the title's tap target is not one of its bar items.
         let buttons = rule.items + rule.unseen
-        let roles = buttons + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
-        let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
-        let interactiveSegments: Bool = rule.segments.map { seg in
-            guard !seg.hiddenWhole else { return false }
-            let tabs = HeaderShape.titleTabs(seg)
-            return (!seg.cssVisibilityHidden && (seg.props["springload"] != nil || !seg.handlers.isDisjoint(with: dragEvents)))
-                || tabs.contains { !$0.hiddenWhole && !$0.cssVisibilityHidden && ($0.props["springload"] != nil || !$0.handlers.isDisjoint(with: dragEvents)) }
-        } ?? false
-        let keeps = { (node: NodeView) in
-            (node.wrote("appearance") && node.style["appearance"]?.string == "none")
-                || (interactiveSegments && node === rule.segments)
-        }
-        // Any other element its author keeps (a text, a box) stays in the page
-        // too, and is not the title's: the outermost such in the header,
-        // outside the bar's own parts (a tab that keeps its look is still
-        // the tablist's).
-        let parts = buttons + rule.hosted + [rule.heading, rule.search, rule.segments].compactMap { $0 }
-        func kept(in node: NodeView) -> [NodeView] {
-            Item.shown(node).flatMap { child -> [NodeView] in
-                if parts.contains(where: { $0 === child }) { return [] }
-                return keeps(child) ? [child] : kept(in: child)
-            }
-        }
-        let authored = projected ? roles.filter(keeps) + kept(in: rule.header).filter { node in !roles.contains { $0 === node } } : []
+        let (roles, keptNodes) = Self.authoredNodes(for: rule)
+        let authored = projected ? keptNodes : []
         self.authored = authored
         // In the authored tree: an element the bar lifted is still inside what keeps it.
         let projects = { (node: NodeView) in !authored.contains { Self.inside(node, $0) } }
@@ -453,23 +429,51 @@ struct HeaderShape: Equatable {
                   + (HeaderShape.presented(group, segments: segments)?.placed ?? [])).filter(projects)
     }
 
-    /// Whether `route`'s header keeps the named Back control authored (`appearance: none`),
-    /// evaluated independently of `navigationBar="none"` and `navigationHatch` `showsBar` so
-    /// hidden-to-shown transitions do not flap `canGoBack` or `hidesBackButton`.
+    /// The roles `rule` assigns and the elements that stay authored in the header
+    /// (`appearance: none`, or an interactive tablist that declares `springload` or drag handlers).
+    private static func authoredNodes(for rule: HeaderRule) -> (roles: [NodeView], authored: [NodeView]) {
+        // Every role the header rule assigns can remain authored. In
+        // particular the title's tap target is not one of its bar items.
+        let buttons = rule.items + rule.unseen
+        let roles = buttons + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
+        let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
+        let interactiveSegments: Bool = rule.segments.map { seg in
+            guard !seg.hiddenWhole else { return false }
+            let tabs = HeaderShape.titleTabs(seg)
+            return (!seg.cssVisibilityHidden && (seg.props["springload"] != nil || !seg.handlers.isDisjoint(with: dragEvents)))
+                || tabs.contains { !$0.hiddenWhole && !$0.cssVisibilityHidden && ($0.props["springload"] != nil || !$0.handlers.isDisjoint(with: dragEvents)) }
+        } ?? false
+        let keeps = { (node: NodeView) in
+            (node.wrote("appearance") && node.style["appearance"]?.string == "none")
+                || (interactiveSegments && node === rule.segments)
+        }
+        // Any other element its author keeps (a text, a box) stays in the page
+        // too, and is not the title's: the outermost such in the header,
+        // outside the bar's own parts (a tab that keeps its look is still
+        // the tablist's).
+        let parts = buttons + rule.hosted + [rule.heading, rule.search, rule.segments].compactMap { $0 }
+        func kept(in node: NodeView) -> [NodeView] {
+            Item.shown(node).flatMap { child -> [NodeView] in
+                if parts.contains(where: { $0 === child }) { return [] }
+                return keeps(child) ? [child] : kept(in: child)
+            }
+        }
+        let authored = roles.filter(keeps) + kept(in: rule.header).filter { node in !roles.contains { $0 === node } }
+        return (roles, authored)
+    }
+
+    /// Whether `route`'s header keeps the named Back control authored, using the same
+    /// authored-role predicate as visible projection, evaluated independently of
+    /// `navigationBar="none"` and `navigationHatch` `showsBar` so hidden-to-shown
+    /// transitions do not flap `canGoBack` or `hidesBackButton`.
     static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
         guard let back = NavigationBack.name(back),
               !HeaderRule.keepsAuthoredHeader(route),
               let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false),
               rule.header.style["display"]?.string != "none" else { return false }
-        let roles = rule.items + rule.unseen + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
+        let (roles, authored) = Self.authoredNodes(for: rule)
         return roles.contains { node in
-            guard node.props["id"] == back else { return false }
-            let chain: [NodeView] = node.presenter.map { $0.logicalAncestry(of: node).compactMap { $0 as? NodeView } } ?? Array(node.authoredLine)
-            for ancestor in chain {
-                if ancestor === rule.header { break }
-                if ancestor.wrote("appearance"), ancestor.style["appearance"]?.string == "none" { return true }
-            }
-            return false
+            node.props["id"] == back && authored.contains { Self.inside(node, $0) }
         }
     }
 

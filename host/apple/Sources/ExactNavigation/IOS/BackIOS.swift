@@ -213,7 +213,7 @@ extension NavigationHost {
 
         if let prev = state, prev.allowed != canGoBack {
             state?.overriddenByHatch = false
-        } else if let prev = state, prev.active, existing?.identifier != Self.exactBackActionID {
+        } else if let prev = state, prev.active, !prev.owns(existing) {
             state?.overriddenByHatch = true
         }
         if let prev = state, prev.allowed == canGoBack, prev.active == active {
@@ -222,22 +222,32 @@ extension NavigationHost {
         }
 
         let overridden = state?.overriddenByHatch ?? false
-        route.projectedBackAction = ProjectedBackAction(allowed: canGoBack, active: active, overriddenByHatch: overridden)
+        route.projectedBackAction = ProjectedBackAction(allowed: canGoBack, active: active, overriddenByHatch: overridden, exactAction: state?.exactAction)
 
         if active {
             guard !overridden, existing == nil else { return false }
-            route.navigationItem.backAction = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
+            let action = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
                 guard let self, presenter != nil, let route else { return }
                 self.backActionTriggered(from: route)
             }
+            writeBackAction(action, on: route)
+            route.projectedBackAction?.exactAction = route.navigationItem.backAction
             route.projected = nil
             return true
-        } else if existing?.identifier == Self.exactBackActionID {
-            route.navigationItem.backAction = nil
+        } else if existing != nil, state?.owns(existing) == true {
+            writeBackAction(nil, on: route)
+            route.projectedBackAction?.exactAction = nil
             route.projected = nil
             return true
         }
         return false
+    }
+
+    private func writeBackAction(_ action: UIAction?, on route: RouteController) {
+        let wasWriting = route.writingBackAction
+        route.writingBackAction = true
+        defer { route.writingBackAction = wasWriting }
+        route.navigationItem.backAction = action
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

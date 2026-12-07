@@ -4,10 +4,18 @@ import UIKit
 import ExactKit
 
 #if os(iOS)
-struct ProjectedBackAction: Equatable {
+struct ProjectedBackAction {
     var allowed: Bool
     var active: Bool
     var overriddenByHatch = false
+    /// The `UIAction` read back from `navigationItem.backAction` after Exact installed it,
+    /// compared by object identity so a hatch-built action reusing `exactBackActionID` is kept.
+    weak var exactAction: UIAction?
+
+    func owns(_ action: UIAction?) -> Bool {
+        guard let action, let exactAction else { return false }
+        return action === exactAction
+    }
 }
 #endif
 
@@ -28,6 +36,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
+    /// True while Exact itself assigns `navigationItem.backAction` so `hatchRoute`'s observer ignores Exact's own re-entrant writes.
+    var writingBackAction = false
     #endif
     #if !os(tvOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.

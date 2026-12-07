@@ -1028,7 +1028,7 @@ extension NavigationHost {
         #if os(iOS)
         var hatchWroteBackAction = false
         let backObserver = c.navigationItem.observe(\.backAction, options: []) { _, _ in
-            hatchWroteBackAction = true
+            if !c.writingBackAction { hatchWroteBackAction = true }
         }
         defer { backObserver.invalidate() }
         #endif
@@ -1036,8 +1036,8 @@ extension NavigationHost {
                                                               key: c.key, dataset: dataset) }
         #if os(iOS)
         backObserver.invalidate()
-        if hatchWroteBackAction {
-            c.projectedBackAction?.overriddenByHatch = c.navigationItem.backAction?.identifier != Self.exactBackActionID
+        if hatchWroteBackAction, let projected = c.projectedBackAction {
+            c.projectedBackAction?.overriddenByHatch = !projected.owns(c.navigationItem.backAction)
         }
         #endif
         afterHatch()

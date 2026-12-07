@@ -576,27 +576,56 @@ final class NavigationBackIOSTests: XCTestCase {
     func testHiddenToShownNavigationBarPreservesBuiltRouteHatchOverrides() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
+        var hiddenEvents: [RouteHatchEvent] = []
         var detailEvents: [RouteHatchEvent] = []
         stub.onRoute = { event, controller, _ in
-            guard let vc = controller as? RouteController, vc.node.props["testId"] == "route-hidden-start" else { return }
-            detailEvents.append(event)
-            if event == .built {
-                vc.navigationItem.hidesBackButton = true
-                vc.navigationItem.leftItemsSupplementBackButton = false
+            guard let vc = controller as? RouteController else { return }
+            if vc.node.props["testId"] == "route-hidden-start" {
+                hiddenEvents.append(event)
+                if event == .built {
+                    vc.navigationItem.hidesBackButton = true
+                    vc.navigationItem.leftItemsSupplementBackButton = false
+                }
+            } else if vc.node.props["testId"] == "route-detail" {
+                detailEvents.append(event)
+                if event == .built {
+                    vc.navigationItem.hidesBackButton = true
+                    vc.navigationItem.leftItemsSupplementBackButton = false
+                    vc.navigationItem.backAction = nil
+                }
             }
         }
         let (session, _, nav) = try fixture(scene, natives: stub)
+
+        try pushRoute("open-detail", in: nav)
+        let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+        XCTAssertEqual(detailEvents, [.built])
+        XCTAssertNil(detail.navigationItem.backAction)
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        until("detail bar hidden") { nav.isNavigationBarHidden }
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "auto"], "clear": []],
+        ]))
+        until("detail bar visible again") { !nav.isNavigationBarHidden && detail.navigationItem.title != nil }
+        XCTAssertNil(detail.navigationItem.backAction, "visibility-only auto->none->auto round trip must preserve hatch-cleared backAction")
+        XCTAssertTrue(detail.navigationItem.hidesBackButton, "visibility-only round trip must preserve hatch hidesBackButton")
+        XCTAssertFalse(detail.navigationItem.leftItemsSupplementBackButton, "visibility-only round trip must preserve hatch leftItemsSupplementBackButton")
+
         let panel = try XCTUnwrap(session.presenter.views.values.first { $0.props["id"] == "panel-sessions" })
         let appNode = try XCTUnwrap(node("app"))
         let existingChildren = (session.presenter.navigationHost.logicalChildren[panel.id] ?? []).map(Int.init)
         let newRouteID: UInt32 = 9001
         let newHeaderID: UInt32 = 9002
-        let newTitleID: UInt32 = 9003
+        let newBackID: UInt32 = 9003
+        let newTitleID: UInt32 = 9004
         session.presenter.apply(wireBatch([
             ["op": "create", "id": Int(newRouteID), "kind": "view", "props": ["navigationKey": "hidden-start", "navigationBar": "none", "testId": "route-hidden-start"]],
             ["op": "create", "id": Int(newHeaderID), "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": Int(newBackID), "kind": "button", "props": ["id": "back", "testId": "hidden-start-back"], "handlers": ["press"]],
             ["op": "create", "id": Int(newTitleID), "kind": "text", "props": ["text": "Hidden Start", "accessibilityRole": "heading"]],
-            ["op": "children", "id": Int(newHeaderID), "ids": [Int(newTitleID)]],
+            ["op": "children", "id": Int(newHeaderID), "ids": [Int(newBackID), Int(newTitleID)]],
             ["op": "children", "id": Int(newRouteID), "ids": [Int(newHeaderID)]],
             ["op": "children", "id": Int(panel.id), "ids": existingChildren + [Int(newRouteID)]],
             ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": "hidden-start"], "clear": []],
@@ -605,22 +634,29 @@ final class NavigationBackIOSTests: XCTestCase {
             (nav.topViewController as? RouteController)?.node.id == newRouteID && nav.transitionCoordinator == nil
         }
         let hiddenRoute = try XCTUnwrap(nav.topViewController as? RouteController)
-        XCTAssertEqual(detailEvents, [.built])
+        XCTAssertEqual(hiddenEvents, [.built])
+        XCTAssertEqual(hiddenRoute.projectedHidesBack, false, "hidden-bar route with enabled Back starts with Exact wanting hidesBack == false")
         XCTAssertTrue(hiddenRoute.navigationItem.hidesBackButton)
         XCTAssertFalse(hiddenRoute.navigationItem.leftItemsSupplementBackButton)
 
+        var sawUnhidden = false
+        let obs = hiddenRoute.navigationItem.observe(\.hidesBackButton, options: [.new]) { _, change in
+            if change.newValue == false { sawUnhidden = true }
+        }
+        defer { obs.invalidate() }
         session.presenter.apply(wireBatch([
             ["op": "props", "id": Int(newRouteID), "set": ["navigationBar": "auto"], "clear": []],
         ]))
         until("route bar became visible") {
             !nav.isNavigationBarHidden && hiddenRoute.navigationItem.title == "Hidden Start"
         }
+        XCTAssertFalse(sawUnhidden, "hidden-to-shown transition must not transiently flip hidesBackButton to false")
         XCTAssertTrue(hiddenRoute.navigationItem.hidesBackButton, "hidesBackButton set on .built must survive hidden-to-shown bar transition")
         XCTAssertFalse(hiddenRoute.navigationItem.leftItemsSupplementBackButton, "leftItemsSupplementBackButton set on .built must survive hidden-to-shown bar transition")
-        XCTAssertEqual(detailEvents, [.built, .changed])
+        XCTAssertEqual(hiddenEvents, [.built, .changed])
     }
 
-    func testNavigationHatchShowsBarFlipReRunsRouteHatch() throws {
+    func testNavigationHatchShowsBarFlipKeepsBuiltRouteHatchOverrides() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation hatch requires a hosted window scene") }
         let stub = RouteHatchBackStub()
         stub.hatchesConnected = false
@@ -659,19 +695,24 @@ final class NavigationBackIOSTests: XCTestCase {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
         var detailEvents: [RouteHatchEvent] = []
+        var clearBackInHatch = true
         var applyMenloAppearance = false
+        var wroteMenloCount = 0
         stub.onRoute = { event, controller, _ in
             guard let vc = controller as? RouteController, vc.node.props["testId"] == "route-detail" else { return }
             detailEvents.append(event)
             if event != .ended {
                 vc.navigationItem.hidesBackButton = true
                 vc.navigationItem.leftItemsSupplementBackButton = false
-                vc.navigationItem.backAction = nil
+                if clearBackInHatch {
+                    vc.navigationItem.backAction = nil
+                }
                 if applyMenloAppearance, let menlo = UIFont(name: "Menlo-Regular", size: 17) {
                     let appearance = UINavigationBarAppearance()
                     appearance.configureWithDefaultBackground()
                     appearance.titleTextAttributes = [.font: menlo]
                     vc.navigationItem.standardAppearance = appearance
+                    wroteMenloCount += 1
                 }
             }
         }
@@ -714,9 +755,8 @@ final class NavigationBackIOSTests: XCTestCase {
         testWindow.layoutIfNeeded()
         until("split expanded to regular width") {
             !columns.controller.isCollapsed && !columns.nested && !columns.adapting
-                && !navHost.splitRecordsPending && !Agent(session: session).nativeInFlight()
+                && !navHost.splitRecordsPending && detail.projectedBackAction == .ineligible
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         let countAfterExpand = detailEvents.count
         testWindow.frame = compactFrame
         testWindow.rootViewController?.view.subviews.first?.frame = testWindow.bounds
@@ -727,9 +767,15 @@ final class NavigationBackIOSTests: XCTestCase {
                 && detailEvents.count > countAfterExpand
         }
         XCTAssertNil(detail.navigationItem.backAction, "routeHatch cleared backAction survives real split expand and collapse")
-        XCTAssertEqual((detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName, "Georgia",
-                       "syncSplitBack must preserve HeaderFamily font over hatch appearance edits")
 
+        let menloBeforeSyncSplitBack = wroteMenloCount
+        detail.projectedBackAction = .ineligible
+        navHost.syncSplitBack(columns)
+        XCTAssertEqual(wroteMenloCount, menloBeforeSyncSplitBack + 1, "syncSplitBack re-ran hatch which wrote Menlo")
+        XCTAssertEqual((detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName, "Georgia",
+                       "syncSplitBack must immediately reapply HeaderFamily font over hatch Menlo appearance")
+
+        let libraryNode = try XCTUnwrap(node("route-library"))
         let appNode = try XCTUnwrap(node("app"))
         let splitBackNode = try XCTUnwrap(node("split-back"))
         let existingSplitChildren = (session.presenter.navigationHost.logicalChildren[appNode.id] ?? []).map(Int.init)
@@ -737,7 +783,10 @@ final class NavigationBackIOSTests: XCTestCase {
         let secondHeaderID: UInt32 = 9102
         let secondTitleID: UInt32 = 9103
         let secondBackID: UInt32 = 9104
+        clearBackInHatch = false
+        applyMenloAppearance = false
         session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(libraryNode.id), "set": ["navigationSplitRestore": "none"], "clear": []],
             ["op": "props", "id": Int(splitBackNode.id), "set": ["disabled": "true"], "clear": []],
             ["op": "create", "id": Int(secondDetailID), "kind": "view", "props": ["navigationKey": "detail-2", "testId": "route-detail-2"]],
             ["op": "create", "id": Int(secondHeaderID), "kind": "view", "props": ["semanticTag": "header"]],
@@ -753,27 +802,37 @@ final class NavigationBackIOSTests: XCTestCase {
         }
         let coveredCount = detailEvents.count
         navHost.syncSplitBack(columns)
-        XCTAssertEqual(detailEvents.count, coveredCount, "syncSplitBack must check per-route canInvokeBack(from:) on covered detail routes")
-        XCTAssertNil(detail.navigationItem.backAction, "covered detail route with disabled Back must not receive Exact backAction from selected route")
+        XCTAssertEqual(detail.projectedBackAction, .ineligible, "covered detail with disabled Back must stay ineligible despite enabled selected route")
+        XCTAssertNil(detail.navigationItem.backAction, "covered detail with disabled Back must not receive Exact backAction from selected route")
+        XCTAssertEqual(detailEvents.count, coveredCount, "syncSplitBack must not re-hatch covered detail whose per-route Back stayed disabled")
 
         session.presenter.apply(wireBatch([
             ["op": "props", "id": Int(splitBackNode.id), "set": [:], "clear": ["disabled"]],
             ["op": "children", "id": Int(appNode.id), "ids": existingSplitChildren],
-            ["op": "remove", "id": Int(secondDetailID)],
+            ["op": "destroy", "id": Int(secondBackID)],
+            ["op": "destroy", "id": Int(secondTitleID)],
+            ["op": "destroy", "id": Int(secondHeaderID)],
+            ["op": "destroy", "id": Int(secondDetailID)],
             ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": detail.key], "clear": []],
         ]))
-        until("returned to first split detail") {
+        until("returned to first split detail with Exact backAction installed") {
             columns.detailRoutes.count == 1 && columns.detail.transitionCoordinator == nil && !navHost.transitioning
+                && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
         }
         session.presenter.press(try XCTUnwrap(node("split-back")).id)
         until("confirmation dialog opened") { session.presenter.menus.confirmation != nil }
         session.presenter.press(try XCTUnwrap(node("confirm-leave")).id)
         until("collapsed split detail popped and ended") {
-            columns.shown.count == 1 && !columns.nested && !columns.showsDetail && detailEvents.contains(.ended)
+            columns.shown.count == 1 && !columns.nested && !columns.showsDetail && detailEvents.last == .ended
         }
-        let eventsAtEnd = detailEvents
+        let eventsAfterEnd = detailEvents
+        detail.projectedBackAction = .installed
+        detail.navigationItem.backAction = UIAction(title: "", identifier: NavigationHost.exactBackActionID) { _ in }
+        columns.detail.setViewControllers([detail], animated: false)
         navHost.syncSplitBack(columns)
-        XCTAssertEqual(detailEvents, eventsAtEnd, "syncSplitBack must not emit .changed or zombie .built after routeHatch(.ended)")
+        XCTAssertNil(detail.navigationItem.backAction, "syncSplitBack clears Exact backAction on ended departing route")
+        XCTAssertEqual(detailEvents, eventsAfterEnd, "syncSplitBack must not emit .changed or zombie .built after routeHatch(.ended)")
+        columns.detail.setViewControllers([columns.empty], animated: false)
     }
 }
 

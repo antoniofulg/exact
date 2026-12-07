@@ -3,6 +3,15 @@
 import UIKit
 import ExactKit
 
+#if os(iOS)
+enum ProjectedBackAction: Equatable {
+    case ineligible
+    case installed
+    case hiddenWhileEligible
+    case clearedByHatch
+}
+#endif
+
 final class RouteController: UIViewController, UIScrollViewDelegate {
     let node: NodeView
     var key: String { node.props["navigationKey"] ?? "" }
@@ -18,8 +27,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var projectedSource: BarSource?, projected: HatchSource?
     #if os(iOS)
     var backHistory: BackHistory?
-    /// Exact's last desired `backAction` state; a change projects it again.
-    var projectedBackAction: Bool?
+    /// Exact's last projected `backAction` state; tracks Back eligibility apart from bar visibility.
+    var projectedBackAction: ProjectedBackAction?
     #endif
     #if !os(tvOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.

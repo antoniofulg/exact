@@ -480,7 +480,7 @@ extension NavigationHost {
         stack.hatched = true
         guard barShows(nav) != before else { return }
         showBar(nav, animated: false)
-        for case let c as RouteController in nav.viewControllers { c.projectedSource = nil; c.projectedFaces = nil; c.projected = nil }
+        for case let c as RouteController in nav.viewControllers { c.projectedSource = nil; c.projectedFaces = nil }
         presenter.session?.log("hatch navigation \(stack.label): showsBar changed after the first frame; the content moves once")
     }
 
@@ -534,8 +534,8 @@ extension NavigationHost {
             // Let a root under More go back: UIKit's Back returns to More's list
             let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && shape?.authoredBack != true
             #if os(iOS)
-            let naturallyPopsRouter = shows && routerOwnsBack(at: index, in: columns)
-            projectBackAction(c, wants: naturallyPopsRouter && canGoBack)
+            let eligible = routerOwnsBack(at: index, in: columns) && canGoBack
+            projectBackAction(c, eligible: eligible, visible: shows)
             projectBottomToolbar(c, in: nav)
             #endif
             let scroll = contentScrollView(of: c)
@@ -602,8 +602,7 @@ extension NavigationHost {
             hatchRoute(c, in: stack, source: source, scroll: scroll) {
                 #if os(iOS)
                 if let family {
-                    c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar, color: color, fonts: fonts,
-                                            transparent: transparent, afterHatch: true)
+                    self.reapplyHeaderFamilyAfterHatch(family, shape: shape, for: c, in: nav, color: color, fonts: fonts, transparent: transparent)
                 }
                 #endif
             }
@@ -618,20 +617,27 @@ extension NavigationHost {
     }
 
     /// Set or clear Exact's `backAction` on each of the detail column's routes as the split collapses, expands or takes
-    /// a new stack, once UIKit holds it: the projection before the write read the detail installed then
+    /// a new stack, once UIKit holds it: the projection before the write read the detail installed then. A changed
+    /// `backAction` runs the route hatch again for live already-hatched routes and reapplies any header font family.
+    /// A route that has left the router only loses Exact's action.
     func syncSplitBack(_ columns: SplitIOS) {
         #if os(iOS)
         for (index, c) in columns.detailRoutes.enumerated() {
             guard controllers[c.node.id] === c, presenter.views[c.node.id] === c.node, routeIDs.contains(c.node.id) else {
-                projectBackAction(c, wants: false)
+                projectBackAction(c, eligible: false, visible: false)
                 continue
             }
             let (shape, bar) = barShape(of: c, in: columns.detail)
             let shows = bar != .hidden
-            let wants = shows && routerOwnsBack(at: index, in: columns) && canInvokeBack(from: c.node) && shape?.authoredBack != true
-            if projectBackAction(c, wants: wants), let source = c.projectedSource {
+            let eligible = routerOwnsBack(at: index, in: columns) && canInvokeBack(from: c.node) && shape?.authoredBack != true
+            if projectBackAction(c, eligible: eligible, visible: shows), c.hatched, let source = c.projectedSource {
                 hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
-                    self.reapplyHeaderFamilyAfterHatch(shape: shape, shows: shows, for: c, in: columns.detail)
+                    if shows, shape?.family != nil, let family = shape.flatMap(HeaderFamily.init) {
+                        self.reapplyHeaderFamilyAfterHatch(family, shape: shape, for: c, in: columns.detail,
+                                                           color: shape?.heading?.ownUIColor("text_color"),
+                                                           fonts: self.barFonts(of: shape, in: c),
+                                                           transparent: RouteGeometry.transparentBar(c.node))
+                    }
                 }
             }
         }
@@ -639,12 +645,17 @@ extension NavigationHost {
     }
 
     #if os(iOS)
-    private func reapplyHeaderFamilyAfterHatch(shape: HeaderShape?, shows: Bool, for c: RouteController, in nav: UINavigationController?) {
-        guard shows, shape?.family != nil, let family = shape.flatMap(HeaderFamily.init) else { return }
-        if let nav { observeHeaderTypography(in: nav) }
-        c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
-                                color: shape?.heading?.ownUIColor("text_color"), fonts: barFonts(of: shape, in: c),
-                                transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
+    private func reapplyHeaderFamilyAfterHatch(
+        _ family: HeaderFamily,
+        shape: HeaderShape?,
+        for c: RouteController,
+        in nav: UINavigationController?,
+        color: UIColor?,
+        fonts: NavigationTitleInk.Fonts?,
+        transparent: Bool
+    ) {
+        c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar, color: color, fonts: fonts,
+                                transparent: transparent, afterHatch: true)
     }
     #endif
 

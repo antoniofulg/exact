@@ -470,28 +470,33 @@ struct HeaderShape: Equatable {
         return (roles, authored)
     }
 
-    private static func containsShownNamedBack(_ node: NodeView, named back: String) -> Bool {
+    private static func containsAuthoredNamedBack(_ node: NodeView, named back: String, optedOut: Bool) -> Bool {
         for child in node.authoredChildNodes {
             guard child.style["display"]?.string != "none",
                   child.props["popover"] == nil,
                   child.props["semanticTag"] != "dialog" else { continue }
-            if child.props["id"] == back { return true }
-            if containsShownNamedBack(child, named: back) { return true }
+            let childOptedOut = optedOut || (child.wrote("appearance") && child.style["appearance"]?.string == "none")
+            if child.props["id"] == back {
+                if childOptedOut { return true }
+                continue
+            }
+            if containsAuthoredNamedBack(child, named: back, optedOut: childOptedOut) { return true }
         }
         return false
     }
 
     /// Whether `route`'s header keeps the named Back control authored, evaluated
     /// independently of `navigationBar="none"`, `navigationHatch` `showsBar`, and
-    /// whole-header `appearance: none` (which drops bar projection even with multiple
-    /// headings) so hidden-to-shown transitions do not flap `canGoBack` or `hidesBackButton`.
+    /// `HeaderRule`'s single-heading constraint (for explicit `appearance: none` on
+    /// the header, an ancestor, or the Back control itself) so hidden-to-shown or
+    /// multi-heading transitions do not flap `canGoBack` or `hidesBackButton`.
     static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
         guard let back = NavigationBack.name(back),
               let header = route.childNodes.first,
               header.props["semanticTag"] == "header",
               header.style["display"]?.string != "none" else { return false }
-        if HeaderRule.keepsAuthoredHeader(route) {
-            return containsShownNamedBack(header, named: back)
+        if containsAuthoredNamedBack(header, named: back, optedOut: HeaderRule.keepsAuthoredHeader(route)) {
+            return true
         }
         guard let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) else { return false }
         let (roles, authored) = Self.authoredNodes(for: rule)

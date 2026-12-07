@@ -45,6 +45,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool)?
     /// Incremented whenever Exact itself assigns `navigationItem.backAction`.
     var backActionWriteEpoch: UInt64 = 0
+    /// Incremented at each `prepareRoutes` entry for this route to detect re-entrant trait updates.
+    var prepareEpoch: UInt64 = 0
     #endif
     #if !os(tvOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.

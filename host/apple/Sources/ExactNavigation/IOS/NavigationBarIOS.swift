@@ -522,9 +522,34 @@ extension NavigationHost {
             // where the route says so or has nothing to go back to.
             c.pushed = index + front > 0 || detail
             c.followAllocation()
-            let transparent = RouteGeometry.transparentBar(c.node)
-            let (shape, bar) = barShape(of: c, in: nav)
-            let shows = bar != .hidden
+            func resolveRouteHeader() -> (transparent: Bool, shape: HeaderShape?, bar: NavigationRules.Bar, shows: Bool, authoredBack: Bool, canGoBack: Bool) {
+                let transparent = RouteGeometry.transparentBar(c.node)
+                let (shape, bar) = barShape(of: c, in: nav)
+                let shows = bar != .hidden
+                let hasAuthoredBack = self.authoredBack(of: c, shape: shape)
+                // Let a root under More go back: UIKit's Back returns to More's list
+                let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && !hasAuthoredBack
+                return (transparent, shape, bar, shows, hasAuthoredBack, canGoBack)
+            }
+            #if os(iOS)
+            c.prepareEpoch &+= 1
+            let beforePrepareEpoch = c.prepareEpoch
+            let initial = resolveRouteHeader()
+            projectBackAction(c, canGoBack: initial.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
+            let resolved: (transparent: Bool, shape: HeaderShape?, bar: NavigationRules.Bar, shows: Bool, authoredBack: Bool, canGoBack: Bool)
+            if c.prepareEpoch != beforePrepareEpoch {
+                // Re-entrant `prepareRoutes` (for example, an observer triggering `appearanceChanged`)
+                // updated traits during `projectBackAction`; recompute from live traits before projecting
+                // so the outer pass never reverts bar items to pre-trait faces or fires a duplicate hatch.
+                resolved = resolveRouteHeader()
+                projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
+            } else {
+                resolved = initial
+            }
+            let (transparent, shape, bar, shows, authoredBack, canGoBack) = resolved
+            #else
+            let (transparent, shape, bar, shows, authoredBack, canGoBack) = resolveRouteHeader()
+            #endif
             if shows {
                 for entry in (shape?.leading ?? []) + (shape?.trailing ?? []) where entry.menu {
                     if let source = presenter.views[entry.id], let invocation = presenter.invocation(of: source), !presenter.menus.isConfirmation(invocation.target) {
@@ -532,11 +557,7 @@ extension NavigationHost {
                     }
                 }
             }
-            let authoredBack = authoredBack(of: c, shape: shape)
-            // Let a root under More go back: UIKit's Back returns to More's list
-            let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && !authoredBack
             #if os(iOS)
-            projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
             projectBottomToolbar(c, in: nav)
             #endif
             let scroll = contentScrollView(of: c)
@@ -629,13 +650,18 @@ extension NavigationHost {
                 projectBackAction(c, canGoBack: false, ownsBack: false)
                 continue
             }
-            let (shape, bar) = barShape(of: c, in: columns.detail)
-            let shows = bar != .hidden
+            let beforePrepareEpoch = c.prepareEpoch
+            var (shape, bar) = barShape(of: c, in: columns.detail)
+            var shows = bar != .hidden
             // Reconcile posture against the last projected eligibility so `backAction` stays aligned
             // with `hidesBackButton` and `source` if called before `prepareRoutes`.
             let canGoBack = c.projectedSource?.canGoBack ?? (canInvokeBack(from: c.node) && !authoredBack(of: c, shape: shape))
             if projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns)),
                c.hatched, let source = c.projectedSource {
+                if c.prepareEpoch != beforePrepareEpoch {
+                    (shape, bar) = barShape(of: c, in: columns.detail)
+                    shows = bar != .hidden
+                }
                 hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
                     if shows, c.titleInk.hasHeaderFamily, source.bar != .hidden, source.family == shape?.family,
                        let family = shape.flatMap(HeaderFamily.init) {
@@ -1021,6 +1047,11 @@ extension NavigationHost {
     #endif
 
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?, afterHatch: () -> Void = {}) {
+        #if os(iOS)
+        // Re-entry while UIKit's `backAction` setter is notifying observers skips hatching;
+        // the outer `prepareRoutes` / `syncSplitBack` runs once with the settled `backAction` and traits.
+        if c.writingBackAction { return }
+        #endif
         let dataset = c.node.props["dataset"]
         let nav = stack as? UINavigationController
         let signature = HatchSource(bar: source, navigation: ObjectIdentifier(stack), dataset: dataset ?? "",

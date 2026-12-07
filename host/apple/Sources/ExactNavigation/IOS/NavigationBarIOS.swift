@@ -622,14 +622,31 @@ extension NavigationHost {
     func syncSplitBack(_ columns: SplitIOS) {
         #if os(iOS)
         for (index, c) in columns.detailRoutes.enumerated() {
+            guard controllers[c.node.id] === c, presenter.views[c.node.id] === c.node, routeIDs.contains(c.node.id) else {
+                projectBackAction(c, wants: false)
+                continue
+            }
             let (shape, bar) = barShape(of: c, in: columns.detail)
-            let wants = bar != .hidden && routerOwnsBack(at: index, in: columns) && canInvokeBack && shape?.authoredBack != true
+            let shows = bar != .hidden
+            let wants = shows && routerOwnsBack(at: index, in: columns) && canInvokeBack(from: c.node) && shape?.authoredBack != true
             if projectBackAction(c, wants: wants), let source = c.projectedSource {
-                hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c))
+                hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
+                    self.reapplyHeaderFamilyAfterHatch(shape: shape, shows: shows, for: c, in: columns.detail)
+                }
             }
         }
         #endif
     }
+
+    #if os(iOS)
+    private func reapplyHeaderFamilyAfterHatch(shape: HeaderShape?, shows: Bool, for c: RouteController, in nav: UINavigationController?) {
+        guard shows, shape?.family != nil, let family = shape.flatMap(HeaderFamily.init) else { return }
+        if let nav { observeHeaderTypography(in: nav) }
+        c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
+                                color: shape?.heading?.ownUIColor("text_color"), fonts: barFonts(of: shape, in: c),
+                                transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
+    }
+    #endif
 
     /// Whether Back from the route at `index` of a stack is the router's: any pushed route's, and the detail column's
     /// first route's while N0's pop of it is its own Back (LLP 1127 D9, D11)
@@ -768,6 +785,13 @@ extension NavigationHost {
             lifted.isHidden = false
             c.lifted = nil
         }
+        #if !os(tvOS)
+        let hidesBack = shape?.authoredBack == true || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        if c.projectedHidesBack != hidesBack {
+            c.projectedHidesBack = hidesBack
+            item.hidesBackButton = hidesBack
+        }
+        #endif
         guard shows else {
             // No stale items: the agent aims at a bar item by its press.
             c.barPresses = []
@@ -811,15 +835,6 @@ extension NavigationHost {
                 guard let self, presenter != nil, let c, let sv, sv.contentOffset.y <= 0.5 - sv.adjustedContentInset.top else { return }
                 self.restAtTop(sv, in: c)
             }
-        }
-        let hidesBack = shape?.authoredBack == true || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-        if c.projectedHidesBack == nil {
-            item.leftItemsSupplementBackButton = true
-        }
-        if c.projectedHidesBack != hidesBack {
-            c.projectedHidesBack = hidesBack
-            item.hidesBackButton = hidesBack
-            c.projected = nil
         }
         #endif
         c.barPresses = []

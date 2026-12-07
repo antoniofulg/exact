@@ -18,11 +18,11 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var projectedSource: BarSource?, projected: HatchSource?
     #if os(iOS)
     var backHistory: BackHistory?
-    /// Whether Exact last projected `exactBackActionID` onto `navigationItem.backAction`.
+    /// Exact's last desired `backAction` state; a change projects it again.
     var projectedBackAction: Bool?
     #endif
     #if !os(tvOS)
-    /// Whether Exact last projected `navigationItem.hidesBackButton`.
+    /// Exact's last desired `hidesBackButton` state; a change projects it again.
     var projectedHidesBack: Bool?
     #endif
     /// `projectedSource` with every item's enabling left out: an item that is only enabled or disabled changes
@@ -107,6 +107,9 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     init(_ node: NodeView) {
         self.node = node
         super.init(nibName: nil, bundle: nil)
+        #if !os(tvOS)
+        navigationItem.leftItemsSupplementBackButton = true
+        #endif
         #if os(iOS)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (c: RouteController, _: UITraitCollection) in c.reopenTitle() }
         registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (c: RouteController, _: UITraitCollection) in c.widthClassChanged() }

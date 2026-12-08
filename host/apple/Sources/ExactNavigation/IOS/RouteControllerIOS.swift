@@ -202,6 +202,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     #if os(iOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.
     var projectedHidesBack: Bool?
+    /// True when this route is the first route of an expanded split's detail column (no Back item).
+    var expandedSplitRoot = false
     #endif
     /// `projectedSource` with every item's enabling left out: an item that is only enabled or disabled changes
     /// in place, on the item kept for it (`NavigationHost.enable`, `barItemsMade`).

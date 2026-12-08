@@ -521,6 +521,9 @@ extension NavigationHost {
             // (no header, a hidden one, one that is not a bar's), or no bar
             // where the route says so or has nothing to go back to.
             c.pushed = index + front > 0 || detail
+            #if os(iOS)
+            c.expandedSplitRoot = index == 0 && columns?.nested == false
+            #endif
             c.followAllocation()
             func resolveRouteHeader() -> (transparent: Bool, shape: HeaderShape?, bar: NavigationRules.Bar, shows: Bool, authoredBack: Bool, canGoBack: Bool) {
                 let transparent = RouteGeometry.transparentBar(c.node)
@@ -545,19 +548,27 @@ extension NavigationHost {
             for _ in 0..<8 {
                 let beforePrepareEpoch = c.prepareEpoch
                 applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
-                if c.prepareEpoch != beforePrepareEpoch {
-                    resolved = resolveRouteHeader()
+                let afterHides = resolveRouteHeader()
+                if c.prepareEpoch != beforePrepareEpoch
+                    || afterHides.canGoBack != resolved.canGoBack
+                    || afterHides.authoredBack != resolved.authoredBack {
+                    resolved = afterHides
                     continue
                 }
                 projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
-                if c.prepareEpoch == beforePrepareEpoch {
+                let afterBack = resolveRouteHeader()
+                let unchanged = c.prepareEpoch == beforePrepareEpoch
+                    && afterBack.canGoBack == resolved.canGoBack
+                    && afterBack.authoredBack == resolved.authoredBack
+                // Re-entrant `prepareRoutes` or a queued batch inside a KVO observer on `hidesBackButton`
+                // or `backAction` changed live traits or header inputs; adopt the fresh readout and loop
+                // whenever Back inputs or epochs shifted so the outer pass never clobbers explicit
+                // overrides or fires a contradictory hatch.
+                resolved = afterBack
+                if unchanged {
                     settled = true
                     break
                 }
-                // Re-entrant `prepareRoutes` (for example, a KVO observer on `hidesBackButton` or
-                // `backAction` triggering `appearanceChanged`) updated traits; recompute from live
-                // traits before projecting so the outer pass never reverts bar items or fires a duplicate hatch.
-                resolved = resolveRouteHeader()
             }
             if !settled {
                 // Re-entrant `hidesBackButton` / `backAction` observers kept mutating state past the
@@ -678,6 +689,7 @@ extension NavigationHost {
     func syncSplitBack(_ columns: SplitIOS) {
         #if os(iOS)
         for (index, c) in columns.detailRoutes.enumerated() {
+            c.expandedSplitRoot = index == 0 && !columns.nested
             guard controllers[c.node.id] === c, presenter.views[c.node.id] === c.node, routeIDs.contains(c.node.id) else {
                 projectBackAction(c, canGoBack: false, ownsBack: false)
                 continue
@@ -688,8 +700,9 @@ extension NavigationHost {
             // Reconcile posture against the last projected eligibility so `backAction` stays aligned
             // with `hidesBackButton` and `source` if called before `prepareRoutes`.
             let canGoBack = c.projectedSource?.canGoBack ?? (canInvokeBack(from: c.node) && !authoredBack(of: c, shape: shape))
-            if projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns)),
-               c.hatched, let source = c.projectedSource {
+            let changed = projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
+            reconcileHostedBarEdges(c)
+            if changed, c.hatched, let source = c.projectedSource {
                 if c.prepareEpoch != beforePrepareEpoch {
                     (shape, bar) = barShape(of: c, in: columns.detail)
                     shows = bar != .hidden
@@ -1086,11 +1099,13 @@ extension NavigationHost {
     #endif
 
     #if os(iOS)
-    /// Align each hosted bar item's edge from the currently installed items and live `hidesBackButton`:
-    /// a readout first in its list sits at the bar's edge, leading only when no Back button is shown.
+    /// Align each hosted bar item's edge from the currently installed items and effective Back
+    /// presence: a readout first in its list sits at the bar's edge, leading only when no Back
+    /// button precedes it (hidden, replaced by `leftItemsSupplementBackButton == false`, or root
+    /// of an expanded split detail column).
     private func reconcileHostedBarEdges(_ c: RouteController) {
         let item = c.navigationItem
-        let back = c.pushed && !item.hidesBackButton
+        let back = c.pushed && !c.expandedSplitRoot && !item.hidesBackButton && item.leftItemsSupplementBackButton
         for (list, edge) in [(item.leftBarButtonItems, HostedItemView.Edge.leading), (item.rightBarButtonItems, .trailing)] {
             for (index, bar) in (list ?? []).enumerated() {
                 (bar.customView as? HostedItemView)?.edge = index == 0 && (edge == .trailing || !back) ? edge : nil

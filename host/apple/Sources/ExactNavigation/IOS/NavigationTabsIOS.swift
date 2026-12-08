@@ -1036,7 +1036,13 @@ extension NavigationHost {
         if !tabSplits.isEmpty { split = nil; tabSplits.removeAll() }
         for owner in tabPanels.compactMap({ tabStacks[$0] }) {
             let stack = (owner as? PendingTab)?.children.first ?? owner
-            if let nav = stack as? UINavigationController { release(nav) } else { (stack as? PlainTab)?.show(nil) }
+            if let nav = stack as? UINavigationController {
+                release(nav)
+            } else {
+                (stack as? PlainTab)?.show(nil)
+                stackPrepareRevisions.removeObject(forKey: stack)
+                if stack !== owner { stackPrepareRevisions.removeObject(forKey: owner) }
+            }
         }
         releaseMore()
         if tabsHatched, tabController != nil { presenter.session?.natives.tabsHatch(tabController, event: 1) }

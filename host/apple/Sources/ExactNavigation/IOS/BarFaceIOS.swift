@@ -371,15 +371,27 @@ final class BadgeBarItem: UIBarButtonItem {
     private var painted: (frame: CGRect, clip: CGRect, overlay: UInt64, generation: UInt64)?
     lazy var badgeView = UIImageView()
     var enabledKVODepth = 0
+    var titleKVODepth = 0
     private var enabledKVOObs: NSKeyValueObservation?
+    private var titleKVOObs: NSKeyValueObservation?
 
-    func trackEnabledKVODepth() {
-        guard enabledKVOObs == nil else { return }
-        enabledKVOObs = observe(\.isEnabled, options: [.prior]) { [weak self] _, change in
-            MainActor.assumeIsolated {
-                guard let self else { return }
-                if change.isPrior { self.enabledKVODepth += 1 }
-                else { self.enabledKVODepth = max(0, self.enabledKVODepth - 1) }
+    func trackKVODepths() {
+        if enabledKVOObs == nil {
+            enabledKVOObs = observe(\.isEnabled, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.enabledKVODepth += 1 }
+                    else { self.enabledKVODepth = max(0, self.enabledKVODepth - 1) }
+                }
+            }
+        }
+        if titleKVOObs == nil {
+            titleKVOObs = observe(\.title, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.titleKVODepth += 1 }
+                    else { self.titleKVODepth = max(0, self.titleKVODepth - 1) }
+                }
             }
         }
     }

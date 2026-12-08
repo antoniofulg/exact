@@ -52,7 +52,6 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         var inPostSetPhase = false
         var sawPostSetWrite = false
     }
-    private var navItemObservations: [NSKeyValueObservation] = []
     private var barItemHiddenObservations: [NSKeyValueObservation] = []
     private var observedBarItems: [WeakBarItem] = []
     private var backActionTracker = BackActionWriteTracker()
@@ -75,11 +74,14 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     weak var pendingBackProjectionHost: NavigationHost?
     /// Incremented on every non-reentrant `projectBackAction` entry so a newer projection cancels any queued overflow turn.
     var backActionRequestEpoch: UInt64 = 0
+    /// Bounds consecutive async `projectBackAction` overflow retries when an observer oscillates `backAction`.
+    var backActionOverflowRetries = 0
     /// Incremented at each `prepareRoutes` entry for this route to detect re-entrant trait or header updates.
     var prepareEpoch: UInt64 = 0
     /// Bounds consecutive deferred `prepareRoutes` retries when an observer oscillates `hidesBackButton`.
     var hidesBackDeferCount = 0
     #endif
+    private var navItemObservations: [NSKeyValueObservation] = []
     struct WeakRouteBox { weak var route: RouteController? }
     enum WeakSplitDetail {
         case installed
@@ -212,8 +214,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         #if !os(tvOS)
         navigationItem.leftItemsSupplementBackButton = true
         #endif
-        #if os(iOS)
         observeNavigationItem()
+        #if os(iOS)
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (c: RouteController, _: UITraitCollection) in c.reopenTitle() }
         registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (c: RouteController, _: UITraitCollection) in c.widthClassChanged() }
         let moves = [UIScene.didEnterBackgroundNotification, UIScene.didActivateNotification, UIScene.didDisconnectNotification]
@@ -249,18 +251,48 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         appeared?()
     }
     required init?(coder: NSCoder) { nil }
-    #if os(iOS)
-    private nonisolated(unsafe) var sceneObservers: [NSObjectProtocol] = []
-    /// The scene whose move to the background set the search field's hold, which its activation releases
-    private weak var backgroundedScene: UIScene?
-    deinit { for observer in sceneObservers { NotificationCenter.default.removeObserver(observer) } }
 
-    /// Observe stock `UINavigationItem` mutations to track app overrides of `backAction` and
-    /// reconcile hosted bar item edges. `backAction` ownership relies on Foundation's measured
-    /// KVO delivery order on UIKit (FIFO `.prior`, LIFO post-set); animated setters emit no KVO
-    /// and are reconciled by `RouteNavigationBar.layoutSubviews` and `HostedItemView.layoutSubviews`.
+    /// Observe stock `UINavigationItem` mutations to track KVO depth across platforms, track app
+    /// overrides of `backAction`, and reconcile hosted bar item edges on iOS. `backAction`
+    /// ownership relies on Foundation's measured KVO delivery order on UIKit (FIFO `.prior`,
+    /// LIFO post-set); animated setters emit no KVO and are reconciled by `RouteNavigationBar.layoutSubviews`
+    /// and `HostedItemView.layoutSubviews`.
     private func observeNavigationItem() {
         let item = navigationItem
+        var observations: [NSKeyValueObservation] = [
+            item.observe(\.title, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.titleKVODepth += 1 }
+                    else { self.titleKVODepth = max(0, self.titleKVODepth - 1) }
+                }
+            },
+            item.observe(\.leftBarButtonItems, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.leftItemsKVODepth += 1 }
+                    else {
+                        self.leftItemsKVODepth = max(0, self.leftItemsKVODepth - 1)
+                        #if os(iOS)
+                        self.reconcileHostedBarEdges()
+                        #endif
+                    }
+                }
+            },
+            item.observe(\.rightBarButtonItems, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.rightItemsKVODepth += 1 }
+                    else {
+                        self.rightItemsKVODepth = max(0, self.rightItemsKVODepth - 1)
+                        #if os(iOS)
+                        self.reconcileHostedBarEdges()
+                        #endif
+                    }
+                }
+            },
+        ]
+        #if os(iOS)
         let backObs = item.observe(\.backAction, options: [.prior]) { [weak self] _, change in
             MainActor.assumeIsolated {
                 guard let self else { return }
@@ -317,15 +349,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         let edgeReconcile: @Sendable (UINavigationItem, Any) -> Void = { [weak self] _, _ in
             MainActor.assumeIsolated { self?.reconcileHostedBarEdges() }
         }
-        navItemObservations = [
+        observations += [
             backObs,
-            item.observe(\.title, options: [.prior]) { [weak self] _, change in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if change.isPrior { self.titleKVODepth += 1 }
-                    else { self.titleKVODepth = max(0, self.titleKVODepth - 1) }
-                }
-            },
             item.observe(\.largeTitleDisplayMode, options: [.prior]) { [weak self] _, change in
                 MainActor.assumeIsolated {
                     guard let self else { return }
@@ -337,28 +362,15 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             item.observe(\.leftItemsSupplementBackButton, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.leftBarButtonItem, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.rightBarButtonItem, options: []) { item, change in edgeReconcile(item, change) },
-            item.observe(\.leftBarButtonItems, options: [.prior]) { [weak self] _, change in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if change.isPrior { self.leftItemsKVODepth += 1 }
-                    else {
-                        self.leftItemsKVODepth = max(0, self.leftItemsKVODepth - 1)
-                        self.reconcileHostedBarEdges()
-                    }
-                }
-            },
-            item.observe(\.rightBarButtonItems, options: [.prior]) { [weak self] _, change in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    if change.isPrior { self.rightItemsKVODepth += 1 }
-                    else {
-                        self.rightItemsKVODepth = max(0, self.rightItemsKVODepth - 1)
-                        self.reconcileHostedBarEdges()
-                    }
-                }
-            },
         ]
+        #endif
+        navItemObservations = observations
     }
+    #if os(iOS)
+    private nonisolated(unsafe) var sceneObservers: [NSObjectProtocol] = []
+    /// The scene whose move to the background set the search field's hold, which its activation releases
+    private weak var backgroundedScene: UIScene?
+    deinit { for observer in sceneObservers { NotificationCenter.default.removeObserver(observer) } }
 
     private func withExactBackWrite<T>(_ body: () -> T) -> T {
         let prev = (backActionTracker.writing, backActionTracker.baseKVODepth, backActionTracker.outerDidChangeCount,

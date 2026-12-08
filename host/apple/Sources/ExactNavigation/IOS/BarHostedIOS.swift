@@ -337,8 +337,11 @@ final class BarHosted: LiftedNodes {
         return entry.item
     }
 
-    func style(_ i: HeaderShape.Item) {
-        guard let entry = hosted[i.id] else { return }
+    @discardableResult
+    func style(_ i: HeaderShape.Item,
+               epoch: (@MainActor () -> UInt64)? = nil,
+               isLive: (@MainActor () -> Bool)? = nil) -> Bool {
+        guard let entry = hosted[i.id] else { return true }
         entry.item.accessibilityIdentifier = i.testId
         // Leave spring loading to the hosted view's own interaction, which a `springload="true"` button carries (LLP 1094.002 D5)
         entry.item.isSpringLoaded = false
@@ -349,7 +352,13 @@ final class BarHosted: LiftedNodes {
             // overflow `menuRepresentation` that acts (LLP 1094.002 D5).
             let label = i.label ?? (i.title.isEmpty ? nil : i.title)
             entry.item.accessibilityLabel = label
-            entry.item.isEnabled = !i.disabled
+            if let epoch, let isLive {
+                guard navigation.writePriorSafe(entry.item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive) else {
+                    return false
+                }
+            } else {
+                entry.item.isEnabled = !i.disabled
+            }
             if i.disabled || i.accessibilityDisabled { entry.item.accessibilityTraits.insert(.notEnabled) }
             else { entry.item.accessibilityTraits.remove(.notEnabled) }
             entry.item.accessibilityTraits.insert(.button)
@@ -371,13 +380,14 @@ final class BarHosted: LiftedNodes {
                 }
             }
             syncHostedSpringLoad(i)
-            return
+            return true
         }
         detachHostedSpringLoad(i.id)
         // A readout presses nothing: it is content on the bar, with no glass
         // (D4); a material it writes is its own.
         if #available(iOS 26.0, *) { entry.item.hidesSharedBackground = true }
         name(i.id)
+        return true
     }
 
     private func syncHostedSpringLoad(_ i: HeaderShape.Item) {
@@ -514,6 +524,7 @@ final class BarHosted: LiftedNodes {
         route.projectedSource = nil
         route.projectedFaces = nil
         route.projected = nil
+        route.projectEpoch &+= 1
         let id = ObjectIdentifier(route)
         guard owed.insert(id).inserted else { return }
         let project = { [weak self, weak presenter = navigation.livePresenter, weak route] in

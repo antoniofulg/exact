@@ -48,36 +48,54 @@ package struct HeaderRule {
         return header.wrote("appearance") && header.style["appearance"]?.string == "none"
     }
 
+    /// Named bit flags matching `exact_kernel::bars::fact` so Swift fallback walks share `facts(_:back:)`.
+    package enum Fact {
+        package static let heading: UInt32 = 1
+        package static let search: UInt32 = 2
+        package static let tablist: UInt32 = 4
+        package static let press: UInt32 = 8
+        package static let commands: UInt32 = 16
+        package static let back: UInt32 = 32
+        package static let header: UInt32 = 64
+        package static let hidden: UInt32 = 128
+        package static let authored: UInt32 = 512
+        package static let status: UInt32 = 1024
+        package static let overlay: UInt32 = 2048
+        package static let disabledButton: UInt32 = 4096
+        package static let button: UInt32 = 1 << 19
+        package static let href: UInt32 = 1 << 20
+    }
+
     /// What the rule asks of a node (`exact_kernel::bars::fact`).
-    static func facts(_ node: NodeView, back: String?) -> UInt32 {
+    package static func facts(_ node: NodeView, back: String?) -> UInt32 {
         var facts: UInt32 = 0
-        if node.isHeading { facts |= 1 | UInt32(node.headingLevel ?? 0) << 16 }
-        if node.kind == "input", node.props["type"] == "search" { facts |= 2 }
-        if node.props["accessibilityRole"] == "tablist" { facts |= 4 }
+        if node.isHeading { facts |= Fact.heading | UInt32(node.headingLevel ?? 0) << 16 }
+        if node.kind == "input", node.props["type"] == "search" { facts |= Fact.search }
+        if node.props["accessibilityRole"] == "tablist" { facts |= Fact.tablist }
         // An `href` or `role="link"` (`fact::LINK`): a link the bar's item follows.
         if node.props["href"] != nil || node.props["accessibilityRole"] == "link" { facts |= 1 << 14 }
         // An `href` that is not empty (`fact::HREF`): what the item follows.
-        if node.props["href"]?.isEmpty == false { facts |= 1 << 20 }
-        if node.props["accessibilityRole"] == "status" { facts |= 1024 }
-        if node.props["popover"] != nil || node.props["semanticTag"] == "dialog" { facts |= 2048 }
-        if node.handlers.contains("press") { facts |= 8 }
+        if node.props["href"]?.isEmpty == false { facts |= Fact.href }
+        if node.props["accessibilityRole"] == "status" { facts |= Fact.status }
+        if node.props["popover"] != nil || node.props["semanticTag"] == "dialog" { facts |= Fact.overlay }
+        if node.handlers.contains("press") { facts |= Fact.press }
         // A disabled button, native or bare: a dimmed bar item, pressed or not, never the title's tap.
         let button = node.kind == "button" || (node.kind == "control" && node.props["type"] == "button")
-        if button && node.props["accessibilityRole"] == "button" && node.disabled { facts |= 4096 }
+        if button && node.props["accessibilityRole"] == "button" && node.disabled { facts |= Fact.disabledButton }
         // A button, pressed or not, which is never hosted (`fact::BUTTON`).
-        if button { facts |= 1 << 19 }
+        if button { facts |= Fact.button }
         // A button that opens a popover or a dialog, or closes a dialog (`fact::COMMANDS`).
-        if let invocation = node.presenter?.invocation(of: node), invocation.opens || invocation.action == .close { facts |= 16 }
-        if let back = NavigationBack.name(back), node.props["id"] == back { facts |= 32 }
-        if node.props["semanticTag"] == "header" { facts |= 64 }
+        if let invocation = node.presenter?.invocation(of: node), invocation.opens || invocation.action == .close { facts |= Fact.commands }
+        if let back = NavigationBack.name(back), node.props["id"] == back { facts |= Fact.back }
+        if node.props["semanticTag"] == "header" { facts |= Fact.header }
         // A plain box, which shows nothing of its own (`fact::BOX`).
         if node.kind == "view" { facts |= 32768 }
-        if node.style["display"]?.string == "none" { facts |= 128 }
+        if node.style["display"]?.string == "none" { facts |= Fact.hidden }
         // A button `visibility` hides with all it holds (`fact::UNSEEN`): no item in the bar.
-        if (button || facts & (8 | 16) != 0), facts & 128 == 0, node.hiddenWhole { facts |= 1 << 21 }
+        if (button || facts & (Fact.press | Fact.commands) != 0), facts & Fact.hidden == 0, node.hiddenWhole { facts |= 1 << 21 }
         // Written, never implied (LLP 1075.003 §9.10): a header that says it keeps its authored bar, a search field or a
         // tablist kept in the page (`fact::AUTHORED`).
-        if node.wrote("appearance"), node.style["appearance"]?.string == "none" { facts |= 512 }
+        if node.wrote("appearance"), node.style["appearance"]?.string == "none" { facts |= Fact.authored }
         return facts
     }
 

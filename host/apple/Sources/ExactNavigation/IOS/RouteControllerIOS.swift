@@ -39,23 +39,27 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var ended = false
     #if os(iOS)
     private struct WeakBarItem { weak var item: UIBarButtonItem? }
+    private struct BackActionWriteTracker {
+        var kvoDepth = 0
+        var priorCounterStack: [UInt64] = []
+        var priorValueStack: [UIAction?] = []
+        var exactWriteCounter: UInt64 = 0
+        var writing = false
+        var baseKVODepth = 0
+        var outerDidChangeCount = 0
+        var expectedPriorOld: UIAction?
+        var inPostSetPhase = false
+        var sawPostSetWrite = false
+    }
     private var navItemObservations: [NSKeyValueObservation] = []
     private var barItemHiddenObservations: [NSKeyValueObservation] = []
     private var observedBarItems: [WeakBarItem] = []
-    private var backActionKVODepth = 0
-    private var backActionPriorCounterStack: [UInt64] = []
-    private var backActionPriorValueStack: [UIAction?] = []
-    private var backActionExactWriteCounter: UInt64 = 0
-    private var exactBackBaseKVODepth = 0
-    private var exactBackOuterDidChangeCount = 0
-    private var exactBackExpectedPriorOld: UIAction?
-    private var exactBackInPostSetPhase = false
-    private var exactBackSawPostSetWrite = false
+    private var backActionTracker = BackActionWriteTracker()
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
     /// True while Exact itself assigns `navigationItem.backAction` so `hatchRoute` ignores Exact's own re-entrant writes.
-    var writingBackAction = false
+    var writingBackAction: Bool { backActionTracker.writing }
     /// True while Exact itself assigns `navigationItem.hidesBackButton` so `hatchRoute` waits for the setter and observers to settle.
     var writingHidesBack = false
     /// Latest `(canGoBack, ownsBack)` requested while `writingBackAction` is true; replayed once the setter returns.
@@ -212,31 +216,32 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                 guard let self else { return }
                 if change.isPrior {
                     let before = self.navigationItem.backAction
-                    self.backActionKVODepth += 1
-                    self.backActionPriorCounterStack.append(self.backActionExactWriteCounter)
-                    self.backActionPriorValueStack.append(before)
-                    if self.writingBackAction, self.backActionKVODepth == self.exactBackBaseKVODepth + 2,
-                       before !== self.exactBackExpectedPriorOld {
-                        self.exactBackInPostSetPhase = true
+                    self.backActionTracker.kvoDepth += 1
+                    self.backActionTracker.priorCounterStack.append(self.backActionTracker.exactWriteCounter)
+                    self.backActionTracker.priorValueStack.append(before)
+                    if self.backActionTracker.writing,
+                       self.backActionTracker.kvoDepth == self.backActionTracker.baseKVODepth + 2,
+                       before !== self.backActionTracker.expectedPriorOld {
+                        self.backActionTracker.inPostSetPhase = true
                     }
                     return
                 }
-                let depthAfter = max(0, self.backActionKVODepth - 1)
-                self.backActionKVODepth = depthAfter
-                let priorCounter = self.backActionPriorCounterStack.popLast() ?? self.backActionExactWriteCounter
-                let priorValue = self.backActionPriorValueStack.popLast() ?? nil
+                let depthAfter = max(0, self.backActionTracker.kvoDepth - 1)
+                self.backActionTracker.kvoDepth = depthAfter
+                let priorCounter = self.backActionTracker.priorCounterStack.popLast() ?? self.backActionTracker.exactWriteCounter
+                let priorValue = self.backActionTracker.priorValueStack.popLast() ?? nil
                 let current = self.navigationItem.backAction
-                if self.writingBackAction {
-                    if depthAfter > self.exactBackBaseKVODepth {
-                        if self.exactBackInPostSetPhase {
-                            if priorValue !== current { self.exactBackSawPostSetWrite = true }
+                if self.backActionTracker.writing {
+                    if depthAfter > self.backActionTracker.baseKVODepth {
+                        if self.backActionTracker.inPostSetPhase {
+                            if priorValue !== current { self.backActionTracker.sawPostSetWrite = true }
                         } else {
-                            self.exactBackExpectedPriorOld = current
+                            self.backActionTracker.expectedPriorOld = current
                         }
                     } else {
-                        self.exactBackOuterDidChangeCount += 1
-                        if self.exactBackOuterDidChangeCount > 1, priorValue !== current {
-                            self.exactBackSawPostSetWrite = true
+                        self.backActionTracker.outerDidChangeCount += 1
+                        if self.backActionTracker.outerDidChangeCount > 1, priorValue !== current {
+                            self.backActionTracker.sawPostSetWrite = true
                         }
                     }
                     return
@@ -244,7 +249,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                 guard let projected = self.projectedBackAction else { return }
                 // Ignore no-op writes (e.g. conditional `backAction = cond ? custom : nil` writing nil -> nil).
                 guard priorValue !== current else { return }
-                if priorCounter != self.backActionExactWriteCounter
+                if priorCounter != self.backActionTracker.exactWriteCounter
                     && ((projected.active && projected.owns(current)) || (!projected.active && current == nil)) {
                     return
                 }
@@ -266,36 +271,28 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     }
 
     private func withExactBackWrite<T>(_ body: () -> T) -> T {
-        let prevWriting = writingBackAction
-        let prevBase = exactBackBaseKVODepth
-        let prevCount = exactBackOuterDidChangeCount
-        let prevExpected = exactBackExpectedPriorOld
-        let prevInPost = exactBackInPostSetPhase
-        let prevSawPost = exactBackSawPostSetWrite
-        writingBackAction = true
-        exactBackBaseKVODepth = backActionKVODepth
-        exactBackOuterDidChangeCount = 0
-        exactBackExpectedPriorOld = navigationItem.backAction
-        exactBackInPostSetPhase = false
-        exactBackSawPostSetWrite = false
-        backActionExactWriteCounter &+= 1
-        // Registered last so Foundation's LIFO didChange delivery invokes this sentinel
-        // right after UIKit commits the outer setter and before pre-existing app post-KVO observers.
+        let prev = (backActionTracker.writing, backActionTracker.baseKVODepth, backActionTracker.outerDidChangeCount,
+                    backActionTracker.expectedPriorOld, backActionTracker.inPostSetPhase, backActionTracker.sawPostSetWrite)
+        backActionTracker.writing = true
+        backActionTracker.baseKVODepth = backActionTracker.kvoDepth
+        backActionTracker.outerDidChangeCount = 0
+        backActionTracker.expectedPriorOld = navigationItem.backAction
+        backActionTracker.inPostSetPhase = false
+        backActionTracker.sawPostSetWrite = false
+        backActionTracker.exactWriteCounter &+= 1
+        // Both LIFO and FIFO didChange delivery orders are handled: this transient observer catches
+        // post-set writes under LIFO delivery, and `outerDidChangeCount > 1` catches them under FIFO.
         let postSetSentinel = navigationItem.observe(\.backAction, options: []) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                guard let self, self.writingBackAction,
-                      self.backActionKVODepth == self.exactBackBaseKVODepth + 1 else { return }
-                self.exactBackInPostSetPhase = true
+                guard let self, self.backActionTracker.writing,
+                      self.backActionTracker.kvoDepth == self.backActionTracker.baseKVODepth + 1 else { return }
+                self.backActionTracker.inPostSetPhase = true
             }
         }
         defer {
             postSetSentinel.invalidate()
-            writingBackAction = prevWriting
-            exactBackBaseKVODepth = prevBase
-            exactBackOuterDidChangeCount = prevCount
-            exactBackExpectedPriorOld = prevExpected
-            exactBackInPostSetPhase = prevInPost
-            exactBackSawPostSetWrite = prevSawPost
+            (backActionTracker.writing, backActionTracker.baseKVODepth, backActionTracker.outerDidChangeCount,
+             backActionTracker.expectedPriorOld, backActionTracker.inPostSetPhase, backActionTracker.sawPostSetWrite) = prev
         }
         return body()
     }
@@ -304,7 +301,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         withExactBackWrite {
             navigationItem.backAction = action
             let current = navigationItem.backAction
-            let replaced = current == nil || exactBackSawPostSetWrite
+            let replaced = current == nil || backActionTracker.sawPostSetWrite
             return (replaced ? nil : current, replaced)
         }
     }
@@ -312,13 +309,16 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     func clearExactBackAction() -> Bool {
         withExactBackWrite {
             navigationItem.backAction = nil
-            return navigationItem.backAction != nil || exactBackSawPostSetWrite
+            return navigationItem.backAction != nil || backActionTracker.sawPostSetWrite
         }
     }
 
     func clearBarItemObservations() {
         for weakItem in observedBarItems {
-            (weakItem.item?.customView as? HostedItemView)?.reconcileEdge = nil
+            if let hosted = weakItem.item?.customView as? HostedItemView, hosted.reconcileEdgeOwner === self {
+                hosted.reconcileEdge = nil
+                hosted.reconcileEdgeOwner = nil
+            }
         }
         barItemHiddenObservations = []
         observedBarItems = []
@@ -330,9 +330,14 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         let item = navigationItem
         let left = item.leftBarButtonItems ?? []
         let right = item.rightBarButtonItems ?? []
-        let allItems = left + right
-        if allItems.contains(where: { $0.customView is HostedItemView }) {
-            if !observedBarItems.elementsEqual(allItems, by: { $0.item === $1 }) {
+        let hasHosted = left.contains { $0.customView is HostedItemView } || right.contains { $0.customView is HostedItemView }
+        if hasHosted {
+            let total = left.count + right.count
+            let matches = observedBarItems.count == total
+                && zip(observedBarItems.prefix(left.count), left).allSatisfy { $0.item === $1 }
+                && zip(observedBarItems.dropFirst(left.count), right).allSatisfy { $0.item === $1 }
+            if !matches {
+                let allItems = left + right
                 observedBarItems = allItems.map { WeakBarItem(item: $0) }
                 barItemHiddenObservations = allItems.map { barItem in
                     barItem.observe(\.isHidden, options: []) { [weak self] _, _ in
@@ -343,13 +348,18 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         } else if !barItemHiddenObservations.isEmpty {
             clearBarItemObservations()
         }
+        guard hasHosted else { return }
         let back = pushed && !expandedSplitRoot && !item.hidesBackButton && item.leftItemsSupplementBackButton
         for (items, edge) in [(left, HostedItemView.Edge.leading), (right, .trailing)] {
             let firstVisible = items.firstIndex { !$0.isHidden }
             for (index, bar) in items.enumerated() {
                 guard let hosted = bar.customView as? HostedItemView else { continue }
-                hosted.edge = index == firstVisible && (edge == .trailing || !back) ? edge : nil
-                hosted.reconcileEdge = { [weak self] in self?.reconcileHostedBarEdges() }
+                let nextEdge: HostedItemView.Edge? = index == firstVisible && (edge == .trailing || !back) ? edge : nil
+                if hosted.edge != nextEdge { hosted.edge = nextEdge }
+                if hosted.reconcileEdgeOwner !== self {
+                    hosted.reconcileEdgeOwner = self
+                    hosted.reconcileEdge = { [weak self] in self?.reconcileHostedBarEdges() }
+                }
             }
         }
     }

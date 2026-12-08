@@ -76,6 +76,7 @@ final class HostedItemView: UIView {
     /// spinner draws in a custom view's frame.
     var edge: Edge? { didSet { if edge != oldValue { setNeedsLayout() } } }
     var reconcileEdge: (() -> Void)?
+    weak var reconcileEdgeOwner: AnyObject?
     private var relay: MountRelay?
     private var readout: UIAccessibilityElement?
     private lazy var width = widthAnchor.constraint(equalToConstant: 0)

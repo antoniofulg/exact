@@ -498,36 +498,34 @@ struct HeaderShape: Equatable {
         seenTap: inout Bool
     ) -> Bool {
         for child in node.authoredChildNodes {
-            guard child.style["display"]?.string != "none",
-                  child.props["popover"] == nil,
-                  child.props["semanticTag"] != "dialog" else { continue }
-            let childDescendantOptedOut = descendantOptedOut
-                || (child.wrote("appearance") && child.style["appearance"]?.string == "none")
+            let f = HeaderRule.facts(child, back: back)
+            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.overlay) == 0 else { continue }
+            let childDescendantOptedOut = descendantOptedOut || (f & HeaderRule.Fact.authored != 0)
             let childOptedOut = headerOptedOut || childDescendantOptedOut
-            if child.isHeading {
-                if childOptedOut && child.props["id"] == back { return true }
+            let isBack = f & HeaderRule.Fact.back != 0
+            if f & HeaderRule.Fact.heading != 0 {
+                if childOptedOut && isBack { return true }
                 continue
             }
-            if child.kind == "input" && child.props["type"] == "search" {
+            if f & HeaderRule.Fact.search != 0 {
                 if !childDescendantOptedOut && !seenSearch {
                     seenSearch = true
-                    if headerOptedOut && child.props["id"] == back { return true }
+                    if headerOptedOut && isBack { return true }
                 }
                 continue
             }
-            if child.props["accessibilityRole"] == "tablist" {
+            if f & HeaderRule.Fact.tablist != 0 {
                 if !childDescendantOptedOut && !seenSegments {
                     seenSegments = true
-                    if (headerOptedOut || isInteractiveSegments(child)) && child.props["id"] == back { return true }
+                    if (headerOptedOut || isInteractiveSegments(child)) && isBack { return true }
                 }
                 continue
             }
-            let isButton = child.kind == "button" || (child.kind == "control" && child.props["type"] == "button")
-            let hasPress = child.handlers.contains("press")
-            let hasCommands = child.presenter?.invocation(of: child).map { $0.opens || $0.action == .close } == true
-            let hasHrefButton = isButton && child.props["href"]?.isEmpty == false
-            let isDisabledButton = isButton && child.props["accessibilityRole"] == "button" && child.disabled
-            let isStatus = child.props["accessibilityRole"] == "status"
+            let hasPress = f & HeaderRule.Fact.press != 0
+            let hasCommands = f & HeaderRule.Fact.commands != 0
+            let hasHrefButton = (f & HeaderRule.Fact.button != 0) && (f & HeaderRule.Fact.href != 0)
+            let isDisabledButton = f & HeaderRule.Fact.disabledButton != 0
+            let isStatus = f & HeaderRule.Fact.status != 0
             var cachedHasHeading: Bool?
             func hasHeading() -> Bool {
                 if let cached = cachedHasHeading { return cached }
@@ -538,17 +536,17 @@ struct HeaderShape: Equatable {
             if hasPress || hasCommands || (hasHrefButton && !hasHeading()) || (isDisabledButton && !hasHeading()) {
                 if !seenTap && hasPress && hasHeading() {
                     seenTap = true
-                    if childOptedOut && child.props["id"] == back { return true }
+                    if childOptedOut && isBack { return true }
                     if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
                                                  descendantOptedOut: childDescendantOptedOut,
                                                  seenSearch: &seenSearch, seenSegments: &seenSegments, seenTap: &seenTap) { return true }
-                } else if childOptedOut && child.props["id"] == back {
+                } else if childOptedOut && isBack {
                     return true
                 }
                 continue
             }
             if isStatus && !hasHeading() {
-                if childOptedOut && child.props["id"] == back { return true }
+                if childOptedOut && isBack { return true }
                 continue
             }
             if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,

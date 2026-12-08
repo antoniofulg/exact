@@ -331,6 +331,103 @@ extension NavigationHost {
         return true
     }
 
+    struct ResolvedRouteHeader {
+        let transparent: Bool
+        let shape: HeaderShape?
+        let bar: NavigationRules.Bar
+        let shows: Bool
+        let authoredBack: Bool
+        let canGoBack: Bool
+    }
+
+    enum BackSettleOutcome {
+        case settled(ResolvedRouteHeader)
+        case deferNextTurn
+        case dropped
+    }
+
+    func settleRouteBack(
+        _ c: RouteController,
+        wasManaged: Bool,
+        columns: SplitIOS?,
+        detail: Bool,
+        resolve: () -> ResolvedRouteHeader,
+        position: () -> (index: Int, front: Int, routes: [RouteController], listRoot: RouteController?),
+        syncPosition: (_ force: Bool) -> Bool
+    ) -> BackSettleOutcome {
+        var resolved = resolve()
+        var settled = false
+        for _ in 0..<8 {
+            let beforePrepareEpoch = c.prepareEpoch
+            let before = position()
+            let beforePushed = c.pushed, beforeExpanded = c.expandedSplitRoot
+            let wroteHides = applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
+            let hidesDirty = wroteHides || c.prepareEpoch != beforePrepareEpoch
+            if hidesDirty, (!isProjectableRoute(c, wasManaged: wasManaged) || !syncPosition(true)) { return .dropped }
+            let mid = position()
+            let posAfterHides = mid.index != before.index || mid.front != before.front
+                || c.pushed != beforePushed || c.expandedSplitRoot != beforeExpanded
+            if hidesDirty || posAfterHides {
+                let afterHides = resolve()
+                if c.prepareEpoch != beforePrepareEpoch || posAfterHides
+                    || afterHides.canGoBack != resolved.canGoBack
+                    || afterHides.authoredBack != resolved.authoredBack {
+                    resolved = afterHides
+                    continue
+                }
+                resolved = afterHides
+            }
+            let ownsBack = routerOwnsBack(at: mid.index, in: columns,
+                                          detailRoutes: detail ? mid.routes : nil,
+                                          listRoot: mid.listRoot)
+            let wroteBack = projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: ownsBack)
+            let backDirty = wroteBack || c.prepareEpoch != beforePrepareEpoch
+            if backDirty, (!isProjectableRoute(c, wasManaged: wasManaged) || !syncPosition(true)) { return .dropped }
+            let after = position()
+            let ownsAfterBack = backDirty
+                ? routerOwnsBack(at: after.index, in: columns,
+                                 detailRoutes: detail ? after.routes : nil,
+                                 listRoot: after.listRoot)
+                : ownsBack
+            let posAfterBack = after.index != before.index || after.front != before.front
+                || c.pushed != beforePushed || c.expandedSplitRoot != beforeExpanded
+                || ownsAfterBack != ownsBack
+            if !backDirty && !posAfterBack {
+                settled = true
+                break
+            }
+            let afterBack = resolve()
+            let unchanged = c.prepareEpoch == beforePrepareEpoch && !posAfterBack
+                && afterBack.canGoBack == resolved.canGoBack
+                && afterBack.authoredBack == resolved.authoredBack
+            resolved = afterBack
+            if unchanged {
+                settled = true
+                break
+            }
+        }
+        guard isProjectableRoute(c, wasManaged: wasManaged) else { return .dropped }
+        if !settled {
+            // Defer projection and hatch to the next turn while under budget; once the
+            // retry budget is exhausted, fall through and project the latest resolved bar.
+            if c.hidesBackDeferCount < 4 {
+                c.hidesBackDeferCount += 1
+                let prepareEpoch = c.prepareEpoch
+                DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak c] in
+                    guard let self, presenter != nil, let c,
+                          self.isProjectableRoute(c, wasManaged: wasManaged),
+                          c.prepareEpoch == prepareEpoch,
+                          let stack = c.stack else { return }
+                    self.prepareRoutes(stack.stackRoutes.compactMap { $0 as? RouteController }, in: stack)
+                }
+                return .deferNextTurn
+            }
+        } else {
+            c.hidesBackDeferCount = 0
+        }
+        return .settled(resolved)
+    }
+
     /// Set or clear Exact's `backAction` on each of the detail column's routes as the split collapses, expands or takes
     /// a new stack, once UIKit holds it: the projection before the write read the detail installed then. A changed
     /// `backAction` runs the route hatch again for live already-hatched routes and reapplies any header font family.
@@ -339,10 +436,31 @@ extension NavigationHost {
         let detailRoutes = columns.detailRoutes
         let detailHasFront = !columns.detail.stackFront.isEmpty
         let listRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
+        let initialCollapsed = columns.nested || columns.settledCollapsed
+        let initialRootOwnsBack = detailRoutes.isEmpty ? false
+            : routerOwnsBack(at: 0, in: columns, detailRoutes: detailRoutes, listRoot: listRoot)
+        func snapshotDiverged() -> (routes: [RouteController], listRoot: RouteController?)? {
+            let postDetailRoutes = columns.detailRoutes
+            let postDetailHasFront = !columns.detail.stackFront.isEmpty
+            let postListRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
+            let postCollapsed = columns.nested || columns.settledCollapsed
+            let postRootOwnsBack = postDetailRoutes.isEmpty ? false
+                : routerOwnsBack(at: 0, in: columns, detailRoutes: postDetailRoutes, listRoot: postListRoot)
+            guard !postDetailRoutes.elementsEqual(detailRoutes, by: ===)
+                || postDetailHasFront != detailHasFront
+                || postListRoot !== listRoot
+                || postCollapsed != initialCollapsed
+                || postRootOwnsBack != initialRootOwnsBack else { return nil }
+            return (postDetailRoutes, postListRoot)
+        }
         for (index, c) in detailRoutes.enumerated() {
             c.expandedSplitRoot = index == 0 && !detailHasFront && !columns.nested && !columns.settledCollapsed
             guard isLiveRoute(c) else {
                 projectBackAction(c, canGoBack: false, ownsBack: false)
+                if let diverged = snapshotDiverged() {
+                    prepareRoutes(diverged.routes, in: columns.detail, splitListRoot: diverged.listRoot)
+                    return
+                }
                 continue
             }
             let (initialShape, _) = barShape(of: c, in: columns.detail)
@@ -355,8 +473,18 @@ extension NavigationHost {
             }
             let ownsBack = routerOwnsBack(at: index, in: columns, detailRoutes: detailRoutes, listRoot: listRoot)
             let changed = projectBackAction(c, canGoBack: liveCanGoBack, ownsBack: ownsBack)
-            guard isLiveRoute(c) else { continue }
+            guard isLiveRoute(c) else {
+                if let diverged = snapshotDiverged() {
+                    prepareRoutes(diverged.routes, in: columns.detail, splitListRoot: diverged.listRoot)
+                    return
+                }
+                continue
+            }
             if changed {
+                if let diverged = snapshotDiverged() {
+                    prepareRoutes(diverged.routes, in: columns.detail, splitListRoot: diverged.listRoot)
+                    return
+                }
                 let postDetailRoutes = columns.detailRoutes
                 let postListRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
                 let postDetailHasFront = !columns.detail.stackFront.isEmpty
@@ -369,8 +497,7 @@ extension NavigationHost {
                 let (liveShape, liveBar) = barShape(of: c, in: columns.detail)
                 let postAuthoredBack = authoredBack(of: c, shape: liveShape)
                 let postCanGoBack = canInvokeBack(from: c.node) && !postAuthoredBack
-                if !postDetailRoutes.elementsEqual(detailRoutes, by: ===)
-                    || postExpanded != c.expandedSplitRoot
+                if postExpanded != c.expandedSplitRoot
                     || postOwnsBack != ownsBack
                     || postCanGoBack != liveCanGoBack
                     || postAuthoredBack != liveAuthoredBack {
@@ -380,6 +507,10 @@ extension NavigationHost {
                 reconcileHostedBarEdges(c)
                 if c.hatched, let source = c.projectedSource {
                     hatchRouteReapplyingHeaderFamily(c, in: columns.detail, source: source, shape: liveShape, shows: liveBar != .hidden)
+                    if let diverged = snapshotDiverged() {
+                        prepareRoutes(diverged.routes, in: columns.detail, splitListRoot: diverged.listRoot)
+                        return
+                    }
                 }
             } else {
                 reconcileHostedBarEdges(c)
@@ -395,6 +526,83 @@ extension NavigationHost {
         }
     }
     #endif
+
+    struct PrepareSnapshot {
+        var seenEpoch: UInt64
+        var seenNavRoutes: [RouteController]
+        var seenNavFront: Int
+        var activeRoutes: [RouteController]
+        var activeIndices: [ObjectIdentifier: Int] = [:]
+        var activeListRoot: RouteController?
+        var activeFront: Int
+        var dirty = false
+
+        mutating func rebuildIndices() {
+            activeIndices.removeAll(keepingCapacity: true)
+            for (i, r) in activeRoutes.enumerated() {
+                let id = ObjectIdentifier(r)
+                if activeIndices[id] == nil { activeIndices[id] = i }
+            }
+        }
+    }
+
+    func refreshPrepareSnapshot(_ snap: inout PrepareSnapshot, stackID: ObjectIdentifier,
+                                nav: UINavigationController?, force: Bool = false) {
+        let currentPass = preparePasses[stackID]
+        let epoch = currentPass?.epoch ?? 0
+        if epoch != snap.seenEpoch, let currentPass {
+            let currentNav = nav?.stackRoutes.compactMap { $0 as? RouteController } ?? []
+            let currentFront = nav?.stackFront.count ?? 0
+            snap.seenEpoch = epoch
+            snap.seenNavRoutes = currentNav
+            snap.seenNavFront = currentFront
+            snap.activeListRoot = currentPass.splitListRoot
+            snap.activeFront = currentFront
+            let navMutatedAfterEpoch = nav != nil
+                && !currentNav.elementsEqual(currentPass.baselineNavRoutes, by: ===)
+                && !currentNav.elementsEqual(currentPass.routes, by: ===)
+            if navMutatedAfterEpoch {
+                var updated = currentPass
+                updated.epoch &+= 1
+                updated.routes = currentNav
+                updated.baselineNavRoutes = currentNav
+                preparePasses[stackID] = updated
+                snap.seenEpoch = updated.epoch
+                snap.activeRoutes = currentNav
+            } else {
+                if nav != nil && currentNav.elementsEqual(currentPass.routes, by: ===) {
+                    var updated = currentPass
+                    updated.baselineNavRoutes = currentNav
+                    preparePasses[stackID] = updated
+                }
+                snap.activeRoutes = currentPass.routes
+            }
+            snap.rebuildIndices()
+            snap.dirty = false
+            return
+        }
+        guard force || snap.dirty else { return }
+        snap.dirty = false
+        guard let nav else { return }
+        let currentNav = nav.stackRoutes.compactMap { $0 as? RouteController }
+        let currentFront = nav.stackFront.count
+        let routesChanged = !currentNav.elementsEqual(snap.seenNavRoutes, by: ===)
+        guard routesChanged || currentFront != snap.seenNavFront else { return }
+        snap.seenNavRoutes = currentNav
+        snap.seenNavFront = currentFront
+        snap.activeFront = currentFront
+        if routesChanged {
+            if var updated = preparePasses[stackID] {
+                updated.epoch &+= 1
+                updated.routes = currentNav
+                updated.baselineNavRoutes = currentNav
+                preparePasses[stackID] = updated
+                snap.seenEpoch = updated.epoch
+            }
+            snap.activeRoutes = currentNav
+            snap.rebuildIndices()
+        }
+    }
 
     func isLiveRoute(_ c: RouteController) -> Bool {
         !c.ended && controllers[c.node.id] === c && presenter.views[c.node.id] === c.node && routeIDs.contains(c.node.id)

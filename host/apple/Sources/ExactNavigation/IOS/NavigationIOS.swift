@@ -197,11 +197,14 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// whether the hatches are being replayed for a cold launch's objects.
     var stacks: [ObjectIdentifier: NavigationStack] = [:]
     var stackCount = 0
-    var preparePassDepth: [ObjectIdentifier: Int] = [:]
-    var preparePassEpoch: [ObjectIdentifier: UInt64] = [:]
-    var latestPreparedRoutes: [ObjectIdentifier: [RouteController]] = [:]
-    var latestSplitListRoot: [ObjectIdentifier: RouteController] = [:]
-    var latestBaselineNavRoutes: [ObjectIdentifier: [RouteController]] = [:]
+    struct PreparePass {
+        var depth = 0
+        var epoch: UInt64 = 0
+        var routes: [RouteController] = []
+        var splitListRoot: RouteController?
+        var baselineNavRoutes: [RouteController] = []
+    }
+    var preparePasses: [ObjectIdentifier: PreparePass] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).

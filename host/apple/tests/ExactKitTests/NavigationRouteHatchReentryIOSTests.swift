@@ -134,25 +134,34 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
             let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
             let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
             let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
-            let authoredBackID = 980_101
+            let backIDProp = try XCTUnwrap(host.backName)
+            let authoredBackID = 980_101, authoredBackTextID = 980_102
             let origChildren = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            var canGoBackStates: [Bool] = [detail.projectedBackAction?.allowed ?? false]
             var ranPrior = false
             let obs = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
                 guard change.isPrior, !ranPrior else { return }
                 ranPrior = true
-                // Temporarily author a Back control (canGoBack becomes false), prepare, then remove it (canGoBack returns true).
+                // Temporarily author an opted-out Back control (`id == backName` + `appearance="none"` makes canGoBack false), prepare, then remove it.
                 session.presenter.apply(wireBatch([
-                    ["op": "create", "id": authoredBackID, "kind": "button", "props": ["title": "Back"], "handlers": ["press"]],
+                    ["op": "create", "id": authoredBackID, "kind": "button", "props": ["id": backIDProp, "testId": "temp-back"], "handlers": ["press"],
+                     "style": ["appearance": "none", "written": ["appearance"]]],
+                    ["op": "create", "id": authoredBackTextID, "kind": "text", "props": ["text": "Back"]],
+                    ["op": "children", "id": authoredBackID, "ids": [authoredBackTextID]],
                     ["op": "children", "id": Int(header.id), "ids": [authoredBackID] + origChildren],
                 ]))
+                canGoBackStates.append(!host.authoredBack(of: detail, shape: nil))
                 host.prepareRoutes([root, detail], in: nav)
                 session.presenter.apply(wireBatch([
                     ["op": "children", "id": Int(header.id), "ids": origChildren],
                 ]))
+                canGoBackStates.append(!host.authoredBack(of: detail, shape: nil))
             }
             detail.navigationItem.backAction = nil
             obs.invalidate()
             XCTAssertTrue(ranPrior)
+            XCTAssertEqual(canGoBackStates, [true, false, true],
+                           "Case 3 must genuinely flip canGoBack true -> false -> true")
             XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
                            "valid deferredPrepare replay must evaluate live canGoBack without double-flipping allowed via stale pending")
             XCTAssertNil(detail.navigationItem.backAction, "transient canGoBack flip must not clobber app nil override")
@@ -427,6 +436,314 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
         obsB.invalidate()
         XCTAssertEqual(events, ["A.prior", "B.prior", "B.post", "A.post"],
                        "backAction and writePriorSafe rely on Foundation FIFO .prior / LIFO post-set delivery order")
+        _ = session
+    }
+
+    func testDirectNavMutationInsideDetailHatchBumpsStackRevisionAndDropsStaleDeferredReplay() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        var rootChangedAfterRemoval = 0
+        var installedDetailOnly = false
+        defer { stub.onRoute = nil }
+        stub.onRoute = { event, controller, _ in
+            guard let vc = controller as? RouteController else { return }
+            if vc === detail, !installedDetailOnly {
+                installedDetailOnly = true
+                nav.setViewControllers([detail], animated: false)
+            } else if vc === root, installedDetailOnly, event == .changed {
+                rootChangedAfterRemoval += 1
+            }
+        }
+        var ranPrior = false
+        let obs = root.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+            guard change.isPrior, !ranPrior else { return }
+            ranPrior = true
+            detail.projected = nil
+            host.prepareRoutes([root, detail], in: nav, replacesRoutes: true)
+        }
+        root.navigationItem.backAction = UIAction(title: "Trigger") { _ in }
+        obs.invalidate()
+        XCTAssertTrue(ranPrior)
+        XCTAssertTrue(installedDetailOnly)
+        XCTAssertEqual(nav.viewControllers.count, 1)
+        XCTAssertTrue(nav.topViewController === detail)
+        XCTAssertEqual(rootChangedAfterRemoval, 0, "removed root must not receive a stale .changed hatch from deferred replay")
+        XCTAssertFalse(detail.pushed, "sole remaining controller must not be marked pushed=true by stale deferred replay")
+        _ = session
+    }
+
+    func testWritePriorSafeOverflowOnKeptBarItemTitleEnabledAndAccessibilityIDRepairsOnSweep2() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        // 1. Kept bar item .title 4-attempt overflow repairs on sweep 2 without losing item identity.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let btnID = 981_001, textID = 981_002
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnID, "kind": "button", "props": ["testId": "kept-overflow"], "handlers": ["press"]],
+                ["op": "create", "id": textID, "kind": "text", "props": ["text": "N0"]],
+                ["op": "children", "id": btnID, "ids": [textID]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [btnID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            let kept = try XCTUnwrap(detail.barItemsMade[UInt32(btnID)]?.bar)
+            XCTAssertEqual(kept.title, "N0")
+            var stage = 0
+            let obs = kept.observe(\.title, options: [.prior]) { _, change in
+                guard change.isPrior, stage < 4 else { return }
+                stage += 1
+                session.presenter.apply(wireBatch([["op": "props", "id": textID, "set": ["text": "N\(stage + 1)"]]]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": textID, "set": ["text": "N1"]]]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertEqual(stage, 4)
+            XCTAssertTrue(detail.barItemsMade[UInt32(btnID)]?.bar === kept, "kept item instance must be preserved across overflow repair")
+            XCTAssertEqual(kept.title, "N5", "sweep 2 must bypass barItemMade cache to repair overflowed title")
+            endCurrentSession()
+        }
+        // 2. Kept bar item .isEnabled 4-attempt overflow repairs on sweep 2.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let btnID = 981_011, textID = 981_012
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnID, "kind": "button", "props": ["testId": "kept-en-overflow"], "handlers": ["press"]],
+                ["op": "create", "id": textID, "kind": "text", "props": ["text": "Act"]],
+                ["op": "children", "id": btnID, "ids": [textID]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [btnID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            let kept = try XCTUnwrap(detail.barItemsMade[UInt32(btnID)]?.bar)
+            var stage = 0
+            let obs = kept.observe(\.isEnabled, options: [.prior]) { _, change in
+                guard change.isPrior, stage < 4 else { return }
+                stage += 1
+                let disabled = stage % 2 == 0
+                session.presenter.apply(wireBatch([["op": "props", "id": btnID,
+                                                    "set": disabled ? ["disabled": "true"] : [:],
+                                                    "clear": disabled ? [] : ["disabled"]]]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": btnID, "set": ["disabled": "true"]]]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertEqual(stage, 4)
+            XCTAssertFalse(kept.isEnabled, "sweep 2 must repair overflowed isEnabled on kept bar item")
+            endCurrentSession()
+        }
+        // 3. Kept bar item .accessibilityIdentifier .prior reentry preserves newer testId.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let btnID = 981_021, textID = 981_022
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnID, "kind": "button", "props": ["testId": "InitID"], "handlers": ["press"]],
+                ["op": "create", "id": textID, "kind": "text", "props": ["text": "Tag"]],
+                ["op": "children", "id": btnID, "ids": [textID]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [btnID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            let kept = try XCTUnwrap(detail.barItemsMade[UInt32(btnID)]?.bar)
+            var flipped = false
+            let obs = kept.observe(\.accessibilityIdentifier, options: [.prior]) { _, change in
+                guard change.isPrior, !flipped else { return }
+                flipped = true
+                session.presenter.apply(wireBatch([["op": "props", "id": btnID, "set": ["testId": "NewID"]]]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": btnID, "set": ["testId": "OldID"]]]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertTrue(flipped)
+            XCTAssertEqual(kept.accessibilityIdentifier, "NewID",
+                           "outer accessibilityIdentifier write must not clobber newer testId from .prior observer")
+            endCurrentSession()
+        }
+    }
+
+    func testHostedActionableDropButtonPriorObserverProtectedAcrossEnableFullProjectAndOverflow() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let btnID = 981_101, textID = 981_102
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": btnID, "kind": "button", "props": ["testId": "drop-act"], "handlers": ["press", "drop"],
+             "style": ["width": 44, "height": 28]],
+            ["op": "create", "id": textID, "kind": "text", "props": ["text": "Drop"]],
+            ["op": "children", "id": btnID, "ids": [textID]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [btnID]],
+            ["op": "frame", "id": btnID, "x": 0.0, "y": 0.0, "w": 44.0, "h": 28.0],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        let hostedItem = try XCTUnwrap(detail.navigationItem.rightBarButtonItems?.first { $0.accessibilityIdentifier == "drop-act" })
+        XCTAssertNotNil(hostedItem.kvoDepths, "hosted bar items must track KVO depth via BarItemKVODepths")
+        // 1. Disabled-only toggle (.enable path) with .prior observer clearing disabled.
+        do {
+            var reentered = false
+            let obs = hostedItem.observe(\.isEnabled, options: [.prior]) { _, change in
+                guard change.isPrior, !reentered else { return }
+                reentered = true
+                session.presenter.apply(wireBatch([["op": "props", "id": btnID, "clear": ["disabled"]]]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": btnID, "set": ["disabled": "true"]]]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertTrue(reentered)
+            XCTAssertTrue(hostedItem.isEnabled, "enable() path on hosted drop button must preserve .prior re-enable")
+        }
+        // 2. Full project() path (title + disabled changed together) with .prior observer re-enabling and renaming.
+        do {
+            var reentered = false
+            let obs = hostedItem.observe(\.isEnabled, options: [.prior]) { _, change in
+                guard change.isPrior, !reentered else { return }
+                reentered = true
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": btnID, "clear": ["disabled"]],
+                    ["op": "props", "id": textID, "set": ["text": "DropLive"]],
+                ]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": btnID, "set": ["disabled": "true"]],
+                ["op": "props", "id": textID, "set": ["text": "DropStale"]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertTrue(reentered)
+            XCTAssertTrue(hostedItem.isEnabled, "full project() on hosted drop button must preserve .prior re-enable")
+            XCTAssertEqual(hostedItem.accessibilityLabel, "DropLive",
+                           "full project() on hosted drop button must preserve newer label from .prior observer")
+        }
+        // 3. 4-attempt overflow on hosted drop button isEnabled repairs on sweep 2.
+        do {
+            var stage = 0
+            let obs = hostedItem.observe(\.isEnabled, options: [.prior]) { _, change in
+                guard change.isPrior, stage < 4 else { return }
+                stage += 1
+                let disabled = stage % 2 == 0
+                session.presenter.apply(wireBatch([["op": "props", "id": btnID,
+                                                    "set": disabled ? ["disabled": "true"] : [:],
+                                                    "clear": disabled ? [] : ["disabled"]]]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": btnID, "set": ["disabled": "true"]]]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertEqual(stage, 4)
+            XCTAssertFalse(hostedItem.isEnabled, "hosted drop button overflow must invalidate cache and repair on sweep 2")
+        }
+        _ = session
+    }
+
+    func testSearchFieldPlacementRetireAndSearchControllerKVOStaySynced() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        // 1. Retiring stack during searchBarPlacementAllowsExternalIntegration observer must not overwrite native searchController.
+        if #available(iOS 26.0, *) {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let searchID = 981_201
+            let nativeSC = UISearchController(searchResultsController: nil)
+            var retiredInPlacement = false
+            let obs = detail.navigationItem.observe(\.searchBarPlacementAllowsExternalIntegration, options: []) { _, _ in
+                guard !retiredInPlacement else { return }
+                retiredInPlacement = true
+                if host.primaryNavigation === nav { host.primaryNavigation = nil }
+                host.tabStacks.removeValue(forKey: host.tabPanels[1])
+                host.retireStack(nav)
+                detail.navigationItem.searchController = nativeSC
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Find"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+            ]))
+            obs.invalidate()
+            XCTAssertTrue(retiredInPlacement)
+            XCTAssertTrue(detail.navigationItem.searchController === nativeSC,
+                          "searchField must stop before assigning searchController when placement observer retired stack")
+            endCurrentSession()
+        }
+        // 2. .prior searchController observer calling prepareRoutes during attach and detachSearch() keeps route.search synced.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let searchID = 981_211
+            var attachReentered = false
+            let attachObs = detail.navigationItem.observe(\.searchController, options: [.prior]) { _, change in
+                guard change.isPrior, !attachReentered else { return }
+                attachReentered = true
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Find"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+            ]))
+            attachObs.invalidate()
+            XCTAssertTrue(attachReentered)
+            let attached = try XCTUnwrap(detail.search)
+            XCTAssertTrue(detail.navigationItem.searchController === attached.controller,
+                          "attach .prior reentry must keep navigationItem.searchController identical to route.search.controller")
+            var detachReentered = false
+            let detachObs = detail.navigationItem.observe(\.searchController, options: [.new]) { _, _ in
+                guard !detachReentered else { return }
+                detachReentered = true
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            detail.detachSearch()
+            detachObs.invalidate()
+            XCTAssertTrue(detachReentered)
+            let reattached = try XCTUnwrap(detail.search, "detachSearch() must not wipe replacement search attached in observer")
+            XCTAssertTrue(detail.navigationItem.searchController === reattached.controller,
+                          "detachSearch() observer replacement must remain mounted on navigationItem.searchController")
+            endCurrentSession()
+        }
+    }
+
+    func testStandaloneProjectBackActionSupersedesStaleDeferredPrepareDuringBackActionKVO() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let nav2 = UINavigationController()
+        host.registerStack(nav2)
+        let exactAction = try XCTUnwrap(detail.navigationItem.backAction)
+        XCTAssertEqual(exactAction.identifier, NavigationHost.exactBackActionID)
+        var ranPrior = false
+        let obs = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+            guard change.isPrior, !ranPrior else { return }
+            ranPrior = true
+            host.prepareRoutes([detail], in: nav2, replacesRoutes: true)
+            host.prepareRoutes([], in: nav2, replacesRoutes: true)
+            host.projectBackAction(detail, canGoBack: true, ownsBack: false)
+        }
+        detail.navigationItem.backAction = exactAction
+        obs.invalidate()
+        XCTAssertTrue(ranPrior)
+        XCTAssertNil(detail.navigationItem.backAction,
+                     "standalone projectBackAction after superseded deferredPrepare must clear Exact's backAction")
+        XCTAssertEqual(detail.projectedBackAction?.active, false,
+                       "standalone projectBackAction after superseded deferredPrepare must update projectedBackAction.active")
+        host.retireStack(nav2)
         _ = session
     }
 }

@@ -397,6 +397,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         ]))
         until("header family applied at 19pt before replay") { detail.titleInk.hasHeaderFamily }
         var builtUpdatedFont = false
+        defer { stub.onRoute = nil }
         stub.onRoute = { event, controller, _ in
             guard event == .built, let vc = controller as? RouteController, vc === detail, !builtUpdatedFont else { return }
             builtUpdatedFont = true

@@ -65,8 +65,10 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var inBackActionKVO: Bool { backActionTracker.kvoDepth > 0 }
     /// True while Exact itself assigns `navigationItem.hidesBackButton` so `hatchRoute` waits for the setter and observers to settle.
     var writingHidesBack = false
-    /// Latest `(canGoBack, ownsBack)` requested while `inBackActionKVO` is true; replayed once the outer setter finishes.
-    var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool)?
+    /// Latest `(canGoBack, ownsBack, wasManaged)` requested while `inBackActionKVO` is true; replayed once the outer setter finishes.
+    var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool, wasManaged: Bool)?
+    /// True when `hatchRoute` deferred during an external `backAction` KVO setter and must re-project at `depthAfter == 0`.
+    var needsPrepareAfterBackActionKVO = false
     weak var pendingBackProjectionHost: NavigationHost?
     /// Incremented on every non-reentrant `projectBackAction` entry so a newer projection cancels any queued overflow turn.
     var backActionRequestEpoch: UInt64 = 0
@@ -74,9 +76,9 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var prepareEpoch: UInt64 = 0
     /// Bounds consecutive deferred `prepareRoutes` retries when an observer oscillates `hidesBackButton`.
     var hidesBackDeferCount = 0
-    /// Extended async follow-up turns after `hidesBackDeferCount` reaches 4 so long finite observers still converge.
-    var hidesBackFollowUpCount = 0
     #endif
+    /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from title/bar observers abort stale outer writes.
+    var projectEpoch: UInt64 = 0
     /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
     var hatchEpoch: UInt64 = 0
     #if os(iOS)
@@ -256,11 +258,14 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                     self.projectedBackAction?.overriddenByHatch = !projected.owns(current)
                 }
                 if depthAfter == 0,
-                   let pending = self.pendingBackProjection,
-                   let host = self.pendingBackProjectionHost {
+                   let host = self.pendingBackProjectionHost,
+                   self.pendingBackProjection != nil || self.needsPrepareAfterBackActionKVO {
+                    let pending = self.pendingBackProjection
+                    let needsPrepare = self.needsPrepareAfterBackActionKVO
                     self.pendingBackProjection = nil
+                    self.needsPrepareAfterBackActionKVO = false
                     self.pendingBackProjectionHost = nil
-                    _ = host.projectBackAction(self, canGoBack: pending.canGoBack, ownsBack: pending.ownsBack)
+                    host.finishDeferredBackActionKVO(self, pending: pending, needsPrepare: needsPrepare)
                 }
             }
         }
@@ -376,7 +381,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             clearBarItemObservations()
         }
         guard hasHosted else { return }
-        let showsBack = (pushed && !expandedSplitRoot) || item.backAction != nil
+        let showsBack = pushed && !expandedSplitRoot
         let back = showsBack && !item.hidesBackButton && item.leftItemsSupplementBackButton
         for (items, edge) in [(left, HostedItemView.Edge.leading), (right, .trailing)] {
             let firstVisible = items.firstIndex { !$0.isHidden }

@@ -1405,6 +1405,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         stackWriteRefusals.removeValue(forKey: id)
         exhaustedStackWrites.removeValue(forKey: id)
         prepareSweeps.removeValue(forKey: id)
+        preparePasses.removeValue(forKey: id)
         unwatchPops(nav)
         guard let stack = stacks.removeValue(forKey: id) else { return }
         stack.retire()

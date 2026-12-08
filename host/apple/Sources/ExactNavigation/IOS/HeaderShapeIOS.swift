@@ -499,7 +499,7 @@ struct HeaderShape: Equatable {
     ) -> Bool {
         for child in node.authoredChildNodes {
             let f = HeaderRule.facts(child, back: back)
-            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.overlay) == 0 else { continue }
+            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.layer) == 0 else { continue }
             let childDescendantOptedOut = descendantOptedOut || (f & HeaderRule.Fact.authored != 0)
             let childOptedOut = headerOptedOut || childDescendantOptedOut
             let isBack = f & HeaderRule.Fact.back != 0
@@ -524,7 +524,7 @@ struct HeaderShape: Equatable {
             let hasPress = f & HeaderRule.Fact.press != 0
             let hasCommands = f & HeaderRule.Fact.commands != 0
             let hasHrefButton = (f & HeaderRule.Fact.button != 0) && (f & HeaderRule.Fact.href != 0)
-            let isDisabledButton = f & HeaderRule.Fact.disabledButton != 0
+            let isDisabledButton = f & HeaderRule.Fact.disabled != 0
             let isStatus = f & HeaderRule.Fact.status != 0
             var cachedHasHeading: Bool?
             func hasHeading() -> Bool {

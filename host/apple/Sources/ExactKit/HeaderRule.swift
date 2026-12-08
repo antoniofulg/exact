@@ -51,20 +51,21 @@ package struct HeaderRule {
     /// Named bit flags matching `exact_kernel::bars::fact` so Swift fallback walks share `facts(_:back:)`.
     package enum Fact {
         package static let heading: UInt32 = 1
-        package static let search: UInt32 = 2
-        package static let tablist: UInt32 = 4
-        package static let press: UInt32 = 8
-        package static let commands: UInt32 = 16
-        package static let back: UInt32 = 32
-        package static let header: UInt32 = 64
-        package static let hidden: UInt32 = 128
-        package static let noBar: UInt32 = 256
-        package static let authored: UInt32 = 512
-        package static let status: UInt32 = 1024
-        package static let overlay: UInt32 = 2048
-        package static let disabledButton: UInt32 = 4096
+        package static let search: UInt32 = 1 << 1
+        package static let tablist: UInt32 = 1 << 2
+        package static let press: UInt32 = 1 << 3
+        package static let commands: UInt32 = 1 << 4
+        package static let back: UInt32 = 1 << 5
+        package static let header: UInt32 = 1 << 6
+        package static let hidden: UInt32 = 1 << 7
+        package static let noBar: UInt32 = 1 << 8
+        package static let authored: UInt32 = 1 << 9
+        package static let status: UInt32 = 1 << 10
+        package static let layer: UInt32 = 1 << 11
+        package static let disabled: UInt32 = 1 << 12
+        package static let nav: UInt32 = 1 << 13
         package static let link: UInt32 = 1 << 14
-        package static let box: UInt32 = 32768
+        package static let box: UInt32 = 1 << 15
         package static let button: UInt32 = 1 << 19
         package static let href: UInt32 = 1 << 20
         package static let unseen: UInt32 = 1 << 21
@@ -81,11 +82,11 @@ package struct HeaderRule {
         // An `href` that is not empty (`fact::HREF`): what the item follows.
         if node.props["href"]?.isEmpty == false { facts |= Fact.href }
         if node.props["accessibilityRole"] == "status" { facts |= Fact.status }
-        if node.props["popover"] != nil || node.props["semanticTag"] == "dialog" { facts |= Fact.overlay }
+        if node.props["popover"] != nil || node.props["semanticTag"] == "dialog" { facts |= Fact.layer }
         if node.handlers.contains("press") { facts |= Fact.press }
         // A disabled button, native or bare: a dimmed bar item, pressed or not, never the title's tap.
         let button = node.kind == "button" || (node.kind == "control" && node.props["type"] == "button")
-        if button && node.props["accessibilityRole"] == "button" && node.disabled { facts |= Fact.disabledButton }
+        if button && node.props["accessibilityRole"] == "button" && node.disabled { facts |= Fact.disabled }
         // A button, pressed or not, which is never hosted (`fact::BUTTON`).
         if button { facts |= Fact.button }
         // A button that opens a popover or a dialog, or closes a dialog (`fact::COMMANDS`).

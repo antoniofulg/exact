@@ -343,7 +343,6 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
             ["op": "children", "id": Int(header.id), "ids": baseKids + [searchID]],
         ]))
         obs.invalidate()
-        host.prepareRoutes([root, detail], in: nav)
         XCTAssertTrue(removedMidAttach)
         XCTAssertNil(detail.search)
         XCTAssertNil(detail.navigationItem.searchController,
@@ -609,87 +608,156 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
         }
     }
 
-    func testSearchFieldReplacementReentryDuringDetachAndCloseInstallsLiveReplacement() throws {
+    func testSearchFieldReplacementReentryDuringPriorDetachInstallsLiveReplacement() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let search1ID = 984_101, search2ID = 984_102
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": search1ID, "kind": "input", "props": ["type": "search", "placeholder": "First"]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [search1ID]],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        let firstSC = try XCTUnwrap(detail.search?.controller)
+        XCTAssertTrue(detail.navigationItem.searchController === firstSC)
 
-        // 1. Replacing a search field with a .prior observer on searchController calling prepareRoutes installs field2.
-        do {
-            let stub = RouteHatchBackStub()
-            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
-            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
-            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
-            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
-            let search1ID = 984_101, search2ID = 984_102
-            session.presenter.apply(wireBatch([
-                ["op": "create", "id": search1ID, "kind": "input", "props": ["type": "search", "placeholder": "First"]],
-                ["op": "children", "id": Int(header.id), "ids": existingKids + [search1ID]],
-            ]))
+        var priorHit = false
+        let obs = detail.navigationItem.observe(\.searchController, options: [.prior]) { _, change in
+            guard change.isPrior, !priorHit else { return }
+            priorHit = true
             host.prepareRoutes([root, detail], in: nav)
-            let firstSC = try XCTUnwrap(detail.search?.controller)
-            XCTAssertTrue(detail.navigationItem.searchController === firstSC)
-
-            var priorHit = false
-            let obs = detail.navigationItem.observe(\.searchController, options: [.prior]) { _, change in
-                guard change.isPrior, !priorHit else { return }
-                priorHit = true
-                host.prepareRoutes([root, detail], in: nav)
-            }
-            session.presenter.apply(wireBatch([
-                ["op": "create", "id": search2ID, "kind": "input", "props": ["type": "search", "placeholder": "Second"]],
-                ["op": "children", "id": Int(header.id), "ids": existingKids + [search2ID]],
-            ]))
-            obs.invalidate()
-            XCTAssertTrue(priorHit)
-            let liveSearch = try XCTUnwrap(detail.search)
-            XCTAssertEqual(liveSearch.field?.id, UInt32(search2ID))
-            XCTAssertFalse(liveSearch.controller === firstSC)
-            XCTAssertTrue(detail.navigationItem.searchController === liveSearch.controller,
-                          "replacement searchController must be installed after .prior detach re-entry")
-            _ = session
-            endCurrentSession()
         }
-
-        // 2. Replacing an active search field with re-entry during search.close() (willDismissSearchController) installs field2.
-        do {
-            let stub = RouteHatchBackStub()
-            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
-            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
-            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
-            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
-            let search1ID = 984_201, search2ID = 984_202
-            session.presenter.apply(wireBatch([
-                ["op": "create", "id": search1ID, "kind": "input", "props": ["type": "search", "placeholder": "Active1"]],
-                ["op": "children", "id": Int(header.id), "ids": existingKids + [search1ID]],
-            ]))
-            host.prepareRoutes([root, detail], in: nav)
-            let firstSearch = try XCTUnwrap(detail.search)
-            let firstSC = firstSearch.controller
-            XCTAssertTrue(detail.navigationItem.searchController === firstSC)
-            firstSC.isActive = true
-            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.05))
-
-            var closeReentered = false
-            let obs = firstSC.observe(\.isActive, options: [.new]) { _, _ in
-                guard !closeReentered else { return }
-                closeReentered = true
-                host.prepareRoutes([root, detail], in: nav)
-            }
-            session.presenter.apply(wireBatch([
-                ["op": "create", "id": search2ID, "kind": "input", "props": ["type": "search", "placeholder": "Active2"]],
-                ["op": "children", "id": Int(header.id), "ids": existingKids + [search2ID]],
-            ]))
-            obs.invalidate()
-            let liveSearch = try XCTUnwrap(detail.search)
-            XCTAssertEqual(liveSearch.field?.id, UInt32(search2ID))
-            XCTAssertFalse(liveSearch.controller === firstSC)
-            XCTAssertTrue(detail.navigationItem.searchController === liveSearch.controller,
-                          "replacement searchController must replace closed first controller without stranding search1")
-            _ = session
-            endCurrentSession()
-        }
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": search2ID, "kind": "input", "props": ["type": "search", "placeholder": "Second"]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [search2ID]],
+        ]))
+        obs.invalidate()
+        XCTAssertTrue(priorHit)
+        let liveSearch = try XCTUnwrap(detail.search)
+        XCTAssertEqual(liveSearch.field?.id, UInt32(search2ID))
+        XCTAssertFalse(liveSearch.controller === firstSC)
+        XCTAssertTrue(detail.navigationItem.searchController === liveSearch.controller,
+                      "replacement searchController must be installed after .prior detach re-entry")
+        _ = session
+        endCurrentSession()
     }
 
-    func testSameTitleAndIdentifierBackActionWrapperSurvivesSplitCollapseAndExpand() throws {
+    func testSearchFieldReplacementReentryDuringCloseInstallsLiveReplacement() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let search1ID = 984_201, search2ID = 984_202
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": search1ID, "kind": "input", "props": ["type": "search", "placeholder": "Active1"]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [search1ID]],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        let firstSC = try XCTUnwrap(detail.search?.controller)
+        XCTAssertTrue(detail.navigationItem.searchController === firstSC)
+        firstSC.isActive = true
+        until("first search controller became active") { firstSC.isActive }
+        XCTAssertTrue(firstSC.isActive)
+
+        var closeReentered = false
+        let obs = firstSC.observe(\.isActive, options: [.new]) { _, _ in
+            guard !closeReentered else { return }
+            closeReentered = true
+            host.prepareRoutes([root, detail], in: nav)
+        }
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": search2ID, "kind": "input", "props": ["type": "search", "placeholder": "Active2"]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [search2ID]],
+        ]))
+        obs.invalidate()
+        XCTAssertTrue(closeReentered, "isActive observer must have fired during search.close()")
+        let liveSearch = try XCTUnwrap(detail.search)
+        XCTAssertEqual(liveSearch.field?.id, UInt32(search2ID))
+        XCTAssertFalse(liveSearch.controller === firstSC)
+        XCTAssertTrue(detail.navigationItem.searchController === liveSearch.controller,
+                      "replacement searchController must replace closed first controller without stranding search1")
+        _ = session
+        endCurrentSession()
+    }
+
+    func testSearchStylePlacementChangePriorObserverDoesNotRecurse() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("preferredSearchBarPlacement requires iOS 26") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let searchID = 984_301
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Style"]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        XCTAssertEqual(detail.navigationItem.preferredSearchBarPlacement, .automatic)
+
+        var placementWrites = 0
+        let obs = detail.navigationItem.observe(\.preferredSearchBarPlacement, options: [.prior]) { _, change in
+            guard change.isPrior, placementWrites < 12 else { return }
+            placementWrites += 1
+            host.prepareRoutes([root, detail], in: nav)
+        }
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": searchID, "set": ["searchStyle": "minimized"]],
+        ]))
+        obs.invalidate()
+        XCTAssertEqual(placementWrites, 1, "placement-only searchStyle change must not recursively re-enter setter before commit")
+        XCTAssertEqual(detail.navigationItem.preferredSearchBarPlacement, .integratedButton)
+        _ = session
+        endCurrentSession()
+    }
+
+    func testDirectNavMutationDuringSearchFieldReentryDoesNotResurrectRemovedRoot() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let searchID = 984_401
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Mutate"]],
+            ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+        ]))
+        detail.detachSearch()
+        detail.projectedSource = nil
+        var rootHatchedAfterRemoval = 0
+        var removedInPrior = false
+        stub.onRoute = { event, controller, _ in
+            if removedInPrior, controller === root, event == .changed {
+                rootHatchedAfterRemoval += 1
+            }
+        }
+        let obs = detail.navigationItem.observe(\.searchController, options: [.prior]) { _, change in
+            guard change.isPrior, !removedInPrior else { return }
+            removedInPrior = true
+            nav.setViewControllers([detail], animated: false)
+            host.prepareRoutes([root, detail], in: nav)
+        }
+        host.prepareRoutes([root, detail], in: nav)
+        obs.invalidate()
+        stub.onRoute = nil
+        XCTAssertTrue(removedInPrior)
+        XCTAssertEqual(nav.viewControllers.count, 1)
+        XCTAssertTrue(nav.topViewController === detail)
+        XCTAssertNotNil(detail.navigationItem.searchController)
+        XCTAssertEqual(rootHatchedAfterRemoval, 0, "deferred search flush must not resurrect removed root")
+        XCTAssertFalse(detail.pushed, "sole remaining controller must not stay pushed=true after direct stack mutation")
+        _ = session
+        endCurrentSession()
+    }
+
+    func testWrappedBackActionCopyingAllPublicFieldsSurvivesSplitCollapseAndExpand() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
         let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
         let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
@@ -701,66 +769,56 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
             win.layoutIfNeeded()
         }
 
-        // 1. Wrapping Exact's backAction with the exact same title ("") and identifier during collapse stays app-owned across expansion.
-        do {
-            let stub = RouteHatchBackStub()
-            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, natives: stub)
-            let testWindow = try XCTUnwrap(window)
-            resize(testWindow, frame: regularFrame, horizontal: .regular)
-            let host = session.presenter.navigationHost
-            until("expanded split settled") {
-                host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
-            }
-            let columns = try XCTUnwrap(host.split)
-            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-            until("expanded split detail mounted") {
-                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning
-            }
-            let detail = try XCTUnwrap(columns.detailRoutes.first)
-            var wrapped = false
-            var wrappedAction: UIAction?
-            var obs: NSKeyValueObservation?
-            obs = detail.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
-                guard !wrapped, let current = item.backAction else { return }
-                wrapped = true
-                let wrapper = UIAction(title: current.title, identifier: current.identifier) { _ in }
-                item.backAction = wrapper
-                wrappedAction = item.backAction
-            }
-
-            resize(testWindow, frame: compactFrame, horizontal: .compact)
-            until("collapsed split settled with same-title wrapper") {
-                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending && wrappedAction != nil
-            }
-            obs?.invalidate()
-            obs = nil
-            let expected = try XCTUnwrap(wrappedAction)
-            XCTAssertTrue(detail.navigationItem.backAction === expected,
-                          "same-title/same-identifier wrapper must remain installed after collapse")
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
-                           "Exact must detect same-title/same-identifier wrapper as app-owned via per-write marker")
-
-            resize(testWindow, frame: regularFrame, horizontal: .regular)
-            until("expanded split settled keeping wrapper") {
-                !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
-            }
-            XCTAssertTrue(detail.navigationItem.backAction === expected,
-                          "expanding split must not clear an observer's same-title/same-identifier wrapper")
-            endCurrentSession()
+        let stub = RouteHatchBackStub()
+        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, natives: stub)
+        let testWindow = try XCTUnwrap(window)
+        resize(testWindow, frame: regularFrame, horizontal: .regular)
+        let host = session.presenter.navigationHost
+        until("expanded split settled") {
+            host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
+        }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+        until("expanded split detail mounted") {
+            columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning
+        }
+        let detail = try XCTUnwrap(columns.detailRoutes.first)
+        var wrapped = false
+        var retainedOriginal: UIAction?
+        var wrappedAction: UIAction?
+        var obs: NSKeyValueObservation?
+        obs = detail.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            guard !wrapped, let current = item.backAction else { return }
+            wrapped = true
+            retainedOriginal = current
+            let wrapper = UIAction(title: current.title, identifier: current.identifier) { _ in }
+            wrapper.accessibilityIdentifier = current.accessibilityIdentifier
+            item.backAction = wrapper
+            wrappedAction = item.backAction
         }
 
-        // 2. Normal Exact-installed backAction clears its temporary accessibilityIdentifier marker before returning.
-        do {
-            let stub = RouteHatchBackStub()
-            let (session, _, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
-            let installed = try XCTUnwrap(detail.navigationItem.backAction)
-            XCTAssertEqual(installed.identifier, NavigationHost.exactBackActionID)
-            XCTAssertNil(installed.accessibilityIdentifier,
-                         "Exact must clear its temporary write marker from the stored backAction copy")
-            XCTAssertEqual(detail.projectedBackAction?.owns(installed), true)
-            _ = session
-            endCurrentSession()
+        resize(testWindow, frame: compactFrame, horizontal: .compact)
+        until("collapsed split settled with full-copy wrapper") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending && wrappedAction != nil
         }
+        obs?.invalidate()
+        obs = nil
+        let original = try XCTUnwrap(retainedOriginal)
+        let expected = try XCTUnwrap(wrappedAction)
+        XCTAssertNil(original.accessibilityIdentifier,
+                     "Exact must not stamp any temporary accessibilityIdentifier onto its installed backAction")
+        XCTAssertTrue(detail.navigationItem.backAction === expected,
+                      "wrapper forwarding title, identifier, and accessibilityIdentifier must remain installed after collapse")
+        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
+                       "Exact must distinguish its UIKit-copied backAction from a wrapper by copy identity")
+
+        resize(testWindow, frame: regularFrame, horizontal: .regular)
+        until("expanded split settled keeping wrapper") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
+        }
+        XCTAssertTrue(detail.navigationItem.backAction === expected,
+                      "expanding split must not clear an observer's wrapper that copied all public fields")
+        endCurrentSession()
     }
 }
 #endif

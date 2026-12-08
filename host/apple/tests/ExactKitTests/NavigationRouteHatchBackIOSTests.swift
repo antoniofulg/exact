@@ -815,37 +815,60 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertEqual(route.projectedSource?.authoredBack, false,
                        "plain text id=back inside an opted-out header is not a header role")
 
-        // Opted-out tablist and search with id="back" on the element itself must stay authoredBack == false
-        // across heading-count 1 -> 2 -> 1 transitions (matching HeaderRule omitting kept search/tablist).
-        session.presenter.apply(wireBatch([
-            ["op": "style", "id": 9422, "style": ["appearance": "auto", "written": []]],
-            ["op": "create", "id": 9429, "kind": "view", "props": ["id": "back", "accessibilityRole": "tablist"], "handlers": ["press"]],
-            ["op": "style", "id": 9429, "style": ["appearance": "none", "written": ["appearance"]]],
-            ["op": "create", "id": 9430, "kind": "button", "props": ["accessibilityRole": "tab"], "handlers": ["press"]],
-            ["op": "create", "id": 9431, "kind": "text", "props": ["text": "Tab B"]],
-            ["op": "children", "id": 9430, "ids": [9431]],
-            ["op": "children", "id": 9429, "ids": [9430]],
-            ["op": "children", "id": 9422, "ids": [9423, 9429]],
-        ]))
-        until("opted-out tablist #back with one heading settled") { !host.transitioning && !nav.isNavigationBarHidden }
-        XCTAssertEqual(route.projectedSource?.authoredBack, false)
-        XCTAssertNil(route.navigationItem.backAction)
+        // Opted-out tablist and input type="search" with id="back" on the element itself must stay
+        // authoredBack == false across heading-count 1 -> 2 -> 1 transitions (matching HeaderRule
+        // omitting kept search/tablist).
+        let optedOutControls: [(label: String, nodeID: Int, ops: [[String: Any]])] = [
+            ("tablist", 9429, [
+                ["op": "create", "id": 9429, "kind": "view", "props": ["id": "back", "accessibilityRole": "tablist"], "handlers": ["press"]],
+                ["op": "style", "id": 9429, "style": ["appearance": "none", "written": ["appearance"]]],
+                ["op": "create", "id": 9430, "kind": "button", "props": ["accessibilityRole": "tab"], "handlers": ["press"]],
+                ["op": "create", "id": 9431, "kind": "text", "props": ["text": "Tab B"]],
+                ["op": "children", "id": 9430, "ids": [9431]],
+                ["op": "children", "id": 9429, "ids": [9430]],
+            ]),
+            ("search", 9432, [
+                ["op": "create", "id": 9432, "kind": "input", "props": ["id": "back", "type": "search"]],
+                ["op": "style", "id": 9432, "style": ["appearance": "none", "written": ["appearance"]]],
+            ]),
+        ]
+        for control in optedOutControls {
+            session.presenter.apply(wireBatch(
+                [["op": "style", "id": 9422, "style": ["appearance": "auto", "written": []]]]
+                + control.ops
+                + [["op": "children", "id": 9422, "ids": [9423, control.nodeID]]]
+            ))
+            until("opted-out \(control.label) #back with one heading settled") { !host.transitioning && !nav.isNavigationBarHidden }
+            XCTAssertEqual(route.projectedSource?.authoredBack, false, control.label)
+            XCTAssertNil(route.navigationItem.backAction, control.label)
 
-        session.presenter.apply(wireBatch([
-            ["op": "children", "id": 9422, "ids": [9423, 9427, 9429]],
-        ]))
-        until("opted-out tablist #back with two headings settled") { !host.transitioning && route.projectedSource?.title == "" }
-        XCTAssertEqual(route.projectedSource?.authoredBack, false,
-                       "adding a second heading must keep authoredBack == false for an appearance:none tablist with id=back")
-        XCTAssertNil(route.navigationItem.backAction)
+            session.presenter.apply(wireBatch([
+                ["op": "children", "id": 9422, "ids": [9423, 9427, control.nodeID]],
+            ]))
+            until("opted-out \(control.label) #back with two headings settled") { !host.transitioning && route.projectedSource?.title == "" }
+            XCTAssertEqual(route.projectedSource?.authoredBack, false,
+                           "adding a second heading must keep authoredBack == false for an appearance:none \(control.label) with id=back")
+            XCTAssertNil(route.navigationItem.backAction, control.label)
 
-        session.presenter.apply(wireBatch([
-            ["op": "children", "id": 9422, "ids": [9423, 9429]],
-        ]))
-        until("opted-out tablist #back returned to one heading") { !host.transitioning && route.projectedSource?.title == "Heading One" }
-        XCTAssertEqual(route.projectedSource?.authoredBack, false)
-        XCTAssertNil(route.navigationItem.backAction,
-                     "heading-count 1->2->1 on opted-out tablist #back must preserve .built clear")
+            session.presenter.apply(wireBatch([
+                ["op": "children", "id": 9422, "ids": [9423, control.nodeID]],
+            ]))
+            until("opted-out \(control.label) #back returned to one heading") { !host.transitioning && route.projectedSource?.title == "Heading One" }
+            XCTAssertEqual(route.projectedSource?.authoredBack, false, control.label)
+            XCTAssertNil(route.navigationItem.backAction,
+                         "heading-count 1->2->1 on opted-out \(control.label) #back must preserve .built clear")
+        }
+
+        // Whole-header appearance:none with a non-kept tablist or search id="back" must report authoredBack == true.
+        for control in optedOutControls {
+            session.presenter.apply(wireBatch([
+                ["op": "style", "id": 9422, "style": ["appearance": "none", "written": ["appearance"]]],
+                ["op": "style", "id": control.nodeID, "style": ["appearance": "auto", "written": []]],
+                ["op": "children", "id": 9422, "ids": [9423, control.nodeID]],
+            ]))
+            XCTAssertTrue(HeaderShape.hasAuthoredBack(of: route.node, back: "back", backIsUIKits: false),
+                          "whole-header appearance:none with non-kept \(control.label) id=back must be authoredBack")
+        }
     }
 
     func testPostKVONilClearDuringSplitExpansionAndRouteControllerTitleForwarding() throws {
@@ -927,6 +950,41 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         }
         XCTAssertEqual(runTitleSequence(detail), runTitleSequence(stock),
                        "RouteController.title forwarding must match stock UIViewController")
+
+        // Synchronous KVO ordering on tabBarItem.title and title observers must match stock UIViewController:
+        // observers read the newly forwarded navigationItem.title and their own edits are preserved.
+        func runObserverSequence(_ vc: UIViewController) -> (seenInTab: String?, finalAfterTab: String?, seenInTitle: String?, finalAfterTitle: String?) {
+            vc.title = "Before"
+            vc.navigationItem.title = "User"
+            var seenInTab: String?
+            let tabToken = vc.tabBarItem.observe(\.title, options: [.new]) { _, _ in
+                seenInTab = vc.navigationItem.title
+                vc.navigationItem.title = "FromTab"
+            }
+            vc.title = "After"
+            tabToken.invalidate()
+            let finalAfterTab = vc.navigationItem.title
+
+            var seenInTitle: String?
+            let titleToken = vc.observe(\.title, options: [.new]) { _, _ in
+                seenInTitle = vc.navigationItem.title
+                vc.navigationItem.title = "FromTitle"
+            }
+            vc.title = "Second"
+            titleToken.invalidate()
+            let finalAfterTitle = vc.navigationItem.title
+            return (seenInTab, finalAfterTab, seenInTitle, finalAfterTitle)
+        }
+        let stockObs = runObserverSequence(UIViewController())
+        let routeObs = runObserverSequence(detail)
+        XCTAssertEqual(routeObs.seenInTab, stockObs.seenInTab)
+        XCTAssertEqual(routeObs.finalAfterTab, stockObs.finalAfterTab)
+        XCTAssertEqual(routeObs.seenInTab, "After")
+        XCTAssertEqual(routeObs.finalAfterTab, "FromTab")
+        XCTAssertEqual(routeObs.seenInTitle, stockObs.seenInTitle)
+        XCTAssertEqual(routeObs.finalAfterTitle, stockObs.finalAfterTitle)
+        XCTAssertEqual(routeObs.seenInTitle, "Second")
+        XCTAssertEqual(routeObs.finalAfterTitle, "FromTitle")
     }
 
     func testPriorNilPlusCustomClearAsyncBuiltClearAndPriorHidesBackObserver() throws {
@@ -1139,6 +1197,115 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
         XCTAssertEqual((detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName, "Georgia",
                        "outermost .built returning after nested .changed must reapply live authored header font family")
+    }
+
+    func testPriorHidesBackReenableAndNestedExternalBackActionClear() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+
+        // 1. .prior observer on hidesBackButton re-enabling named Back + switching to dark during Exact's
+        // hidesBackButton = true write must settle with hidesBackButton == false, Exact's backAction, and dark traits.
+        do {
+            let stub = RouteHatchBackStub()
+            let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+            let host = session.presenter.navigationHost
+            let tabs = try XCTUnwrap(host.tabController)
+            session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+            until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+            let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+            session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+            until("detail pushed with Exact backAction") {
+                nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+                    && (nav.topViewController as? RouteController)?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+            let testWindow = try XCTUnwrap(window)
+            let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingHeaderKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": 9481, "kind": "button", "props": ["testId": "reenable-pill"], "handlers": ["press"]],
+                ["op": "create", "id": 9482, "kind": "view", "style": [
+                    "background_color": [[255, 0, 0, 255], [0, 0, 255, 255]],
+                ]],
+                ["op": "create", "id": 9483, "kind": "text", "props": ["text": "RE"]],
+                ["op": "children", "id": 9482, "ids": [9483]],
+                ["op": "children", "id": 9481, "ids": [9482]],
+                ["op": "children", "id": Int(detailHeader.id), "ids": existingHeaderKids + [9481]],
+            ]))
+            testWindow.overrideUserInterfaceStyle = .light
+            testWindow.updateTraitsIfNeeded()
+            until("light-mode detail projected before .prior re-enable") {
+                detail.projectedSource?.trailing.contains(where: { $0.contains("RE|") && $0.contains("|false|") }) == true
+            }
+            let toggleID = try XCTUnwrap(node("detail-toggle-disabled")).id
+            let backNode = try XCTUnwrap(node("back-detail"))
+            var reenabledInPrior = false
+            var observedHides: [Bool] = []
+            let hidesObserver = detail.navigationItem.observe(\.hidesBackButton, options: [.prior]) { _, change in
+                guard change.isPrior, !reenabledInPrior else { return }
+                reenabledInPrior = true
+                // Synchronously re-enable the named Back control and switch to dark inside `.prior`
+                // while Exact's outer `hidesBackButton = true` setter is still in flight.
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": Int(backNode.id), "set": [:], "clear": ["disabled"]],
+                ]))
+                testWindow.overrideUserInterfaceStyle = .dark
+                testWindow.updateTraitsIfNeeded()
+            }
+            stub.onRoute = { event, controller, _ in
+                guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+                observedHides.append(vc.navigationItem.hidesBackButton)
+            }
+            session.presenter.press(toggleID)
+            until("re-enabled back and dark traits settled") {
+                reenabledInPrior
+                    && !detail.navigationItem.hidesBackButton
+                    && detail.projectedSource?.trailing.contains(where: { $0.contains("RE|") && $0.contains("|true|") }) == true
+            }
+            hidesObserver.invalidate()
+            XCTAssertFalse(detail.navigationItem.hidesBackButton,
+                           "re-enabling Back inside .prior hidesBackButton observer must leave Back visible")
+            XCTAssertEqual(detail.projectedHidesBack, false)
+            XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+            XCTAssertEqual(observedHides, [false],
+                           "settled hatch must observe hidesBackButton == false after .prior re-enable")
+            endCurrentSession()
+        }
+
+        // 2. Exact clearExactBackAction invoked inside an enclosing external backAction KVO callback must not
+        // misattribute Exact's own clear as a hatch override.
+        do {
+            let stub = RouteHatchBackStub()
+            let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+            let host = session.presenter.navigationHost
+            until("compact split root settled") {
+                host.split != nil && host.split?.controller.isCollapsed == true && !host.transitioning
+            }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("compact detail pushed with Exact backAction") {
+                columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                    && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            var clearedInsideKVO = false
+            let kvoObserver = detail.navigationItem.observe(\.backAction, options: []) { _, _ in
+                guard !clearedInsideKVO else { return }
+                clearedInsideKVO = true
+                _ = host.projectBackAction(detail, canGoBack: true, ownsBack: false)
+            }
+            // Idempotent re-assignment of Exact's own action triggers post-KVO at kvoDidChangeDepth == 1.
+            detail.navigationItem.backAction = detail.navigationItem.backAction
+            kvoObserver.invalidate()
+            XCTAssertTrue(clearedInsideKVO)
+            XCTAssertNil(detail.navigationItem.backAction)
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false,
+                           "Exact's clear inside an enclosing external backAction KVO callback must not set overriddenByHatch")
+            _ = host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+            XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                           "subsequent ownsBack=true must reinstall Exact's backAction")
+            endCurrentSession()
+        }
     }
 }
 #endif

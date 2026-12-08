@@ -83,7 +83,15 @@ extension NavigationHost {
             guard let self, presenter != nil, let split else { return }
             // What UIKit's move shows is projected by the pass after it
             if split.adapting { return requestSplitReconcile() }
-            if self.split === split { splitChanged() } else { syncSplitPlaceholder(split); paintSidebar(split); runHeldSync() }
+            if self.split === split {
+                splitChanged()
+            } else {
+                syncSplitPlaceholder(split)
+                paintSidebar(split)
+                if !runHeldSync(), !syncing, !resyncOwed, !splitsAdapting, !splitRecordsPending, !splitRest.owed {
+                    syncSplitBack(split)
+                }
+            }
         }
         split.readPops = { [weak self, weak presenter = livePresenter] in
             guard let self, presenter != nil else { return }
@@ -235,6 +243,7 @@ extension NavigationHost {
             #if os(iOS)
             reconcileBackHistory(in: columns.list)
             reconcileBackHistory(in: columns.detail)
+            syncSplitBack(columns)
             #endif
             return
         }
@@ -334,7 +343,7 @@ extension NavigationHost {
         paintSidebar(split)
         // Let a held sync or pending split-pop reconciliation reconcile Back, header family, and hatches
         // together in `syncSplit`; otherwise reconcile split Back directly for the posture change.
-        if !runHeldSync(), !syncing, !resyncOwed, !splitsAdapting, !pendingSync, !splitRecordsPending, !splitRest.owed, self.split === split {
+        if !runHeldSync(), !syncing, !resyncOwed, !splitsAdapting, !splitRecordsPending, !splitRest.owed, self.split === split {
             syncSplitBack(split)
         }
     }

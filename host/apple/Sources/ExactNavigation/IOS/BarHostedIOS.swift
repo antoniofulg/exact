@@ -75,6 +75,7 @@ final class HostedItemView: UIView {
     /// margin where a wider item's edge falls; otherwise centred, as UIKit's own
     /// spinner draws in a custom view's frame.
     var edge: Edge? { didSet { if edge != oldValue { setNeedsLayout() } } }
+    var reconcileEdge: (() -> Void)?
     private var relay: MountRelay?
     private var readout: UIAccessibilityElement?
     private lazy var width = widthAnchor.constraint(equalToConstant: 0)
@@ -264,6 +265,7 @@ final class HostedItemView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        reconcileEdge?()
         let slack = bounds.width - size.width, rtl = effectiveUserInterfaceLayoutDirection == .rightToLeft
         let x: CGFloat = switch edge {
         case .leading?: rtl ? slack : 0

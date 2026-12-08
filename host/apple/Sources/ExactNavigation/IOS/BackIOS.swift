@@ -287,21 +287,15 @@ extension NavigationHost {
     }
 
     private func installExactBackAction(on route: RouteController) -> (installed: UIAction?, replaced: Bool) {
-        let wasWriting = route.writingBackAction
-        route.writingBackAction = true
-        defer { route.writingBackAction = wasWriting }
         let action = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
             guard let self, presenter != nil, let route else { return }
             self.backActionTriggered(from: route)
         }
-        return route.exactNavigationItem.installExactBackAction(action)
+        return route.installExactBackAction(action)
     }
 
     private func clearExactBackAction(on route: RouteController) -> Bool {
-        let wasWriting = route.writingBackAction
-        route.writingBackAction = true
-        defer { route.writingBackAction = wasWriting }
-        return route.exactNavigationItem.clearExactBackAction()
+        route.clearExactBackAction()
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

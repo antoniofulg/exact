@@ -345,7 +345,7 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         XCTAssertNil(detail.navigationItem.backAction,
                      "subsequent ownsBack: true must respect the app's explicit nil override")
 
-        // 2. Custom stock backAction on a stack root clears .leading on the adjacent leading HostedItemView.
+        // 2. Custom stock backAction on a stack root or expanded split detail root keeps .leading (UIKit shows no Back button).
         let leadHosted = HostedItemView(node: root.node, parent: root.node)
         let leadItem = UIBarButtonItem(customView: leadHosted)
         root.navigationItem.leftBarButtonItems = [leadItem]
@@ -356,7 +356,13 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         XCTAssertEqual(leadHosted.edge, .leading, "root without backAction gives leading hosted item .leading edge")
         root.navigationItem.backAction = UIAction(title: "Up") { _ in }
         root.reconcileHostedBarEdges()
-        XCTAssertNil(leadHosted.edge, "root with custom stock backAction must clear .leading on adjacent hosted item")
+        XCTAssertEqual(leadHosted.edge, .leading, "UIKit shows no Back button on a root with backAction, so leading hosted item keeps .leading")
+        root.pushed = true
+        root.expandedSplitRoot = true
+        root.reconcileHostedBarEdges()
+        XCTAssertEqual(leadHosted.edge, .leading, "expanded split detail root with preserved backAction keeps .leading")
+        root.pushed = false
+        root.expandedSplitRoot = false
 
         // 3. Replacing barButtonItem.customView detaches the former HostedItemView's edge, closure, and owner.
         let oldHosted = HostedItemView(node: detail.node, parent: detail.node)
@@ -373,6 +379,266 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         XCTAssertNil(oldHosted.reconcileEdgeOwner, "replaced HostedItemView must clear its reconcileEdgeOwner")
         XCTAssertEqual(newHosted.edge, .trailing, "replacement HostedItemView must claim .trailing edge")
         XCTAssertTrue(newHosted.reconcileEdgeOwner === detail)
+    }
+
+    func testBackActionKVODeferredHatchAndReplayRespectCommittedActionAndEndedRoute() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let customID = UIAction.Identifier("app.custom.back")
+
+        // 1. Dataset update inside .prior observer on app backAction replacement defers .changed until committed.
+        var observedBackIDs: [UIAction.Identifier?] = []
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, controller === detail else { return }
+            observedBackIDs.append(detail.navigationItem.backAction?.identifier)
+        }
+        var updatedInPrior = false
+        let obs1 = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+            guard change.isPrior, !updatedInPrior else { return }
+            updatedInPrior = true
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(detail.node.id), "set": ["dataset": "after-custom-back"], "clear": []],
+            ]))
+        }
+        detail.navigationItem.backAction = UIAction(title: "AppBack", identifier: customID) { _ in }
+        obs1.invalidate()
+        XCTAssertTrue(updatedInPrior)
+        XCTAssertEqual(observedBackIDs, [customID],
+                       "deferred .changed hatch must observe committed custom backAction, not stale exact action (\(observedBackIDs))")
+
+        // 2. Re-enabling Back during external backAction clear replays projectBackAction AND re-hatches with Exact action.
+        let backNode = try XCTUnwrap(node("back-detail"))
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(backNode.id), "set": ["disabled": "true"], "clear": []],
+        ]))
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, customID,
+                       "disabling Back must not clear an app-owned custom backAction")
+        observedBackIDs.removeAll()
+        var reenabledInPrior = false
+        let obs2 = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+            guard change.isPrior, !reenabledInPrior else { return }
+            reenabledInPrior = true
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backNode.id), "set": [:], "clear": ["disabled"]],
+            ]))
+        }
+        detail.navigationItem.backAction = nil
+        obs2.invalidate()
+        XCTAssertTrue(reenabledInPrior)
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+        XCTAssertNotNil(detail.projected, "replayed backAction install must re-hatch and keep projected non-nil")
+        XCTAssertEqual(observedBackIDs.last, NavigationHost.exactBackActionID,
+                       "final .changed hatch must see replayed Exact backAction (\(observedBackIDs))")
+
+        // 3. Ending the route inside external backAction KVO after queueing replay never mutates the ended route.
+        var queuedThenEnded = false
+        let obs3 = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+            guard change.isPrior, !queuedThenEnded else { return }
+            queuedThenEnded = true
+            host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+            let panel = session.presenter.views.values.first { $0.props["id"] == "panel-sessions" }
+            let app = session.presenter.views.values.first { $0.props["testId"] == "app" }
+            if let panel, let app, let rootID = (host.logicalChildren[panel.id] ?? []).first {
+                session.presenter.apply(wireBatch([
+                    ["op": "children", "id": Int(panel.id), "ids": [Int(rootID)]],
+                    ["op": "props", "id": Int(app.id), "set": ["navigationKey": "sessions"], "clear": []],
+                ]))
+            }
+        }
+        detail.navigationItem.backAction = nil
+        obs3.invalidate()
+        stub.onRoute = nil
+        XCTAssertTrue(queuedThenEnded)
+        XCTAssertTrue(detail.ended)
+        XCTAssertNil(detail.navigationItem.backAction, "ended route must not have Exact backAction installed by KVO replay")
+        _ = nav
+    }
+
+    func testTitleObserverHeaderHideRouteEndStackRetireAndStagnantPendingCap() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+
+        // 1. Hiding a trailing button from a title KVO observer must not let outer project() restore the hidden item.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let initialRightCount = detail.navigationItem.rightBarButtonItems?.count ?? 0
+            let trailingID = 930_001
+            var headerChildren = header.childNodes.map { Int($0.id) }
+            headerChildren.append(trailingID)
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": trailingID, "kind": "button",
+                 "props": ["accessibilityRole": "button", "title": "Share"], "handlers": ["press"]],
+                ["op": "children", "id": Int(header.id), "ids": headerChildren],
+            ]))
+            XCTAssertEqual(detail.navigationItem.rightBarButtonItems?.count, initialRightCount + 1)
+            detail.projectedSource = nil
+            detail.projectedFaces = nil
+            detail.navigationItem.title = "BeforeHide"
+            var hidInTitle = false
+            let titleObs = detail.navigationItem.observe(\.title, options: []) { _, _ in
+                guard !hidInTitle else { return }
+                hidInTitle = true
+                session.presenter.apply(wireBatch([
+                    ["op": "style", "id": trailingID, "style": ["display": "none"]],
+                ]))
+            }
+            host.prepareRoutes([root, detail], in: nav)
+            titleObs.invalidate()
+            XCTAssertTrue(hidInTitle)
+            XCTAssertEqual(detail.navigationItem.rightBarButtonItems?.count ?? 0, initialRightCount,
+                           "outer project() must not restore a trailing item hidden inside title KVO")
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertEqual(detail.navigationItem.rightBarButtonItems?.count ?? 0, initialRightCount)
+            endCurrentSession()
+        }
+
+        // 2. Ending route from title KVO leaves header unhidden and lifted nil; retiring stack from title KVO skips hatch.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(detail.lifted)
+            detail.projectedSource = nil
+            detail.projectedFaces = nil
+            detail.navigationItem.title = "BeforeEnd"
+            var endedInTitle = false
+            let titleObs = detail.navigationItem.observe(\.title, options: []) { _, _ in
+                guard !endedInTitle else { return }
+                endedInTitle = true
+                let panel = session.presenter.views.values.first { $0.props["id"] == "panel-sessions" }
+                let app = session.presenter.views.values.first { $0.props["testId"] == "app" }
+                if let panel, let app, let rootID = (host.logicalChildren[panel.id] ?? []).first {
+                    session.presenter.apply(wireBatch([
+                        ["op": "children", "id": Int(panel.id), "ids": [Int(rootID)]],
+                        ["op": "props", "id": Int(app.id), "set": ["navigationKey": "sessions"], "clear": []],
+                    ]))
+                }
+            }
+            host.prepareRoutes([root, detail], in: nav)
+            titleObs.invalidate()
+            XCTAssertTrue(endedInTitle)
+            XCTAssertTrue(detail.ended)
+            XCTAssertFalse(header.isHidden, "outer project() must not re-hide an ended route's header")
+            XCTAssertNil(detail.lifted, "outer project() must not restore lifted on an ended route")
+            endCurrentSession()
+        }
+
+        // 3. Synchronously retiring a stack from title KVO aborts active prepareRoutes with zero post-retire hatches.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            var hatchedAfterRetire = 0
+            var retired = false
+            stub.onRoute = { event, controller, _ in
+                if retired, event == .changed, controller === detail { hatchedAfterRetire += 1 }
+            }
+            detail.projectedSource = nil
+            detail.projectedFaces = nil
+            detail.navigationItem.title = "BeforeRetire"
+            let titleObs = detail.navigationItem.observe(\.title, options: []) { _, _ in
+                guard !retired else { return }
+                retired = true
+                if host.primaryNavigation === nav { host.primaryNavigation = nil }
+                host.tabStacks.removeValue(forKey: host.tabPanels[1])
+                host.retireStack(nav)
+            }
+            host.prepareRoutes([root, detail], in: nav)
+            titleObs.invalidate()
+            stub.onRoute = nil
+            XCTAssertTrue(retired)
+            XCTAssertEqual(hatchedAfterRetire, 0, "synchronously retired stack must not deliver .changed hatch")
+            _ = session
+            endCurrentSession()
+        }
+
+        // 4. Stagnant pending route invalidated on every sweep stops at 4 stagnant defers (not 64).
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let backNode = try XCTUnwrap(node("back-detail"))
+            var titleWrites = 0
+            var disableNext = true
+            let obs = detail.navigationItem.observe(\.title, options: []) { _, _ in
+                titleWrites += 1
+                if disableNext {
+                    backNode.props["disabled"] = "true"
+                } else {
+                    backNode.props.removeValue(forKey: "disabled")
+                }
+                disableNext.toggle()
+            }
+            detail.projectedSource = nil
+            detail.projectedFaces = nil
+            detail.navigationItem.title = "StagnantStart"
+            host.prepareRoutes([root, detail], in: nav)
+            until("stagnant pending route stopped deferring") { host.prepareSweeps[ObjectIdentifier(nav)] == nil }
+            obs.invalidate()
+            XCTAssertGreaterThanOrEqual(titleWrites, 4)
+            XCTAssertLessThan(titleWrites, 40,
+                              "stagnant pending route must hit 4-defer stall cap instead of 64-turn total cap (got \(titleWrites) title writes)")
+            _ = session
+            endCurrentSession()
+        }
+    }
+
+    func testNestedNonReplacingLiveListRootSwapPreservesAuthoritativeIncomingDetailRoutes() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let stub = RouteHatchBackStub()
+        let session = try boot("SPLIT_BACK", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("row-a")).id)
+        until("book-a pushed") { columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning }
+        let d1 = try XCTUnwrap(columns.detailRoutes.first)
+        let l1 = try XCTUnwrap(columns.list.stackRoutes.first as? RouteController)
+        session.presenter.press(try XCTUnwrap(node("notes-a")).id)
+        until("notes-a pushed") { columns.detailRoutes.count == 2 && columns.nested && !columns.adapting && !host.transitioning }
+        let d2 = try XCTUnwrap(columns.detailRoutes.last)
+        let expectedD2Title = d2.navigationItem.title
+
+        let l2Node = NodeView(id: 940_001, kind: "view", presenter: session.presenter)
+        l2Node.props["navigationKey"] = "list-root-swap"
+        l2Node.props["navigationSplitRestore"] = "none"
+        let l2 = RouteController(l2Node)
+
+        columns.detail.setViewControllers([d1], animated: false)
+        d2.pushed = false
+        d2.projectedSource = nil
+        d2.projectedFaces = nil
+        d2.projected = nil
+        d2.navigationItem.title = nil
+
+        var swapped = false
+        var d2Hatched = 0
+        stub.onRoute = { event, controller, _ in
+            if controller === d2, event == .built || event == .changed { d2Hatched += 1 }
+        }
+        d1.projectedSource = nil
+        d1.projectedFaces = nil
+        d1.navigationItem.title = "BeforeNestedSwap"
+        let obs = d1.navigationItem.observe(\.title, options: []) { _, _ in
+            guard !swapped else { return }
+            swapped = true
+            columns.list.setViewControllers([l2], animated: false)
+            // Nested non-replacing refresh sees liveListRootChanged while columns.detail still holds [d1].
+            host.prepareRoutes([d1], in: columns.detail)
+        }
+        host.prepareRoutes([d1, d2], in: columns.detail, splitListRoot: l1, replacesRoutes: true)
+        obs.invalidate()
+        stub.onRoute = nil
+
+        XCTAssertTrue(swapped)
+        XCTAssertTrue(d2.pushed, "nested non-replacing liveListRootChanged must not drop incoming d2")
+        XCTAssertNotNil(d2.projectedSource, "incoming d2 must still receive header projection")
+        XCTAssertEqual(d2.navigationItem.title, expectedD2Title)
+        XCTAssertGreaterThanOrEqual(d2Hatched, 1, "incoming d2 must still receive routeHatch")
     }
 }
 #endif

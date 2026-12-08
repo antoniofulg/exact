@@ -1218,12 +1218,12 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         detail.projectedHidesBack = nil
         host.prepareRoutes([root, detail], in: nav)
         until("deferral budget exhausted and header projected") {
-            detail.hidesBackDeferCount >= 4 && detail.projectedSource != nil && detailChangedCount >= 1
+            detail.hidesBackDeferCount >= NavigationHost.hidesBackDeferLimit && detail.projectedSource != nil && detailChangedCount >= 1
         }
         obs.invalidate()
 
         XCTAssertGreaterThanOrEqual(observerHits, 8)
-        XCTAssertEqual(detail.hidesBackDeferCount, 4)
+        XCTAssertEqual(detail.hidesBackDeferCount, NavigationHost.hidesBackDeferLimit)
         XCTAssertNotNil(detail.projectedSource, "exhausted defer budget must still project the route header")
         XCTAssertEqual(detail.navigationItem.title, expectedTitle,
                        "route title must be projected when defer budget is exhausted")

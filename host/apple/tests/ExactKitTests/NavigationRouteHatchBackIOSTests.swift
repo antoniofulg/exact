@@ -1391,11 +1391,13 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             XCTAssertNil(hosted.edge, "leading hosted readout has no edge while Back is visible")
 
             var wantHidden = true
+            var wantSupplement = true
             var hatchCount = 0
             stub.onRoute = { event, controller, _ in
                 guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
                 hatchCount += 1
                 vc.navigationItem.hidesBackButton = wantHidden
+                vc.navigationItem.leftItemsSupplementBackButton = wantSupplement
             }
             // Trigger a .changed hatch via harmless dataset edit; hatch hides Back.
             session.presenter.apply(wireBatch([
@@ -1408,12 +1410,86 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             XCTAssertEqual(hosted.edge, .leading, "subsequent prepareRoutes must keep .leading edge")
 
             wantHidden = false
+            wantSupplement = false
             session.presenter.apply(wireBatch([
                 ["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":2}"], "clear": []],
             ]))
             until("second edge hatch ran") { hatchCount == 2 }
             XCTAssertFalse(detail.navigationItem.hidesBackButton)
-            XCTAssertNil(hosted.edge, "revealing Back in routeHatch must clear leading HostedItemView.edge")
+            XCTAssertFalse(detail.navigationItem.leftItemsSupplementBackButton)
+            XCTAssertEqual(hosted.edge, .leading, "leftItemsSupplementBackButton=false replaces Back so leading readout sits at .leading")
+
+            wantSupplement = true
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":3}"], "clear": []],
+            ]))
+            until("third edge hatch ran") { hatchCount == 3 }
+            XCTAssertNil(hosted.edge, "revealing Back with supplement=true must clear leading HostedItemView.edge")
+
+            // 3. .prior and post-KVO hidesBackButton observers re-enabling Back without flipping traits
+            // must preserve an explicit nil backAction and deliver zero contradictory .changed callbacks.
+            for phasePrior in [true, false] {
+                detail.navigationItem.backAction = nil
+                XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
+                let backNode = try XCTUnwrap(node("back-detail"))
+                var reenabled = false
+                var sawContradiction = false
+                let token = detail.navigationItem.observe(\.hidesBackButton, options: phasePrior ? [.prior] : []) { _, change in
+                    guard !reenabled, (!phasePrior || change.isPrior) else { return }
+                    reenabled = true
+                    session.presenter.apply(wireBatch([
+                        ["op": "props", "id": Int(backNode.id), "set": [:], "clear": ["disabled"]],
+                    ]))
+                }
+                stub.onRoute = { event, controller, _ in
+                    guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+                    if vc.projectedSource?.canGoBack == false || vc.navigationItem.hidesBackButton {
+                        sawContradiction = true
+                    }
+                }
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": Int(backNode.id), "set": ["disabled": "true"], "clear": []],
+                ]))
+                until("no-trait hidesBackButton re-enable settled (prior=\(phasePrior))") { reenabled && !host.transitioning }
+                token.invalidate()
+                XCTAssertFalse(sawContradiction, "observer phase prior=\(phasePrior) must not fire contradictory .changed")
+                XCTAssertFalse(detail.navigationItem.hidesBackButton)
+                XCTAssertNil(detail.navigationItem.backAction, "explicit nil backAction must survive phase prior=\(phasePrior) re-enable")
+            }
+            endCurrentSession()
+        }
+
+        // 4. Expanded first split detail root has no Back item so leading hosted readout gets .leading,
+        // and collapsing back restores edge == nil.
+        do {
+            let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+            let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
+            let host = session.presenter.navigationHost
+            until("compact split root settled for edge") { host.split?.controller.isCollapsed == true && !host.transitioning }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("compact detail pushed for edge") { columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let kids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": 9495, "kind": "view", "props": ["accessibilityRole": "status"], "style": ["width": 60, "height": 22]],
+                ["op": "create", "id": 9496, "kind": "text", "props": ["text": "SP"]],
+                ["op": "children", "id": 9495, "ids": [9496]],
+                ["op": "children", "id": Int(header.id), "ids": [9495] + kids],
+            ]))
+            session.presenter.apply(wireBatch([["op": "frame", "id": 9495, "x": 0.0, "y": 0.0, "w": 60.0, "h": 22.0]]))
+            until("split leading readout installed") { (detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView) != nil }
+            let hosted = try XCTUnwrap(detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView)
+            XCTAssertNil(hosted.edge, "collapsed split detail shows Back so leading readout has nil edge")
+            let testWindow = try XCTUnwrap(window)
+            resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+            until("expanded split settled for edge") { !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending && detail.navigationItem.backAction == nil }
+            XCTAssertEqual(hosted.edge, .leading, "expanded first split detail has no Back so leading readout sits at .leading")
+            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+            until("re-collapsed split settled for edge") { columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID }
+            XCTAssertNil(hosted.edge, "re-collapsed split restores Back so leading readout clears edge")
             endCurrentSession()
         }
     }

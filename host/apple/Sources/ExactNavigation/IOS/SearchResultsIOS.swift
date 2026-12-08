@@ -320,16 +320,19 @@ extension NavigationHost {
 }
 
 extension RouteController {
+    func flushDeferredSearchHatchIfReady() {
+        guard writingSearchControllerDepth == 0, searchPlacementDepth == 0, !searchControllerAttachPending,
+              let stack = deferredSearchHatchStack, let flushHost = deferredSearchHatchHost else { return }
+        deferredSearchHatchStack = nil
+        deferredSearchHatchHost = nil
+        flushHost.flushDeferredSearchHatch(for: self, in: stack)
+    }
+
     func withSearchControllerWrite<T>(_ body: () -> T) -> T {
         writingSearchControllerDepth += 1
         defer {
             writingSearchControllerDepth = max(0, writingSearchControllerDepth - 1)
-            if writingSearchControllerDepth == 0, searchControllerKVODepth == 0,
-               let stack = deferredSearchHatchStack, let flushHost = deferredSearchHatchHost {
-                deferredSearchHatchStack = nil
-                deferredSearchHatchHost = nil
-                flushHost.flushDeferredSearchHatch(for: self, in: stack)
-            }
+            flushDeferredSearchHatchIfReady()
         }
         return body()
     }
@@ -345,24 +348,7 @@ extension RouteController {
         search.close()
         if self.search == nil, navigationItem.searchController === search.controller {
             withSearchControllerWrite {
-                if let host {
-                    let wasManaged = host.isLiveRoute(self)
-                    _ = host.writePriorSafe(
-                        navigationItem, \.searchController, to: nil,
-                        epoch: { self.searchEpoch },
-                        isLive: { [weak host, weak self] in
-                            guard let host, let self else { return false }
-                            return host.isProjectableRoute(self, wasManaged: wasManaged)
-                        },
-                        kvoDepth: { self.searchControllerKVODepth },
-                        onOverflow: { [weak self, weak controller = search.controller] in
-                            guard let self, self.search == nil else { return }
-                            self.pendingDetachedSearchController = controller
-                        }
-                    )
-                } else {
-                    navigationItem.searchController = nil
-                }
+                navigationItem.searchController = nil
             }
         }
     }

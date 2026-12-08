@@ -916,8 +916,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         c.inFlightProject = nil
         c.releasePage()
         #if os(iOS)
-        c.deferredPrepareAfterBackKVO = nil
-        c.clearBarItemObservations()
+        c.clearHatchedObservations()
         projectBottomToolbar(c, in: nil)
         barHosted.show([], in: c)
         barHosted.ended(c)

@@ -13,7 +13,7 @@ import ExactKit
 /// What a route's bar item is projected from: what it shows of the bar
 /// (its header, the system Back alone, nothing) and that header's parts. A
 /// change projects it again.
-struct BarSource: Equatable {
+struct BarSource: Hashable {
     let bar: NavigationRules.Bar
     var family: Int? = nil
     let authored: [UInt32], placed: [UInt32]
@@ -23,7 +23,7 @@ struct BarSource: Equatable {
 }
 
 /// The inputs the route hatch last ran with. A change runs it again.
-struct HatchSource: Equatable {
+struct HatchSource: Hashable {
     let bar: BarSource, navigation: ObjectIdentifier, dataset: String, scroll: ObjectIdentifier?
 }
 
@@ -608,7 +608,6 @@ extension NavigationHost {
         }
         var projectedPositions: [ObjectIdentifier: ProjectedPosition] = [:]
         var deferredIDs = Set<ObjectIdentifier>()
-        var progressedIDs = Set<ObjectIdentifier>()
         func markRetry(_ id: ObjectIdentifier) {
             projectedPositions.removeValue(forKey: id)
             if var current = preparePasses[stackID] {
@@ -754,8 +753,7 @@ extension NavigationHost {
                         let enableEpoch = c.projectEpoch
                         c.inFlightProject = (source, enableEpoch)
                         let isLive = { !stackRetired() && !c.ended && self.presenter.views[c.node.id] === c.node }
-                        switch enable(shape, in: c, epoch: { c.projectEpoch },
-                                      stillCurrent: { isLive() && c.projectEpoch == enableEpoch }, isLive: isLive) {
+                        switch enable(shape, in: c, stillCurrent: { isLive() && c.projectEpoch == enableEpoch }) {
                         case .applied:
                             c.projectedSource = source
                             handledByEnable = true
@@ -820,7 +818,7 @@ extension NavigationHost {
                 }
                 #if os(iOS)
                 searchField(field, in: c, covered: activeIndex < snap.activeRoutes.count - 1,
-                            resultsOwner: resultsOwner, isLive: routeLive, stillCurrent: routeUnchanged)
+                            resultsOwner: resultsOwner, stillCurrent: routeUnchanged)
                 if !routeUnchanged() {
                     guard !stackRetired() else { return }
                     markRetry(ObjectIdentifier(c))
@@ -877,20 +875,7 @@ extension NavigationHost {
                         continue
                     }
                 }
-                let passRevision = preparePasses[stackID]?.revision ?? stackPrepareRevision(of: stack)
-                let passReplacesRoutes = preparePasses[stackID]?.replacesRoutes ?? replacesRoutes
-                if hatchRoute(c, in: stack, source: source, scroll: scroll, deferredPrepare: {
-                    RouteController.DeferredPrepareAfterBackKVO(
-                        stack: stack,
-                        registered: wasRegistered,
-                        stackRevision: passRevision,
-                        routes: snap.activeRoutes.map(RouteController.WeakRouteBox.init),
-                        baselineRoutes: stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) },
-                        splitDetail: .init(snap.activeSplitDetail),
-                        splitListRoot: snap.activeListRoot,
-                        replacesRoutes: passReplacesRoutes
-                    )
-                }, afterHatch: {
+                if hatchRoute(c, in: stack, source: source, scroll: scroll, afterHatch: {
                     #if os(iOS)
                     if let family {
                         c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
@@ -903,14 +888,13 @@ extension NavigationHost {
                 guard !stackRetired() else { return }
                 let needsRetry = preparePasses[stackID]?.retryRouteIDs.contains(ObjectIdentifier(c)) == true
                 #if os(iOS)
-                let searchDeferred = c.writingSearchControllerDepth > 0 || c.searchControllerKVODepth > 0 || c.searchControllerAttachPending
+                let searchDeferred = c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 || c.searchControllerAttachPending
                 let stillCurrentEpoch = c.prepareEpoch == prepareEpoch && !needsRetry && !searchDeferred
                 #else
                 let stillCurrentEpoch = !needsRetry
                 #endif
                 if stillCurrentEpoch {
                     projectedPositions[ObjectIdentifier(c)] = usedPos
-                    progressedIDs.insert(ObjectIdentifier(c))
                 } else {
                     markRetry(ObjectIdentifier(c))
                 }
@@ -919,26 +903,48 @@ extension NavigationHost {
             guard updatesAuthoritative else { break }
             refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
             let retryIDs = preparePasses[stackID]?.retryRouteIDs ?? []
-            let currentRevision = preparePasses[stackID]?.revision ?? stackPrepareRevision(of: stack)
             pending = snap.activeRoutes.enumerated().compactMap { idx, r in
                 let id = ObjectIdentifier(r)
                 let pos = positionKey(at: idx)
-                #if os(iOS)
-                let staleDeferredBack = r.deferredPrepareAfterBackKVO?.stack === stack
-                    && r.deferredPrepareAfterBackKVO?.stackRevision != currentRevision
-                #else
-                let staleDeferredBack = false
-                #endif
                 guard !deferredIDs.contains(id),
-                      projectedPositions[id] != pos || retryIDs.contains(id) || staleDeferredBack else { return nil }
+                      projectedPositions[id] != pos || retryIDs.contains(id) else { return nil }
                 let wasManaged = isLiveRoute(r)
                 return isProjectableRoute(r, wasManaged: wasManaged) ? r : nil
             }
         }
         guard !stackRetired() else { return }
         if depth == 1 {
+            let stateSignature = snap.activeRoutes.enumerated().map { idx, r -> PendingRouteSignature in
+                let pos = positionKey(at: idx)
+                #if os(iOS)
+                let hidesBack = r.projectedHidesBack
+                let backAllowed = r.projectedBackAction?.allowed
+                let backActive = r.projectedBackAction?.active
+                let backOverridden = r.projectedBackAction?.overriddenByHatch
+                #else
+                let hidesBack: Bool? = nil
+                let backAllowed: Bool? = nil
+                let backActive: Bool? = nil
+                let backOverridden: Bool? = nil
+                #endif
+                return PendingRouteSignature(
+                    routeID: ObjectIdentifier(r),
+                    index: pos.index,
+                    count: pos.count,
+                    front: pos.front,
+                    pushed: r.pushed,
+                    listRootID: pos.listRootID,
+                    successorID: pos.successorID,
+                    projectedSource: r.projectedSource,
+                    projectedHatch: r.projected,
+                    projectedHidesBack: hidesBack,
+                    backAllowed: backAllowed,
+                    backActive: backActive,
+                    backOverridden: backOverridden
+                )
+            }
             finishPrepareSweeps(stackID: stackID, stack: stack, pending: pending,
-                                updatesAuthoritative: updatesAuthoritative, progressedIDs: progressedIDs)
+                                updatesAuthoritative: updatesAuthoritative, stateSignature: stateSignature)
         }
         let finalRoutes = (preparePasses[stackID]?.routes ?? routes).filter { !$0.ended }
         coverLifted(finalRoutes)
@@ -1066,15 +1072,6 @@ extension NavigationHost {
         func isLive() -> Bool { !stackRetired() && !c.ended && presenter.views[c.node.id] === c.node }
         func stillCurrent() -> Bool { isLive() && c.projectEpoch == epoch }
         let item = c.navigationItem
-        let leftDepth: (@MainActor () -> Int)? = { c.leftItemsKVODepth }
-        let rightDepth: (@MainActor () -> Int)? = { c.rightItemsKVODepth }
-        let titleDepth: (@MainActor () -> Int)? = { c.titleKVODepth }
-        let invalidateOnOverflow: @MainActor () -> Void = { c.projectedSource = nil; c.projectedFaces = nil }
-        #if os(iOS)
-        let largeDepth: (@MainActor () -> Int)? = { c.largeTitleKVODepth }
-        #else
-        let largeDepth: (@MainActor () -> Int)? = nil
-        #endif
         // A header the bar stops standing for shows its native buttons.
         defer { presenter.controls.syncShown() }
         // The host's hiding goes; CSS's `display` decides (`NodeView.isHidden`
@@ -1090,18 +1087,22 @@ extension NavigationHost {
         guard shows else {
             // No stale items: the agent aims at a bar item by its press.
             c.barPresses = []
-            c.barItemsMade = [:]; c.barSpaces = [:]; c.dirtyBarItemIDs.removeAll()
-            guard writePriorSafe(item, \.leftBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: leftDepth, onOverflow: invalidateOnOverflow) else { return false }
-            guard writePriorSafe(item, \.rightBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: rightDepth, onOverflow: invalidateOnOverflow) else { return false }
+            c.barItemsMade = [:]; c.barSpaces = [:]
+            item.leftBarButtonItems = nil
+            guard stillCurrent() else { return false }
+            item.rightBarButtonItems = nil
+            guard stillCurrent() else { return false }
             #if !os(tvOS)
             // A hidden bar's large title still sets where UIKit rests a pull of the route's scroller: a title's height past the top.
             if item.largeTitleDisplayMode != .never {
-                guard writePriorSafe(item, \.largeTitleDisplayMode, to: .never, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: largeDepth, onOverflow: invalidateOnOverflow) else { return false }
+                item.largeTitleDisplayMode = .never
+                guard stillCurrent() else { return false }
             }
             #endif
             return stillCurrent()
         }
-        guard writePriorSafe(item, \.title, to: shape?.title, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: titleDepth, onOverflow: invalidateOnOverflow) else { return false }
+        item.title = shape?.title
+        guard stillCurrent() else { return false }
         #if EXACT_INSPECT
         c.shownHeader = shape?.header
         c.itemNodes = [:]
@@ -1115,7 +1116,8 @@ extension NavigationHost {
         let large: UINavigationItem.LargeTitleDisplayMode = shape?.level == 1 ? .always : .never
         let opens = item.largeTitleDisplayMode == .never && large == .always
         let closes = item.largeTitleDisplayMode != .never && large == .never
-        guard writePriorSafe(item, \.largeTitleDisplayMode, to: large, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: largeDepth, onOverflow: invalidateOnOverflow) else { return false }
+        item.largeTitleDisplayMode = large
+        guard stillCurrent() else { return false }
         // UIKit lays the bar out for the new mode only at its next layout,
         // which nothing asks for at rest: the expanded title, its inset and
         // its covers stayed until the reader scrolled.
@@ -1143,14 +1145,13 @@ extension NavigationHost {
         #else
         let filters: [UIBarButtonItem] = []
         #endif
-        let leading = shape.map { shown(barItems($0.leading, c, epoch: { c.projectEpoch }, stillCurrent: stillCurrent, isLive: isLive), in: c) }
+        let leading = shape.map { shown(barItems($0.leading, c, stillCurrent: stillCurrent), in: c) }
         guard stillCurrent() else { return false }
-        let trailing = shape.map { shown(barItems(Array($0.trailing.reversed()), c, epoch: { c.projectEpoch }, stillCurrent: stillCurrent, isLive: isLive), in: c) + filters }
+        let trailing = shape.map { shown(barItems(Array($0.trailing.reversed()), c, stillCurrent: stillCurrent), in: c) + filters }
         guard stillCurrent() else { return false }
         let ids = Set(((shape?.leading ?? []) + (shape?.trailing ?? [])).map(\.id))
         c.barItemsMade = c.barItemsMade.filter { ids.contains($0.key) }
         c.barSpaces = c.barSpaces.filter { ids.contains($0.key) }
-        c.dirtyBarItemIDs.formIntersection(ids)
         // Items that come or go on a route that shows animate, as UIKit's own
         // do; a route's first items appear with it.
         let animated = c.barProjected && c.viewIfLoaded?.window != nil && !ExactEnv.agentFreezes
@@ -1268,7 +1269,6 @@ extension NavigationHost {
     #if os(iOS)
     private func searchField(_ field: NodeView?, in c: RouteController, covered: Bool,
                              resultsOwner: RouteController?,
-                             isLive: @escaping @MainActor () -> Bool,
                              stillCurrent: @escaping @MainActor () -> Bool) {
         // A covered ordinary route keeps its search until its bar returns.
         if let search = c.search,
@@ -1282,34 +1282,20 @@ extension NavigationHost {
                 self.coversChanged()
             }
         }
-        if field == nil, c.search == nil, let stale = c.pendingDetachedSearchController {
-            c.pendingDetachedSearchController = nil
-            if c.navigationItem.searchController === stale {
-                _ = c.withSearchControllerWrite {
-                    writePriorSafe(c.navigationItem, \.searchController, to: nil,
-                                   epoch: { c.searchEpoch }, isLive: isLive,
-                                   kvoDepth: { c.searchControllerKVODepth },
-                                   onOverflow: { [weak c, weak stale] in
-                                       guard let c, c.search == nil else { return }
-                                       c.pendingDetachedSearchController = stale
-                                   })
-                }
-                guard stillCurrent() else { return }
-            }
-        }
         guard let field else { return }
-        c.pendingDetachedSearchController = nil
         if c.search == nil, c.searchPlacementDepth > 0 { return }
         let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
                                              detailPlacement: field.props["searchResultsPlacement"] == "detail")
-        let onAttachOverflow: @MainActor () -> Void = { [weak c, weak controller = search.controller] in
-            guard let c else { return }
-            if c.search == nil { c.pendingDetachedSearchController = controller }
-            else { c.searchControllerAttachPending = true }
+        var enteredPlacement = false
+        defer {
+            if enteredPlacement {
+                c.searchPlacementDepth = max(0, c.searchPlacementDepth - 1)
+                c.flushDeferredSearchHatchIfReady()
+            }
         }
         if c.search !== search {
             c.searchPlacementDepth += 1
-            defer { c.searchPlacementDepth = max(0, c.searchPlacementDepth - 1) }
+            enteredPlacement = true
             if #available(iOS 26.0, *) {
                 let external = !search.paired
                 if c.navigationItem.searchBarPlacementAllowsExternalIntegration != external {
@@ -1327,33 +1313,27 @@ extension NavigationHost {
             c.searchControllerAttachPending = true
             c.attachingSearchControllerDepth += 1
             defer { c.attachingSearchControllerDepth = max(0, c.attachingSearchControllerDepth - 1) }
-            let attached = c.withSearchControllerWrite {
-                let ok = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
-                                        epoch: { c.searchEpoch }, isLive: isLive,
-                                        kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
-                if ok, c.search === search {
+            c.withSearchControllerWrite {
+                c.navigationItem.searchController = search.controller
+                if c.search === search, c.navigationItem.searchController === search.controller {
                     c.searchControllerAttachPending = false
                     c.definesPresentationContext = true
                 }
-                return ok
             }
-            guard attached, stillCurrent() else { return }
+            guard stillCurrent() else { return }
         } else if c.searchControllerAttachPending, c.attachingSearchControllerDepth == 0 {
             search.field = field
             if c.navigationItem.searchController !== search.controller {
                 c.attachingSearchControllerDepth += 1
                 defer { c.attachingSearchControllerDepth = max(0, c.attachingSearchControllerDepth - 1) }
-                let attached = c.withSearchControllerWrite {
-                    let ok = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
-                                            epoch: { c.searchEpoch }, isLive: isLive,
-                                            kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
-                    if ok, c.search === search {
+                c.withSearchControllerWrite {
+                    c.navigationItem.searchController = search.controller
+                    if c.search === search, c.navigationItem.searchController === search.controller {
                         c.searchControllerAttachPending = false
                         c.definesPresentationContext = true
                     }
-                    return ok
                 }
-                guard attached, stillCurrent() else { return }
+                guard stillCurrent() else { return }
             } else {
                 c.searchControllerAttachPending = false
             }

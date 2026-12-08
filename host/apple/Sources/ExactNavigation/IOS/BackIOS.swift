@@ -208,9 +208,8 @@ extension NavigationHost {
     /// returns whether `navigationItem.backAction` changed so `routeHatch` runs again.
     @discardableResult
     func projectBackAction(_ route: RouteController, canGoBack: Bool, ownsBack: Bool) -> Bool {
-        // Re-entry while UIKit's `backAction` setter is notifying observers (Exact's own or external)
-        // is kept and replayed once the outer setter finishes so ownership tracking never sees partial writes.
-        if route.writingBackAction || route.inBackActionKVO {
+        // Re-entry while Exact's `backAction` write is in flight is kept and replayed once the outer write finishes.
+        if route.writingBackAction {
             route.pendingBackProjection = (canGoBack, ownsBack, isLiveRoute(route))
             let origin = route.stack ?? route.arriving
             route.pendingBackOriginStack = origin
@@ -222,7 +221,7 @@ extension NavigationHost {
         let entryRegistered = (entryStack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
         route.backActionRequestEpoch &+= 1
         var changed = projectBackActionOnce(route, canGoBack: canGoBack, ownsBack: ownsBack)
-        // Bound synchronous replay passes; carry any remaining observer-requested update to the next turn.
+        // Bound synchronous replay passes; carry any remaining callback-requested update to the next turn.
         var passes = 0
         while passes < 8, let pending = route.pendingBackProjection {
             passes += 1
@@ -281,82 +280,6 @@ extension NavigationHost {
         return changed
     }
 
-    /// Replay any `projectBackAction` or deferred `hatchRoute` requested while an external
-    /// `navigationItem.backAction` KVO notification was mid-flight (`depthAfter == 0`).
-    func finishDeferredBackActionKVO(_ route: RouteController,
-                                     pending: (canGoBack: Bool, ownsBack: Bool, wasManaged: Bool)?,
-                                     deferredPrepare: RouteController.DeferredPrepareAfterBackKVO?,
-                                     originStack: UIViewController?,
-                                     originRegistered: Bool) {
-        let wasManaged = pending?.wasManaged ?? isLiveRoute(route)
-        guard isProjectableRoute(route, wasManaged: wasManaged) else { return }
-        func stackIsRetired(_ stack: UIViewController?, expectedOrigin: UIViewController?, expectedRegistered: Bool) -> Bool {
-            if expectedRegistered {
-                if let origNav = expectedOrigin as? UINavigationController, stacks[ObjectIdentifier(origNav)] == nil { return true }
-                if let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return true }
-                if stack == nil { return true }
-            }
-            if wasManaged, let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return true }
-            return false
-        }
-        if let deferredPrepare {
-            route.reconcileHostedBarEdges()
-            if let targetStack = deferredPrepare.stack,
-               !stackIsRetired(targetStack, expectedOrigin: targetStack, expectedRegistered: deferredPrepare.registered),
-               stackPrepareRevision(of: targetStack) == deferredPrepare.stackRevision {
-                let currentInstalled = targetStack.stackRoutes.compactMap { $0 as? RouteController }
-                var handledRoute = false
-                if deferredPrepare.replacesRoutes {
-                    let baselineValid = deferredPrepare.baselineRoutes.allSatisfy { $0.route != nil }
-                    let targetValid = deferredPrepare.routes.allSatisfy { $0.route != nil }
-                    let baselineMatches = baselineValid
-                        && currentInstalled.count == deferredPrepare.baselineRoutes.count
-                        && zip(currentInstalled, deferredPrepare.baselineRoutes).allSatisfy { $0 === $1.route }
-                    let targetMatches = targetValid
-                        && currentInstalled.count == deferredPrepare.routes.count
-                        && zip(currentInstalled, deferredPrepare.routes).allSatisfy { $0 === $1.route }
-                    if baselineMatches || targetMatches {
-                        if targetValid {
-                            let targetRoutes = deferredPrepare.routes.compactMap(\.route)
-                            if targetRoutes.contains(where: { $0 === route }) {
-                                prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
-                                              splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: true)
-                                handledRoute = true
-                            }
-                        }
-                    } else if !currentInstalled.isEmpty {
-                        // Direct UIKit mutation superseded `targetStack` after deferral: reproject the
-                        // surviving live stack even if `route` itself left `targetStack`.
-                        prepareRoutes(currentInstalled, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
-                                      splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
-                        if currentInstalled.contains(where: { $0 === route }) {
-                            handledRoute = true
-                        }
-                    }
-                } else if currentInstalled.contains(where: { $0 === route }) {
-                    prepareRoutes(currentInstalled, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
-                                  splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
-                    handledRoute = true
-                }
-                if handledRoute { return }
-            }
-        }
-        var mutated = false
-        if let pending {
-            let initialStack = route.stack ?? route.arriving ?? originStack
-            guard !stackIsRetired(initialStack, expectedOrigin: originStack, expectedRegistered: originRegistered) else { return }
-            mutated = projectBackAction(route, canGoBack: pending.canGoBack, ownsBack: pending.ownsBack)
-            guard isProjectableRoute(route, wasManaged: wasManaged) else { return }
-        }
-        route.reconcileHostedBarEdges()
-        let liveStack = route.stack ?? route.arriving ?? originStack
-        guard mutated, let stack = liveStack,
-              !stackIsRetired(stack, expectedOrigin: originStack, expectedRegistered: originRegistered) else { return }
-        if route.hatched, let source = route.projectedSource {
-            hatchRouteReapplyingHeaderFamily(route, in: stack, source: source)
-        }
-    }
-
     private func projectBackActionOnce(_ route: RouteController, canGoBack: Bool, ownsBack: Bool) -> Bool {
         let existing = route.navigationItem.backAction
         let active = canGoBack && ownsBack
@@ -364,7 +287,7 @@ extension NavigationHost {
 
         if let prev = state, prev.allowed != canGoBack {
             state?.overriddenByHatch = false
-        } else if let prev = state, prev.active, !prev.owns(existing) {
+        } else if let prev = state, (prev.active || existing != nil), !prev.owns(existing) {
             state?.overriddenByHatch = true
         }
         if let prev = state, prev.allowed == canGoBack, prev.active == active {
@@ -718,34 +641,14 @@ extension NavigationHost {
 
     @discardableResult
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?,
-                    deferredPrepare: (() -> RouteController.DeferredPrepareAfterBackKVO)? = nil,
                     afterHatch: () -> Void = {}) -> Bool {
         #if os(iOS)
         // Re-entry while UIKit notifies `backAction` or `hidesBackButton` observers returns early;
-        // external `backAction` KVO schedules a synchronous replay at `depthAfter == 0`.
+        // search attachment or placement defers until `searchField` finishes committing `c.search`.
         if c.writingBackAction || c.writingHidesBack { return false }
-        if c.writingSearchControllerDepth > 0 || c.searchControllerKVODepth > 0 || c.searchControllerAttachPending {
+        if c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 || c.searchControllerAttachPending {
             c.deferredSearchHatchStack = stack
             c.deferredSearchHatchHost = self
-            return false
-        }
-        if c.inBackActionKVO {
-            let registered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
-            c.pendingBackProjection = nil
-            let installed = stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) }
-            c.deferredPrepareAfterBackKVO = deferredPrepare?() ?? RouteController.DeferredPrepareAfterBackKVO(
-                stack: stack,
-                registered: registered,
-                stackRevision: stackPrepareRevision(of: stack),
-                routes: installed,
-                baselineRoutes: installed,
-                splitDetail: .installed,
-                splitListRoot: nil,
-                replacesRoutes: false
-            )
-            c.pendingBackOriginStack = stack
-            c.pendingBackOriginRegistered = registered
-            c.pendingBackProjectionHost = self
             return false
         }
         #endif
@@ -763,6 +666,7 @@ extension NavigationHost {
         c.hatchEpoch &+= 1
         let epoch = c.hatchEpoch
         #if os(iOS)
+        c.ensureHatchedBackActionWatch()
         let prepareEpoch = c.prepareEpoch
         #endif
         hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
@@ -833,11 +737,27 @@ extension NavigationHost {
         var baselineNavRoutes: [RouteController] = []
     }
 
+    struct PendingRouteSignature: Hashable {
+        let routeID: ObjectIdentifier
+        let index: Int
+        let count: Int
+        let front: Int
+        let pushed: Bool
+        let listRootID: ObjectIdentifier?
+        let successorID: ObjectIdentifier?
+        let projectedSource: BarSource?
+        let projectedHatch: HatchSource?
+        let projectedHidesBack: Bool?
+        let backAllowed: Bool?
+        let backActive: Bool?
+        let backOverridden: Bool?
+    }
+
     struct PrepareSweepState {
         var stagnantDefers = 0
         var totalDefers = 0
         var scheduled = false
-        var seenRoutes: Set<ObjectIdentifier> = []
+        var seenSignatures: Set<[PendingRouteSignature]> = []
     }
 
     struct PrepareSnapshot {
@@ -956,17 +876,14 @@ extension NavigationHost {
 
     func finishPrepareSweeps(stackID: ObjectIdentifier, stack: UIViewController,
                              pending: [RouteController], updatesAuthoritative: Bool,
-                             progressedIDs: Set<ObjectIdentifier>) {
+                             stateSignature: [PendingRouteSignature]) {
         if pending.isEmpty {
             prepareSweeps.removeValue(forKey: stackID)
             return
         }
         guard updatesAuthoritative else { return }
         var state = prepareSweeps[stackID] ?? PrepareSweepState()
-        let sawNew = progressedIDs.contains { !state.seenRoutes.contains($0) }
-            || pending.contains { !state.seenRoutes.contains(ObjectIdentifier($0)) }
-        state.seenRoutes.formUnion(progressedIDs)
-        state.seenRoutes.formUnion(pending.map(ObjectIdentifier.init))
+        let sawNew = state.seenSignatures.insert(stateSignature).inserted
         if sawNew {
             state.stagnantDefers = 0
         } else {
@@ -1031,112 +948,26 @@ extension NavigationHost {
         case aborted
     }
 
-    @MainActor
-    private final class PriorWriteState<Value> {
-        var sawPriorReentry = false
-        var inPostSet = false
-        var sawPostSetWrite = false
-        var priorCommitted: Value?
-        var obs: NSKeyValueObservation?
-    }
-
-    /// Assign `target[keyPath: keyPath] = value` while guarding against a `.prior` KVO observer
-    /// running a nested projection before UIKit commits the outer setter. Returns `true` when
-    /// `isLive()` holds and `epoch()` stayed unchanged; when a `.prior` observer bumped `epoch()`
-    /// and the outer setter overwrote the nested value (without a subsequent post-set write),
-    /// restores the nested committed value without disturbing post-set observers or `routeHatch` overrides.
-    func writePriorSafe<Target: NSObject, Value: Equatable>(
-        _ target: Target,
-        _ keyPath: ReferenceWritableKeyPath<Target, Value>,
-        to value: Value,
-        epoch: @escaping @MainActor () -> UInt64,
-        isLive: @MainActor () -> Bool,
-        kvoDepth: (@MainActor () -> Int)? = nil,
-        onOverflow: (@MainActor () -> Void)? = nil
-    ) -> Bool {
-        let entryEpoch = epoch()
-        var currentEpoch = entryEpoch
-        var desired = value
-        // Bound synchronous recovery retries when a `.prior` observer advances the authored value
-        // again during recovery itself; overflow invalidates cached projection state for repair.
-        for attempt in 0..<4 {
-            let outerDepth = kvoDepth.map { $0() + 1 }
-            let state = PriorWriteState<Value>()
-            let watchEpoch = currentEpoch
-            state.obs = target.observe(keyPath, options: [.prior]) { observed, change in
-                MainActor.assumeIsolated {
-                    if change.isPrior {
-                        guard !state.inPostSet else { return }
-                        if let outerDepth, kvoDepth?() != outerDepth { return }
-                        if epoch() != watchEpoch {
-                            state.sawPriorReentry = true
-                            state.priorCommitted = observed[keyPath: keyPath]
-                        }
-                    } else if state.inPostSet {
-                        state.sawPostSetWrite = true
-                    } else if let outerDepth {
-                        if kvoDepth?() == outerDepth {
-                            state.inPostSet = true
-                        }
-                    } else if observed[keyPath: keyPath] == desired {
-                        state.inPostSet = true
-                    }
-                }
-            }
-            target[keyPath: keyPath] = desired
-            state.obs?.invalidate()
-            state.obs = nil
-            guard state.sawPriorReentry, !state.sawPostSetWrite, isLive(),
-                  let committed = state.priorCommitted,
-                  target[keyPath: keyPath] == desired, committed != desired else {
-                break
-            }
-            if attempt == 3 {
-                onOverflow?()
-                break
-            }
-            desired = committed
-            currentEpoch = epoch()
-        }
-        return isLive() && epoch() == entryEpoch
-    }
-
     /// Each of `shape`'s items enabled as it says, on the item made for it; `.skipped` when one has none,
-    /// or `.aborted` when a KVO observer re-entered projection or retired the stack.
+    /// or `.aborted` when a re-entrant callback updated projection or retired the stack.
     func enable(_ shape: HeaderShape, in c: any BarItemStore,
-                epoch: (@MainActor () -> UInt64)? = nil,
-                stillCurrent: (@MainActor () -> Bool)? = nil,
-                isLive: (@MainActor () -> Bool)? = nil) -> EnableOutcome {
+                stillCurrent: (@MainActor () -> Bool)? = nil) -> EnableOutcome {
         let items = shape.leading + shape.trailing
-        guard items.allSatisfy({ ($0.hosted || c.barItemsMade[$0.id] != nil) && !c.dirtyBarItemIDs.contains($0.id) }) else { return .skipped }
+        guard items.allSatisfy({ $0.hosted || c.barItemsMade[$0.id] != nil }) else { return .skipped }
         for i in items {
             if stillCurrent?() == false { return .aborted }
             if i.hosted {
                 #if os(iOS)
                 if i.actionable {
-                    let onOverflow: (@MainActor () -> Void)? = (c as? RouteController).map { route in
-                        { route.projectedSource = nil; route.projectedFaces = nil }
-                    }
-                    guard barHosted.style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow) else { return .aborted }
+                    guard barHosted.style(i, stillCurrent: stillCurrent) else { return .aborted }
                 }
                 #endif
                 if stillCurrent?() == false { return .aborted }
                 continue
             }
             guard let item = c.barItemsMade[i.id]?.bar else { continue }
-            if let epoch, let isLive {
-                let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.enabledKVODepth } }
-                let onOverflow: @MainActor () -> Void = {
-                    c.dirtyBarItemIDs.insert(i.id)
-                    (c as? RouteController).map { $0.projectedSource = nil; $0.projectedFaces = nil }
-                }
-                guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive, kvoDepth: depth,
-                                     onOverflow: onOverflow),
-                      stillCurrent?() != false else { return .aborted }
-            } else {
-                item.isEnabled = !i.disabled
-                if stillCurrent?() == false { return .aborted }
-            }
+            item.isEnabled = !i.disabled
+            if stillCurrent?() == false { return .aborted }
             #if os(iOS)
             let spring = i.springload && !i.disabled
             if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
@@ -1151,9 +982,7 @@ extension NavigationHost {
 
     /// UIKit's zero-width fixed space splits shared glass without authored metrics.
     func barItems(_ items: [HeaderShape.Item], _ route: any BarItemStore,
-                  epoch: (@MainActor () -> UInt64)? = nil,
-                  stillCurrent: (@MainActor () -> Bool)? = nil,
-                  isLive: (@MainActor () -> Bool)? = nil) -> [UIBarButtonItem] {
+                  stillCurrent: (@MainActor () -> Bool)? = nil) -> [UIBarButtonItem] {
         var result: [UIBarButtonItem] = []
         var previous: UInt32?
         for (index, item) in items.enumerated() {
@@ -1166,7 +995,7 @@ extension NavigationHost {
                 result.append(space)
             }
             #endif
-            let made = barItem(item, route, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive)
+            let made = barItem(item, route, stillCurrent: stillCurrent)
             if stillCurrent?() == false { return [] }
             result.append(made)
             previous = item.toolbarGroup
@@ -1175,10 +1004,8 @@ extension NavigationHost {
     }
 
     func barItem(_ i: HeaderShape.Item, _ c: any BarItemStore,
-                 epoch: (@MainActor () -> UInt64)? = nil,
-                 stillCurrent: (@MainActor () -> Bool)? = nil,
-                 isLive: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
-        let item = barItemMade(i, c, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive)
+                 stillCurrent: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
+        let item = barItemMade(i, c, stillCurrent: stillCurrent)
         #if EXACT_INSPECT
         if stillCurrent?() != false {
             c.itemNodes[ObjectIdentifier(item)] = i.id // (inspect mode's bar walk, InspectIOS.swift)
@@ -1188,22 +1015,18 @@ extension NavigationHost {
     }
 
     private func barItemMade(_ i: HeaderShape.Item, _ c: any BarItemStore,
-                             epoch: (@MainActor () -> UInt64)? = nil,
-                             stillCurrent: (@MainActor () -> Bool)? = nil,
-                             isLive: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
+                             stillCurrent: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
         // A hosted item draws its element as written, its `:active` look too.
         #if os(iOS)
         if i.hosted, let c = c as? RouteController {
             c.barItemsMade[i.id] = nil
-            return barHosted.item(i, in: c, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive,
-                                  onOverflow: { c.projectedSource = nil; c.projectedFaces = nil })
+            return barHosted.item(i, in: c, stillCurrent: stillCurrent)
         }
         #endif
         presenter.views[i.id]?.rejectNativeActiveProperties(on: "UIBarButtonItem", supporting: i.supportsActiveColor ? ["press_color"] : [])
         // A menu reads its rows through the button's view: a new view, a new menu.
         let button = i.menu ? presenter.views[i.id] : nil
-        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom,
-           !c.dirtyBarItemIDs.contains(i.id) {
+        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom {
             c.barPresses.append(made.press)
             #if os(iOS)
             if (made.bar as? BadgeBarItem)?.paintBadge != nil { ensureBadgeOverlay(for: c, prepare: true) }
@@ -1213,10 +1036,6 @@ extension NavigationHost {
         let dimmed = c.navigationController?.navigationBar.tintAdjustmentMode == .dimmed
         let image = i.image(dimmed: dimmed)
         let accent = presenter.views[i.id]?.ownAccent
-        let onOverflow: @MainActor () -> Void = {
-            c.dirtyBarItemIDs.insert(i.id)
-            (c as? RouteController).map { $0.projectedSource = nil; $0.projectedFaces = nil }
-        }
         // The same control as last time, still a menu or not and still a
         // picture or words: its item is kept and changed, as a hand-built
         // bar's is, so the glass animates what changed (a heart filling).
@@ -1228,15 +1047,8 @@ extension NavigationHost {
                 if stillCurrent?() == false { return made.bar }
             }
             if image == nil {
-                if let epoch, let isLive {
-                    let depth: (@MainActor () -> Int)? = made.bar.kvoDepths.map { d in { d.titleKVODepth } }
-                    guard writePriorSafe(made.bar, \.title, to: i.title, epoch: epoch, isLive: isLive, kvoDepth: depth,
-                                         onOverflow: onOverflow),
-                          stillCurrent?() != false else { return made.bar }
-                } else {
-                    made.bar.title = i.title
-                    if stillCurrent?() == false { return made.bar }
-                }
+                made.bar.title = i.title
+                if stillCurrent?() == false { return made.bar }
             }
             if let button {
                 // The menu reads its rows through this incarnation of the
@@ -1247,10 +1059,8 @@ extension NavigationHost {
                 made.bar.target = nil
                 made.bar.action = nil
             }
-            let configured = configure(made.bar, i, image: image, press: made.press,
-                                       epoch: epoch, stillCurrent: stillCurrent, isLive: isLive, onOverflow: onOverflow)
+            let configured = configure(made.bar, i, image: image, press: made.press, stillCurrent: stillCurrent)
             if stillCurrent?() == false { return configured }
-            c.dirtyBarItemIDs.remove(i.id)
             c.barPresses.append(made.press)
             c.barItemsMade[i.id] = (i, made.bar, made.press, button?.incarnation)
             #if os(iOS)
@@ -1273,45 +1083,25 @@ extension NavigationHost {
             item = image.map { BadgeBarItem(image: $0, style: .plain, target: press, action: action) }
                 ?? BadgeBarItem(title: i.title, style: .plain, target: press, action: action)
         }
-        item.trackBarItemKVODepths(trackTitle: true)
         c.barItemsMade[i.id] = (i, item, press, button?.incarnation)
         #if os(iOS)
         updateBadgeOverlay(item, for: i, in: c, accent: accent)
         if hadOverlayBadge, !i.paintsAuthoredBadge { ensureBadgeOverlay(for: c, prepare: false) }
         #endif
-        let configured = configure(item, i, image: image, press: press, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive, onOverflow: onOverflow)
-        if stillCurrent?() != false { c.dirtyBarItemIDs.remove(i.id) }
-        return configured
+        return configure(item, i, image: image, press: press, stillCurrent: stillCurrent)
     }
 
     /// What a bar item says of its control besides its face.
     private func configure(_ item: UIBarButtonItem, _ i: HeaderShape.Item, image: UIImage?, press: BarPress,
-                           epoch: (@MainActor () -> UInt64)? = nil,
-                           stillCurrent: (@MainActor () -> Bool)? = nil,
-                           isLive: (@MainActor () -> Bool)? = nil,
-                           onOverflow: (@MainActor () -> Void)? = nil) -> UIBarButtonItem {
+                           stillCurrent: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
         guard stillCurrent?() != false else { return item }
         // `aria-hidden` on a button is not followed (LLP 1141.004 D3): UIKit takes an item's control from VoiceOver
         // only by `accessibilityElementsHidden` on the control's view, which the item does not give, and an item
         // that is no accessibility element leaves its symbol or title a stop under UIKit's name for it.
-        if let epoch, let isLive {
-            let idDepth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.accessibilityIdentifierKVODepth } }
-            guard writePriorSafe(item, \.accessibilityIdentifier, to: i.testId, epoch: epoch, isLive: isLive,
-                                 kvoDepth: idDepth, onOverflow: onOverflow),
-                  stillCurrent?() != false else { return item }
-        } else {
-            item.accessibilityIdentifier = i.testId
-            guard stillCurrent?() != false else { return item }
-        }
-        if let epoch, let isLive {
-            let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.enabledKVODepth } }
-            guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive, kvoDepth: depth,
-                                 onOverflow: onOverflow),
-                  stillCurrent?() != false else { return item }
-        } else {
-            item.isEnabled = !i.disabled
-            if stillCurrent?() == false { return item }
-        }
+        item.accessibilityIdentifier = i.testId
+        guard stillCurrent?() != false else { return item }
+        item.isEnabled = !i.disabled
+        guard stillCurrent?() != false else { return item }
         #if os(iOS)
         let spring = i.springload && !i.disabled
         if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
@@ -1335,15 +1125,8 @@ extension NavigationHost {
             targetLabel = baseLabel
         }
         guard stillCurrent?() != false else { return item }
-        if let epoch, let isLive {
-            let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.accessibilityLabelKVODepth } }
-            guard writePriorSafe(item, \.accessibilityLabel, to: targetLabel, epoch: epoch, isLive: isLive, kvoDepth: depth,
-                                 onOverflow: onOverflow),
-                  stillCurrent?() != false else { return item }
-        } else {
-            item.accessibilityLabel = targetLabel
-            if stillCurrent?() == false { return item }
-        }
+        item.accessibilityLabel = targetLabel
+        guard stillCurrent?() != false else { return item }
         // A plain item's face in its authored `color`, else in its own accent; a prominent item's
         // tint is its fill, which `color` is not and its accent is. A painted face keeps the bar's.
         var prominent = false

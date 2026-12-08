@@ -314,14 +314,11 @@ final class BarHosted: LiftedNodes {
     /// The item for `i` on `c`'s bar, made once and kept, its element lifted
     /// into it.
     func item(_ i: HeaderShape.Item, in c: RouteController,
-              epoch: (@MainActor () -> UInt64)? = nil,
-              stillCurrent: (@MainActor () -> Bool)? = nil,
-              isLive: (@MainActor () -> Bool)? = nil,
-              onOverflow: (@MainActor () -> Void)? = nil) -> UIBarButtonItem {
+              stillCurrent: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
         let node = presenter.views[i.id]
         if let entry = hosted[i.id], entry.view.node === node {
             hosted[i.id]?.route = c
-            _ = style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow)
+            _ = style(i, stillCurrent: stillCurrent)
             return entry.item
         }
         release(i.id)
@@ -333,33 +330,22 @@ final class BarHosted: LiftedNodes {
         NodeView.containerMoves -= 1
         presenter.flats.containerChanged(parent.id)
         let barItem = UIBarButtonItem(customView: view)
-        barItem.trackBarItemKVODepths(trackTitle: false)
         let entry = Hosted(item: barItem, view: view, parentID: parent.id, route: c, room: room(in: c))
         hosted[i.id] = entry
         presenter.dragIn?.sync()
         _ = view.refit()
         presenter.owners.publish()
-        guard style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow),
+        guard style(i, stillCurrent: stillCurrent),
               MainActor.assumeIsolated({ stillCurrent?() != false }) else { return entry.item }
         return entry.item
     }
 
     @discardableResult
     func style(_ i: HeaderShape.Item,
-               epoch: (@MainActor () -> UInt64)? = nil,
-               isLive: (@MainActor () -> Bool)? = nil,
-               onOverflow: (@MainActor () -> Void)? = nil) -> Bool {
+               stillCurrent: (@MainActor () -> Bool)? = nil) -> Bool {
         guard let entry = hosted[i.id] else { return true }
-        let depths = entry.item.kvoDepths
-        if let epoch, let isLive {
-            let idDepth: (@MainActor () -> Int)? = depths.map { d in { d.accessibilityIdentifierKVODepth } }
-            guard navigation.writePriorSafe(entry.item, \.accessibilityIdentifier, to: i.testId,
-                                            epoch: epoch, isLive: isLive, kvoDepth: idDepth, onOverflow: onOverflow) else {
-                return false
-            }
-        } else {
-            entry.item.accessibilityIdentifier = i.testId
-        }
+        entry.item.accessibilityIdentifier = i.testId
+        guard MainActor.assumeIsolated({ stillCurrent?() != false }) else { return false }
         // Leave spring loading to the hosted view's own interaction, which a `springload="true"` button carries (LLP 1094.002 D5)
         entry.item.isSpringLoaded = false
         hosted[i.id]?.actionable = i.actionable
@@ -368,21 +354,10 @@ final class BarHosted: LiftedNodes {
             // menu, the bar's glass (`hidesSharedBackground` stays false), its accessibility, and an
             // overflow `menuRepresentation` that acts (LLP 1094.002 D5).
             let label = i.label ?? (i.title.isEmpty ? nil : i.title)
-            if let epoch, let isLive {
-                let labelDepth: (@MainActor () -> Int)? = depths.map { d in { d.accessibilityLabelKVODepth } }
-                guard navigation.writePriorSafe(entry.item, \.accessibilityLabel, to: label,
-                                                epoch: epoch, isLive: isLive, kvoDepth: labelDepth, onOverflow: onOverflow) else {
-                    return false
-                }
-                let enabledDepth: (@MainActor () -> Int)? = depths.map { d in { d.enabledKVODepth } }
-                guard navigation.writePriorSafe(entry.item, \.isEnabled, to: !i.disabled,
-                                                epoch: epoch, isLive: isLive, kvoDepth: enabledDepth, onOverflow: onOverflow) else {
-                    return false
-                }
-            } else {
-                entry.item.accessibilityLabel = label
-                entry.item.isEnabled = !i.disabled
-            }
+            entry.item.accessibilityLabel = label
+            guard MainActor.assumeIsolated({ stillCurrent?() != false }) else { return false }
+            entry.item.isEnabled = !i.disabled
+            guard MainActor.assumeIsolated({ stillCurrent?() != false }) else { return false }
             if i.disabled || i.accessibilityDisabled { entry.item.accessibilityTraits.insert(.notEnabled) }
             else { entry.item.accessibilityTraits.remove(.notEnabled) }
             entry.item.accessibilityTraits.insert(.button)

@@ -248,12 +248,6 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         let stub = RouteHatchBackStub()
         var recording = false
         var changedCount = 0
-        stub.onRoute = { event, controller, _ in
-            guard recording, event == .changed,
-                  let vc = controller as? RouteController,
-                  vc.node.props["testId"] == "route-detail" else { return }
-            changedCount += 1
-        }
         let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
         let host = session.presenter.navigationHost
         let tabs = try XCTUnwrap(host.tabController)
@@ -749,6 +743,202 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertEqual(detail.navigationItem.backAction?.title, "Wrapped",
                        "split expansion must preserve a post-KVO wrapper even when it retains Exact's original action and reuses exactBackActionID")
         withExtendedLifetime(retainedOriginal) {}
+    }
+
+    func testHeadingCountRoundTripOnOptedOutTablistBackPreservesHatchClear() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        stub.onRoute = { event, controller, _ in
+            guard event == .built, let vc = controller as? RouteController, vc.node.id == 9421 else { return }
+            vc.navigationItem.backAction = nil
+        }
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        until("sessions root settled") {
+            nav.viewControllers.count == 1 && nav.transitionCoordinator == nil && !host.transitioning
+        }
+        let panel = try XCTUnwrap(session.presenter.views.values.first { $0.props["id"] == "panel-sessions" })
+        let appNode = try XCTUnwrap(node("app"))
+        let existingChildren = (host.logicalChildren[panel.id] ?? []).map(Int.init)
+
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9421, "kind": "view", "props": ["navigationKey": "tablist-heading-roundtrip"]],
+            ["op": "create", "id": 9422, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 9423, "kind": "text", "props": ["text": "Heading One", "accessibilityRole": "heading"]],
+            ["op": "create", "id": 9424, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "style", "id": 9424, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "create", "id": 9425, "kind": "button", "props": ["id": "back", "accessibilityRole": "tab"], "handlers": ["press"]],
+            ["op": "create", "id": 9426, "kind": "text", "props": ["text": "Tab A"]],
+            ["op": "children", "id": 9425, "ids": [9426]],
+            ["op": "children", "id": 9424, "ids": [9425]],
+            ["op": "children", "id": 9422, "ids": [9423, 9424]],
+            ["op": "children", "id": 9421, "ids": [9422]],
+            ["op": "children", "id": Int(panel.id), "ids": existingChildren + [9421]],
+            ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": "tablist-heading-roundtrip"], "clear": []],
+        ]))
+        until("route pushed and .built hatch cleared backAction") {
+            (nav.topViewController as? RouteController)?.node.id == 9421 && nav.transitionCoordinator == nil && !host.transitioning
+        }
+        let route = try XCTUnwrap(nav.topViewController as? RouteController)
+        XCTAssertEqual(route.projectedSource?.authoredBack, false)
+        XCTAssertNil(route.navigationItem.backAction)
+
+        // Adding a second heading (HeaderRule returns nil) and removing it must keep authoredBack == false and preserve nil backAction.
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9427, "kind": "text", "props": ["text": "Heading Two", "accessibilityRole": "heading"]],
+            ["op": "children", "id": 9422, "ids": [9423, 9427, 9424]],
+        ]))
+        until("two-heading header settled") { !host.transitioning && route.projectedSource?.title == "" }
+        XCTAssertEqual(route.projectedSource?.authoredBack, false,
+                       "adding a second heading must not treat a tablist #back as an authored Back control")
+        XCTAssertNil(route.navigationItem.backAction)
+
+        session.presenter.apply(wireBatch([
+            ["op": "children", "id": 9422, "ids": [9423, 9424]],
+        ]))
+        until("single-heading header restored") { !host.transitioning && route.projectedSource?.title == "Heading One" }
+        XCTAssertEqual(route.projectedSource?.authoredBack, false)
+        XCTAssertNil(route.navigationItem.backAction,
+                     "heading-count round trip must preserve the .built hatch's explicit nil backAction")
+
+        // A non-role text node with id="back" inside an opted-out header must not set authoredBack.
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9428, "kind": "text", "props": ["id": "back", "text": "Label Only"]],
+            ["op": "style", "id": 9422, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "children", "id": 9422, "ids": [9423, 9428]],
+        ]))
+        until("opted-out header with plain text #back settled") { !host.transitioning && nav.isNavigationBarHidden }
+        XCTAssertEqual(route.projectedSource?.authoredBack, false,
+                       "plain text id=back inside an opted-out header is not a header role")
+    }
+
+    func testPostKVONilClearDuringSplitExpansionAndRouteControllerTitleForwarding() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+
+        let stub = RouteHatchBackStub()
+        var clearObserver: NSKeyValueObservation?
+        var observerCleared = false
+        stub.onRoute = { event, controller, _ in
+            guard event == .built, let vc = controller as? RouteController, vc.node.props["testId"] == "route-detail" else { return }
+            clearObserver = vc.navigationItem.observe(\.backAction, options: []) { item, _ in
+                guard !observerCleared, item.backAction == nil else { return }
+                observerCleared = true
+                item.backAction = nil
+            }
+        }
+        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split root settled") {
+            host.split != nil && host.split?.controller.isCollapsed == true && !host.transitioning
+        }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+        until("compact detail pushed with Exact backAction") {
+            columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        let detail = try XCTUnwrap(columns.detailRoutes.first)
+        let testWindow = try XCTUnwrap(window)
+
+        // Expanding triggers Exact's clearExactBackAction; post-KVO observer explicitly assigns nil again.
+        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+        until("expanded split cleared backAction and post-KVO observer ran") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending && observerCleared
+        }
+        clearObserver?.invalidate()
+        clearObserver = nil
+        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
+                       "post-KVO nil-to-nil clear during expansion must be recorded as an explicit override")
+
+        // Re-collapsing must respect the explicit clear instead of reinstalling Exact's backAction.
+        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        until("re-collapsed split settled") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+        }
+        XCTAssertNil(detail.navigationItem.backAction,
+                     "re-collapsing split must preserve explicit post-KVO nil clear")
+
+        // RouteController.title forwarding must match stock UIViewController on no-op writes.
+        detail.title = nil
+        detail.navigationItem.title = "Custom"
+        detail.title = nil
+        XCTAssertEqual(detail.navigationItem.title, "Custom", "nil-to-nil title write must keep custom navigationItem.title")
+        detail.title = "Route"
+        XCTAssertEqual(detail.navigationItem.title, "Route")
+        detail.navigationItem.title = "Custom"
+        detail.title = "Route"
+        XCTAssertEqual(detail.navigationItem.title, "Custom", "same-value title write must keep custom navigationItem.title")
+        detail.title = "Changed"
+        XCTAssertEqual(detail.navigationItem.title, "Changed")
+        detail.title = nil
+        XCTAssertNil(detail.navigationItem.title)
+    }
+
+    func testColdHatchReplayBuiltWithSynchronousAppearanceChangeDeliversBuiltOnce() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        stub.hatchesConnected = false
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected before hatch connect") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+        until("detail pushed before hatch connect") {
+            nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+                && (nav.topViewController as? RouteController)?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+        let testWindow = try XCTUnwrap(window)
+        let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingHeaderKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9461, "kind": "button", "props": ["testId": "cold-badge-pill"], "handlers": ["press"]],
+            ["op": "create", "id": 9462, "kind": "view", "style": [
+                "background_color": [[255, 0, 0, 255], [0, 0, 255, 255]],
+            ]],
+            ["op": "create", "id": 9463, "kind": "text", "props": ["text": "CD"]],
+            ["op": "children", "id": 9462, "ids": [9463]],
+            ["op": "children", "id": 9461, "ids": [9462]],
+            ["op": "children", "id": Int(detailHeader.id), "ids": existingHeaderKids + [9461]],
+        ]))
+        testWindow.overrideUserInterfaceStyle = .light
+        testWindow.updateTraitsIfNeeded()
+        until("light-mode cold detail projected") {
+            detail.projectedSource?.trailing.contains(where: { $0.contains("CD|") && $0.contains("|false|") }) == true
+        }
+
+        var events: [RouteHatchEvent] = []
+        var flippedTraits = false
+        let traitObserver = detail.navigationItem.observe(\.backAction, options: []) { _, _ in
+            guard !flippedTraits else { return }
+            flippedTraits = true
+            testWindow.overrideUserInterfaceStyle = .dark
+            testWindow.updateTraitsIfNeeded()
+        }
+        stub.onRoute = { event, controller, _ in
+            guard let vc = controller as? RouteController, vc === detail else { return }
+            events.append(event)
+            if event == .built {
+                vc.navigationItem.backAction = nil
+            }
+        }
+        stub.hatchesConnected = true
+        host.replayHatches()
+        traitObserver.invalidate()
+
+        XCTAssertTrue(flippedTraits, "post-KVO observer must have flipped appearance synchronously during .built")
+        XCTAssertEqual(events, [.built, .changed],
+                       "cold hatch replay with synchronous appearance flip during .built must deliver [.built, .changed], never [.built, .built]")
+        XCTAssertNil(detail.navigationItem.backAction)
+        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
     }
 }
 #endif

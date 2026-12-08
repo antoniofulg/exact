@@ -11,10 +11,7 @@ final class NavigationBackIOSTests: XCTestCase {
     private var session: ExactSession?
 
     override func tearDown() {
-        session?.destroy()
-        session = nil
-        window?.isHidden = true
-        window = nil
+        endCurrentSession()
         UIView.setAnimationsEnabled(true)
         super.tearDown()
     }

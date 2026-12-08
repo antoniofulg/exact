@@ -1110,11 +1110,11 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         // 3. syncSplitBack: appending d2 during d1's backAction install KVO must settle via prepareRoutes before hatching.
         let testWindow = try XCTUnwrap(window)
         resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
-        until("expanded split cleared book-a backAction") {
+        until("expanded split settled with book-a alone and backAction cleared") {
             !columns.controller.isCollapsed && !columns.nested && !columns.adapting
-                && !host.splitRecordsPending && bookA.navigationItem.backAction == nil
+                && !host.splitRecordsPending && columns.detailRoutes.count == 1
+                && bookA.navigationItem.backAction == nil
         }
-        columns.detail.setViewControllers([bookA], animated: false)
         bookChangedBackActions.removeAll()
         trackBookChanged = true
         var appendedInSync = false
@@ -1124,7 +1124,10 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
             appendedInSync = true
             columns.detail.setViewControllers([bookA, notesA], animated: false)
         }
-        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        // Collapse via size class alone so no viewport resize batch schedules a follow-up syncSplit
+        // that reconciles UIKit back to the router's single-detail stack before assertions run.
+        testWindow.traitOverrides.horizontalSizeClass = .compact
+        testWindow.layoutIfNeeded()
         until("re-collapsed split settled after syncSplitBack append") {
             columns.controller.isCollapsed && columns.nested && !columns.adapting && appendedInSync
         }

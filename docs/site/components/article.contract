@@ -143,7 +143,7 @@ component Article
   view
     // Keep the outer row fixed at the viewport's left edge so `main` and `Rail` transition from their true
     // horizontal centers when `main` keeps a constant width, without resizing into `Rail` or past the frame edge.
-    row justify-content="center" box-sizing="border-box" padding-top="clamp(24px, 5vw, 64px)" padding-right="calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-right))" padding-bottom="max(24px, var(--exact-safe-area-inset-bottom))" padding-left=`calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-left) + ${atLeast(wideFrom(), sidebar ? "266px" : "56px")})` testId="page-layout"
+    row justify-content="center" box-sizing="border-box" padding-top=(home ? "clamp(8px, 1.5vw, 20px)" : "clamp(24px, 5vw, 64px)") padding-right="calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-right))" padding-bottom="max(24px, var(--exact-safe-area-inset-bottom))" padding-left=`calc(clamp(20px, 3vw, 32px) + var(--exact-safe-area-inset-left) + ${atLeast(wideFrom(), sidebar ? "266px" : "56px")})` testId="page-layout"
       main flex=1 min-width=0 max-width=(home ? "60rem" : "48rem") -exact-layout-transition=(not sliding or still or not steady ? "none" : sidebar ? "240ms cubic-bezier(0.32, 0.72, 0, 1)" : "200ms cubic-bezier(0.32, 0.72, 0, 1)") testId="page"
         // Not shown, but in the page's text: an agent that reads the HTML learns where the Markdown is.
         text position="absolute" width="0.0625rem" height="0.0625rem" overflow="hidden" white-space="nowrap" data-markdown-ignore="true" testId="agent-note"
@@ -156,7 +156,7 @@ component Article
           LoadFailed(retry=retry)
         else if ready
           if home
-            Home(page=page, nav=nav, copiedId=copiedId, copyBlock=copyBlock)
+            Home(page=page, nav=nav, copiedId=copiedId, copyBlock=copyBlock, still=still)
           else
             if from != ""
               row gap=8 align-items="center" margin-bottom=20 padding="8px 12px" border-radius="var(--radius-lg)" background-color="var(--color-background-element)" testId="redirected"

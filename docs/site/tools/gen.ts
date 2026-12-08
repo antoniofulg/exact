@@ -4,7 +4,10 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, normalize, relative, resolve } from 'node:path';
-import { agentRows, headTitles, searchSuggestions, sections, tabs, type NavPage } from '../constants/navigation.ts';
+import * as navigation from '../constants/navigation.ts';
+import type { NavPage } from '../constants/navigation.ts';
+const { agentRows, headTitles, searchSuggestions, sections, tabs } = navigation;
+const homeCards = navigation.homeCards ?? [];
 import { redirects } from '../constants/redirects.ts';
 import { site } from '../constants/site.ts';
 import { decode, descriptionOf, plain, repeatedDescriptionProblems, sectionDescriptionProblems } from './descriptions.ts';
@@ -428,10 +431,20 @@ const headTitleOf = (p: SitePage) => headTitles[p.path] ?? p.title;
 const firstPage = (section: (typeof sections)[number]) => section.pages.find(p => !p.hidden && !p.landing);
 const AGENT_INTRO = 'Give your coding agent these docs, or let it read any page as Markdown.';
 const agentLinks = agentRows.map((r, i) => ({ id: `${i}`, title: r.title, detail: r.detail, href: `/agents#${r.anchor}` }));
+const exploreCards = homeCards.length
+  ? homeCards.map((c, i) => ({ id: `${i}`, title: c.title, description: c.description, href: c.path, route: c.route, icon: c.icon }))
+  : sections.filter(s => s.card && firstPage(s)).map((s, i) => ({
+      id: `${i}`,
+      title: s.card!.title,
+      description: s.card!.description,
+      href: firstPage(s)!.path,
+      route: firstPage(s)!.route,
+      icon: s.title === 'Learn' ? 'symbol:icon.book' : s.title === 'Recipes' ? 'symbol:icon.layers' : 'symbol:icon.home',
+    }));
 // The home page's cards and agent rows, which its HTML draws from nav, written into its Markdown too.
 const homeMarkdown = () => {
   const md = (path: string, anchor = '') => `${ORIGIN}${path === '/' ? '/index' : path}.md${anchor ? `#${anchor}` : ''}`;
-  const cards = sections.filter(s => s.card && firstPage(s)).map(s => `- [${s.card!.title}](${md(firstPage(s)!.path)}): ${s.card!.description}`);
+  const cards = exploreCards.map(c => `- [${c.title}](${md(c.href)}): ${c.description}`);
   const rows = agentRows.map(r => `- [${r.title}](${md('/agents', r.anchor)}): ${r.detail}.`);
   return `\n## Explore the docs\n\n${cards.join('\n')}\n\n## For AI agents\n\n${AGENT_INTRO} [See all agent resources](${md('/agents')}).\n\n${rows.join('\n')}\n`;
 };
@@ -552,6 +565,7 @@ const nav = {
     return { ...tab, href: sections.find(s => s.tab === tab.id)!.pages[0].path, routes: pages.filter(x => sources.has(x.source)).map(x => x.route) };
   }),
   groups,
+  exploreCards,
   suggestions: searchSuggestions.map(({ title, routes }) => ({
     title,
     items: routes.map(route => {

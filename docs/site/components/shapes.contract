@@ -125,6 +125,14 @@ shape AgentLink
   detail: string
   href: string
 
+shape HomeCard
+  id: string
+  title: string
+  description: string
+  href: string
+  route: string
+  icon: string
+
 shape Principle
   id: string
   number: string
@@ -138,6 +146,7 @@ shape NavSuggestion
 shape Nav
   tabs: NavTab[]
   groups: NavGroup[]
+  exploreCards: HomeCard[]
   suggestions: NavSuggestion[]
   year: string
   shareImage: string

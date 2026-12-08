@@ -417,6 +417,52 @@ export const tabs: { id: NavTab; title: string; icon: string }[] = [
   { id: 'reference', title: 'Reference', icon: 'symbol:icon.file' },
 ];
 
+// Curated cards for the home page's Explore the docs grid (and its Markdown).
+export const homeCards: { route: string; path: string; title: string; description: string; icon: string }[] = [
+  {
+    route: 'startHere',
+    path: '/start',
+    title: 'Start here',
+    description: 'Build an app with Exact: the idea, the workflow, and the one screen every app starts from.',
+    icon: 'symbol:icon.home',
+  },
+  {
+    route: 'startHereSite',
+    path: '/start-site',
+    title: 'Websites',
+    description: 'Prerendered and per-request pages, semantic HTML, CSS layout, and a ~20 KB web runtime.',
+    icon: 'symbol:icon.globe',
+  },
+  {
+    route: 'contractForHumans',
+    path: '/learn/contract-for-humans',
+    title: 'Learn Contract',
+    description: 'Contract, the language of an Exact app, from your first component to delivery.',
+    icon: 'symbol:icon.book',
+  },
+  {
+    route: 'recipeAfterAWrite',
+    path: '/recipes/after-a-write',
+    title: 'Recipes',
+    description: 'Short answers to common questions, one page each: forms, lists, timers, sign-in, storage, and more.',
+    icon: 'symbol:icon.layers',
+  },
+  {
+    route: 'modules',
+    path: '/modules',
+    title: 'Standard modules',
+    description: 'Prebuilt native modules for camera, audio, maps, geolocation, OAuth, and sensors.',
+    icon: 'symbol:icon.package',
+  },
+  {
+    route: 'contractGrammar',
+    path: '/reference/contract-grammar',
+    title: 'Reference',
+    description: 'Complete Contract grammar, native control coverage, developer reference, and pitfalls.',
+    icon: 'symbol:icon.file',
+  },
+];
+
 // The home page's For AI agents rows, in its HTML and its Markdown. Each opens a section of pages/agents.md.
 export const agentRows: { title: string; detail: string; anchor: string }[] = [
   { title: 'Start prompt', detail: 'The one file to read first', anchor: 'start-prompt' },
@@ -424,6 +470,7 @@ export const agentRows: { title: string; detail: string; anchor: string }[] = [
   { title: 'llms.txt', detail: 'Every page in one index', anchor: 'llmstxt' },
   { title: 'sitemap.md', detail: 'Pages with type and prerequisites', anchor: 'sitemapmd' },
   { title: 'Open in your agent', detail: 'Claude, ChatGPT, Cursor, Codex', anchor: 'open-in-your-agent' },
+  { title: 'MCP server', detail: 'Read-only Streamable HTTP at /mcp', anchor: 'mcp-server' },
   { title: 'Terminal lookups', detail: "Answers from an app's folder", anchor: 'terminal-lookups' },
   { title: 'Feedback', detail: 'Report an error in a page', anchor: 'feedback' },
 ];

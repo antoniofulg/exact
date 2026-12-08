@@ -108,7 +108,7 @@ component Blocks
       else
         if block.kind == "item"
           row margin-top=6 margin-left=(block.depth * 24) gap=8
-            text block.text class=Prose color="var(--color-text-tertiary)" flex-shrink=0
+            text block.text class=Prose flex-shrink=0
             text class=Prose flex=1 min-width=0
               Runs(runs=block.runs, weight=400)
         else
@@ -180,12 +180,8 @@ component Blocks
                             if block.kind == "tabs"
                               row role="tablist" margin-top=16 gap=16 flex-wrap="wrap" border-bottom="0.5px solid var(--color-border-secondary)" testId=`tabs-${block.href}`
                                 for label, i in block.text.split("\n") key=label
-                                  if tabShown(`${block.href}|${i}`, opened)
-                                    button role="tab" press=pick(block.href, `${block.href}|${i}`) aria-selected=true appearance="none" class=ContentTabActive testId=`tab-${block.href}-${i}`
-                                      text label font-size="var(--text-sm)" font-weight=500
-                                  else
-                                    button role="tab" press=pick(block.href, `${block.href}|${i}`) aria-selected=false appearance="none" class=ContentTab testId=`tab-${block.href}-${i}`
-                                      text label font-size="var(--text-sm)" font-weight=500
+                                  button role="tab" press=pick(block.href, `${block.href}|${i}`) aria-selected=tabShown(`${block.href}|${i}`, opened) appearance="none" class=(tabShown(`${block.href}|${i}`, opened) ? ContentTabActive : ContentTab) testId=`tab-${block.href}-${i}`
+                                    text label font-size="var(--text-sm)" font-weight=500
                             else
                               if block.kind == "image"
                                 column margin-top=20 margin-left=(block.depth * 24) gap=10 align-items="center" testId="image"

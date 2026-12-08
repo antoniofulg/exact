@@ -130,10 +130,9 @@ component Avatar
     icon: string
     fill: string
     ink: string
-    ring: string
     first: bool
   view
-    view display="flex" align-items="center" justify-content="center" width=20 height=20 flex-shrink=0 border-radius="50%" border="1px solid var(--color-background-subtle)" box-shadow=`inset 0 0 0 1px ${ring}` background-color=fill margin-left=(first ? 0 : -4)
+    view display="flex" align-items="center" justify-content="center" width=20 height=20 flex-shrink=0 border-radius="50%" border="1px solid var(--color-background-subtle)" box-shadow="inset 0 0 0 1px var(--color-border-avatar)" background-color=fill margin-left=(first ? 0 : -4)
       image icon aria-hidden=true width=12 height=12 color=ink
 
 component PrincipleCard
@@ -186,9 +185,9 @@ component CommandLine
         row
           text `// ${comment}` font-family="var(--font-mono)" font-size="var(--text-sm)" line-height=1.5 letter-spacing="-0.02em"
 
-fn cliCommands(): string = "git clone https://github.com/expo/exact.git\nbun scripts/exact.mjs new ../hello\ncd ../hello && bun exact.mjs web\nbun exact.mjs test web"
+fn cliCommands(): string = "git clone https://github.com/expo/exact.git && cd exact\nbun scripts/exact.mjs new ../hello && cd ../hello\nbun exact.mjs test web\nbun exact.mjs web"
 
-fn platformCommands(): string = "bun exact.mjs pattern site\nbun exact.mjs ios\nbun exact.mjs mac\nbun exact.mjs agent web tree"
+fn platformCommands(): string = "bun exact.mjs pattern site\nbun exact.mjs ios --run\nbun exact.mjs mac --run\nbun exact.mjs agent web tree"
 
 component Setup
   props
@@ -207,29 +206,48 @@ component Setup
     tab = "cli"
   action pickPlatforms
     tab = "platforms"
+  action tabKey(k: string, e: KeyboardEvent)
+    if k == "ArrowRight"
+      preventDefault()
+      if tab == "prompt"
+        tab = "cli"
+        focus("setup-tab-cli")
+      else if tab == "cli"
+        tab = "platforms"
+        focus("setup-tab-platforms")
+      else
+        tab = "prompt"
+        focus("setup-tab-prompt")
+    else if k == "ArrowLeft"
+      preventDefault()
+      if tab == "prompt"
+        tab = "platforms"
+        focus("setup-tab-platforms")
+      else if tab == "platforms"
+        tab = "cli"
+        focus("setup-tab-cli")
+      else
+        tab = "prompt"
+        focus("setup-tab-prompt")
+    else if k == "Home"
+      preventDefault()
+      tab = "prompt"
+      focus("setup-tab-prompt")
+    else if k == "End"
+      preventDefault()
+      tab = "platforms"
+      focus("setup-tab-platforms")
   view
     column align-items="center" testId="setup"
       column align-self="stretch" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-lg)" background-color="var(--color-background-code)" overflow="hidden"
         row align-items="center" justify-content="space-between" gap=12 padding="0 10px 0 16px" border-bottom="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
           row role="tablist" aria-label="Set up Exact" gap=18 overflow-x="auto"
-            if tab == "prompt"
-              button press=pickPrompt appearance="none" role="tab" aria-selected=true class=SetupTabActive testId="setup-tab-prompt"
-                text "Agent prompt" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            else
-              button press=pickPrompt appearance="none" role="tab" aria-selected=false class=SetupTab testId="setup-tab-prompt"
-                text "Agent prompt" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            if tab == "cli"
-              button press=pickCli appearance="none" role="tab" aria-selected=true class=SetupTabActive data-markdown-ignore="true" testId="setup-tab-cli"
-                text "CLI" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            else
-              button press=pickCli appearance="none" role="tab" aria-selected=false class=SetupTab data-markdown-ignore="true" testId="setup-tab-cli"
-                text "CLI" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            if tab == "platforms"
-              button press=pickPlatforms appearance="none" role="tab" aria-selected=true class=SetupTabActive data-markdown-ignore="true" testId="setup-tab-platforms"
-                text "Web & native" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            else
-              button press=pickPlatforms appearance="none" role="tab" aria-selected=false class=SetupTab data-markdown-ignore="true" testId="setup-tab-platforms"
-                text "Web & native" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
+            button id="setup-tab-prompt" press=pickPrompt key=tabKey appearance="none" role="tab" aria-selected=(tab == "prompt") aria-controls="setup-panel-prompt" class=(tab == "prompt" ? SetupTabActive : SetupTab) testId="setup-tab-prompt"
+              text "Agent prompt" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
+            button id="setup-tab-cli" press=pickCli key=tabKey appearance="none" role="tab" aria-selected=(tab == "cli") aria-controls="setup-panel-cli" class=(tab == "cli" ? SetupTabActive : SetupTab) data-markdown-ignore="true" testId="setup-tab-cli"
+              text "CLI" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
+            button id="setup-tab-platforms" press=pickPlatforms key=tabKey appearance="none" role="tab" aria-selected=(tab == "platforms") aria-controls="setup-panel-platforms" class=(tab == "platforms" ? SetupTabActive : SetupTab) data-markdown-ignore="true" testId="setup-tab-platforms"
+              text "Web & native" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
           row align-items="center" gap=4 flex-shrink=0
             if tab == "prompt"
               link href=markdownPath target="_blank" class=Item testId="setup-markdown" data-markdown-ignore="true"
@@ -237,28 +255,25 @@ component Setup
                   image "symbol:icon.file" aria-hidden=true width=12 height=12 color="var(--color-icon-default)"
                   text "View markdown" class=ActionText
             CopyButton(id=(tab == "prompt" ? id : `setup-${tab}`), source=(tab == "prompt" ? prompt : tab == "cli" ? cliCommands() : platformCommands()), copiedId=copiedId, copyBlock=copyBlock)
-        if tab == "prompt"
-          view padding="18px 18px 28px" overflow-x="auto"
-            if shown
-              text prompt class=Prompt testId="setup-prompt-full"
-            else
-              text (prompt.split("\n").slice(0, 4).join("\n")) class=Prompt mask-image="linear-gradient(to bottom, black 55%, transparent)" testId="setup-prompt"
-        else if tab == "cli"
-          column gap=14 padding="18px 18px 20px" overflow-x="auto" data-markdown-ignore="true" testId="setup-cli-panel"
-            text "Clone the checkout, scaffold an app, start the 100 ms dev loop, and verify it." font-size="var(--text-sm)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
-            column gap=10
-              CommandLine(command="git clone https://github.com/expo/exact.git", comment="Clone the Exact checkout", href="/start")
-              CommandLine(command="bun scripts/exact.mjs new ../hello", comment="Scaffold a new app", href="/start")
-              CommandLine(command="cd ../hello && bun exact.mjs web", comment="Start the web dev loop", href="/recipes/website")
-              CommandLine(command="bun exact.mjs test web", comment="Drive and verify in Chrome", href="/recipes/tests")
-        else
-          column gap=14 padding="18px 18px 20px" overflow-x="auto" data-markdown-ignore="true" testId="setup-platforms-panel"
-            text "Start from a tested website pattern, or build and drive native hosts from one Contract." font-size="var(--text-sm)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
-            column gap=10
-              CommandLine(command="bun exact.mjs pattern site", comment="Start a prerendered website", href="/start-site")
-              CommandLine(command="bun exact.mjs ios", comment="Build and run natively on iOS", href="/recipes/ios-driving")
-              CommandLine(command="bun exact.mjs mac", comment="Build and run natively on macOS", href="/start")
-              CommandLine(command="bun exact.mjs agent web tree", comment="Inspect the live UI tree", href="/agents")
+        view id="setup-panel-prompt" role="tabpanel" aria-labelledby="setup-tab-prompt" display=(tab == "prompt" ? "block" : "none") aria-hidden=(tab != "prompt") padding="18px 18px 28px" overflow-x="auto"
+          if shown
+            text prompt class=Prompt testId="setup-prompt-full"
+          else
+            text (prompt.split("\n").slice(0, 4).join("\n")) class=Prompt mask-image="linear-gradient(to bottom, black 55%, transparent)" testId="setup-prompt"
+        column id="setup-panel-cli" role="tabpanel" aria-labelledby="setup-tab-cli" display=(tab == "cli" ? "flex" : "none") aria-hidden=(tab != "cli") gap=14 padding="18px 18px 20px" overflow-x="auto" data-markdown-ignore="true" testId="setup-cli-panel"
+          text "Clone the checkout, scaffold an app, verify it in Chrome, and start the 100 ms dev loop." font-size="var(--text-sm)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
+          column gap=10
+            CommandLine(command="git clone https://github.com/expo/exact.git && cd exact", comment="Clone the Exact checkout", href="/start")
+            CommandLine(command="bun scripts/exact.mjs new ../hello && cd ../hello", comment="Scaffold and enter a new app", href="/start")
+            CommandLine(command="bun exact.mjs test web", comment="Drive and verify in Chrome", href="/recipes/tests")
+            CommandLine(command="bun exact.mjs web", comment="Start the web dev loop", href="/recipes/website")
+        column id="setup-panel-platforms" role="tabpanel" aria-labelledby="setup-tab-platforms" display=(tab == "platforms" ? "flex" : "none") aria-hidden=(tab != "platforms") gap=14 padding="18px 18px 20px" overflow-x="auto" data-markdown-ignore="true" testId="setup-platforms-panel"
+          text "Start from a tested website pattern, or build and launch native hosts from one Contract." font-size="var(--text-sm)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
+          column gap=10
+            CommandLine(command="bun exact.mjs pattern site", comment="Start a prerendered website", href="/start-site")
+            CommandLine(command="bun exact.mjs ios --run", comment="Build and run natively on iOS", href="/recipes/ios-driving")
+            CommandLine(command="bun exact.mjs mac --run", comment="Build and run natively on macOS", href="/start")
+            CommandLine(command="bun exact.mjs agent web tree", comment="Inspect the live UI tree", href="/agents")
       if tab == "prompt"
         button press=toggle appearance="none" aria-expanded=shown class=ShowMorePill testId="setup-more"
           text (shown ? "Show less" : "Show more") font-size="var(--text-xs)" font-weight=500 color="var(--color-text-default)"
@@ -281,10 +296,10 @@ component Home
           text page.description margin-top=18 max-width=562 text-wrap="balance" font-size="var(--text-base)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
           button press=copyBlock("start-prompt", nav.startPrompt) appearance="none" class=AgentPill margin-top=24 background-color=(copiedId == "start-prompt" ? "var(--color-background-success)" : "var(--color-background-subtle)") border-color=(copiedId == "start-prompt" ? "var(--color-border-success)" : "var(--color-border-default)") aria-label=(copiedId == "start-prompt" ? `Teach your agent how to use Exact: ${nav.startLabel}. Copied` : `Teach your agent how to use Exact: ${nav.startLabel}. Copy prompt`) title=(copiedId == "start-prompt" ? "Copied" : "Copy prompt") testId="agent-pill"
             row flex-shrink=0 aria-hidden=true
-              Avatar(icon="symbol:icon.claude", fill="light-dark(#D77655, #D77655)", ink="light-dark(#FFFFFF, #FFFFFF)", ring="rgba(255, 255, 255, 0.24)", first=true)
-              Avatar(icon="symbol:icon.codex", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", ring="rgba(0, 0, 0, 0.08)", first=false)
-              Avatar(icon="symbol:icon.openai", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", ring="rgba(0, 0, 0, 0.08)", first=false)
-              Avatar(icon="symbol:icon.cursor", fill="light-dark(#000000, #000000)", ink="light-dark(#FFFFFF, #FFFFFF)", ring="rgba(255, 255, 255, 0.24)", first=false)
+              Avatar(icon="symbol:icon.claude", fill="light-dark(#D77655, #D77655)", ink="light-dark(#FFFFFF, #FFFFFF)", first=true)
+              Avatar(icon="symbol:icon.codex", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", first=false)
+              Avatar(icon="symbol:icon.openai", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", first=false)
+              Avatar(icon="symbol:icon.cursor", fill="light-dark(#000000, #000000)", ink="light-dark(#FFFFFF, #FFFFFF)", first=false)
             text class=AgentPillBody
               text "Teach your agent how to use Exact: "
               text nav.startLabel color=(copiedId == "start-prompt" ? "var(--color-text-success)" : "var(--color-text-default)") white-space="nowrap" testId="agent-pill-path"

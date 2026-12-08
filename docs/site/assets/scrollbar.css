@@ -26,3 +26,11 @@
     scrollbar-color: light-dark(#e0e1e6, #2e3135) transparent;
   }
 }
+
+/* Prerendered pages paint before JS reads prefersReducedMotion (and stay static without JS). */
+@media (prefers-reduced-motion: reduce) {
+  [data-testid="hero-grid"] *,
+  [data-testid="principles"] svg * {
+    animation: none !important;
+  }
+}

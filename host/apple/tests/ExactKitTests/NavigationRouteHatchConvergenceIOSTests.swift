@@ -1213,5 +1213,275 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
             endCurrentSession()
         }
     }
+
+    func testSameSourceKVOReentryDefersHatchUntilOuterProjectionCommits() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        // 1. Plain & .prior same-source title KVO calling appearanceChanged() must wait for outer project() before hatching.
+        for usePrior in [false, true] {
+            let stub = RouteHatchBackStub()
+            let (session, host, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let heading = try XCTUnwrap(header.childNodes.first { $0.isHeading })
+            session.presenter.apply(wireBatch([["op": "props", "id": Int(heading.id), "set": ["accessibilityHeadingLevel": "2", "text": "OldHeading"], "clear": []]]))
+            let hatchItem = UIBarButtonItem(title: "HatchItem", style: .plain, target: nil, action: nil)
+            var hatchCalls = 0, seenTitles: [String?] = [], ranInTitle = false
+            stub.onRoute = { event, controller, _ in
+                guard controller === detail, event == .changed else { return }
+                hatchCalls += 1; seenTitles.append(detail.navigationItem.title)
+                if usePrior { detail.navigationItem.title = "AppTitle" }
+                else { detail.navigationItem.largeTitleDisplayMode = .never; detail.navigationItem.rightBarButtonItems = [hatchItem] }
+            }
+            let obs = detail.navigationItem.observe(\.title, options: usePrior ? [.prior] : []) { _, change in
+                if usePrior && !change.isPrior { return }
+                guard !ranInTitle else { return }
+                ranInTitle = true; host.appearanceChanged()
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": Int(heading.id), "set": ["accessibilityHeadingLevel": "1", "text": "NewHeading"], "clear": []]]))
+            obs.invalidate(); stub.onRoute = nil
+            XCTAssertTrue(ranInTitle)
+            XCTAssertEqual(hatchCalls, 1, "usePrior=\(usePrior): same-source KVO refresh must hatch once after outer project commits")
+            XCTAssertEqual(seenTitles, ["NewHeading"])
+            if usePrior { XCTAssertEqual(detail.navigationItem.title, "AppTitle") }
+            else {
+                XCTAssertEqual(detail.navigationItem.largeTitleDisplayMode, .never)
+                XCTAssertTrue(detail.navigationItem.rightBarButtonItems?.count == 1 && detail.navigationItem.rightBarButtonItems?.first === hatchItem)
+            }
+            endCurrentSession()
+        }
+        // 2. Plain same-source isEnabled KVO during enable() fast path must not clobber hatch override on itemB.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let btnA = 970_001, btnB = 970_002
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnA, "kind": "button", "props": ["accessibilityRole": "button", "title": "A"], "handlers": ["press"]],
+                ["op": "create", "id": btnB, "kind": "button", "props": ["accessibilityRole": "button", "title": "B"], "handlers": ["press"]],
+                ["op": "children", "id": Int(header.id), "ids": header.childNodes.map { Int($0.id) } + [btnA, btnB]],
+            ]))
+            let itemA = try XCTUnwrap(detail.barItemsMade[UInt32(btnA)]?.bar), itemB = try XCTUnwrap(detail.barItemsMade[UInt32(btnB)]?.bar)
+            var hatchCalls = 0, ranA = false
+            stub.onRoute = { event, controller, _ in
+                guard controller === detail, event == .changed else { return }
+                hatchCalls += 1; itemB.isEnabled = true
+            }
+            let obs = itemA.observe(\.isEnabled, options: []) { _, _ in
+                guard !ranA else { return }
+                ranA = true; host.appearanceChanged()
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": btnA, "set": ["disabled": "true"], "clear": []],
+                ["op": "props", "id": btnB, "set": ["disabled": "true"], "clear": []],
+            ]))
+            obs.invalidate(); stub.onRoute = nil
+            XCTAssertTrue(ranA); XCTAssertEqual(hatchCalls, 1)
+            XCTAssertFalse(itemA.isEnabled); XCTAssertTrue(itemB.isEnabled)
+            endCurrentSession()
+        }
+    }
+
+    func testFullProjectionKeptItemPriorReenableWritePriorPostSetAndSearchRetire() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+
+        // 1. Full projection (heading + button disable) with .prior isEnabled observer re-enabling kept button.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let heading = try XCTUnwrap(header.childNodes.first { $0.isHeading })
+            let btnID = 970_010
+            var children = header.childNodes.map { Int($0.id) }
+            children.append(btnID)
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnID, "kind": "button", "props": ["accessibilityRole": "button", "title": "Act"], "handlers": ["press"]],
+                ["op": "children", "id": Int(header.id), "ids": children],
+            ]))
+            let item = try XCTUnwrap(detail.barItemsMade[UInt32(btnID)]?.bar)
+            var reenabledInPrior = false
+            let obs = item.observe(\.isEnabled, options: [.prior]) { _, change in
+                guard change.isPrior, !reenabledInPrior else { return }
+                reenabledInPrior = true
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": btnID, "set": [:], "clear": ["disabled"]],
+                ]))
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(heading.id), "set": ["text": "FullProjHeading"], "clear": []],
+                ["op": "props", "id": btnID, "set": ["disabled": "true"], "clear": []],
+            ]))
+            obs.invalidate()
+            XCTAssertTrue(reenabledInPrior)
+            XCTAssertTrue(item.isEnabled, "kept item re-enabled in .prior during full project() must stay enabled")
+            XCTAssertFalse(item.accessibilityTraits.contains(.notEnabled))
+            host.appearanceChanged()
+            XCTAssertTrue(item.isEnabled)
+            XCTAssertFalse(item.accessibilityTraits.contains(.notEnabled))
+            endCurrentSession()
+        }
+
+        // 2. .prior observer projects NestedHeading, then outer post-set observer writes Temporary -> OuterHeading.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let heading = try XCTUnwrap(header.childNodes.first { $0.isHeading })
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(heading.id), "set": ["text": "OuterHeading"], "clear": []],
+            ]))
+            detail.projectedSource = nil
+            detail.projectedFaces = nil
+            detail.navigationItem.title = "StartHeading"
+            var obsDepth = 0
+            var ranPrior = false
+            var ranPost = false
+            let obs = detail.navigationItem.observe(\.title, options: [.prior]) { _, change in
+                if change.isPrior {
+                    obsDepth += 1
+                    guard obsDepth == 1, !ranPrior else { return }
+                    ranPrior = true
+                    session.presenter.apply(wireBatch([
+                        ["op": "props", "id": Int(heading.id), "set": ["text": "NestedHeading"], "clear": []],
+                    ]))
+                } else {
+                    obsDepth -= 1
+                    guard obsDepth == 0, ranPrior, !ranPost else { return }
+                    ranPost = true
+                    detail.navigationItem.title = "Temporary"
+                    detail.navigationItem.title = "OuterHeading"
+                }
+            }
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertTrue(ranPrior && ranPost)
+            XCTAssertEqual(detail.navigationItem.title, "OuterHeading",
+                           "writePriorSafe must not restore intermediate post-set value 'Temporary'")
+            // Direct helper check without base kvoDepth observer.
+            let item = UINavigationItem(title: "Init")
+            var fakeEpoch: UInt64 = 1
+            var dDepth = 0
+            var dPrior = false
+            var dPost = false
+            let dObs = item.observe(\.title, options: [.prior]) { _, change in
+                if change.isPrior {
+                    dDepth += 1
+                    if dDepth == 1, !dPrior {
+                        dPrior = true
+                        fakeEpoch += 1
+                        item.title = "NestedDirect"
+                    }
+                } else {
+                    dDepth -= 1
+                    if dDepth == 0, dPrior, !dPost {
+                        dPost = true
+                        item.title = "TempDirect"
+                        item.title = "OuterDirect"
+                    }
+                }
+            }
+            _ = host.writePriorSafe(item, \.title, to: "OuterDirect", epoch: { fakeEpoch }, isLive: { true })
+            dObs.invalidate()
+            XCTAssertTrue(dPrior && dPost)
+            XCTAssertEqual(item.title, "OuterDirect", "direct writePriorSafe must keep final post-set title")
+            endCurrentSession()
+        }
+
+        // 3. searchController observer retiring stack and setting native titleView must block segmentedTitle.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let searchID = 970_020, tablistID = 970_021, tab1ID = 970_022, tab2ID = 970_023
+            var children = header.childNodes.map { Int($0.id) }
+            children.append(contentsOf: [searchID, tablistID])
+            let nativeTitle = UILabel()
+            nativeTitle.text = "NativeTitleView"
+            var retiredInSearch = false
+            let obs = detail.navigationItem.observe(\.searchController, options: []) { _, _ in
+                guard !retiredInSearch else { return }
+                retiredInSearch = true
+                if host.primaryNavigation === nav { host.primaryNavigation = nil }
+                host.tabStacks.removeValue(forKey: host.tabPanels[1])
+                host.retireStack(nav)
+                detail.navigationItem.titleView = nativeTitle
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Find"]],
+                ["op": "create", "id": tablistID, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+                ["op": "create", "id": tab1ID, "kind": "button", "props": ["accessibilityRole": "tab", "title": "All", "accessibilitySelected": "true"], "handlers": ["press"]],
+                ["op": "create", "id": tab2ID, "kind": "button", "props": ["accessibilityRole": "tab", "title": "Open"], "handlers": ["press"]],
+                ["op": "children", "id": tablistID, "ids": [tab1ID, tab2ID]],
+                ["op": "children", "id": Int(header.id), "ids": children],
+            ]))
+            obs.invalidate()
+            XCTAssertTrue(retiredInSearch)
+            XCTAssertTrue(detail.navigationItem.titleView === nativeTitle,
+                          "segmentedTitle must not replace native titleView after searchController observer retired stack")
+            endCurrentSession()
+        }
+    }
+
+    func testDeferredBackKVOSupersededDestinationAndNonReplacingPoppedRoute() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+
+        // 1. Preparing [detail] then [] on nav2 (replacesRoutes: true) inside .prior must NOT resurrect nav2 at depthAfter == 0.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let nav2 = host.makeNavigation(first: nil)
+            var hatches = 0
+            stub.onRoute = { event, controller, _ in
+                if controller === detail, event == .changed { hatches += 1 }
+            }
+            var ranPrior = false
+            let obs = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+                guard change.isPrior, !ranPrior else { return }
+                ranPrior = true
+                host.prepareRoutes([detail], in: nav2, replacesRoutes: true)
+                host.prepareRoutes([], in: nav2, replacesRoutes: true)
+            }
+            detail.navigationItem.backAction = UIAction(title: "Superseded", identifier: .init("app.superseded")) { _ in }
+            obs.invalidate()
+            stub.onRoute = nil
+            XCTAssertTrue(ranPrior)
+            XCTAssertEqual(hatches, 0, "superseded destination prepareRoutes([], replacesRoutes: true) must suppress deferred hatch")
+            host.retireStack(nav2)
+            _ = session
+            endCurrentSession()
+        }
+
+        // 2. Non-replacing prepareRoutes during .prior followed by popping detail must NOT re-project or hatch popped detail.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
+            let heading = try XCTUnwrap(header.childNodes.first { $0.isHeading })
+            var hatchesAfterPop = 0
+            var popped = false
+            stub.onRoute = { event, controller, _ in
+                if controller === detail, event == .changed, popped { hatchesAfterPop += 1 }
+            }
+            var ranPrior = false
+            let obs = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
+                guard change.isPrior, !ranPrior else { return }
+                ranPrior = true
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": Int(heading.id), "set": ["text": "MutatedBeforePop"], "clear": []],
+                ]))
+                detail.projected = nil
+                host.prepareRoutes([root, detail], in: nav)
+                nav.setViewControllers([root], animated: false)
+                popped = true
+            }
+            detail.navigationItem.backAction = UIAction(title: "Popped", identifier: .init("app.popped")) { _ in }
+            obs.invalidate()
+            stub.onRoute = nil
+            XCTAssertTrue(ranPrior && popped)
+            XCTAssertFalse(nav.viewControllers.contains { $0 === detail })
+            XCTAssertEqual(hatchesAfterPop, 0, "non-replacing deferred replay must not re-hatch a route popped off targetStack")
+            endCurrentSession()
+        }
+    }
 }
 #endif

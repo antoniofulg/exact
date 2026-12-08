@@ -87,10 +87,10 @@ export function registerAgentPillTests({ visit, withPage }) {
       [1440, 900, '9999px'],
       [840, 900, '9999px'],
       [640, 844, '9999px'],
-      [560, 844, '8px'],
-      [430, 932, '8px'],
-      [390, 844, '8px'],
-      [320, 568, '8px'],
+      [560, 844, '9999px'],
+      [430, 932, '9999px'],
+      [390, 844, '9999px'],
+      [320, 568, '9999px'],
     ]) await withPage({ viewport: { width, height } }, async page => {
       await visit(page, '/');
       const layout = await page.evaluate(() => {

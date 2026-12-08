@@ -72,7 +72,7 @@ style AgentPill
   background-color="var(--color-background-subtle)" color="var(--color-icon-default)" cursor="pointer"
   transition="background-color 140ms ease, border-color 140ms ease, color 140ms ease"
   @media (max-width: 600px)
-    border-radius="var(--radius-lg)" padding="10px 12px"
+    padding="10px 16px"
   :hover
     background-color="var(--color-background-element)"
     border-color="var(--color-icon-tertiary)"
@@ -130,9 +130,10 @@ component Avatar
     icon: string
     fill: string
     ink: string
+    ring: string
     first: bool
   view
-    view display="flex" align-items="center" justify-content="center" width=20 height=20 flex-shrink=0 border-radius="50%" border="1px solid var(--color-background-default)" background-color=fill margin-left=(first ? 0 : -4)
+    view display="flex" align-items="center" justify-content="center" width=20 height=20 flex-shrink=0 border-radius="50%" border="1px solid var(--color-background-subtle)" box-shadow=`inset 0 0 0 1px ${ring}` background-color=fill margin-left=(first ? 0 : -4)
       image icon aria-hidden=true width=12 height=12 color=ink
 
 component PrincipleCard
@@ -280,10 +281,10 @@ component Home
           text page.description margin-top=18 max-width=562 text-wrap="balance" font-size="var(--text-base)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
           button press=copyBlock("start-prompt", nav.startPrompt) appearance="none" class=AgentPill margin-top=24 background-color=(copiedId == "start-prompt" ? "var(--color-background-success)" : "var(--color-background-subtle)") border-color=(copiedId == "start-prompt" ? "var(--color-border-success)" : "var(--color-border-default)") aria-label=(copiedId == "start-prompt" ? `Teach your agent how to use Exact: ${nav.startLabel}. Copied` : `Teach your agent how to use Exact: ${nav.startLabel}. Copy prompt`) title=(copiedId == "start-prompt" ? "Copied" : "Copy prompt") testId="agent-pill"
             row flex-shrink=0 aria-hidden=true
-              Avatar(icon="symbol:icon.claude", fill="light-dark(#D77655, #D77655)", ink="light-dark(#FFFFFF, #FFFFFF)", first=true)
-              Avatar(icon="symbol:icon.codex", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", first=false)
-              Avatar(icon="symbol:icon.openai", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", first=false)
-              Avatar(icon="symbol:icon.cursor", fill="light-dark(#000000, #000000)", ink="light-dark(#FFFFFF, #FFFFFF)", first=false)
+              Avatar(icon="symbol:icon.claude", fill="light-dark(#D77655, #D77655)", ink="light-dark(#FFFFFF, #FFFFFF)", ring="rgba(255, 255, 255, 0.24)", first=true)
+              Avatar(icon="symbol:icon.codex", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", ring="rgba(0, 0, 0, 0.08)", first=false)
+              Avatar(icon="symbol:icon.openai", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", ring="rgba(0, 0, 0, 0.08)", first=false)
+              Avatar(icon="symbol:icon.cursor", fill="light-dark(#000000, #000000)", ink="light-dark(#FFFFFF, #FFFFFF)", ring="rgba(255, 255, 255, 0.24)", first=false)
             text class=AgentPillBody
               text "Teach your agent how to use Exact: "
               text nav.startLabel color=(copiedId == "start-prompt" ? "var(--color-text-success)" : "var(--color-text-default)") white-space="nowrap" testId="agent-pill-path"

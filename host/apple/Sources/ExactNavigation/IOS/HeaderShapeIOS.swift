@@ -366,7 +366,7 @@ struct HeaderShape: Equatable {
         if projected {
             let (roles, keptNodes) = Self.authoredNodes(for: rule)
             authored = keptNodes
-            authoredBack = Self.hasVisibleAuthoredBack(in: rule, roles: roles, authored: keptNodes, back: back)
+            authoredBack = Self.hasVisibleAuthoredBack(roles: roles, authored: keptNodes, back: back)
         } else {
             authored = []
             authoredBack = false
@@ -504,7 +504,7 @@ struct HeaderShape: Equatable {
     ) -> Bool {
         for child in node.authoredChildNodes {
             let f = HeaderRule.facts(child, back: back)
-            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.layer | HeaderRule.Fact.unseen) == 0 else { continue }
+            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.layer) == 0 else { continue }
             let childDescendantOptedOut = descendantOptedOut || (f & HeaderRule.Fact.authored != 0)
             let childOptedOut = headerOptedOut || childDescendantOptedOut
             let isVisibleBack = (f & HeaderRule.Fact.back != 0) && !child.hiddenWhole
@@ -562,16 +562,13 @@ struct HeaderShape: Equatable {
     }
 
     private static func hasVisibleAuthoredBack(
-        in rule: HeaderRule,
         roles: [NodeView],
         authored: [NodeView],
         back: String?
     ) -> Bool {
         guard let back else { return false }
-        let unseenIDs = Set(rule.unseen.map(ObjectIdentifier.init))
         return roles.contains { node in
             node.props["id"] == back
-                && !unseenIDs.contains(ObjectIdentifier(node))
                 && !node.hiddenWhole
                 && authored.contains { Self.inside(node, $0) }
         }
@@ -592,7 +589,7 @@ struct HeaderShape: Equatable {
         if !optedOutHeader,
            let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) {
             let (roles, authored) = Self.authoredNodes(for: rule)
-            return Self.hasVisibleAuthoredBack(in: rule, roles: roles, authored: authored, back: back)
+            return Self.hasVisibleAuthoredBack(roles: roles, authored: authored, back: back)
         }
         var seenSearch = false
         var seenSegments = false

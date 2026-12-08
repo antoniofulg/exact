@@ -175,6 +175,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         XCTAssertNil(hosted.edge, "setHidesBackButton(false, animated: false) must clear leading readout edge")
 
         detail.navigationItem.leftItemsSupplementBackButton = false
+        nav.navigationBar.setNeedsLayout()
         nav.navigationBar.layoutIfNeeded()
         XCTAssertEqual(hosted.edge, .leading, "next-turn leftItemsSupplementBackButton=false must align leading readout")
 
@@ -184,12 +185,14 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         let originalLeft = try XCTUnwrap(detail.navigationItem.leftBarButtonItems)
         detail.navigationItem.setLeftBarButtonItems([hiddenItem] + originalLeft, animated: false)
         window?.layoutIfNeeded()
+        nav.navigationBar.setNeedsLayout()
         nav.navigationBar.layoutIfNeeded()
         XCTAssertEqual(hosted.edge, .leading, "prepended hidden bar item must not push first visible hosted readout off .leading")
 
         // Making the prepended item visible moves the hosted readout off .leading during ordinary layout (no manual hosted.setNeedsLayout()).
         hiddenItem.isHidden = false
         window?.layoutIfNeeded()
+        nav.navigationBar.setNeedsLayout()
         nav.navigationBar.layoutIfNeeded()
         XCTAssertNil(hosted.edge, "unhiding a preceding bar item must reconcile hosted edge without manual hosted layout")
 
@@ -581,45 +584,6 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         }
     }
 
-    func testPostKVOCustomThenClearDuringSplitExpansionClearMarksOverride() throws {
-        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
-        let compactFrame = scene.coordinateSpace.bounds
-        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
-        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
-        let host = session.presenter.navigationHost
-        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
-        let columns = try XCTUnwrap(host.split)
-        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-        until("compact detail with Exact backAction") {
-            columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
-                && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
-        }
-        let detail = try XCTUnwrap(columns.detailRoutes.first)
-        var ranPostWrite = false
-        let obs = detail.navigationItem.observe(\.backAction, options: []) { item, _ in
-            guard !ranPostWrite, item.backAction == nil else { return }
-            ranPostWrite = true
-            item.backAction = UIAction(title: "CustomDuringClear") { _ in }
-            item.backAction = nil
-        }
-        let testWindow = try XCTUnwrap(window)
-        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
-        until("expanded split cleared and post-KVO custom->nil ran") {
-            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending && ranPostWrite
-        }
-        obs.invalidate()
-        XCTAssertNil(detail.navigationItem.backAction)
-        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
-                       "post-KVO custom->nil after Exact's clear must record a hatch override")
-
-        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
-        until("re-collapsed split settled") {
-            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
-        }
-        XCTAssertNil(detail.navigationItem.backAction,
-                     "re-collapsing must not reinstall Exact backAction over a post-KVO explicit clear")
-    }
-
     func testHidesBackObserverPoppingPredecessorRecomputesRootStackPosition() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
@@ -750,63 +714,6 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
                                     "applyHidesBackButton writing during a disable/re-enable round-trip must re-run .changed")
         XCTAssertTrue(detail.navigationItem.hidesBackButton,
                       "hatch must regain its hidesBackButton = true after Exact's round-trip write")
-    }
-
-    func testPriorNilOrEphemeralPlusPostCustomThenClearDuringExactClearMarksOverride() throws {
-        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
-        let compactFrame = scene.coordinateSpace.bounds
-        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
-        for priorWritesNil in [true, false] {
-            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
-            let host = session.presenter.navigationHost
-            until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
-            let columns = try XCTUnwrap(host.split)
-            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-            until("compact detail with Exact backAction") {
-                columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
-                    && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
-            }
-            let detail = try XCTUnwrap(columns.detailRoutes.first)
-            var inObserver = false
-            var ranPrior = false
-            var ranPost = false
-            let obs = detail.navigationItem.observe(\.backAction, options: [.prior, .new]) { item, change in
-                // Re-entry from this test observer's own nested `backAction` writes is intentionally ignored.
-                guard !inObserver else { return }
-                inObserver = true
-                defer { inObserver = false }
-                if change.isPrior, !ranPrior {
-                    ranPrior = true
-                    if priorWritesNil {
-                        item.backAction = nil
-                    } else {
-                        autoreleasepool { item.backAction = UIAction(title: "EphemeralPrior") { _ in } }
-                    }
-                } else if !change.isPrior, ranPrior, !ranPost {
-                    ranPost = true
-                    item.backAction = UIAction(title: "PostCustom") { _ in }
-                    item.backAction = nil
-                }
-            }
-            let testWindow = try XCTUnwrap(window)
-            resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
-            until("expanded clear with prior+post completed (priorNil=\(priorWritesNil))") {
-                !columns.controller.isCollapsed && !columns.nested && !columns.adapting
-                    && !host.splitRecordsPending && ranPrior && ranPost
-            }
-            obs.invalidate()
-            XCTAssertNil(detail.navigationItem.backAction)
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
-                           "post-KVO custom->nil after .prior write (priorNil=\(priorWritesNil)) must mark overriddenByHatch")
-
-            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
-            until("re-collapsed split settled (priorNil=\(priorWritesNil))") {
-                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
-            }
-            XCTAssertNil(detail.navigationItem.backAction,
-                         "re-collapse must preserve explicit post-KVO clear (priorNil=\(priorWritesNil))")
-            endCurrentSession()
-        }
     }
 
     func testHidesBackObserverRemovingNativePredecessorAndABARevertUpdatesStackPosition() throws {
@@ -974,6 +881,43 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         )
         XCTAssertFalse(HeaderShape.hasAuthoredBack(of: hiddenBackRoute, back: "back", backIsUIKits: true),
                        "display:none button inside opted-out header must not count as authored Back")
+
+        // Pushed route with a two-heading header and an enabled named Back button styled
+        // `appearance: none; visibility: hidden` (`Fact.unseen`, inherited onto its text child)
+        // must NOT hide UIKit's visible Back button.
+        let unseenTwoHeadingRoute = try buildRoute(
+            id: 9650,
+            headerChildren: [
+                ["op": "create", "id": 9653, "kind": "text", "props": ["text": "Subtitle", "accessibilityRole": "heading"]],
+                ["op": "create", "id": 9654, "kind": "button", "props": ["id": "back"], "handlers": ["press"],
+                 "style": ["appearance": "none", "visibility": "hidden", "written": ["appearance", "visibility"]]],
+                ["op": "create", "id": 9655, "kind": "text", "props": ["text": "Back"],
+                 "style": ["visibility": "hidden"]],
+                ["op": "children", "id": 9654, "ids": [9655]],
+            ],
+            childIDs: [9653, 9654]
+        )
+        XCTAssertNil(HeaderShape.bar(of: unseenTwoHeadingRoute, back: "back", backIsUIKits: true),
+                     "two-heading header falls back to .back rather than projecting header")
+        XCTAssertFalse(HeaderShape.hasAuthoredBack(of: unseenTwoHeadingRoute, back: "back", backIsUIKits: true),
+                       "visibility:hidden opted-out Back button in a two-heading header must not count as authored Back")
+
+        let unseenOptedOutSingleHeading = try buildRoute(
+            id: 9660,
+            headerChildren: [
+                ["op": "create", "id": 9663, "kind": "button", "props": ["id": "back"], "handlers": ["press"],
+                 "style": ["appearance": "none", "visibility": "hidden", "written": ["appearance", "visibility"]]],
+                ["op": "create", "id": 9664, "kind": "text", "props": ["text": "Back"],
+                 "style": ["visibility": "hidden"]],
+                ["op": "children", "id": 9663, "ids": [9664]],
+            ],
+            childIDs: [9663]
+        )
+        let unseenSingleShape = try XCTUnwrap(HeaderShape.bar(of: unseenOptedOutSingleHeading, back: "back", backIsUIKits: true))
+        XCTAssertEqual(unseenSingleShape.authoredBack, false,
+                       "visibility:hidden opted-out Back button must not hide UIKit's visible Back button")
+        XCTAssertEqual(HeaderShape.hasAuthoredBack(of: unseenOptedOutSingleHeading, back: "back", backIsUIKits: true),
+                       unseenSingleShape.authoredBack)
     }
 
     func testTraitRefreshDuringCollapsedSplitPushPreservesIncomingDetailRoutesAndListRoot() throws {

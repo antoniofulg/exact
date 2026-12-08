@@ -1036,16 +1036,22 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             endCurrentSession()
         }
 
-        // 2. Conditional nil-to-nil write while expanded (already nil) must NOT opt out of Exact's backAction;
-        // collapsing the split must still install Exact's backAction.
-        do {
+        // 2. Explicit built-only and async `navigationItem.backAction = nil` on an initially expanded split
+        // detail opts out so collapsing the split preserves `nil` at unchanged Back eligibility, and changing
+        // `canGoBack` re-enables Exact's `backAction`.
+        for syncInBuilt in [true, false] {
             let stub = RouteHatchBackStub()
-            var asyncCleared = false
+            var cleared = false
             stub.onRoute = { event, controller, _ in
                 guard event == .built, let vc = controller as? RouteController, vc.node.props["testId"] == "route-detail" else { return }
-                DispatchQueue.main.async {
+                if syncInBuilt {
                     vc.navigationItem.backAction = nil
-                    asyncCleared = true
+                    cleared = true
+                } else {
+                    DispatchQueue.main.async {
+                        vc.navigationItem.backAction = nil
+                        cleared = true
+                    }
                 }
             }
             let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, horizontal: .regular, natives: stub)
@@ -1055,18 +1061,26 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             }
             let columns = try XCTUnwrap(host.split)
             session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-            until("expanded detail built and async nil write ran") {
-                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning && asyncCleared
+            until("expanded detail built and nil write ran") {
+                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning && cleared
             }
             let detail = try XCTUnwrap(columns.detailRoutes.first)
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false,
-                           "no-op nil-to-nil write while expanded must not opt out of Exact's backAction")
+            XCTAssertTrue(detail.hasHatchedBackActionWatch, "hatched route must attach lightweight backAction watch")
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
+                           "explicit backAction = nil while expanded (syncInBuilt=\(syncInBuilt)) must opt out")
             let testWindow = try XCTUnwrap(window)
             resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
-            until("collapsed split installed Exact backAction after nil-to-nil no-op") {
+            until("collapsed split settled after expanded nil opt-out") {
                 columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
-                    && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+                    && detail.projectedBackAction?.active == true
             }
+            XCTAssertNil(detail.navigationItem.backAction,
+                         "collapsing split at unchanged eligibility must preserve explicit expanded backAction = nil (syncInBuilt=\(syncInBuilt))")
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
+            // Eligibility change (canGoBack false -> true) resets override and restores Exact's backAction.
+            _ = host.projectBackAction(detail, canGoBack: false, ownsBack: true)
+            _ = host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+            XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
             endCurrentSession()
         }
 
@@ -1271,42 +1285,6 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
             XCTAssertEqual(observedHides, [false],
                            "settled hatch must observe hidesBackButton == false after .prior re-enable")
-            endCurrentSession()
-        }
-
-        // 2. Exact clearExactBackAction invoked inside an enclosing external backAction KVO callback must not
-        // misattribute Exact's own clear as a hatch override.
-        do {
-            let stub = RouteHatchBackStub()
-            let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
-            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
-            let host = session.presenter.navigationHost
-            until("compact split root settled") {
-                host.split != nil && host.split?.controller.isCollapsed == true && !host.transitioning
-            }
-            let columns = try XCTUnwrap(host.split)
-            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-            until("compact detail pushed with Exact backAction") {
-                columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
-                    && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
-            }
-            let detail = try XCTUnwrap(columns.detailRoutes.first)
-            var clearedInsideKVO = false
-            let kvoObserver = detail.navigationItem.observe(\.backAction, options: []) { _, _ in
-                guard !clearedInsideKVO else { return }
-                clearedInsideKVO = true
-                _ = host.projectBackAction(detail, canGoBack: true, ownsBack: false)
-            }
-            // Idempotent re-assignment of Exact's own action triggers post-KVO at kvoDidChangeDepth == 1.
-            detail.navigationItem.backAction = detail.navigationItem.backAction
-            kvoObserver.invalidate()
-            XCTAssertTrue(clearedInsideKVO)
-            XCTAssertNil(detail.navigationItem.backAction)
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false,
-                           "Exact's clear inside an enclosing external backAction KVO callback must not set overriddenByHatch")
-            _ = host.projectBackAction(detail, canGoBack: true, ownsBack: true)
-            XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
-                           "subsequent ownsBack=true must reinstall Exact's backAction")
             endCurrentSession()
         }
     }

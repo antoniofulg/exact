@@ -886,7 +886,7 @@ extension NavigationHost {
                 guard !stackRetired() else { return }
                 let needsRetry = preparePasses[stackID]?.retryRouteIDs.contains(ObjectIdentifier(c)) == true
                 #if os(iOS)
-                let searchDeferred = c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 || c.searchControllerAttachPending
+                let searchDeferred = c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0
                 let stillCurrentEpoch = c.prepareEpoch == prepareEpoch && !needsRetry && !searchDeferred
                 #else
                 let stillCurrentEpoch = !needsRetry
@@ -917,9 +917,10 @@ extension NavigationHost {
             } else if updatesAuthoritative {
                 let stateSignature = snap.activeRoutes.enumerated().map { idx, r -> PendingRouteSignature in
                     let pos = positionKey(at: idx)
-                    let (rShape, rBar) = barShape(of: r, in: nav)
+                    let rPushed = idx + pos.front > 0 || detail
+                    let (rShape, rBar) = barShape(of: r, in: nav, pushed: rPushed)
                     let rAuthoredBack = authoredBack(of: r, shape: rShape)
-                    let rCanGoBack = canInvokeBack(from: r.node) && !rAuthoredBack
+                    let rCanGoBack = (idx > 0 || detail ? canInvokeBack(from: r.node) : pos.front > 0) && !rAuthoredBack
                     let desiredSource = BarSource(
                         bar: rBar, family: rShape?.family,
                         authored: rShape?.authored.map(\.id) ?? [],
@@ -929,7 +930,7 @@ extension NavigationHost {
                         leading: rShape?.leading.map(\.source) ?? [],
                         trailing: rShape?.trailing.map(\.source) ?? [],
                         group: rShape?.group?.source ?? "",
-                        canGoBack: rCanGoBack, pushed: r.pushed, authoredBack: rAuthoredBack
+                        canGoBack: rCanGoBack, pushed: rPushed, authoredBack: rAuthoredBack
                     )
                     #if os(iOS)
                     let hidesBack = r.projectedHidesBack
@@ -947,7 +948,7 @@ extension NavigationHost {
                         index: pos.index,
                         count: pos.count,
                         front: pos.front,
-                        pushed: r.pushed,
+                        pushed: rPushed,
                         listRootID: pos.listRootID,
                         successorID: pos.successorID,
                         desiredSource: desiredSource,
@@ -985,9 +986,10 @@ extension NavigationHost {
     }
 
     /// The header shape and the bar a route shows in its stack
-    func barShape(of c: RouteController, in nav: UINavigationController?) -> (HeaderShape?, NavigationRules.Bar) {
+    func barShape(of c: RouteController, in nav: UINavigationController?, pushed: Bool? = nil) -> (HeaderShape?, NavigationRules.Bar) {
         guard nav.map(barShows) ?? false else { return (nil, .hidden) }
-        return (HeaderShape.bar(of: c.node, back: backName, backIsUIKits: c.pushed), bar(of: c.node, pushed: c.pushed))
+        let isPushed = pushed ?? c.pushed
+        return (HeaderShape.bar(of: c.node, back: backName, backIsUIKits: isPushed), bar(of: c.node, pushed: isPushed))
     }
 
     /// An app changed `c`'s top or bottom selection, from a hatch, a menu action or anywhere else,
@@ -1288,8 +1290,28 @@ extension NavigationHost {
                              resultsOwner: RouteController?,
                              stillCurrent: @escaping @MainActor () -> Bool) {
         // A covered ordinary route keeps its search until its bar returns.
-        if let search = c.search,
-           search.results?.owner !== resultsOwner || (search.field !== field && (field != nil || !covered || search.paired)) {
+        let needsDetach = c.search.map {
+            $0.results?.owner !== resultsOwner || ($0.field !== field && (field != nil || !covered || $0.paired))
+        } ?? false
+        let needsAttach = field != nil && (c.search == nil || needsDetach)
+        var enteredPlacement = false
+        if needsDetach || needsAttach {
+            // Re-entry while detaching or attaching search defers until the outer search write commits.
+            if c.searchPlacementDepth > 0 || c.writingSearchControllerDepth > 0 {
+                if c.deferredSearchHatchHost == nil { c.deferredSearchHatchHost = self }
+                if c.deferredSearchHatchStack == nil { c.deferredSearchHatchStack = c.stack ?? c.arriving }
+                return
+            }
+            c.searchPlacementDepth += 1
+            enteredPlacement = true
+        }
+        defer {
+            if enteredPlacement {
+                c.searchPlacementDepth = max(0, c.searchPlacementDepth - 1)
+                c.flushDeferredSearchHatchIfReady()
+            }
+        }
+        if needsDetach, let search = c.search {
             c.detachSearch()
             guard stillCurrent() else { return }
             let transition = search.controller.transitionCoordinator ?? c.navigationController?.transitionCoordinator
@@ -1300,19 +1322,9 @@ extension NavigationHost {
             }
         }
         guard let field else { return }
-        if c.search == nil, c.searchPlacementDepth > 0 { return }
         let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
                                              detailPlacement: field.props["searchResultsPlacement"] == "detail")
-        var enteredPlacement = false
-        defer {
-            if enteredPlacement {
-                c.searchPlacementDepth = max(0, c.searchPlacementDepth - 1)
-                c.flushDeferredSearchHatchIfReady()
-            }
-        }
         if c.search !== search {
-            c.searchPlacementDepth += 1
-            enteredPlacement = true
             if #available(iOS 26.0, *) {
                 let external = !search.paired
                 if c.navigationItem.searchBarPlacementAllowsExternalIntegration != external {
@@ -1326,17 +1338,13 @@ extension NavigationHost {
             }
             search.field = field
             c.search = search
-            c.searchControllerAttachPending = true
             c.withSearchControllerWrite {
                 // Preserve any app-owned searchController already installed (for example across
                 // bar hide/show or search-field replacement).
                 if c.navigationItem.searchController == nil {
                     c.navigationItem.searchController = search.controller
                 }
-                if c.search === search {
-                    c.searchControllerAttachPending = false
-                    c.definesPresentationContext = true
-                } else if c.navigationItem.searchController === search.controller {
+                if c.search !== search, c.navigationItem.searchController === search.controller {
                     // A re-entrant pass detached or replaced `c.search` while `searchController` was
                     // assigned; clear our retired controller so it is not stranded on `navigationItem`.
                     c.navigationItem.searchController = nil
@@ -1344,14 +1352,12 @@ extension NavigationHost {
             }
             guard stillCurrent() else { return }
         }
-        if !c.searchControllerAttachPending {
-            c.definesPresentationContext = true
-            #if EXACT_AGENT
-            if #available(iOS 26.0, *), search.paired {
-                c.navigationItem.searchBarPlacementBarButtonItem.accessibilityIdentifier = "exact-search-button-\(field.id)"
-            }
-            #endif
+        c.definesPresentationContext = true
+        #if EXACT_AGENT
+        if #available(iOS 26.0, *), search.paired {
+            c.navigationItem.searchBarPlacementBarButtonItem.accessibilityIdentifier = "exact-search-button-\(field.id)"
         }
+        #endif
         search.field = field
         if #available(iOS 26.0, *) {
             let placement: UINavigationItem.SearchBarPlacement = field.props["searchStyle"] == "minimized" ? .integratedButton : .automatic

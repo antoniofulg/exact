@@ -71,18 +71,16 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// premature same-source `routeHatch` calls before writes commit.
     var inFlightProject: (source: BarSource, epoch: UInt64)?
     #if os(iOS)
-    /// True while Exact's initial `navigationItem.searchController` attach is pending completion.
-    var searchControllerAttachPending = false
-    /// Nesting counter while `searchField` is inside iOS 26 placement setters before `c.search` is assigned.
+    /// Nesting counter while `searchField` is detaching, configuring placement, or attaching `c.search`.
     var searchPlacementDepth = 0
     /// Nesting counter while Exact is writing `navigationItem.searchController` (attach or detach) so
     /// re-entrant `prepareRoutes` defers `routeHatch` until after the outer setter commits.
     var writingSearchControllerDepth = 0
-    /// Deferred `routeHatch` target recorded when `hatchRoute` ran mid-search attachment or placement.
+    /// Deferred `routeHatch` target recorded when `hatchRoute` or `searchField` ran mid-search sync.
     weak var deferredSearchHatchStack: UIViewController?
     weak var deferredSearchHatchHost: NavigationHost?
     #endif
-    /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from title/bar observers abort stale outer writes.
+    /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from an app's observer or hatch abort stale outer writes.
     var projectEpoch: UInt64 = 0
     /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
     var hatchEpoch: UInt64 = 0
@@ -230,16 +228,25 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         trackedHostedViews = []
     }
 
+    private static var backActionMarkerCounter: UInt64 = 0
+
     func installExactBackAction(_ action: UIAction) -> (installed: UIAction?, replaced: Bool) {
         let wasWriting = writingBackAction
         writingBackAction = true
         defer { writingBackAction = wasWriting }
+        Self.backActionMarkerCounter &+= 1
+        let marker = "exact.back.write.\(Self.backActionMarkerCounter)"
+        action.accessibilityIdentifier = marker
         navigationItem.backAction = action
         let current = navigationItem.backAction
-        // `UINavigationItem.backAction` is `@NSCopying`, so UIKit stores a copy whose object
-        // identity remains stable across later reads; keep that copied instance for ownership checks.
-        let replaced = current == nil || current?.identifier != action.identifier || current?.title != action.title
-        return (replaced ? nil : current, replaced)
+        // `UINavigationItem.backAction` is `@NSCopying`, so UIKit stores a copy that preserves
+        // `accessibilityIdentifier`. Matching the per-write marker distinguishes Exact's copy
+        // from an observer's same-title/same-identifier wrapper; clearing it keeps accessibility clean.
+        if current?.accessibilityIdentifier == marker {
+            current?.accessibilityIdentifier = nil
+            return (current, false)
+        }
+        return (nil, true)
     }
 
     func clearExactBackAction() -> Bool {

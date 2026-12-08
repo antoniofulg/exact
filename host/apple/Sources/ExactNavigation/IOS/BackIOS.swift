@@ -311,8 +311,8 @@ extension NavigationHost {
             return true
         } else if existing != nil, state?.owns(existing) == true {
             route.projected = nil
-            let replacedByObserver = route.clearExactBackAction()
-            if replacedByObserver {
+            let replacedDuringWrite = route.clearExactBackAction()
+            if replacedDuringWrite {
                 route.projectedBackAction?.overriddenByHatch = true
             }
             return true
@@ -468,7 +468,7 @@ extension NavigationHost {
             c.hidesBackDeferCount = 0
             return .settled(resolved)
         }
-        // Defer projection and hatch to the next turn while under budget so finite observers converge cleanly.
+        // Defer projection and hatch to the next turn while under budget so an app's observer or hatch converges cleanly.
         if c.hidesBackDeferCount < Self.hidesBackDeferLimit {
             c.hidesBackDeferCount += 1
             let prepareEpoch = c.prepareEpoch
@@ -484,7 +484,7 @@ extension NavigationHost {
             }
             return .deferNextTurn
         }
-        // Retry budget exhausted by a non-converging observer: run one final step and keep
+        // Retry budget exhausted by an app's oscillating observer or hatch: run one final step and keep
         // `backAction` consistent with `hidesBackButton`, then let header/items project.
         switch reconcileBackStep(c, resolved: resolved, wasManaged: wasManaged, columns: columns,
                                  detail: detail, resolve: resolve, position: position,
@@ -643,7 +643,7 @@ extension NavigationHost {
         // Re-entry while `backAction` or `hidesBackButton` is being written returns early;
         // search attachment or placement defers until `searchField` finishes committing `c.search`.
         if c.writingBackAction || c.writingHidesBack { return false }
-        if c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 || c.searchControllerAttachPending {
+        if c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 {
             c.deferredSearchHatchStack = stack
             c.deferredSearchHatchHost = self
             return false

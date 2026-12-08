@@ -321,7 +321,7 @@ extension NavigationHost {
 
 extension RouteController {
     func flushDeferredSearchHatchIfReady() {
-        guard writingSearchControllerDepth == 0, searchPlacementDepth == 0, !searchControllerAttachPending,
+        guard writingSearchControllerDepth == 0, searchPlacementDepth == 0,
               let stack = deferredSearchHatchStack, let flushHost = deferredSearchHatchHost else { return }
         deferredSearchHatchStack = nil
         deferredSearchHatchHost = nil
@@ -340,13 +340,12 @@ extension RouteController {
     func detachSearch() {
         guard let search else { return }
         self.search = nil
-        searchControllerAttachPending = false
         search.field = nil
         search.editorBoundsObservation = nil
         search.results?.bind(nil)
         withSearchControllerWrite {
             search.close()
-            if self.search == nil, navigationItem.searchController === search.controller {
+            if navigationItem.searchController === search.controller {
                 navigationItem.searchController = nil
             }
         }

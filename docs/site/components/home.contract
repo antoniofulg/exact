@@ -185,7 +185,7 @@ component CommandLine
         row
           text `// ${comment}` font-family="var(--font-mono)" font-size="var(--text-sm)" line-height=1.5 letter-spacing="-0.02em"
 
-fn cliCommands(): string = "git clone https://github.com/expo/exact.git && cd exact\nbun scripts/exact.mjs new ../hello && cd ../hello\nbun exact.mjs test web\nbun exact.mjs web"
+fn cliCommands(): string = "git clone https://github.com/expo/exact.git && cd exact\nbun scripts/exact.mjs setup\nbun scripts/exact.mjs new ../hello && cd ../hello\nbun exact.mjs test web\nbun exact.mjs web"
 
 fn platformCommands(): string = "bun exact.mjs pattern site\nbun exact.mjs ios --run\nbun exact.mjs mac --run\nbun exact.mjs agent web tree"
 
@@ -242,11 +242,11 @@ component Setup
       column align-self="stretch" border="0.5px solid var(--color-border-default)" border-radius=12 background-color="var(--color-background-code)" overflow="hidden"
         row align-items="center" justify-content="space-between" gap=12 padding="0 6px 0 16px" border-bottom="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
           row role="tablist" aria-label="Set up Exact" gap=18 overflow-x="auto"
-            button id="setup-tab-prompt" press=pickPrompt key=tabKey appearance="none" role="tab" aria-selected=(tab == "prompt") aria-controls="setup-panel-prompt" class=(tab == "prompt" ? SetupTabActive : SetupTab) testId="setup-tab-prompt"
+            button id="setup-tab-prompt" press=pickPrompt key=tabKey appearance="none" role="tab" aria-selected=(tab == "prompt") class=(tab == "prompt" ? SetupTabActive : SetupTab) testId="setup-tab-prompt"
               text "Agent prompt" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            button id="setup-tab-cli" press=pickCli key=tabKey appearance="none" role="tab" aria-selected=(tab == "cli") aria-controls="setup-panel-cli" class=(tab == "cli" ? SetupTabActive : SetupTab) data-markdown-ignore="true" testId="setup-tab-cli"
+            button id="setup-tab-cli" press=pickCli key=tabKey appearance="none" role="tab" aria-selected=(tab == "cli") class=(tab == "cli" ? SetupTabActive : SetupTab) data-markdown-ignore="true" testId="setup-tab-cli"
               text "CLI" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
-            button id="setup-tab-platforms" press=pickPlatforms key=tabKey appearance="none" role="tab" aria-selected=(tab == "platforms") aria-controls="setup-panel-platforms" class=(tab == "platforms" ? SetupTabActive : SetupTab) data-markdown-ignore="true" testId="setup-tab-platforms"
+            button id="setup-tab-platforms" press=pickPlatforms key=tabKey appearance="none" role="tab" aria-selected=(tab == "platforms") class=(tab == "platforms" ? SetupTabActive : SetupTab) data-markdown-ignore="true" testId="setup-tab-platforms"
               text "Web & native" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"
           row align-items="center" gap=4 flex-shrink=0
             if tab == "prompt"
@@ -261,9 +261,10 @@ component Setup
           else
             text (prompt.split("\n").slice(0, 4).join("\n")) class=Prompt mask-image="linear-gradient(to bottom, black 55%, transparent)" testId="setup-prompt"
         column id="setup-panel-cli" role="tabpanel" aria-labelledby="setup-tab-cli" display=(tab == "cli" ? "flex" : "none") aria-hidden=(tab != "cli") gap=14 padding="18px 18px 20px" overflow-x="auto" data-markdown-ignore="true" testId="setup-cli-panel"
-          text "Clone the checkout, scaffold an app, verify it in Chrome, and start the 100 ms dev loop." font-size="var(--text-sm)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
+          text "Clone and set up the checkout, scaffold an app, verify it in Chrome, and start the 100 ms dev loop." font-size="var(--text-sm)" font-weight=500 line-height=1.45 color="var(--color-text-secondary)"
           column gap=10
             CommandLine(command="git clone https://github.com/expo/exact.git && cd exact", comment="Clone the Exact checkout", href="/start")
+            CommandLine(command="bun scripts/exact.mjs setup", comment="Install the toolchain once", href="/start")
             CommandLine(command="bun scripts/exact.mjs new ../hello && cd ../hello", comment="Scaffold and enter a new app", href="/start")
             CommandLine(command="bun exact.mjs test web", comment="Drive and verify in Chrome", href="/recipes/tests")
             CommandLine(command="bun exact.mjs web", comment="Start the web dev loop", href="/recipes/website")

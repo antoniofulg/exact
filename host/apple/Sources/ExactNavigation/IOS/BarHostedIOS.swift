@@ -335,8 +335,7 @@ final class BarHosted: LiftedNodes {
         presenter.dragIn?.sync()
         _ = view.refit()
         presenter.owners.publish()
-        guard style(i, stillCurrent: stillCurrent),
-              MainActor.assumeIsolated({ stillCurrent?() != false }) else { return entry.item }
+        _ = style(i, stillCurrent: stillCurrent)
         return entry.item
     }
 
@@ -344,10 +343,12 @@ final class BarHosted: LiftedNodes {
     func style(_ i: HeaderShape.Item,
                stillCurrent: (@MainActor () -> Bool)? = nil) -> Bool {
         guard let entry = hosted[i.id] else { return true }
+        let current = { MainActor.assumeIsolated { stillCurrent?() != false } }
         entry.item.accessibilityIdentifier = i.testId
-        guard MainActor.assumeIsolated({ stillCurrent?() != false }) else { return false }
+        guard current() else { return false }
         // Leave spring loading to the hosted view's own interaction, which a `springload="true"` button carries (LLP 1094.002 D5)
         entry.item.isSpringLoaded = false
+        guard current() else { return false }
         hosted[i.id]?.actionable = i.actionable
         if i.actionable {
             // A hosted button that acts keeps what a bar button has: its `BarPress`, its pull-down
@@ -355,13 +356,17 @@ final class BarHosted: LiftedNodes {
             // overflow `menuRepresentation` that acts (LLP 1094.002 D5).
             let label = i.label ?? (i.title.isEmpty ? nil : i.title)
             entry.item.accessibilityLabel = label
-            guard MainActor.assumeIsolated({ stillCurrent?() != false }) else { return false }
+            guard current() else { return false }
             entry.item.isEnabled = !i.disabled
-            guard MainActor.assumeIsolated({ stillCurrent?() != false }) else { return false }
+            guard current() else { return false }
             if i.disabled || i.accessibilityDisabled { entry.item.accessibilityTraits.insert(.notEnabled) }
             else { entry.item.accessibilityTraits.remove(.notEnabled) }
             entry.item.accessibilityTraits.insert(.button)
-            if #available(iOS 26.0, *) { entry.item.hidesSharedBackground = false }
+            guard current() else { return false }
+            if #available(iOS 26.0, *) {
+                entry.item.hidesSharedBackground = false
+                guard current() else { return false }
+            }
             let press = entry.press ?? BarPress(i.id, navigation)
             hosted[i.id]?.press = press
             if i.menu, let node = presenter.views[i.id] {
@@ -370,13 +375,16 @@ final class BarHosted: LiftedNodes {
                     route?.navigationController.flatMap { navigation?.shownBar(of: $0) }
                 })
                 entry.item.menuRepresentation = menu
+                guard current() else { return false }
                 entry.item.preferredMenuElementOrder = MenuHost.order(i.menuOrder)
+                guard current() else { return false }
             } else {
                 let title = label ?? i.title
                 let attrs: UIMenuElement.Attributes = i.disabled ? .disabled : []
                 entry.item.menuRepresentation = title.isEmpty ? nil : UIAction(title: title, attributes: attrs) { _ in
                     press.press()
                 }
+                guard current() else { return false }
             }
             syncHostedSpringLoad(i)
             return true
@@ -384,7 +392,10 @@ final class BarHosted: LiftedNodes {
         detachHostedSpringLoad(i.id)
         // A readout presses nothing: it is content on the bar, with no glass
         // (D4); a material it writes is its own.
-        if #available(iOS 26.0, *) { entry.item.hidesSharedBackground = true }
+        if #available(iOS 26.0, *) {
+            entry.item.hidesSharedBackground = true
+            guard current() else { return false }
+        }
         name(i.id)
         return true
     }

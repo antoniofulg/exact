@@ -819,33 +819,36 @@ extension NavigationHost {
     /// or a subtitle before iOS 26, is a drawn title view. A tablist's
     /// segments take the title view first (§9.8). What a hatch set instead —
     /// another title view, its own subtitle — is left alone.
-    func richTitle(_ shape: HeaderShape?, in c: RouteController) {
+    @discardableResult
+    func richTitle(_ shape: HeaderShape?, in c: RouteController) -> Bool {
         let item = c.navigationItem
         let group = HeaderShape.presented(shape?.group, segments: shape?.segments)
         let drawn = group?.drawn ?? false
+        var wrote = false
         // tvOS's navigation item has no subtitle.
         #if !os(tvOS)
         if #available(iOS 26.0, *) {
             let subtitle = drawn ? nil : group?.subtitle
             if subtitle != c.subtitle {
-                if item.subtitle == c.subtitle { item.subtitle = subtitle }
+                if item.subtitle == c.subtitle { item.subtitle = subtitle; wrote = true }
                 c.subtitle = subtitle
             }
         }
         #endif
         guard drawn, let group, let shape else {
             titleOpacity.unbind(route: c)
-            if let old = c.titleView, item.titleView === old { item.titleView = nil }
+            if let old = c.titleView, item.titleView === old { item.titleView = nil; wrote = true }
             c.titleView = nil
-            return
+            return wrote
         }
         let view = c.titleView ?? HeaderTitleView(host: self)
         view.update(group, title: shape.title, ink: shape.heading?.ownUIColor("text_color") ?? .label)
         titleOpacity.bind(route: c, nodeIDs: group.opacityNodeIDs)
         if c.titleView !== view {
             c.titleView = view
-            if item.titleView == nil { item.titleView = view }
+            if item.titleView == nil { item.titleView = view; wrote = true }
         }
+        return wrote
     }
 
     func presentOpacity(_ node: NodeView, alphaBefore: CGFloat) {

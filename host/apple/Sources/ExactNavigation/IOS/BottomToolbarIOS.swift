@@ -17,9 +17,10 @@ extension NavigationHost {
         }
     }
 
-    func projectBottomToolbar(_ c: RouteController, in nav: UINavigationController?) {
+    @discardableResult
+    func projectBottomToolbar(_ c: RouteController, in nav: UINavigationController?) -> Bool {
         let rows = nav != nil && !ExactEnv.authoredChrome ? bottomRows(of: c) : []
-        guard !rows.isEmpty || c.bottomToolbar != nil else { return }
+        guard !rows.isEmpty || c.bottomToolbar != nil else { return false }
         let previous = c.liftedBottomRows
         let changed = !previous.elementsEqual(rows, by: ===)
         if changed {
@@ -28,11 +29,12 @@ extension NavigationHost {
             }
         }
         guard let row = rows.first else {
+            let hadItems = c.toolbarItems?.isEmpty == false
             c.bottomToolbar = nil
             c.setToolbarItems(nil, animated: false)
             if let nav { layoutToolbarBadges(in: nav) }
             presenter.controls.syncShown()
-            return
+            return hadItems || changed
         }
         if rows.count > 1 {
             reportOnce("navigation: route \(c.key) has multiple bottom toolbars; UIKit shows the first row")
@@ -64,8 +66,13 @@ extension NavigationHost {
             store.barSpaces[id] = space
             return space
         }
-        if !Self.same(c.toolbarItems, items) { c.setToolbarItems(items, animated: false) }
+        var wrote = false
+        if !Self.same(c.toolbarItems, items) {
+            c.setToolbarItems(items, animated: false)
+            wrote = true
+        }
         if let nav { layoutToolbarBadges(in: nav) }
+        return wrote
     }
 
     func showBottomToolbar(_ nav: UINavigationController, for route: RouteController?, animated: Bool) {

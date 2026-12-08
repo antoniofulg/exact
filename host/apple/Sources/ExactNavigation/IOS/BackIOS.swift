@@ -634,18 +634,25 @@ extension NavigationHost {
     func flushDeferredSearchHatch(for c: RouteController, in stack: UIViewController) {
         guard livePresenter != nil, isProjectableRoute(c, wasManaged: isLiveRoute(c)) else { return }
         if let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return }
+        let stackID = ObjectIdentifier(stack)
         let installed = stack.stackRoutes.compactMap { $0 as? RouteController }
-        let liveRoutes: [RouteController]
-        if let pass = preparePasses[ObjectIdentifier(stack)] {
+        if var pass = preparePasses[stackID] {
             let navMutated = stack is UINavigationController
                 && !installed.elementsEqual(pass.baselineNavRoutes, by: ===)
                 && !installed.elementsEqual(pass.routes, by: ===)
-            liveRoutes = navMutated ? installed : pass.routes
-        } else {
-            liveRoutes = installed
+            if navMutated {
+                pass.routes = installed
+                pass.baselineNavRoutes = installed
+                pass.epoch &+= 1
+            }
+            if pass.routes.contains(where: { $0 === c }) {
+                pass.retryRouteIDs.insert(ObjectIdentifier(c))
+            }
+            preparePasses[stackID] = pass
+            return
         }
-        guard liveRoutes.contains(where: { $0 === c }) else { return }
-        prepareRoutes(liveRoutes, in: stack)
+        guard installed.contains(where: { $0 === c }) else { return }
+        prepareRoutes(installed, in: stack)
     }
     #endif
 
@@ -962,10 +969,14 @@ extension NavigationHost {
             if stillCurrent?() == false { return .aborted }
             #if os(iOS)
             let spring = i.springload && !i.disabled
-            if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
+            if item.isSpringLoaded != spring {
+                item.isSpringLoaded = spring
+                if stillCurrent?() == false { return .aborted }
+            }
             #endif
             if i.disabled || i.accessibilityDisabled { item.accessibilityTraits.insert(.notEnabled) }
             else { item.accessibilityTraits.remove(.notEnabled) }
+            if stillCurrent?() == false { return .aborted }
             // The kept item now shows `i`, so a later projection that finds it unchanged keeps it as it is.
             c.barItemsMade[i.id]?.item = i
         }
@@ -1096,11 +1107,18 @@ extension NavigationHost {
         guard stillCurrent?() != false else { return item }
         #if os(iOS)
         let spring = i.springload && !i.disabled
-        if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
+        if item.isSpringLoaded != spring {
+            item.isSpringLoaded = spring
+            guard stillCurrent?() != false else { return item }
+        }
         #endif
-        if i.menu { item.preferredMenuElementOrder = MenuHost.order(i.menuOrder) }
+        if i.menu {
+            item.preferredMenuElementOrder = MenuHost.order(i.menuOrder)
+            guard stillCurrent?() != false else { return item }
+        }
         if i.disabled || i.accessibilityDisabled { item.accessibilityTraits.insert(.notEnabled) }
         else { item.accessibilityTraits.remove(.notEnabled) }
+        guard stillCurrent?() != false else { return item }
         // `aria-pressed` on a bar item maps to accessibility state only, never `isSelected` (which forces capsule chrome; #2489).
         // A painted authored-geometry badge without `UIBarButtonItem.Badge` supplies its spoken count via `accessibilityValue`
         // (or appends to `accessibilityLabel` when `aria-pressed` owns the value) unless the item's content name already includes it.
@@ -1109,10 +1127,12 @@ extension NavigationHost {
         let targetLabel: String?
         if let pressed = i.pressed {
             item.accessibilityTraits.insert(.toggleButton)
+            guard stillCurrent?() != false else { return item }
             item.accessibilityValue = pressed == "mixed" ? "2" : pressed == "true" ? "1" : "0"
             targetLabel = paintedBadgeText.map { text in baseLabel.map { "\($0), \(text)" } ?? text } ?? baseLabel
         } else {
             item.accessibilityTraits.remove(.toggleButton)
+            guard stillCurrent?() != false else { return item }
             item.accessibilityValue = paintedBadgeText
             targetLabel = baseLabel
         }
@@ -1126,6 +1146,7 @@ extension NavigationHost {
         let color = prominent || i.hasPaintedFace ? nil : i.followsTint ? i.accent ?? presenter.views[i.id]?.ownAccent ?? SystemColor.tint(1)
             : i.tint.map { tint in UIColor { TextEngine.color(tint[$0.userInterfaceStyle == .dark ? 1 : 0]) } }
         item.tintColor = i.hasPaintedFace ? nil : color ?? i.accent
+        guard stillCurrent?() != false else { return item }
         // UIKit's font where none is written, also once a kept item's author removes theirs.
         let font = image == nil ? i.font : nil
         if item.titleTextAttributes(for: .normal)?[.font] as? UIFont != font {
@@ -1133,6 +1154,7 @@ extension NavigationHost {
                 var attributes = item.titleTextAttributes(for: state) ?? [:]
                 attributes[.font] = font
                 item.setTitleTextAttributes(attributes.isEmpty ? nil : attributes, for: state)
+                guard stillCurrent?() != false else { return item }
             }
         }
         var highlighted = item.titleTextAttributes(for: .highlighted) ?? [:]
@@ -1142,17 +1164,22 @@ extension NavigationHost {
                 ButtonConfigurationIOS.color(value, traits: traits, accent: button?.carriedTint) ?? .clear
             }
             item.setTitleTextAttributes(highlighted, for: .highlighted)
+            guard stillCurrent?() != false else { return item }
         } else if let saved = press.activeForeground {
             highlighted[.foregroundColor] = saved.value
             item.setTitleTextAttributes(highlighted.isEmpty ? nil : highlighted, for: .highlighted)
             press.activeForeground = nil
+            guard stillCurrent?() != false else { return item }
         }
         if #available(iOS 26.0, tvOS 26.0, *) {
             item.style = prominent ? .prominent : .plain
+            guard stillCurrent?() != false else { return item }
             // A drawn face is its own shape: no glass capsule around it, unless its button asks for glass.
             #if !os(tvOS)
             item.hidesSharedBackground = i.badge != nil && !i.ownGlass
+            guard stillCurrent?() != false else { return item }
             item.sharesBackground = !i.ownGlass
+            guard stillCurrent?() != false else { return item }
             let badgeAccent = i.accent ?? presenter.views[i.id]?.ownAccent
             item.badge = i.usesSystemBadge ? i.itemBadge?.nativeBadge(accent: badgeAccent) : nil
             #endif

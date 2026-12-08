@@ -146,14 +146,15 @@ extension NavigationHost {
     func startSplit(_ split: SplitIOS, first: [RouteController]) {
         let list = split.list, detail = split.detail
         let firstDetail = first.dropFirst().first
-        prepareRoutes(Array(first.prefix(1)), in: list, splitDetail: .incoming(firstDetail), replacesRoutes: true)
-        prepareRoutes(Array(first.dropFirst()), in: detail, splitListRoot: first.first, replacesRoutes: true)
+        let finalList = prepareRoutes(Array(first.prefix(1)), in: list, splitDetail: .incoming(firstDetail), replacesRoutes: true)
+        let finalDetail = prepareRoutes(Array(first.dropFirst()), in: detail, splitListRoot: finalList.first, replacesRoutes: true)
+        let finalFirst = finalList + finalDetail
         // The detail's column keeps its bar, the empty detail's too (LLP 1127 D7)
         let hidden = !barShows(detail)
         detail.setNavigationBarHidden(hidden, animated: false)
         stacks[ObjectIdentifier(detail)]?.hidBar = hidden
-        split.applyControls(from: first.first?.node)
-        split.show(first, animated: false)
+        split.applyControls(from: finalFirst.first?.node)
+        split.show(finalFirst, animated: false)
         syncSplitPlaceholder(split)
         syncSplitBack(split)
         for nav in [list, detail] { watchPops(nav) }
@@ -181,10 +182,10 @@ extension NavigationHost {
     /// while UIKit moves neither them nor the columns (`changing`). Returns
     /// whether a lifted header or a column move holds the projection.
     func syncSplit(_ split: SplitIOS, _ wanted: [RouteController], animated: Bool, reveal: Bool? = nil) -> Bool {
-        let stack = wanted
-        let firstDetail = stack.dropFirst().first
-        prepareRoutes(Array(stack.prefix(1)), in: split.list, splitDetail: .incoming(firstDetail), replacesRoutes: true)
-        prepareRoutes(Array(stack.dropFirst()), in: split.detail, splitListRoot: stack.first, replacesRoutes: true)
+        let firstDetail = wanted.dropFirst().first
+        let finalList = prepareRoutes(Array(wanted.prefix(1)), in: split.list, splitDetail: .incoming(firstDetail), replacesRoutes: true)
+        let finalDetail = prepareRoutes(Array(wanted.dropFirst()), in: split.detail, splitListRoot: finalList.first, replacesRoutes: true)
+        let stack = finalList + finalDetail
         let priorDetail = split.detailRoutes
         let changingRoutes: Bool
         #if os(iOS)
@@ -276,9 +277,10 @@ extension NavigationHost {
             return
         }
         let firstDetail = routes.dropFirst().first
-        prepareRoutes(Array(routes.prefix(1)), in: columns.list, splitDetail: .incoming(firstDetail), replacesRoutes: true)
-        prepareRoutes(Array(routes.dropFirst()), in: columns.detail, splitListRoot: routes.first, replacesRoutes: true)
-        guard columns.show(routes, animated: false) else { tabsHeld = true; return }
+        let finalList = prepareRoutes(Array(routes.prefix(1)), in: columns.list, splitDetail: .incoming(firstDetail), replacesRoutes: true)
+        let finalDetail = prepareRoutes(Array(routes.dropFirst()), in: columns.detail, splitListRoot: finalList.first, replacesRoutes: true)
+        let finalRoutes = finalList + finalDetail
+        guard columns.show(finalRoutes, animated: false) else { tabsHeld = true; return }
         columns.paintSidebar()
         syncSplitPlaceholder(columns)
         syncSplitBack(columns)

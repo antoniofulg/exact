@@ -49,19 +49,21 @@ final class NavigationTitleInk {
     }
     #endif
 
-    func update(_ color: UIColor?, fonts: Fonts? = nil, item: UINavigationItem, bar: UINavigationBar?, transparent: Bool) {
+    @discardableResult
+    func update(_ color: UIColor?, fonts: Fonts? = nil, item: UINavigationItem, bar: UINavigationBar?, transparent: Bool) -> Bool {
         let current = [item.standardAppearance, item.compactAppearance, item.scrollEdgeAppearance, item.compactScrollEdgeAppearance]
-        if color == ink, fonts == self.fonts, transparent == self.transparent, current == projected { return }
+        if color == ink, fonts == self.fonts, transparent == self.transparent, current == projected { return false }
         ink = color
         self.fonts = fonts
         self.transparent = transparent
         let styled = color != nil || fonts != nil
         if saved == nil, styled || transparent { saved = current }
-        guard let saved else { return }
+        guard let saved else { return false }
         let next = appearances(saved, color: color, fonts: fonts, bar: bar, transparent: transparent)
         apply(next, over: current, to: item, bar: bar)
         projected = next
         if !styled, !transparent { self.saved = nil }
+        return true
     }
 
     /// Writes the item's appearances. UIKit can go on drawing an attached Back title in its old font (iOS 27.2; iOS 26.5
@@ -119,8 +121,9 @@ final class NavigationTitleInk {
     #if os(iOS)
     private(set) var hasHeaderFamily = false
 
+    @discardableResult
     func updateFamily(_ family: HeaderFamily?, shape: HeaderShape?, route: RouteController, bar: UINavigationBar?,
-                      color: UIColor?, fonts: Fonts?, transparent: Bool, afterHatch: Bool = false) {
+                      color: UIColor?, fonts: Fonts?, transparent: Bool, afterHatch: Bool = false) -> Bool {
         let item = route.navigationItem
         let current = [item.standardAppearance, item.compactAppearance, item.scrollEdgeAppearance, item.compactScrollEdgeAppearance]
         let standard = bar?.standardAppearance ?? UINavigationBarAppearance()
@@ -163,7 +166,9 @@ final class NavigationTitleInk {
             route.titleView?.applyHeaderFont(family)
         }
         HeaderFamily.applyItems(in: route, shape: shape, family: family)
+        var wrote = false
         if next != current {
+            wrote = true
             apply(next, over: current, to: item, bar: bar)
             if #available(iOS 26, *), bar?.topItem === item, zip(current, next).contains(where: {
                 $0?.buttonAppearance != $1?.buttonAppearance || $0?.doneButtonAppearance != $1?.doneButtonAppearance
@@ -182,6 +187,7 @@ final class NavigationTitleInk {
         projected = bases
         written = family != nil ? next : nil
         if family == nil, color == nil, fonts == nil, !transparent { self.saved = nil }
+        return wrote
     }
     #endif
 }

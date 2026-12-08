@@ -198,9 +198,11 @@ extension NavigationHost {
         }
         let nav = makeNavigation(first: routes.first?.node, lazy: routes.isEmpty)
         if !routes.isEmpty {
-            prepareRoutes(routes, in: nav, replacesRoutes: true)
-            nav.setViewControllers(routes, animated: false)
-            watchPops(nav)
+            let finalRoutes = prepareRoutes(routes, in: nav, replacesRoutes: true)
+            if stacks[ObjectIdentifier(nav)] != nil, !nav.stackRoutes.elementsEqual(finalRoutes, by: ===) {
+                nav.setViewControllers(finalRoutes, animated: false)
+            }
+            if !finalRoutes.isEmpty { watchPops(nav) }
         }
         return nav
     }
@@ -218,11 +220,11 @@ extension NavigationHost {
             nav.setNavigationBarHidden(hidden, animated: false)
             stacks[ObjectIdentifier(nav)]?.hidBar = hidden
         }
-        prepareRoutes(routes, in: stack, replacesRoutes: true)
-        if let plain = stack as? PlainTab { return plain.show(routes.first) }
-        guard let nav else { return }
-        if !nav.stackRoutes.elementsEqual(routes, by: ===) { writeStack(nav.stackFront + routes, in: nav, animated: false) }
-        if !routes.isEmpty { watchPops(nav) }
+        let finalRoutes = prepareRoutes(routes, in: stack, replacesRoutes: true)
+        if let plain = stack as? PlainTab { return plain.show(finalRoutes.first) }
+        guard let nav, stacks[ObjectIdentifier(nav)] != nil else { return }
+        if !nav.stackRoutes.elementsEqual(finalRoutes, by: ===) { writeStack(nav.stackFront + finalRoutes, in: nav, animated: false) }
+        if !finalRoutes.isEmpty { watchPops(nav) }
     }
 
     /// Build the tabs More's list shows a row for that the runner has not

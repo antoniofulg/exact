@@ -495,8 +495,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         }
         let nav = makeNavigation(first: first.first?.node)
         primaryNavigation = nav
-        prepareRoutes(first, in: nav, replacesRoutes: true)
-        nav.setViewControllers(first, animated: false)
+        let finalFirst = prepareRoutes(first, in: nav, replacesRoutes: true)
+        if !nav.stackRoutes.elementsEqual(finalFirst, by: ===) { nav.setViewControllers(finalFirst, animated: false) }
         watchPops(nav)
         parent.addChild(nav)
         let mount = ownerMount(p.root)
@@ -798,16 +798,16 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                 owners[index].view.layoutIfNeeded()
                 continue
             }
-            let stack = wantedStack
             // Write a stack with a transition UIKit runs there (or left there, off screen) once it is over; one that
             // holds the routes already is projected now
-            if let transition = nav.transitionCoordinator, !nav.stackRoutes.elementsEqual(stack, by: ===) {
+            if let transition = nav.transitionCoordinator, !nav.stackRoutes.elementsEqual(wantedStack, by: ===) {
                 held = true
                 runHeld(after: transition)
                 refreshScrollEdgesInTransition(in: nav.stackRoutes.compactMap { $0 as? RouteController })
                 continue
             }
-            prepareRoutes(stack, in: nav, replacesRoutes: true)
+            let stack = prepareRoutes(wantedStack, in: nav, replacesRoutes: true)
+            guard stacks[ObjectIdentifier(nav)] != nil else { continue }
             // Compare and write only the routes: under More, UIKit's list stays before them (`stackFront`)
             let routes = nav.stackRoutes
             if !routes.elementsEqual(stack, by: ===) {
@@ -865,8 +865,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
             let nav = makeNavigation(first: route)
             nav.view.frame = root.bounds
             presentedNavigations.append(nav)
-            prepareRoutes(Array(wanted[part]), in: nav, replacesRoutes: true)
-            nav.setViewControllers(Array(wanted[part]), animated: false)
+            let partRoutes = prepareRoutes(Array(wanted[part]), in: nav, replacesRoutes: true)
+            if !nav.stackRoutes.elementsEqual(partRoutes, by: ===) { nav.setViewControllers(partRoutes, animated: false) }
             presenter.pressShows(wanted[part].last?.node) // a route pushed in the sheet as it opens
             watchPops(nav)
             layoutNavigation(nav)
@@ -915,7 +915,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         c.inFlightProject = nil
         c.releasePage()
         #if os(iOS)
-        c.clearHatchedObservations()
+        c.clearTrackedHostedBarEdges()
         projectBottomToolbar(c, in: nil)
         barHosted.show([], in: c)
         barHosted.ended(c)

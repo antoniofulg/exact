@@ -232,7 +232,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     private weak var backgroundedScene: UIScene?
     deinit { for observer in sceneObservers { NotificationCenter.default.removeObserver(observer) } }
 
-    func clearHatchedObservations() {
+    func clearTrackedHostedBarEdges() {
         for box in trackedHostedViews {
             guard let hosted = box.hosted, hosted.reconcileEdgeOwner === self else { continue }
             hosted.edge = nil
@@ -246,16 +246,18 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         let wasWriting = writingBackAction
         writingBackAction = true
         defer { writingBackAction = wasWriting }
-        var copiedByUIKit: UIAction?
+        var copiedIDs = Set<ObjectIdentifier>()
         action.onCopy = { copied in
-            if copiedByUIKit == nil { copiedByUIKit = copied }
+            copiedIDs.insert(ObjectIdentifier(copied))
         }
         defer { action.onCopy = nil }
         navigationItem.backAction = action
         let current = navigationItem.backAction
         // `UINavigationItem.backAction` is `@NSCopying`, so `ExactBackAction.copy(with:)` captures
-        // the exact stored copy without writing any public marker property on the action.
-        let matched = current != nil && (current === copiedByUIKit || current === action)
+        // every synchronous copy UIKit makes without writing any public marker property on the action.
+        let matched = current.map {
+            $0 === action || $0 is ExactBackAction || copiedIDs.contains(ObjectIdentifier($0))
+        } ?? false
         return (matched ? current : nil, !matched)
     }
 

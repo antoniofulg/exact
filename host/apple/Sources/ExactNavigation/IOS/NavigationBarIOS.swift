@@ -490,9 +490,10 @@ extension NavigationHost {
     /// authored source changed, then run the route hatch — before UIKit lays
     /// the stack out (LLP 1075.003 §3.2, §3.5 "projected defaults"). A plain
     /// tab (PlainTabIOS) has no bar: its route's header is its content.
+    @discardableResult
     func prepareRoutes(_ routes: [RouteController], in stack: UIViewController,
                        splitDetail: SplitDetailProjection = .installed, splitListRoot: RouteController? = nil,
-                       replacesRoutes: Bool = false) {
+                       replacesRoutes: Bool = false) -> [RouteController] {
         let stackID = ObjectIdentifier(stack)
         let nav = stack as? UINavigationController
         let wasRegistered = nav.map { stacks[ObjectIdentifier($0)] != nil } == true
@@ -555,7 +556,7 @@ extension NavigationHost {
         if let nav {
             let wasHatched = stacks[ObjectIdentifier(nav)]?.hatched == true
             hatchNavigation(nav)
-            guard !stackRetired() else { return }
+            guard !stackRetired() else { return [] }
             if !wasHatched && stacks[ObjectIdentifier(nav)]?.hatched == true { snap.dirty = true }
             if !authoritativeRoutes.isEmpty { prepareBar(nav) }
             #if os(iOS)
@@ -565,7 +566,7 @@ extension NavigationHost {
             #endif
         }
         followTablist(authoritativeRoutes, in: stack)
-        guard !stackRetired() else { return }
+        guard !stackRetired() else { return [] }
 
         struct ProjectedPosition: Equatable {
             let index: Int
@@ -618,7 +619,7 @@ extension NavigationHost {
         while !pending.isEmpty && sweep < 4 {
             sweep += 1
             for c in pending {
-                guard !stackRetired() else { return }
+                guard !stackRetired() else { return [] }
                 let wasManaged = isLiveRoute(c)
                 guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 if var current = preparePasses[stackID] {
@@ -678,10 +679,10 @@ extension NavigationHost {
                     deferredIDs.insert(ObjectIdentifier(c))
                     continue
                 case .dropped:
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     continue
                 }
-                guard !stackRetired() else { return }
+                guard !stackRetired() else { return [] }
                 let prepareEpoch = c.prepareEpoch
                 let transparent = resolved.transparent, shape = resolved.shape, bar = resolved.bar
                 let shows = resolved.shows, authoredBack = resolved.authoredBack, canGoBack = resolved.canGoBack
@@ -695,9 +696,10 @@ extension NavigationHost {
                         }
                     }
                 }
+                var wroteItem = false
                 #if os(iOS)
-                projectBottomToolbar(c, in: nav)
-                guard !stackRetired() else { return }
+                if projectBottomToolbar(c, in: nav) { wroteItem = true }
+                guard !stackRetired() else { return [] }
                 guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 if c.prepareEpoch != prepareEpoch {
                     markRetry(ObjectIdentifier(c))
@@ -712,7 +714,6 @@ extension NavigationHost {
                 }
                 let usedPos = positionKey(at: activeIndex)
                 let source = makeBarSource(\.source, bar: bar, shape: shape, canGoBack: canGoBack, authoredBack: authoredBack)
-                var wroteItem = false
                 #if os(iOS)
                 if let nav {
                     let next = snap.activeRoutes.indices.contains(activeIndex + 1) ? snap.activeRoutes[activeIndex + 1] : activeIndex == 0 ? splitFirstDetail(of: nav, snap.activeSplitDetail) : nil
@@ -720,7 +721,7 @@ extension NavigationHost {
                         snap.dirty = true
                         wroteItem = true
                     }
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                     if c.prepareEpoch != prepareEpoch {
                         markRetry(ObjectIdentifier(c))
@@ -728,13 +729,14 @@ extension NavigationHost {
                     }
                 }
                 #endif
-                // The hatch runs again after anything Exact wrote to the item (the
-                // Back control the route above gives it, too) and when the route
-                // moves to another stack (a root whose tabs changed).
-                if let inFlight = c.inFlightProject, inFlight.source == source, inFlight.epoch == c.projectEpoch {
-                    // An enclosing `project`/`enable` is actively writing this exact source; let it
-                    // finish before running `titleInk` or `routeHatch` (our `prepareEpoch` bump
-                    // and `retryRouteIDs` trigger sweep 2 if any non-BarSource property changed).
+                // Defer any nested projection on `c` while an enclosing `project`/`enable` setter is active
+                // so UIKit's uncommitted outer write cannot clobber a newer nested value.
+                if let inFlight = c.inFlightProject {
+                    if inFlight.source != source {
+                        c.projectedSource = nil
+                        c.projectedFaces = nil
+                        c.projectEpoch &+= 1
+                    }
                     markRetry(ObjectIdentifier(c))
                     continue
                 }
@@ -757,7 +759,7 @@ extension NavigationHost {
                             handledByEnable = true
                         case .aborted:
                             snap.dirty = true
-                            guard !stackRetired() else { return }
+                            guard !stackRetired() else { return [] }
                             markRetry(ObjectIdentifier(c))
                             continue
                         case .skipped:
@@ -773,14 +775,14 @@ extension NavigationHost {
                             c.projectedFaces = faces
                         } else {
                             snap.dirty = true
-                            guard !stackRetired() else { return }
+                            guard !stackRetired() else { return [] }
                             markRetry(ObjectIdentifier(c))
                             continue
                         }
                     }
                     snap.dirty = true
                     wroteItem = true
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                     #if os(iOS)
                     if c.prepareEpoch != prepareEpoch {
@@ -815,23 +817,25 @@ extension NavigationHost {
                     return true
                 }
                 #if os(iOS)
-                searchField(field, in: c, stack: stack, covered: activeIndex < snap.activeRoutes.count - 1,
-                            resultsOwner: resultsOwner, routeLive: routeLive, stillCurrent: routeUnchanged)
+                if searchField(field, in: c, stack: stack, covered: activeIndex < snap.activeRoutes.count - 1,
+                               resultsOwner: resultsOwner, routeLive: routeLive, stillCurrent: routeUnchanged) {
+                    wroteItem = true
+                }
                 if !routeUnchanged() {
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     markRetry(ObjectIdentifier(c))
                     continue
                 }
                 #endif
-                segmentedTitle(shows ? shape?.segments : nil, in: c)
+                if segmentedTitle(shows ? shape?.segments : nil, in: c) { wroteItem = true }
                 if !routeUnchanged() {
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     markRetry(ObjectIdentifier(c))
                     continue
                 }
-                richTitle(shows ? shape : nil, in: c)
+                if richTitle(shows ? shape : nil, in: c) { wroteItem = true }
                 if !routeUnchanged() {
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     markRetry(ObjectIdentifier(c))
                     continue
                 }
@@ -845,15 +849,15 @@ extension NavigationHost {
                 let family = shows && shape?.family != nil ? shape.flatMap(HeaderFamily.init) : nil
                 if family != nil, let nav { observeHeaderTypography(in: nav) }
                 if family != nil || c.titleInk.hasHeaderFamily {
-                    c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar, color: color, fonts: fonts, transparent: transparent)
+                    if c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar, color: color, fonts: fonts, transparent: transparent) { wroteItem = true }
                 } else {
-                    c.titleInk.update(color, fonts: fonts, item: c.navigationItem, bar: nav?.navigationBar, transparent: transparent)
+                    if c.titleInk.update(color, fonts: fonts, item: c.navigationItem, bar: nav?.navigationBar, transparent: transparent) { wroteItem = true }
                 }
                 #else
-                c.titleInk.update(color, fonts: fonts, item: c.navigationItem, bar: nav?.navigationBar, transparent: transparent)
+                if c.titleInk.update(color, fonts: fonts, item: c.navigationItem, bar: nav?.navigationBar, transparent: transparent) { wroteItem = true }
                 #endif
                 if !routeUnchanged() {
-                    guard !stackRetired() else { return }
+                    guard !stackRetired() else { return [] }
                     markRetry(ObjectIdentifier(c))
                     continue
                 }
@@ -883,7 +887,7 @@ extension NavigationHost {
                 }) {
                     snap.dirty = true
                 }
-                guard !stackRetired() else { return }
+                guard !stackRetired() else { return [] }
                 let needsRetry = preparePasses[stackID]?.retryRouteIDs.contains(ObjectIdentifier(c)) == true
                 #if os(iOS)
                 let searchDeferred = c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0
@@ -897,7 +901,7 @@ extension NavigationHost {
                     markRetry(ObjectIdentifier(c))
                 }
             }
-            guard !stackRetired() else { return }
+            guard !stackRetired() else { return [] }
             guard updatesAuthoritative else { break }
             refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
             let retryIDs = preparePasses[stackID]?.retryRouteIDs ?? []
@@ -910,7 +914,7 @@ extension NavigationHost {
                 return isProjectableRoute(r, wasManaged: wasManaged) ? r : nil
             }
         }
-        guard !stackRetired() else { return }
+        guard !stackRetired() else { return [] }
         if depth == 1 {
             if pending.isEmpty {
                 prepareSweeps.removeValue(forKey: stackID)
@@ -972,6 +976,7 @@ extension NavigationHost {
         if let nav, nav.transitionCoordinator == nil, let top = nav.topViewController as? RouteController, finalRoutes.contains(top) {
             showBar(nav, animated: nav.view.window != nil)
         }
+        return finalRoutes
     }
 
     /// Whether `node` is a button the bar of a shown route or dialog gives no item, `visibility` hiding
@@ -1237,35 +1242,36 @@ extension NavigationHost {
     /// segment pressing its tab (§9.8), as the content's segmented control
     /// does (LLP 1035.001 D10). The heading stays the item's title, which
     /// the back button on the next route reads.
-    private func segmentedTitle(_ list: NodeView?, in c: RouteController) {
+    @discardableResult
+    private func segmentedTitle(_ list: NodeView?, in c: RouteController) -> Bool {
         let tabs = list.map(HeaderShape.titleTabs) ?? []
         for tab in tabs { tab.rejectNativeActiveProperties(on: "UISegmentedControl") }
         guard !tabs.isEmpty else {
-            if let old = c.titleSegments?.control, c.navigationItem.titleView === old { c.navigationItem.titleView = nil }
+            var wrote = false
+            if let old = c.titleSegments?.control, c.navigationItem.titleView === old { c.navigationItem.titleView = nil; wrote = true }
             c.titleSegments = nil
-            return
+            return wrote
         }
         let segments = c.titleSegments ?? TitleSegments(host: self)
         c.titleSegments = segments
         let control = segments.control
         segments.press.tabs = tabs.map(\.id)
-        // A tab's words are its segment's title, an `aria-label` that says
-        // otherwise its label (LLP 1116 D6), as in the content's segments.
         let titles = tabs.map { tab in
             if case .title(let words)? = tab.segmentFace { return words }
             return tab.drawnName
         }
+        var wrote = false
         if control.numberOfSegments != titles.count {
             control.removeAllSegments()
             segments.press.settled = UISegmentedControl.noSegment
             for (i, t) in titles.enumerated() { control.insertSegment(withTitle: t, at: i, animated: false) }
+            wrote = true
         } else {
-            for (i, t) in titles.enumerated() where control.titleForSegment(at: i) != t { control.setTitle(t, forSegmentAt: i) }
+            for (i, t) in titles.enumerated() where control.titleForSegment(at: i) != t { control.setTitle(t, forSegmentAt: i); wrote = true }
         }
         let selected = tabs.firstIndex { $0.props["accessibilitySelected"] == "true" } ?? UISegmentedControl.noSegment
-        // A finger's choice not yet reported stays, as in the content's segments (`SegmentHost.sync`).
         let pending = control.isTracking || control.selectedSegmentIndex != segments.press.settled
-        if control.selectedSegmentIndex != selected, !pending { control.selectedSegmentIndex = selected }
+        if control.selectedSegmentIndex != selected, !pending { control.selectedSegmentIndex = selected; wrote = true }
         if control.selectedSegmentIndex == selected { segments.press.settled = selected }
         control.accessibilityIdentifier = list?.props["testId"]
         control.segmentLabels = zip(tabs, titles).map { tab, title in
@@ -1276,20 +1282,16 @@ extension NavigationHost {
         control.segmentUnavailable = tabs.map { $0.disabled || $0.ariaUnavailable }
         for (index, tab) in tabs.enumerated() { control.setEnabled(!tab.disabled, forSegmentAt: index) }
         segments.fit(titles)
-        if c.navigationItem.titleView !== control { c.navigationItem.titleView = control }
+        if c.navigationItem.titleView !== control { c.navigationItem.titleView = control; wrote = true }
+        return wrote
     }
 
-    /// A header's search field is the item's `UISearchController` (§9.6):
-    /// its placeholder and value are the field's; what the reader types is
-    /// the field's `input` (and `focus`, `blur`), as typing in it would be.
-    /// Where it sits and whether it hides as the content scrolls are
-    /// UIKit's own answers for the device and the bar (LLP 1115.000 D11.2):
-    /// Exact once pinned it under the title (`.stacked`, never hiding).
     #if os(iOS)
+    @discardableResult
     private func searchField(_ field: NodeView?, in c: RouteController, stack: UIViewController, covered: Bool,
                              resultsOwner: RouteController?,
                              routeLive: @escaping @MainActor () -> Bool,
-                             stillCurrent: @escaping @MainActor () -> Bool) {
+                             stillCurrent: @escaping @MainActor () -> Bool) -> Bool {
         // A covered ordinary route keeps its search until its bar returns.
         let needsDetach = c.search.map {
             $0.results?.owner !== resultsOwner || ($0.field !== field && (field != nil || !covered || $0.paired))
@@ -1301,14 +1303,15 @@ extension NavigationHost {
         } else {
             desiredPlacement = nil
         }
-        let needsPlacement = desiredPlacement.map { c.navigationItem.preferredSearchBarPlacement != $0 } ?? false
+        let controlsLiveSearch = c.search.map { c.navigationItem.searchController === $0.controller } ?? (c.navigationItem.searchController == nil)
+        let needsPlacement = controlsLiveSearch && desiredPlacement.map { c.navigationItem.preferredSearchBarPlacement != $0 } == true
         var enteredPlacement = false
         if needsDetach || needsAttach || needsPlacement {
             // Re-entry while detaching, attaching, or updating search placement defers until the outer search write commits.
             if c.searchPlacementDepth > 0 || c.writingSearchControllerDepth > 0 {
                 c.deferredSearchHatchHost = self
                 c.deferredSearchHatchStack = stack
-                return
+                return false
             }
             c.searchPlacementDepth += 1
             enteredPlacement = true
@@ -1319,7 +1322,9 @@ extension NavigationHost {
                 c.flushDeferredSearchHatchIfReady()
             }
         }
+        var wrote = false
         if needsDetach, let search = c.search {
+            wrote = true
             c.detachSearch()
             if routeLive() {
                 let transition = search.controller.transitionCoordinator ?? c.navigationController?.transitionCoordinator
@@ -1329,9 +1334,9 @@ extension NavigationHost {
                     self.coversChanged()
                 }
             }
-            guard stillCurrent() else { return }
+            guard stillCurrent() else { return wrote }
         }
-        guard let field else { return }
+        guard let field else { return wrote }
         let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
                                              detailPlacement: field.props["searchResultsPlacement"] == "detail")
         if c.search !== search {
@@ -1339,52 +1344,62 @@ extension NavigationHost {
                 let external = !search.paired
                 if c.navigationItem.searchBarPlacementAllowsExternalIntegration != external {
                     c.navigationItem.searchBarPlacementAllowsExternalIntegration = external
-                    guard stillCurrent() else { return }
+                    wrote = true
+                    guard stillCurrent() else { return wrote }
                 }
                 if search.paired, !c.navigationItem.searchBarPlacementAllowsToolbarIntegration {
                     c.navigationItem.searchBarPlacementAllowsToolbarIntegration = true
-                    guard stillCurrent() else { return }
+                    wrote = true
+                    guard stillCurrent() else { return wrote }
                 }
             }
             search.field = field
             c.search = search
+            var attachedNow = false
             c.withSearchControllerWrite {
                 // Preserve any app-owned searchController already installed (for example across
                 // bar hide/show or search-field replacement).
                 if c.navigationItem.searchController == nil {
                     c.navigationItem.searchController = search.controller
+                    wrote = true
+                    attachedNow = true
                 }
                 if c.search !== search, c.navigationItem.searchController === search.controller {
-                    // A re-entrant pass detached or replaced `c.search` while `searchController` was
-                    // assigned; clear our retired controller so it is not stranded on `navigationItem`.
                     c.navigationItem.searchController = nil
                 }
             }
-            guard c.search === search, stillCurrent() else { return }
+            guard c.search === search, stillCurrent() else { return wrote }
+            // Set presentation context default once when Exact attaches its searchController,
+            // preserving any `definesPresentationContext` value written by a hatch thereafter.
+            if attachedNow, c.navigationItem.searchController === search.controller {
+                c.definesPresentationContext = true
+            }
         }
-        c.definesPresentationContext = true
+        let ownsSearch = c.navigationItem.searchController === search.controller
         #if EXACT_AGENT
-        if #available(iOS 26.0, *), search.paired {
+        if #available(iOS 26.0, *), search.paired, ownsSearch {
             c.navigationItem.searchBarPlacementBarButtonItem.accessibilityIdentifier = "exact-search-button-\(field.id)"
         }
         #endif
         search.field = field
-        if #available(iOS 26.0, *), let placement = desiredPlacement {
+        if #available(iOS 26.0, *), ownsSearch, let placement = desiredPlacement {
             if c.navigationItem.preferredSearchBarPlacement != placement {
                 c.navigationItem.preferredSearchBarPlacement = placement
+                wrote = true
             }
-            guard c.search === search, stillCurrent() else { return }
+            guard c.search === search, stillCurrent() else { return wrote }
         }
         search.bindResults(in: c, field: field)
-        // The search tab's root field says how the tab presents (TabsIOS.swift)
         if !builtTabs.isEmpty { followSearchTab() }
         search.scope(c.scoped)
         search.dress()
         search.ink()
-        // A write of the same text reaches the bar by `valueWritten`.
         search.setValue(field.props["value"] ?? "")
-        search.item = c.navigationItem
-        if !searching(c) { search.applyHiding() }
+        if ownsSearch {
+            search.item = c.navigationItem
+            if !searching(c) { search.applyHiding() }
+        }
+        return wrote
     }
     #endif
 

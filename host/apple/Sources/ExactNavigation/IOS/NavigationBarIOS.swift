@@ -687,6 +687,12 @@ extension NavigationHost {
                 }
                 #if os(iOS)
                 projectBottomToolbar(c, in: nav)
+                guard !stackRetired() else { return }
+                guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
+                if c.prepareEpoch != prepareEpoch {
+                    projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                    continue
+                }
                 #endif
                 let scroll = contentScrollView(of: c)
                 func makeBarSource(_ key: (HeaderShape.Item) -> String, bar: NavigationRules.Bar,
@@ -720,12 +726,31 @@ extension NavigationHost {
                     // A button that only turned enabled or disabled (Refresh while it refreshes) changes on its kept
                     // item, as UIKit's own `isEnabled` does, and the header is not projected again.
                     let faces = makeBarSource(\.face, bar: bar, shape: shape, canGoBack: canGoBack, authoredBack: authoredBack)
-                    if !(shows && c.projectedFaces == faces && shape.map {
+                    var handledByEnable = false
+                    if shows && c.projectedFaces == faces, let shape {
                         c.projectEpoch &+= 1
-                        return enable($0, in: c)
-                    } == true) {
-                        c.projectedFaces = faces
-                        project(shape, into: c, shows: shows, stackRetired: stackRetired)
+                        let enableEpoch = c.projectEpoch
+                        let isLive = { !stackRetired() && !c.ended && self.presenter.views[c.node.id] === c.node }
+                        switch enable(shape, in: c, epoch: { c.projectEpoch },
+                                      stillCurrent: { isLive() && c.projectEpoch == enableEpoch }, isLive: isLive) {
+                        case .applied:
+                            handledByEnable = true
+                        case .aborted:
+                            snap.dirty = true
+                            guard !stackRetired() else { return }
+                            projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                            continue
+                        case .skipped:
+                            break
+                        }
+                    }
+                    if !handledByEnable {
+                        // Publish cached faces only after the full projection completes so a nested
+                        // enabled-only refresh cannot treat an unfinished outer projection as done.
+                        c.projectedFaces = nil
+                        if project(shape, into: c, shows: shows, stackRetired: stackRetired) {
+                            c.projectedFaces = faces
+                        }
                     }
                     snap.dirty = true
                     wroteItem = true
@@ -740,8 +765,6 @@ extension NavigationHost {
                 }
                 #if os(iOS)
                 c.reconcileHostedBarEdges()
-                #endif
-                #if os(iOS)
                 let field = shows ? shape?.search : nil
                 let detailSearch = field?.props["searchResultsPlacement"] == "detail"
                 let optedIn = detailSearch || field?.props["accessibilityControls"]?.contains { !$0.isWhitespace } == true
@@ -760,7 +783,13 @@ extension NavigationHost {
                 #endif
                 segmentedTitle(shows ? shape?.segments : nil, in: c)
                 richTitle(shows ? shape : nil, in: c)
+                guard !stackRetired() else { return }
+                guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 #if os(iOS)
+                if c.prepareEpoch != prepareEpoch {
+                    projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                    continue
+                }
                 let fonts = shows ? barFonts(of: shape, in: c) : nil
                 #else
                 let fonts: NavigationTitleInk.Fonts? = nil // tvOS's bar title font is not measured: its own stays.
@@ -779,6 +808,12 @@ extension NavigationHost {
                 #endif
                 guard !stackRetired() else { return }
                 guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
+                #if os(iOS)
+                if c.prepareEpoch != prepareEpoch {
+                    projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                    continue
+                }
+                #endif
                 if wroteItem {
                     refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
                     guard let liveIdx = snap.activeIndices[ObjectIdentifier(c)],
@@ -795,7 +830,15 @@ extension NavigationHost {
                         continue
                     }
                 }
-                if hatchRoute(c, in: stack, source: source, scroll: scroll, afterHatch: {
+                let deferredPrepare = RouteController.DeferredPrepareAfterBackKVO(
+                    stack: stack,
+                    registered: wasRegistered,
+                    routes: snap.activeRoutes.map(RouteController.WeakRouteBox.init),
+                    splitDetail: snap.activeSplitDetail,
+                    splitListRoot: snap.activeListRoot,
+                    replacesRoutes: updatesAuthoritative
+                )
+                if hatchRoute(c, in: stack, source: source, scroll: scroll, deferredPrepare: deferredPrepare, afterHatch: {
                     #if os(iOS)
                     if let family {
                         c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
@@ -942,12 +985,12 @@ extension NavigationHost {
     /// route that shows the bar with no header of the bar's (`shape` nil)
     /// is left UIKit's Back button alone: no title and no items, the
     /// button's title read from the route beneath, as UIKit reads it.
-    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool, stackRetired: () -> Bool) {
+    @discardableResult
+    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool, stackRetired: () -> Bool) -> Bool {
         c.projectEpoch &+= 1
         let epoch = c.projectEpoch
-        func stillCurrent() -> Bool {
-            !stackRetired() && !c.ended && presenter.views[c.node.id] === c.node && c.projectEpoch == epoch
-        }
+        func isLive() -> Bool { !stackRetired() && !c.ended && presenter.views[c.node.id] === c.node }
+        func stillCurrent() -> Bool { isLive() && c.projectEpoch == epoch }
         let item = c.navigationItem
         // A header the bar stops standing for shows its native buttons.
         defer { presenter.controls.syncShown() }
@@ -965,27 +1008,17 @@ extension NavigationHost {
             // No stale items: the agent aims at a bar item by its press.
             c.barPresses = []
             c.barItemsMade = [:]; c.barSpaces = [:]
-            item.leftBarButtonItems = nil
-            guard stillCurrent() else { return }
-            item.rightBarButtonItems = nil
-            guard stillCurrent() else { return }
+            guard writePriorSafe(item, \.leftBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
+            guard writePriorSafe(item, \.rightBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
             #if !os(tvOS)
             // A hidden bar's large title still sets where UIKit rests a pull of the route's scroller: a title's height past the top.
-            if item.largeTitleDisplayMode != .never { item.largeTitleDisplayMode = .never }
-            #endif
-            return
-        }
-        item.title = shape?.title
-        if !stillCurrent() {
-            // If a `.prior` title observer triggered a newer projection before UIKit committed this
-            // outer setter, restore the latest projected title so the bar matches `projectedSource`.
-            if !stackRetired(), !c.ended, presenter.views[c.node.id] === c.node,
-               let latest = c.projectedSource, latest.bar != .hidden {
-                let wantedTitle: String? = latest.header != nil ? latest.title : nil
-                if item.title != wantedTitle { item.title = wantedTitle }
+            if item.largeTitleDisplayMode != .never {
+                guard writePriorSafe(item, \.largeTitleDisplayMode, to: .never, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
             }
-            return
+            #endif
+            return stillCurrent()
         }
+        guard writePriorSafe(item, \.title, to: shape?.title, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
         #if EXACT_INSPECT
         c.shownHeader = shape?.header
         c.itemNodes = [:]
@@ -999,8 +1032,7 @@ extension NavigationHost {
         let large: UINavigationItem.LargeTitleDisplayMode = shape?.level == 1 ? .always : .never
         let opens = item.largeTitleDisplayMode == .never && large == .always
         let closes = item.largeTitleDisplayMode != .never && large == .never
-        item.largeTitleDisplayMode = large
-        guard stillCurrent() else { return }
+        guard writePriorSafe(item, \.largeTitleDisplayMode, to: large, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
         // UIKit lays the bar out for the new mode only at its next layout,
         // which nothing asks for at rest: the expanded title, its inset and
         // its covers stayed until the reader scrolled.
@@ -1034,9 +1066,9 @@ extension NavigationHost {
         let animated = c.barProjected && c.viewIfLoaded?.window != nil && !ExactEnv.agentFreezes
         c.barProjected = true
         if !Self.same(item.leftBarButtonItems, leading) { item.setLeftBarButtonItems(leading, animated: animated) }
-        guard stillCurrent() else { return }
+        guard stillCurrent() else { return false }
         if !Self.same(item.rightBarButtonItems, trailing) { item.setRightBarButtonItems(trailing, animated: animated) }
-        guard stillCurrent() else { return }
+        guard stillCurrent() else { return false }
         #if os(iOS)
         c.reconcileHostedBarEdges()
         #endif
@@ -1054,6 +1086,7 @@ extension NavigationHost {
             for id in c.barPictures { presenter.views[id]?.drawnByBar = true }
             if !c.barPictures.isEmpty { presenter.session?.rasters?.visibilityChanged() }
         }
+        return stillCurrent()
     }
 
     /// The bar items of `items` the bar shows: on iOS, a readout's only while
@@ -1277,31 +1310,6 @@ extension NavigationHost {
             previous = item.toolbarGroup
         }
         return result
-    }
-
-    /// Each of `shape`'s items enabled as it says, on the item made for it; false when one has none.
-    func enable(_ shape: HeaderShape, in c: any BarItemStore) -> Bool {
-        let items = shape.leading + shape.trailing
-        guard items.allSatisfy({ $0.hosted || c.barItemsMade[$0.id] != nil }) else { return false }
-        for i in items {
-            if i.hosted {
-                #if os(iOS)
-                if i.actionable { barHosted.style(i) }
-                #endif
-                continue
-            }
-            guard let item = c.barItemsMade[i.id]?.bar else { continue }
-            item.isEnabled = !i.disabled
-            #if os(iOS)
-            let spring = i.springload && !i.disabled
-            if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
-            #endif
-            if i.disabled || i.accessibilityDisabled { item.accessibilityTraits.insert(.notEnabled) }
-            else { item.accessibilityTraits.remove(.notEnabled) }
-            // The kept item now shows `i`, so a later projection that finds it unchanged keeps it as it is.
-            c.barItemsMade[i.id]?.item = i
-        }
-        return true
     }
 
     func barItem(_ i: HeaderShape.Item, _ c: any BarItemStore) -> UIBarButtonItem {

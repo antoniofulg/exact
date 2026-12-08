@@ -67,8 +67,9 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var writingHidesBack = false
     /// Latest `(canGoBack, ownsBack, wasManaged)` requested while `inBackActionKVO` is true; replayed once the outer setter finishes.
     var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool, wasManaged: Bool)?
-    /// True when `hatchRoute` deferred during an external `backAction` KVO setter and must re-project at `depthAfter == 0`.
-    var needsPrepareAfterBackActionKVO = false
+    /// Carries the requesting stack and incoming route list when `hatchRoute` deferred during
+    /// an external `backAction` KVO setter so replay at `depthAfter == 0` uses the incoming state.
+    var deferredPrepareAfterBackKVO: DeferredPrepareAfterBackKVO?
     weak var pendingBackOriginStack: UIViewController?
     var pendingBackOriginRegistered = false
     weak var pendingBackProjectionHost: NavigationHost?
@@ -79,6 +80,15 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// Bounds consecutive deferred `prepareRoutes` retries when an observer oscillates `hidesBackButton`.
     var hidesBackDeferCount = 0
     #endif
+    struct WeakRouteBox { weak var route: RouteController? }
+    struct DeferredPrepareAfterBackKVO {
+        weak var stack: UIViewController?
+        var registered: Bool
+        var routes: [WeakRouteBox]
+        var splitDetail: NavigationHost.SplitDetailProjection
+        weak var splitListRoot: RouteController?
+        var replacesRoutes: Bool
+    }
     /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from title/bar observers abort stale outer writes.
     var projectEpoch: UInt64 = 0
     /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
@@ -261,17 +271,17 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                 }
                 if depthAfter == 0,
                    let host = self.pendingBackProjectionHost,
-                   self.pendingBackProjection != nil || self.needsPrepareAfterBackActionKVO {
+                   self.pendingBackProjection != nil || self.deferredPrepareAfterBackKVO != nil {
                     let pending = self.pendingBackProjection
-                    let needsPrepare = self.needsPrepareAfterBackActionKVO
+                    let deferredPrepare = self.deferredPrepareAfterBackKVO
                     let originStack = self.pendingBackOriginStack
                     let originRegistered = self.pendingBackOriginRegistered
                     self.pendingBackProjection = nil
-                    self.needsPrepareAfterBackActionKVO = false
+                    self.deferredPrepareAfterBackKVO = nil
                     self.pendingBackOriginStack = nil
                     self.pendingBackOriginRegistered = false
                     self.pendingBackProjectionHost = nil
-                    host.finishDeferredBackActionKVO(self, pending: pending, needsPrepare: needsPrepare,
+                    host.finishDeferredBackActionKVO(self, pending: pending, deferredPrepare: deferredPrepare,
                                                      originStack: originStack, originRegistered: originRegistered)
                 }
             }

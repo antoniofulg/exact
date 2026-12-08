@@ -219,24 +219,33 @@ extension NavigationHost {
             route.pendingBackProjectionHost = self
             return false
         }
+        let entryStack = route.stack ?? route.arriving
+        let entryRegistered = (entryStack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
         route.backActionRequestEpoch &+= 1
         var changed = projectBackActionOnce(route, canGoBack: canGoBack, ownsBack: ownsBack)
         // Bound synchronous replay passes; carry any remaining observer-requested update to the next turn.
         var passes = 0
         while passes < 8, let pending = route.pendingBackProjection {
             passes += 1
+            let pendingOrigin = route.pendingBackOriginStack ?? entryStack
+            let pendingRegistered = route.pendingBackOriginRegistered || entryRegistered
             route.pendingBackProjection = nil
             route.pendingBackOriginStack = nil
             route.pendingBackOriginRegistered = false
             route.pendingBackProjectionHost = nil
             guard isProjectableRoute(route, wasManaged: pending.wasManaged) else { break }
+            if pendingRegistered {
+                if let entryNav = entryStack as? UINavigationController, stacks[ObjectIdentifier(entryNav)] == nil { break }
+                if let origNav = pendingOrigin as? UINavigationController, stacks[ObjectIdentifier(origNav)] == nil { break }
+                if let activeNav = (route.stack ?? route.arriving) as? UINavigationController, stacks[ObjectIdentifier(activeNav)] == nil { break }
+            }
             if projectBackActionOnce(route, canGoBack: pending.canGoBack, ownsBack: pending.ownsBack) {
                 changed = true
             }
         }
         if let overflow = route.pendingBackProjection {
-            let originStack = route.pendingBackOriginStack ?? route.stack ?? route.arriving
-            let wasRegistered = route.pendingBackOriginRegistered
+            let originStack = route.pendingBackOriginStack ?? entryStack ?? route.stack ?? route.arriving
+            let wasRegistered = route.pendingBackOriginRegistered || entryRegistered
                 || (originStack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
             route.pendingBackProjection = nil
             route.pendingBackOriginStack = nil
@@ -272,42 +281,45 @@ extension NavigationHost {
     /// `navigationItem.backAction` KVO notification was mid-flight (`depthAfter == 0`).
     func finishDeferredBackActionKVO(_ route: RouteController,
                                      pending: (canGoBack: Bool, ownsBack: Bool, wasManaged: Bool)?,
-                                     needsPrepare: Bool,
+                                     deferredPrepare: RouteController.DeferredPrepareAfterBackKVO?,
                                      originStack: UIViewController?,
                                      originRegistered: Bool) {
         let wasManaged = pending?.wasManaged ?? isLiveRoute(route)
         guard isProjectableRoute(route, wasManaged: wasManaged) else { return }
-        func stackIsRetired(_ stack: UIViewController?) -> Bool {
-            if originRegistered {
-                if let origNav = originStack as? UINavigationController, stacks[ObjectIdentifier(origNav)] == nil { return true }
+        func stackIsRetired(_ stack: UIViewController?, expectedOrigin: UIViewController?, expectedRegistered: Bool) -> Bool {
+            if expectedRegistered {
+                if let origNav = expectedOrigin as? UINavigationController, stacks[ObjectIdentifier(origNav)] == nil { return true }
                 if let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return true }
                 if stack == nil { return true }
             }
             if wasManaged, let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return true }
             return false
         }
-        let initialStack = route.stack ?? route.arriving ?? originStack
-        guard !stackIsRetired(initialStack) else { return }
         var mutated = false
         if let pending {
+            let initialStack = deferredPrepare?.stack ?? route.stack ?? route.arriving ?? originStack
+            guard !stackIsRetired(initialStack, expectedOrigin: originStack, expectedRegistered: originRegistered) else { return }
             mutated = projectBackAction(route, canGoBack: pending.canGoBack, ownsBack: pending.ownsBack)
             guard isProjectableRoute(route, wasManaged: wasManaged) else { return }
         }
         route.reconcileHostedBarEdges()
-        let liveStack = route.stack ?? route.arriving ?? originStack
-        guard needsPrepare || mutated, let stack = liveStack, !stackIsRetired(stack) else { return }
-        if needsPrepare {
-            let liveRoutes = stack.stackRoutes.compactMap { $0 as? RouteController }
-            if liveRoutes.contains(where: { $0 === route }) {
-                prepareRoutes(liveRoutes, in: stack)
+        if let deferredPrepare, let targetStack = deferredPrepare.stack {
+            guard !stackIsRetired(targetStack, expectedOrigin: targetStack, expectedRegistered: deferredPrepare.registered) else { return }
+            let targetRoutes = deferredPrepare.routes.compactMap(\.route)
+            if deferredPrepare.replacesRoutes || targetRoutes.contains(where: { $0 === route }) {
+                prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail,
+                              splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: deferredPrepare.replacesRoutes)
                 return
             }
             if let source = route.projectedSource {
-                hatchRouteReapplyingHeaderFamily(route, in: stack, source: source)
+                hatchRouteReapplyingHeaderFamily(route, in: targetStack, source: source)
                 return
             }
         }
-        if mutated, route.hatched, let source = route.projectedSource {
+        let liveStack = route.stack ?? route.arriving ?? originStack
+        guard mutated, let stack = liveStack,
+              !stackIsRetired(stack, expectedOrigin: originStack, expectedRegistered: originRegistered) else { return }
+        if route.hatched, let source = route.projectedSource {
             hatchRouteReapplyingHeaderFamily(route, in: stack, source: source)
         }
     }
@@ -549,6 +561,8 @@ extension NavigationHost {
     /// `backAction` runs the route hatch again for live already-hatched routes and reapplies any header font family.
     /// A route that has left the router only loses Exact's action.
     func syncSplitBack(_ columns: SplitIOS) {
+        let detailWasRegistered = stacks[ObjectIdentifier(columns.detail)] != nil
+        func detailStackRetired() -> Bool { detailWasRegistered && stacks[ObjectIdentifier(columns.detail)] == nil }
         let detailRoutes = columns.detailRoutes
         let detailHasFront = !columns.detail.stackFront.isEmpty
         let listRoot = liveSplitListRoot(columns)
@@ -561,7 +575,7 @@ extension NavigationHost {
             let postListRoot = liveSplitListRoot(columns)
             let postCollapsed = columns.nested || columns.settledCollapsed
             let postRootOwnsBack = postDetailRoutes.isEmpty ? false
-                : routerOwnsBack(at: 0, in: columns, detailRoutes: postDetailRoutes, listRoot: postListRoot)
+                : routerOwnsBack(at: 0, in: columns, detailRoutes: postDetailRoutes, listRoot: listRoot)
             guard !postDetailRoutes.elementsEqual(detailRoutes, by: ===)
                 || postDetailHasFront != detailHasFront
                 || postListRoot !== listRoot
@@ -570,9 +584,11 @@ extension NavigationHost {
             return postDetailRoutes
         }
         for (index, c) in detailRoutes.enumerated() {
+            guard !detailStackRetired() else { return }
             c.expandedSplitRoot = index == 0 && !detailHasFront && !columns.nested && !columns.settledCollapsed
             guard isLiveRoute(c) else {
                 projectBackAction(c, canGoBack: false, ownsBack: false)
+                guard !detailStackRetired() else { return }
                 if let diverged = snapshotDiverged() {
                     prepareRoutes(diverged, in: columns.detail)
                     return
@@ -589,6 +605,7 @@ extension NavigationHost {
             }
             let ownsBack = routerOwnsBack(at: index, in: columns, detailRoutes: detailRoutes, listRoot: listRoot)
             let changed = projectBackAction(c, canGoBack: liveCanGoBack, ownsBack: ownsBack)
+            guard !detailStackRetired() else { return }
             guard isLiveRoute(c) else {
                 if let diverged = snapshotDiverged() {
                     prepareRoutes(diverged, in: columns.detail)
@@ -612,8 +629,10 @@ extension NavigationHost {
                     return
                 }
                 c.reconcileHostedBarEdges()
+                guard !detailStackRetired() else { return }
                 if c.hatched, let source = c.projectedSource {
                     hatchRouteReapplyingHeaderFamily(c, in: columns.detail, source: source, shape: liveShape, shows: liveBar != .hidden)
+                    guard !detailStackRetired() else { return }
                     if let diverged = snapshotDiverged() {
                         prepareRoutes(diverged, in: columns.detail)
                         return
@@ -655,15 +674,25 @@ extension NavigationHost {
     #endif
 
     @discardableResult
-    func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?, afterHatch: () -> Void = {}) -> Bool {
+    func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?,
+                    deferredPrepare: RouteController.DeferredPrepareAfterBackKVO? = nil,
+                    afterHatch: () -> Void = {}) -> Bool {
         #if os(iOS)
         // Re-entry while UIKit notifies `backAction` or `hidesBackButton` observers returns early;
         // external `backAction` KVO schedules a synchronous replay at `depthAfter == 0`.
         if c.writingBackAction || c.writingHidesBack { return false }
         if c.inBackActionKVO {
-            c.needsPrepareAfterBackActionKVO = true
+            let registered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
+            c.deferredPrepareAfterBackKVO = deferredPrepare ?? RouteController.DeferredPrepareAfterBackKVO(
+                stack: stack,
+                registered: registered,
+                routes: stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) },
+                splitDetail: .installed,
+                splitListRoot: nil,
+                replacesRoutes: false
+            )
             c.pendingBackOriginStack = stack
-            c.pendingBackOriginRegistered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
+            c.pendingBackOriginRegistered = registered
             c.pendingBackProjectionHost = self
             return false
         }
@@ -916,6 +945,95 @@ extension NavigationHost {
     func routerOwnsBack(at index: Int, in columns: SplitIOS?, detailRoutes: [RouteController]? = nil,
                         listRoot: RouteController? = nil) -> Bool {
         index > 0 || columns.map { ($0.nested || $0.settledCollapsed) && !popOnlyShowsList($0, detailRoutes: detailRoutes, listRoot: listRoot) } == true
+    }
+
+    enum EnableOutcome {
+        case applied
+        case skipped
+        case aborted
+    }
+
+    @MainActor
+    private final class PriorWriteState<Value> {
+        var sawPriorReentry = false
+        var priorCommitted: Value?
+        var obs: NSKeyValueObservation?
+    }
+
+    /// Assign `target[keyPath: keyPath] = value` while guarding against a `.prior` KVO observer
+    /// running a nested projection before UIKit commits the outer setter. Returns `true` when
+    /// `isLive()` holds and `epoch()` stayed unchanged; when a `.prior` observer bumped `epoch()`
+    /// and the outer setter overwrote the nested value, restores the nested committed value
+    /// without disturbing post-set KVO observers or `routeHatch` overrides.
+    func writePriorSafe<Target: NSObject, Value: Equatable>(
+        _ target: Target,
+        _ keyPath: ReferenceWritableKeyPath<Target, Value>,
+        to value: Value,
+        epoch: @escaping @MainActor () -> UInt64,
+        isLive: @MainActor () -> Bool
+    ) -> Bool {
+        let entryEpoch = epoch()
+        let state = PriorWriteState<Value>()
+        state.obs = target.observe(keyPath, options: [.prior]) { observed, change in
+            MainActor.assumeIsolated {
+                if change.isPrior {
+                    if epoch() != entryEpoch {
+                        state.sawPriorReentry = true
+                        state.priorCommitted = observed[keyPath: keyPath]
+                    }
+                } else if epoch() == entryEpoch {
+                    // No `.prior` observer re-entered; unregister before post-set observers run
+                    // (Foundation delivers post-set notifications LIFO, so ours fires first).
+                    state.obs?.invalidate()
+                    state.obs = nil
+                }
+            }
+        }
+        target[keyPath: keyPath] = value
+        state.obs?.invalidate()
+        state.obs = nil
+        if state.sawPriorReentry, isLive(), let committed = state.priorCommitted,
+           target[keyPath: keyPath] == value, committed != value {
+            target[keyPath: keyPath] = committed
+        }
+        return isLive() && epoch() == entryEpoch
+    }
+
+    /// Each of `shape`'s items enabled as it says, on the item made for it; `.skipped` when one has none,
+    /// or `.aborted` when a KVO observer re-entered projection or retired the stack.
+    func enable(_ shape: HeaderShape, in c: any BarItemStore,
+                epoch: (@MainActor () -> UInt64)? = nil,
+                stillCurrent: (@MainActor () -> Bool)? = nil,
+                isLive: (@MainActor () -> Bool)? = nil) -> EnableOutcome {
+        let items = shape.leading + shape.trailing
+        guard items.allSatisfy({ $0.hosted || c.barItemsMade[$0.id] != nil }) else { return .skipped }
+        for i in items {
+            if stillCurrent?() == false { return .aborted }
+            if i.hosted {
+                #if os(iOS)
+                if i.actionable { barHosted.style(i) }
+                #endif
+                if stillCurrent?() == false { return .aborted }
+                continue
+            }
+            guard let item = c.barItemsMade[i.id]?.bar else { continue }
+            if let epoch, let isLive {
+                guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive),
+                      stillCurrent?() != false else { return .aborted }
+            } else {
+                item.isEnabled = !i.disabled
+                if stillCurrent?() == false { return .aborted }
+            }
+            #if os(iOS)
+            let spring = i.springload && !i.disabled
+            if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
+            #endif
+            if i.disabled || i.accessibilityDisabled { item.accessibilityTraits.insert(.notEnabled) }
+            else { item.accessibilityTraits.remove(.notEnabled) }
+            // The kept item now shows `i`, so a later projection that finds it unchanged keeps it as it is.
+            c.barItemsMade[i.id]?.item = i
+        }
+        return stillCurrent?() == false ? .aborted : .applied
     }
 
     #if !os(iOS)

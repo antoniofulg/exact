@@ -132,7 +132,7 @@ extension NavigationHost {
             bar.source = source
             let faces = barSource(\.face)
             // An item that only turned enabled or disabled changes on its kept item.
-            if !(bar.faces == faces && enable(shape, in: bar)) {
+            if !(bar.faces == faces && enable(shape, in: bar) == .applied) {
                 bar.faces = faces
                 item.title = shape.title
                 item.largeTitleDisplayMode = shape.level == 1 ? .always : .never

@@ -77,8 +77,7 @@ component CodeBlock
       view class=Body
         Lines(lines=lines)
 
-// Fixed dark scheme so shell blocks read as a distinct terminal surface in light and dark modes,
-// matching Expo's terminal frames while Shiki's light-dark() tokens pick their dark palette.
+// Fixed dark color-scheme so Shiki's light-dark() tokens pick their dark palette in both modes.
 component Terminal
   props
     id: string
@@ -97,8 +96,7 @@ component Terminal
       view class=Body
         Lines(lines=lines)
 
-// A prompt a reader pastes into their agent: the task, its copy button with green confirmation,
-// and the full prompt text disclosed cleanly below a hairline divider.
+// A prompt a reader pastes into their agent: the task, a copy button, and the text hidden until opened.
 component AgentPrompt
   props
     id: string

@@ -389,6 +389,15 @@ impl crate::Kernel {
         if !self.host_block_implied(view) {
             return None;
         }
+        let height = self.arena.slot_of(view).map_or(height, |slot| {
+            (height
+                - super::super::keyboard::modal_dialog_occupancy(
+                    &self.arena,
+                    slot,
+                    (width, height),
+                ))
+            .max(0.0)
+        });
         self.viewport_origin(view, (width, height))
     }
 

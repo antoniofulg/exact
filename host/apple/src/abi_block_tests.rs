@@ -391,3 +391,120 @@ fn a_batch_carries_owner_cleared_and_withdraws_it_with_its_block() {
         vec![serde_json::json!({"op": "ownerCleared", "id": route})]
     );
 }
+
+#[test]
+fn session_keyboard_resizes_an_open_top_layer_dialog_through_the_apple_bridge() {
+    use exact_kernel::{Keyboard, KeyboardPolicy, KeyboardReport, SessionUpdate};
+
+    let plan = contract::compile(
+        r#"component Page
+  view
+    main width="100%" height="100%"
+      dialog id="sheet" testId="sheet" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" background-color="transparent" border-width=0 display="flex" flex-direction="column"
+        box flex=1
+        box testId="card" height=100
+"#,
+    )
+    .unwrap()
+    .encode();
+
+    let mut bridge = Bridge::new();
+    bridge.boot(&plan, StorageModule::default(), Hooks::none(), 390.0, 844.0);
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    let id = |test_id: &str| k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id;
+    let (sheet, card) = (id("sheet"), id("card"));
+
+    let send = |bridge: &mut Bridge<StorageModule>, bytes: &[u8]| -> serde_json::Value {
+        bridge.input_write(bytes);
+        let len = bridge.covers(bytes.len());
+        let batch: serde_json::Value =
+            serde_json::from_slice(bridge.output_bytes(len as usize)).unwrap();
+        assert!(batch["error"].is_null(), "{batch}");
+        batch
+    };
+    let session = |update: &SessionUpdate| -> Vec<u8> {
+        let bytes = update.encode();
+        let mut framed: Vec<u8> = [0, 29, bytes.len() as u32]
+            .into_iter()
+            .flat_map(u32::to_le_bytes)
+            .collect();
+        framed.extend(bytes);
+        framed
+    };
+    let frame_of = |batch: &serde_json::Value, view: u32| -> Option<(f64, f64)> {
+        batch["ops"]
+            .as_array()?
+            .iter()
+            .find(|op| op["op"] == "frame" && op["id"] == view)
+            .and_then(|op| Some((op["y"].as_f64()?, op["h"].as_f64()?)))
+    };
+
+    // Ensure the top-layer dialog is measured and starts at full viewport height (844pt).
+    let _ = bridge
+        .host
+        .as_mut()
+        .unwrap()
+        .runner_mut()
+        .kernel_mut()
+        .measure_dialog(sheet, true);
+    let _ = send(
+        &mut bridge,
+        &session(&SessionUpdate {
+            keyboard: KeyboardReport::Dismissed,
+            keyboard_policy: Some(KeyboardPolicy::ResizesContent),
+            ..Default::default()
+        }),
+    );
+    let k = bridge.host.as_ref().unwrap().runner().kernel();
+    assert_eq!(k.node(sheet).unwrap().frame.height, 844.0);
+    assert_eq!(k.node(card).unwrap().frame.y, 744.0);
+
+    // Docked software keyboard under `resizes-content`: dialog shrinks to 544pt and card lifts to y=444.
+    let docked = Keyboard {
+        frame: [0.0, 544.0, 390.0, 300.0],
+        docked: true,
+    };
+    let shown = send(
+        &mut bridge,
+        &session(&SessionUpdate {
+            keyboard: KeyboardReport::Shown(docked),
+            keyboard_policy: Some(KeyboardPolicy::ResizesContent),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(frame_of(&shown, sheet), Some((0.0, 544.0)));
+    assert_eq!(frame_of(&shown, card), Some((444.0, 100.0)));
+
+    // Switching to `overlays-content` restores 844pt while keyboard stays shown.
+    let overlays = send(
+        &mut bridge,
+        &session(&SessionUpdate {
+            keyboard: KeyboardReport::Shown(docked),
+            keyboard_policy: Some(KeyboardPolicy::OverlaysContent),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(frame_of(&overlays, sheet), Some((0.0, 844.0)));
+    assert_eq!(frame_of(&overlays, card), Some((744.0, 100.0)));
+
+    // Back to `resizes-content`, then dismissing the keyboard restores 844pt cleanly.
+    let resized = send(
+        &mut bridge,
+        &session(&SessionUpdate {
+            keyboard: KeyboardReport::Shown(docked),
+            keyboard_policy: Some(KeyboardPolicy::ResizesContent),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(frame_of(&resized, sheet), Some((0.0, 544.0)));
+    let hidden = send(
+        &mut bridge,
+        &session(&SessionUpdate {
+            keyboard: KeyboardReport::Dismissed,
+            keyboard_policy: Some(KeyboardPolicy::ResizesContent),
+            ..Default::default()
+        }),
+    );
+    assert_eq!(frame_of(&hidden, sheet), Some((0.0, 844.0)));
+    assert_eq!(frame_of(&hidden, card), Some((744.0, 100.0)));
+}

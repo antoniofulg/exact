@@ -185,6 +185,25 @@ fn session_keyboard_rect(keyboard: Option<Keyboard>, (vw, vh): (f32, f32)) -> cr
     }
 }
 
+/// How deep a docked session keyboard overlaps `viewport` for the measured
+/// modal dialog `slot` under `resizes-content`: zero for popovers, under other
+/// policies, when `slot` ignores the keyboard bottom edge, when no docked
+/// session keyboard overlaps `viewport` (including hosts that already shrink
+/// `env.viewport_height` above the keyboard), or when `viewport` has no
+/// definite height.
+pub(super) fn modal_dialog_occupancy(arena: &NodeArena, slot: u32, viewport: (f32, f32)) -> f32 {
+    let keyboards = &arena.observations.keyboards;
+    if viewport.1 <= 0.0
+        || keyboards.policy != Some(KeyboardPolicy::ResizesContent)
+        || arena.props(slot).str(crate::PropId::SemanticTag) != Some("dialog")
+        || arena.props(slot).str(crate::PropId::Popover).is_some()
+        || ignore::edges(arena, slot, SafeAreaIgnore::Keyboard)[2]
+    {
+        return 0.0;
+    }
+    keyboards.session.map_or(0.0, |k| overlap(&k, viewport))
+}
+
 /// The depth the keyboard occupies on `slot`'s bottom edge: a docked
 /// keyboard's overlap with the owner's allocation, the owner view's bounds
 /// its frame was converted into, from their bottom up to the keyboard's top
@@ -767,7 +786,11 @@ impl Kernel {
             ),
         );
         let env_owed = self.replace_env(self.arena.env().with_keyboard_inset(rect))?;
-        Ok(obs_owed || env_owed)
+        let blocks_owed = self.imply_blocks();
+        if blocks_owed {
+            self.arena.observations.invalidate_band(None);
+        }
+        Ok(obs_owed || env_owed || blocks_owed)
     }
 
     /// Set the keyboard policy, the first root's `interactive-widget`, or
@@ -792,7 +815,11 @@ impl Kernel {
         for (&slot, (cleared, laid)) in owners.iter().zip(before) {
             owed |= self.laid_again(slot, cleared, laid);
         }
-        owed
+        let blocks_owed = self.imply_blocks();
+        if blocks_owed {
+            self.arena.observations.invalidate_band(None);
+        }
+        owed || blocks_owed
     }
 
     /// The width and height of `slot`'s owner view: on each axis the length

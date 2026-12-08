@@ -1355,3 +1355,64 @@ fn differential_no_viewport_translate_matches_main() {
         )
     );
 }
+
+#[test]
+fn full_height_modal_dialog_follows_keyboard_policy_without_double_shrink() {
+    struct NoopPainter;
+    impl top::SurfacePainter for NoopPainter {
+        fn record(
+            &mut self,
+            _size: (f32, f32),
+            _scale: f32,
+            _paint: &mut dyn FnMut(&mut dyn crate::paint::Backend),
+        ) -> Vec<u32> {
+            Vec::new()
+        }
+    }
+    for (policy, expected_h) in [("resizes-content", 500.0), ("overlays-content", 800.0)] {
+        let source = format!(
+            r#"component App
+  action open
+    showModal("sheet")
+  view
+    main viewport-fit="cover" interactive-widget="{policy}" width="100%" height="100%"
+      button press=open testId="open" height=40
+        text "Open"
+      dialog id="sheet" testId="sheet" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" background-color="transparent" border-width=0
+        text "Sheet"
+"#
+        );
+        let mut p = boot(&source);
+        p.serve_windows(Box::new(NoopPainter));
+        assert!(p.set_window(phone()).is_none());
+        let open = p
+            .host
+            .kernel()
+            .node_by_key(p.host.kernel().find_by_test_id("open")[0])
+            .unwrap()
+            .id;
+        p.tap(open).unwrap();
+        p.run_commands(|| ());
+        p.frame();
+        let sheet_height = |p: &Presenter<()>| {
+            let k = p.host.kernel();
+            k.node_by_key(k.find_by_test_id("sheet")[0])
+                .unwrap()
+                .frame
+                .height
+        };
+        assert_eq!(sheet_height(&p), 800.0, "{policy}: before keyboard");
+        let typing = Window {
+            keyboard: [0., 0., 300., 0.],
+            ..phone()
+        };
+        assert!(p.set_window(typing).is_none());
+        assert_eq!(
+            sheet_height(&p),
+            expected_h,
+            "{policy}: modal dialog matches keyboard policy without double-shrink"
+        );
+        assert!(p.set_window(phone()).is_none());
+        assert_eq!(sheet_height(&p), 800.0, "{policy}: restored after keyboard");
+    }
+}

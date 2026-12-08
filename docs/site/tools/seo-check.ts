@@ -112,7 +112,7 @@ type Crumb = { name: string; href?: string; current: boolean };
 const pageCrumbs = (html: string): Crumb[] | undefined => {
   const nav = html.match(/<nav\b[^>]*\baria-label="Breadcrumb"[^>]*>([\s\S]*?)<\/nav>/)?.[1];
   if (nav === undefined) return undefined;
-  return [...nav.matchAll(/<(a|div)\b([^>]*)\bdata-testid="crumb-([^"]*)"([^>]*)>/g)].map(m => ({
+  return [...nav.matchAll(/<(a|div|span)\b([^>]*)\bdata-testid="crumb-([^"]*)"([^>]*)>/g)].map(m => ({
     name: unescapeHtml(nav.slice(m.index + m[0].length).match(/^(?:<[^>]*>|\s)*([^<]*)/)![1].trim()),
     href: m[1] === 'a' ? (m[2] + m[4]).match(/\bhref="([^"]*)"/)?.[1] : undefined,
     current: m[3] === 'current',

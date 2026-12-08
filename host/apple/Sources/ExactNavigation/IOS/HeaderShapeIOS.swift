@@ -366,7 +366,7 @@ struct HeaderShape: Equatable {
         if projected {
             let (roles, keptNodes) = Self.authoredNodes(for: rule)
             authored = keptNodes
-            authoredBack = back != nil && roles.contains { node in node.props["id"] == back && keptNodes.contains { Self.inside(node, $0) } }
+            authoredBack = Self.hasVisibleAuthoredBack(in: rule, roles: roles, authored: keptNodes, back: back)
         } else {
             authored = []
             authoredBack = false
@@ -504,25 +504,25 @@ struct HeaderShape: Equatable {
     ) -> Bool {
         for child in node.authoredChildNodes {
             let f = HeaderRule.facts(child, back: back)
-            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.layer) == 0 else { continue }
+            guard f & (HeaderRule.Fact.hidden | HeaderRule.Fact.layer | HeaderRule.Fact.unseen) == 0 else { continue }
             let childDescendantOptedOut = descendantOptedOut || (f & HeaderRule.Fact.authored != 0)
             let childOptedOut = headerOptedOut || childDescendantOptedOut
-            let isBack = f & HeaderRule.Fact.back != 0
+            let isVisibleBack = (f & HeaderRule.Fact.back != 0) && !child.hiddenWhole
             if f & HeaderRule.Fact.heading != 0 {
-                if childOptedOut && isBack { return true }
+                if childOptedOut && isVisibleBack { return true }
                 continue
             }
             if f & HeaderRule.Fact.search != 0 {
                 if !childDescendantOptedOut && !seenSearch {
                     seenSearch = true
-                    if headerOptedOut && isBack { return true }
+                    if headerOptedOut && isVisibleBack { return true }
                 }
                 continue
             }
             if f & HeaderRule.Fact.tablist != 0 {
                 if !childDescendantOptedOut && !seenSegments {
                     seenSegments = true
-                    if (headerOptedOut || isInteractiveSegments(child)) && isBack { return true }
+                    if (headerOptedOut || isInteractiveSegments(child)) && isVisibleBack { return true }
                 }
                 continue
             }
@@ -541,17 +541,17 @@ struct HeaderShape: Equatable {
             if hasPress || hasCommands || (hasHrefButton && !hasHeading()) || (isDisabledButton && !hasHeading()) {
                 if !seenTap && hasPress && hasHeading() {
                     seenTap = true
-                    if childOptedOut && isBack { return true }
+                    if childOptedOut && isVisibleBack { return true }
                     if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
                                                  descendantOptedOut: childDescendantOptedOut,
                                                  seenSearch: &seenSearch, seenSegments: &seenSegments, seenTap: &seenTap) { return true }
-                } else if childOptedOut && isBack {
+                } else if childOptedOut && isVisibleBack {
                     return true
                 }
                 continue
             }
             if isStatus && !hasHeading() {
-                if childOptedOut && isBack { return true }
+                if childOptedOut && isVisibleBack { return true }
                 continue
             }
             if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
@@ -559,6 +559,22 @@ struct HeaderShape: Equatable {
                                          seenSearch: &seenSearch, seenSegments: &seenSegments, seenTap: &seenTap) { return true }
         }
         return false
+    }
+
+    private static func hasVisibleAuthoredBack(
+        in rule: HeaderRule,
+        roles: [NodeView],
+        authored: [NodeView],
+        back: String?
+    ) -> Bool {
+        guard let back else { return false }
+        let unseenIDs = Set(rule.unseen.map(ObjectIdentifier.init))
+        return roles.contains { node in
+            node.props["id"] == back
+                && !unseenIDs.contains(ObjectIdentifier(node))
+                && !node.hiddenWhole
+                && authored.contains { Self.inside(node, $0) }
+        }
     }
 
     /// Whether `route`'s header keeps the named Back control authored, evaluated
@@ -576,9 +592,7 @@ struct HeaderShape: Equatable {
         if !optedOutHeader,
            let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) {
             let (roles, authored) = Self.authoredNodes(for: rule)
-            return roles.contains { node in
-                node.props["id"] == back && authored.contains { Self.inside(node, $0) }
-            }
+            return Self.hasVisibleAuthoredBack(in: rule, roles: roles, authored: authored, back: back)
         }
         var seenSearch = false
         var seenSegments = false

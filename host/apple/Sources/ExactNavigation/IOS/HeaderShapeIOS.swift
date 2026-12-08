@@ -525,11 +525,18 @@ struct HeaderShape: Equatable {
             let isButton = child.kind == "button" || (child.kind == "control" && child.props["type"] == "button")
             let hasPress = child.handlers.contains("press")
             let hasCommands = child.presenter?.invocation(of: child).map { $0.opens || $0.action == .close } == true
-            let hasHref = child.props["href"]?.isEmpty == false
+            let hasHrefButton = isButton && child.props["href"]?.isEmpty == false
             let isDisabledButton = isButton && child.props["accessibilityRole"] == "button" && child.disabled
-            let hasHeading = holdsShownHeading(child)
-            if hasPress || hasCommands || (hasHref && isButton && !hasHeading) || (isDisabledButton && !hasHeading) {
-                if !seenTap && hasPress && hasHeading {
+            let isStatus = child.props["accessibilityRole"] == "status"
+            var cachedHasHeading: Bool?
+            func hasHeading() -> Bool {
+                if let cached = cachedHasHeading { return cached }
+                let value = holdsShownHeading(child)
+                cachedHasHeading = value
+                return value
+            }
+            if hasPress || hasCommands || (hasHrefButton && !hasHeading()) || (isDisabledButton && !hasHeading()) {
+                if !seenTap && hasPress && hasHeading() {
                     seenTap = true
                     if childOptedOut && child.props["id"] == back { return true }
                     if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
@@ -540,7 +547,7 @@ struct HeaderShape: Equatable {
                 }
                 continue
             }
-            if child.props["accessibilityRole"] == "status" && !hasHeading {
+            if isStatus && !hasHeading() {
                 if childOptedOut && child.props["id"] == back { return true }
                 continue
             }

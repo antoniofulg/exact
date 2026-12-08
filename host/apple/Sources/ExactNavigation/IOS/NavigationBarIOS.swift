@@ -541,19 +541,39 @@ extension NavigationHost {
                 continue
             }
             var resolved = resolveRouteHeader()
-            for pass in 0..<8 {
+            var settled = false
+            for _ in 0..<8 {
                 let beforePrepareEpoch = c.prepareEpoch
                 applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
                 if c.prepareEpoch != beforePrepareEpoch {
                     resolved = resolveRouteHeader()
-                    if pass < 7 { continue }
+                    continue
                 }
                 projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
-                if c.prepareEpoch == beforePrepareEpoch { break }
+                if c.prepareEpoch == beforePrepareEpoch {
+                    settled = true
+                    break
+                }
                 // Re-entrant `prepareRoutes` (for example, a KVO observer on `hidesBackButton` or
                 // `backAction` triggering `appearanceChanged`) updated traits; recompute from live
                 // traits before projecting so the outer pass never reverts bar items or fires a duplicate hatch.
                 resolved = resolveRouteHeader()
+            }
+            if !settled {
+                // Re-entrant `hidesBackButton` / `backAction` observers kept mutating state past the
+                // synchronous pass budget: defer projection and hatch delivery together to the next
+                // main-queue turn so the hatch never observes contradictory `canGoBack`/`hidesBackButton`.
+                let prepareEpoch = c.prepareEpoch
+                DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak c] in
+                    guard let self, presenter != nil, let c,
+                          self.controllers[c.node.id] === c,
+                          self.presenter.views[c.node.id] === c.node,
+                          self.routeIDs.contains(c.node.id),
+                          c.prepareEpoch == prepareEpoch,
+                          let stack = c.stack else { return }
+                    self.prepareRoutes(stack.stackRoutes.compactMap { $0 as? RouteController }, in: stack)
+                }
+                continue
             }
             let (transparent, shape, bar, shows, authoredBack, canGoBack) = resolved
             #else
@@ -594,6 +614,9 @@ extension NavigationHost {
                     project(shape, into: c, shows: shows)
                 }
             }
+            #if os(iOS)
+            reconcileHostedBarEdges(c)
+            #endif
             #if os(iOS)
             let field = shows ? shape?.search : nil
             let detailSearch = field?.props["searchResultsPlacement"] == "detail"
@@ -908,13 +931,7 @@ extension NavigationHost {
         if !Self.same(item.leftBarButtonItems, leading) { item.setLeftBarButtonItems(leading, animated: animated) }
         if !Self.same(item.rightBarButtonItems, trailing) { item.setRightBarButtonItems(trailing, animated: animated) }
         #if os(iOS)
-        // A readout first in its list is the one at the bar's edge, a leading one where no Back button is
-        let back = c.pushed && !item.hidesBackButton
-        for (list, edge) in [(leading, HostedItemView.Edge.leading), (trailing, .trailing)] {
-            for (index, bar) in (list ?? []).enumerated() {
-                (bar.customView as? HostedItemView)?.edge = index == 0 && (edge == .trailing || !back) ? edge : nil
-            }
-        }
+        reconcileHostedBarEdges(c)
         #endif
         if let shape {
             if shape.authored.isEmpty {
@@ -1069,6 +1086,18 @@ extension NavigationHost {
     #endif
 
     #if os(iOS)
+    /// Align each hosted bar item's edge from the currently installed items and live `hidesBackButton`:
+    /// a readout first in its list sits at the bar's edge, leading only when no Back button is shown.
+    private func reconcileHostedBarEdges(_ c: RouteController) {
+        let item = c.navigationItem
+        let back = c.pushed && !item.hidesBackButton
+        for (list, edge) in [(item.leftBarButtonItems, HostedItemView.Edge.leading), (item.rightBarButtonItems, .trailing)] {
+            for (index, bar) in (list ?? []).enumerated() {
+                (bar.customView as? HostedItemView)?.edge = index == 0 && (edge == .trailing || !back) ? edge : nil
+            }
+        }
+    }
+
     private func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) {
         let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
         guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return }
@@ -1111,13 +1140,16 @@ extension NavigationHost {
         hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
         guard c.hatched else { return }
+        #if os(iOS)
+        reconcileHostedBarEdges(c)
+        #endif
         if c.hatchEpoch == epoch {
             afterHatch()
         } else {
             #if os(iOS)
             // A nested hatch (for example, trait change inside `.built`) ran first; the outer callback
             // may still have overwritten `standardAppearance` after it returned, so reapply the live family.
-            reapplyLiveHeaderFamily(c, in: nav)
+            reapplyLiveHeaderFamily(c, in: (c.stack as? UINavigationController) ?? nav)
             #endif
         }
         c.ownedScroll = contentScroller(of: c)

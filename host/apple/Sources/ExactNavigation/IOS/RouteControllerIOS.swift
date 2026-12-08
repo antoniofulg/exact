@@ -164,8 +164,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             writingStockTitleSentinel = false
             var observer: NSKeyValueObservation?
             observer = stock.observe(\.title, options: [.new]) { [weak self] _, change in
-                guard let self, !self.writingStockTitleSentinel, self.stockTitleForwardDepth == myDepth else { return }
                 MainActor.assumeIsolated {
+                    guard let self, !self.writingStockTitleSentinel, self.stockTitleForwardDepth == myDepth else { return }
                     observer?.invalidate()
                     observer = nil
                     self.exactNavigationItem.title = change.newValue ?? nil
@@ -173,6 +173,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             }
             defer {
                 observer?.invalidate()
+                observer = nil
                 stockTitleForwardDepth -= 1
                 activeStockTitleSentinel = previousSentinel
                 writingStockTitleSentinel = true
@@ -198,7 +199,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     #endif
     /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
     var hatchEpoch: UInt64 = 0
-    #if !os(tvOS)
+    #if os(iOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.
     var projectedHidesBack: Bool?
     #endif

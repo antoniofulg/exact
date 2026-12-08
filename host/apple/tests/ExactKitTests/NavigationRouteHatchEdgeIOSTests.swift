@@ -1231,5 +1231,140 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
                        "route bar items must be projected when defer budget is exhausted")
         XCTAssertGreaterThanOrEqual(detailChangedCount, 1, "route .changed hatch must run when defer budget is exhausted")
     }
+
+    func testPostEpochDirectStackRevertAfterAppearanceChangedRestoresPushedBack() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let (_, host, nav, detail) = try pushNavBackDetail(in: scene, natives: RouteHatchBackStub())
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        var mutated = false
+        let obs = detail.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+            // Run once when detail's hidesBackButton write fires: shrink to [detail], refresh, then restore [root, detail].
+            guard !mutated else { return }
+            mutated = true
+            nav.setViewControllers([detail], animated: false)
+            host.appearanceChanged()
+            nav.setViewControllers([root, detail], animated: false)
+        }
+        detail.projectedHidesBack = true
+        host.prepareRoutes([root, detail], in: nav, replacesRoutes: true)
+        obs.invalidate()
+
+        XCTAssertTrue(mutated)
+        XCTAssertEqual(nav.viewControllers.count, 2)
+        XCTAssertTrue(nav.topViewController === detail)
+        XCTAssertTrue(detail.pushed, "restored [root, detail] after nested appearanceChanged must keep detail.pushed == true")
+        XCTAssertEqual(detail.projectedSource?.canGoBack, true,
+                       "restored [root, detail] must project canGoBack == true")
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "restored [root, detail] must install Exact backAction")
+        XCTAssertFalse(detail.navigationItem.hidesBackButton)
+    }
+
+    func testAppendingPreviouslyRootDetailDuringRootHidesBackObserverProjectsAddedDetail() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let (_, host, nav, detail) = try pushNavBackDetail(in: scene, natives: RouteHatchBackStub())
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+
+        // First project detail as a sole root so its cached state has pushed=false and backAction=nil.
+        nav.setViewControllers([detail], animated: false)
+        host.prepareRoutes([detail], in: nav, replacesRoutes: true)
+        XCTAssertFalse(detail.pushed)
+        XCTAssertNil(detail.navigationItem.backAction)
+
+        // Now prepare [root] while root's hidesBackButton KVO appends detail back on top.
+        nav.setViewControllers([root], animated: false)
+        var appended = false
+        let obs = root.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+            // Append detail once during root's hidesBackButton write.
+            guard !appended else { return }
+            appended = true
+            nav.setViewControllers([root, detail], animated: false)
+        }
+        root.projectedHidesBack = true
+        host.prepareRoutes([root], in: nav, replacesRoutes: true)
+        obs.invalidate()
+
+        XCTAssertTrue(appended)
+        XCTAssertTrue(nav.topViewController === detail)
+        XCTAssertTrue(detail.pushed, "detail appended during root's KVO must be projected as pushed")
+        XCTAssertEqual(detail.projectedSource?.canGoBack, true,
+                       "detail appended during root's KVO must update projectedSource.canGoBack")
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "detail appended during root's KVO must receive Exact backAction")
+    }
+
+    func testSyncSplitBackListRootRestoreNoneDuringD2InstallReconcilesD1AndHatchMutationResetsD2() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        ExactGroupedLists.install()
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+        let stub = RouteHatchBackStub()
+        var promoteD2OnD1Changed = false
+        weak var splitColumns: SplitIOS?
+        weak var weakD2: RouteController?
+        stub.onRoute = { event, controller, _ in
+            guard promoteD2OnD1Changed, event == .changed, let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "book-a", let cols = splitColumns, let d2 = weakD2 else { return }
+            promoteD2OnD1Changed = false
+            cols.detail.setViewControllers([d2], animated: false)
+        }
+        let session = try boot("SPLIT_BACK", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        splitColumns = columns
+
+        session.presenter.press(try XCTUnwrap(node("row-a")).id)
+        until("book-a pushed") {
+            columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.first?.node.props["testId"] == "book-a"
+        }
+        session.presenter.press(try XCTUnwrap(node("notes-a")).id)
+        until("notes-a pushed over book-a") {
+            columns.detailRoutes.count == 2 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.last?.node.props["testId"] == "notes-page"
+        }
+        let d1 = try XCTUnwrap(columns.detailRoutes.first)
+        let d2 = try XCTUnwrap(columns.detailRoutes.last)
+        weakD2 = d2
+        let listRoot = try XCTUnwrap(columns.list.stackRoutes.first as? RouteController)
+        XCTAssertNil(d1.navigationItem.backAction)
+
+        // 1. Replacing/marking list root with navigationSplitRestore="none" during d2's backAction install must reconcile d1.
+        d2.projectedBackAction = nil
+        d2.navigationItem.backAction = nil
+        var mutatedListRoot = false
+        let obs = d2.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            // Flip list root's navigationSplitRestore once when syncSplitBack installs d2's Exact backAction.
+            guard !mutatedListRoot, item.backAction?.identifier == NavigationHost.exactBackActionID else { return }
+            mutatedListRoot = true
+            listRoot.node.props["navigationSplitRestore"] = "none"
+        }
+        host.syncSplitBack(columns)
+        obs.invalidate()
+        XCTAssertTrue(mutatedListRoot)
+        XCTAssertTrue(host.routerOwnsBack(at: 0, in: columns))
+        XCTAssertEqual(d1.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "syncSplitBack must re-prepare d1 when d2's KVO flips list root ownership")
+
+        // 2. Promoting d2 to sole expanded split root inside d1's .changed hatch must reconcile d2 as index 0.
+        listRoot.node.props.removeValue(forKey: "navigationSplitRestore")
+        let testWindow = try XCTUnwrap(window)
+        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+        until("expanded split with [d1, d2]") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
+        }
+        // Clear d1's projectedBackAction and install Exact Back on d1 so syncSplitBack clears it and runs d1's .changed hatch.
+        d1.projectedBackAction = ProjectedBackAction(allowed: true, active: true, overriddenByHatch: false,
+                                                     exactAction: d1.installExactBackAction(UIAction(title: "") { _ in }).installed)
+        d1.projected = nil
+        promoteD2OnD1Changed = true
+        host.syncSplitBack(columns)
+        XCTAssertFalse(promoteD2OnD1Changed, "d1 .changed hatch must have promoted d2")
+        XCTAssertEqual(columns.detailRoutes.count, 1)
+        XCTAssertTrue(columns.detailRoutes.first === d2)
+        XCTAssertTrue(d2.expandedSplitRoot, "d2 promoted to index 0 of expanded split during d1 hatch must set expandedSplitRoot")
+        XCTAssertNil(d2.navigationItem.backAction, "d2 promoted to expanded split root must clear Exact backAction")
+    }
 }
 #endif

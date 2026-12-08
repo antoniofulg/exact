@@ -1325,12 +1325,12 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
         let top = try XCTUnwrap(nav.stackRoutes.last as? RouteController)
 
-        // Register 4 additional live routes under the sessions tab panel so all 6 are managed routes.
+        // Register 24 additional live routes under the sessions tab panel so all 26 are managed routes.
         let panelID = host.tabPanels[1]
         let originalChildIDs = host.logicalChildren[panelID] ?? (session.presenter.views[panelID]?.childNodes.map(\.id) ?? [])
         var extraNodeIDs: [UInt32] = []
         var ops: [[String: Any]] = []
-        for idx in 0..<4 {
+        for idx in 0..<24 {
             let routeID = 900_100 + idx * 10
             extraNodeIDs.append(UInt32(routeID))
             ops += [
@@ -1349,35 +1349,43 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         }
         ops.append(["op": "children", "id": Int(panelID), "ids": updatedIDs])
         session.presenter.apply(wireBatch(ops))
-        until("all 6 routes live in host") {
-            extraNodeIDs.allSatisfy { host.controllers[$0] != nil } && nav.stackRoutes.count == 6 && !host.transitioning
+        until("all 26 routes live in host") {
+            extraNodeIDs.allSatisfy { host.controllers[$0] != nil } && nav.stackRoutes.count == 26 && !host.transitioning
         }
         let extras = try extraNodeIDs.map { try XCTUnwrap(host.controllers[$0]) }
         nav.setViewControllers([root, top], animated: false)
         for extra in extras {
             extra.pushed = false
             extra.projectedSource = nil
+            extra.projected = nil
         }
         var insertCursor = 0
-        stub.onRoute = { event, _, _ in
-            guard event == .changed, insertCursor < extras.count else { return }
+        var triggerRoute: RouteController = top
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, let vc = controller as? RouteController,
+                  vc === triggerRoute, insertCursor < extras.count else { return }
             let nextExtra = extras[insertCursor]
             insertCursor += 1
+            triggerRoute = nextExtra
             var current = nav.stackRoutes.compactMap { $0 as? RouteController }
             if let topIdx = current.firstIndex(where: { $0 === top }) {
                 current.insert(nextExtra, at: topIdx)
                 nav.setViewControllers(current, animated: false)
             }
         }
-        root.projectedSource = nil
         top.projectedSource = nil
+        top.projected = nil
         host.prepareRoutes([root, top], in: nav)
-        until("async sweep continuation projects all 6 chained routes") {
-            nav.stackRoutes.count == 6 && extras.allSatisfy { $0.projectedSource != nil && $0.pushed }
+        XCTAssertLessThan(insertCursor, 24, "24-route chain must exceed the 4 synchronous sweeps")
+        XCTAssertEqual(host.prepareSweeps[ObjectIdentifier(nav)]?.scheduled, true,
+                       "exceeding 4 synchronous sweeps must schedule async continuation")
+        until("async sweep continuation projects all 24 chained routes") {
+            nav.stackRoutes.count == 26 && extras.allSatisfy { $0.projectedSource != nil && $0.pushed }
+                && host.prepareSweeps[ObjectIdentifier(nav)] == nil
         }
         stub.onRoute = nil
-        XCTAssertEqual(insertCursor, 4)
-        XCTAssertEqual(nav.stackRoutes.count, 6)
+        XCTAssertEqual(insertCursor, 24)
+        XCTAssertEqual(nav.stackRoutes.count, 26)
         for extra in extras {
             XCTAssertNotNil(extra.projectedSource, "chained route beyond 4 synchronous sweeps must still be projected")
             XCTAssertTrue(extra.pushed, "chained route inserted above root must become pushed")

@@ -197,6 +197,9 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// whether the hatches are being replayed for a cold launch's objects.
     var stacks: [ObjectIdentifier: NavigationStack] = [:]
     var stackCount = 0
+    var preparePassDepth: [ObjectIdentifier: Int] = [:]
+    var preparePassEpoch: [ObjectIdentifier: UInt64] = [:]
+    var latestPreparedRoutes: [ObjectIdentifier: [RouteController]] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
@@ -901,8 +904,10 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// A route's controller leaves for good: its header paints again and the
     /// route hatch hears `routeEnded` (LLP 1075.003 §3.2).
     private func end(_ c: RouteController) {
+        c.ended = true
         c.releasePage()
         #if os(iOS)
+        c.clearBarItemObservations()
         projectBottomToolbar(c, in: nil)
         barHosted.show([], in: c)
         barHosted.ended(c)

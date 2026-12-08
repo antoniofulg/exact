@@ -38,6 +38,7 @@ final class RouteNavigationBar: UINavigationBar {
     #if os(iOS)
     override func layoutSubviews() {
         super.layoutSubviews()
+        shownRoute?.reconcileHostedBarEdges()
         let hasBadge = ((topItem?.leftBarButtonItems ?? []) + (topItem?.rightBarButtonItems ?? []))
             .contains { ($0 as? BadgeBarItem)?.paintBadge != nil }
         BarBadgeOverlay.invalidate(in: self, prepare: hasBadge)
@@ -497,7 +498,22 @@ extension NavigationHost {
     /// authored source changed, then run the route hatch — before UIKit lays
     /// the stack out (LLP 1075.003 §3.2, §3.5 "projected defaults"). A plain
     /// tab (PlainTabIOS) has no bar: its route's header is its content.
-    func prepareRoutes(_ routes: [RouteController], in stack: UIViewController, splitDetail: SplitDetailProjection = .installed) {
+    func prepareRoutes(_ routes: [RouteController], in stack: UIViewController,
+                       splitDetail: SplitDetailProjection = .installed, splitListRoot: RouteController? = nil) {
+        let stackID = ObjectIdentifier(stack)
+        preparePassDepth[stackID, default: 0] += 1
+        preparePassEpoch[stackID, default: 0] &+= 1
+        let entryStackEpoch = preparePassEpoch[stackID] ?? 0
+        latestPreparedRoutes[stackID] = routes
+        defer {
+            let remaining = (preparePassDepth[stackID] ?? 1) - 1
+            if remaining <= 0 {
+                preparePassDepth.removeValue(forKey: stackID)
+                latestPreparedRoutes.removeValue(forKey: stackID)
+            } else {
+                preparePassDepth[stackID] = remaining
+            }
+        }
         let nav = stack as? UINavigationController
         if let nav {
             hatchNavigation(nav)
@@ -509,21 +525,53 @@ extension NavigationHost {
             #endif
         }
         followTablist(routes, in: stack)
-        // Count UIKit's list before a tab's root under More: More pushes the root over it, with a Back to it
-        let front = nav?.stackFront.count ?? 0
+        let initialNavRoutes = nav?.stackRoutes.compactMap { $0 as? RouteController } ?? []
         // A split's detail column counts as pushed, its first route included (LLP 1127 D7)
         let columns = nav.flatMap { n in (split?.detail === n ? split : nil) ?? tabSplits.values.first { $0.detail === n } }
         let detail = columns != nil
-        for (index, c) in routes.enumerated() {
-            guard isLiveRoute(c) else { continue }
+        for (initialIndex, c) in routes.enumerated() {
+            let wasManaged = isLiveRoute(c)
+            guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
+            var seenStackEpoch = entryStackEpoch
+            var activeRoutes = routes
+            var activeIndex = initialIndex
+            // Count UIKit's list before a tab's root under More: More pushes the root over it, with a Back to it
+            var activeFront = nav?.stackFront.count ?? 0
+            func syncRoutePosition() -> Bool {
+                let epoch = preparePassEpoch[stackID] ?? 0
+                let liveRoutes: [RouteController]
+                if epoch != seenStackEpoch, let latest = latestPreparedRoutes[stackID] {
+                    seenStackEpoch = epoch
+                    liveRoutes = latest
+                } else if let nav {
+                    let currentNav = nav.stackRoutes.compactMap { $0 as? RouteController }
+                    guard !currentNav.elementsEqual(initialNavRoutes, by: ===) else { return true }
+                    liveRoutes = currentNav
+                } else {
+                    return true
+                }
+                guard let newIndex = liveRoutes.firstIndex(where: { $0 === c }) else { return false }
+                activeRoutes = liveRoutes
+                activeIndex = newIndex
+                activeFront = nav?.stackFront.count ?? 0
+                let nextPushed = activeIndex + activeFront > 0 || detail
+                let pushedChanged = c.pushed != nextPushed
+                c.pushed = nextPushed
+                #if os(iOS)
+                c.expandedSplitRoot = activeIndex == 0 && columns.map { !$0.nested && !$0.settledCollapsed } == true
+                #endif
+                if pushedChanged { c.followAllocation() }
+                return true
+            }
+            guard syncRoutePosition() else { continue }
             c.arriving = nav
             // The bar is each route's (LLP 1115.000 D5.2, D5.3): its header,
             // the system Back alone on a pushed route with none of its own
             // (no header, a hidden one, one that is not a bar's), or no bar
             // where the route says so or has nothing to go back to.
-            c.pushed = index + front > 0 || detail
+            c.pushed = activeIndex + activeFront > 0 || detail
             #if os(iOS)
-            c.expandedSplitRoot = index == 0 && columns.map { !$0.nested && !$0.settledCollapsed } == true
+            c.expandedSplitRoot = activeIndex == 0 && columns.map { !$0.nested && !$0.settledCollapsed } == true
             #endif
             c.followAllocation()
             func resolveRouteHeader() -> (transparent: Bool, shape: HeaderShape?, bar: NavigationRules.Bar, shows: Bool, authoredBack: Bool, canGoBack: Bool) {
@@ -532,7 +580,7 @@ extension NavigationHost {
                 let shows = bar != .hidden
                 let hasAuthoredBack = self.authoredBack(of: c, shape: shape)
                 // Let a root under More go back: UIKit's Back returns to More's list
-                let canGoBack = (index > 0 || detail ? canInvokeBack(from: c.node) : front > 0) && !hasAuthoredBack
+                let canGoBack = (activeIndex > 0 || detail ? canInvokeBack(from: c.node) : activeFront > 0) && !hasAuthoredBack
                 return (transparent, shape, bar, shows, hasAuthoredBack, canGoBack)
             }
             #if os(iOS)
@@ -540,14 +588,16 @@ extension NavigationHost {
             // Let the enclosing `prepareRoutes` settle loop recompute once UIKit's `hidesBackButton` setter commits.
             if c.writingHidesBack { continue }
             var resolved = resolveRouteHeader()
-            var settled = false
+            var settled = false, inStack = true
             for _ in 0..<8 {
                 let beforePrepareEpoch = c.prepareEpoch
+                let beforeIndex = activeIndex, beforePushed = c.pushed, beforeExpanded = c.expandedSplitRoot
                 let wroteHides = applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
-                if !isLiveRoute(c) { break }
-                if wroteHides || c.prepareEpoch != beforePrepareEpoch {
+                if !isProjectableRoute(c, wasManaged: wasManaged) || !syncRoutePosition() { inStack = false; break }
+                let posAfterHides = activeIndex != beforeIndex || c.pushed != beforePushed || c.expandedSplitRoot != beforeExpanded
+                if wroteHides || c.prepareEpoch != beforePrepareEpoch || posAfterHides {
                     let afterHides = resolveRouteHeader()
-                    if c.prepareEpoch != beforePrepareEpoch
+                    if c.prepareEpoch != beforePrepareEpoch || posAfterHides
                         || afterHides.canGoBack != resolved.canGoBack
                         || afterHides.authoredBack != resolved.authoredBack {
                         resolved = afterHides
@@ -555,24 +605,27 @@ extension NavigationHost {
                     }
                     resolved = afterHides
                 }
-                let wroteBack = projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
-                if !isLiveRoute(c) { break }
-                if !wroteBack && c.prepareEpoch == beforePrepareEpoch {
+                let wroteBack = projectBackAction(c, canGoBack: resolved.canGoBack,
+                                                  ownsBack: routerOwnsBack(at: activeIndex, in: columns,
+                                                                           detailRoutes: detail ? activeRoutes : nil,
+                                                                           listRoot: splitListRoot))
+                if !isProjectableRoute(c, wasManaged: wasManaged) || !syncRoutePosition() { inStack = false; break }
+                let posAfterBack = activeIndex != beforeIndex || c.pushed != beforePushed || c.expandedSplitRoot != beforeExpanded
+                if !wroteBack && c.prepareEpoch == beforePrepareEpoch && !posAfterBack {
                     settled = true
                     break
                 }
                 let afterBack = resolveRouteHeader()
-                let unchanged = c.prepareEpoch == beforePrepareEpoch
+                let unchanged = c.prepareEpoch == beforePrepareEpoch && !posAfterBack
                     && afterBack.canGoBack == resolved.canGoBack
                     && afterBack.authoredBack == resolved.authoredBack
-                // Adopt live header inputs after a Back write or nested prepare, looping if Back state shifted.
                 resolved = afterBack
                 if unchanged {
                     settled = true
                     break
                 }
             }
-            guard isLiveRoute(c) else { continue }
+            guard inStack, isProjectableRoute(c, wasManaged: wasManaged) else { continue }
             if !settled {
                 // Defer projection and hatch to the next turn when Back observers keep oscillating past the pass budget.
                 if c.hidesBackDeferCount < 4 {
@@ -580,7 +633,7 @@ extension NavigationHost {
                     let prepareEpoch = c.prepareEpoch
                     DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak c] in
                         guard let self, presenter != nil, let c,
-                              self.isLiveRoute(c),
+                              self.isProjectableRoute(c, wasManaged: wasManaged),
                               c.prepareEpoch == prepareEpoch,
                               let stack = c.stack else { return }
                         self.prepareRoutes(stack.stackRoutes.compactMap { $0 as? RouteController }, in: stack)
@@ -611,7 +664,7 @@ extension NavigationHost {
             let source = barSource(\.source)
             #if os(iOS)
             if let nav {
-                let next = routes.indices.contains(index + 1) ? routes[index + 1] : index == 0 ? splitFirstDetail(of: nav, splitDetail) : nil
+                let next = activeRoutes.indices.contains(activeIndex + 1) ? activeRoutes[activeIndex + 1] : activeIndex == 0 ? splitFirstDetail(of: nav, splitDetail) : nil
                 projectBack(c, before: next, heading: shows ? shape?.title : nil, in: nav)
             }
             #endif
@@ -646,7 +699,7 @@ extension NavigationHost {
             reselectBottom(c)
             c.paintBackdrop()
             #if os(iOS)
-            searchField(field, in: c, covered: index < routes.count - 1, resultsOwner: resultsOwner)
+            searchField(field, in: c, covered: activeIndex < activeRoutes.count - 1, resultsOwner: resultsOwner)
             #endif
             segmentedTitle(shows ? shape?.segments : nil, in: c)
             richTitle(shows ? shape : nil, in: c)
@@ -676,53 +729,22 @@ extension NavigationHost {
                 #endif
             }
         }
-        coverLifted(routes)
-        keepExit(routes, in: nav)
+        let finalRoutes = latestPreparedRoutes[stackID] ?? routes
+        coverLifted(finalRoutes)
+        keepExit(finalRoutes, in: nav)
         // A route's header shown or hidden in place; a push or pop sets the
         // bar in `willShow` instead, with UIKit's transition.
-        if let nav, nav.transitionCoordinator == nil, let top = nav.topViewController as? RouteController, routes.contains(top) {
+        if let nav, nav.transitionCoordinator == nil, let top = nav.topViewController as? RouteController, finalRoutes.contains(top) {
             showBar(nav, animated: nav.view.window != nil)
         }
     }
 
-    private func isLiveRoute(_ c: RouteController) -> Bool {
-        controllers[c.node.id] === c && presenter.views[c.node.id] === c.node && routeIDs.contains(c.node.id)
+    func isLiveRoute(_ c: RouteController) -> Bool {
+        !c.ended && controllers[c.node.id] === c && presenter.views[c.node.id] === c.node && routeIDs.contains(c.node.id)
     }
 
-    /// Set or clear Exact's `backAction` on each of the detail column's routes as the split collapses, expands or takes
-    /// a new stack, once UIKit holds it: the projection before the write read the detail installed then. A changed
-    /// `backAction` runs the route hatch again for live already-hatched routes and reapplies any header font family.
-    /// A route that has left the router only loses Exact's action.
-    func syncSplitBack(_ columns: SplitIOS) {
-        #if os(iOS)
-        for (index, c) in columns.detailRoutes.enumerated() {
-            c.expandedSplitRoot = index == 0 && !columns.nested && !columns.settledCollapsed
-            guard isLiveRoute(c) else {
-                projectBackAction(c, canGoBack: false, ownsBack: false)
-                continue
-            }
-            let canGoBack: Bool
-            if let projected = c.projectedSource {
-                canGoBack = projected.canGoBack
-            } else {
-                let (initialShape, _) = barShape(of: c, in: columns.detail)
-                canGoBack = canInvokeBack(from: c.node) && !authoredBack(of: c, shape: initialShape)
-            }
-            let changed = projectBackAction(c, canGoBack: canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
-            guard isLiveRoute(c) else { continue }
-            reconcileHostedBarEdges(c)
-            if changed, c.hatched, let source = c.projectedSource {
-                let (liveShape, liveBar) = barShape(of: c, in: columns.detail)
-                let liveCanGoBack = canInvokeBack(from: c.node) && !authoredBack(of: c, shape: liveShape)
-                if liveCanGoBack != canGoBack {
-                    // A KVO observer changed Back eligibility during the write; let full projection settle before hatching.
-                    if !syncing { prepareRoutes(columns.detailRoutes, in: columns.detail) }
-                    continue
-                }
-                hatchRouteReapplyingHeaderFamily(c, in: columns.detail, source: source, shape: liveShape, shows: liveBar != .hidden)
-            }
-        }
-        #endif
+    private func isProjectableRoute(_ c: RouteController, wasManaged: Bool) -> Bool {
+        !c.ended && presenter.views[c.node.id] === c.node && (wasManaged ? isLiveRoute(c) : container == nil || isLiveRoute(c))
     }
 
     #if os(iOS)
@@ -735,16 +757,6 @@ extension NavigationHost {
         }
     }
     #endif
-
-    private func authoredBack(of c: RouteController, shape: HeaderShape?) -> Bool {
-        shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: c.pushed)
-    }
-
-    /// Whether Back from the route at `index` of a stack is the router's: any pushed route's, and the detail column's
-    /// first route's while N0's pop of it is its own Back (LLP 1127 D9, D11)
-    private func routerOwnsBack(at index: Int, in columns: SplitIOS?) -> Bool {
-        index > 0 || columns.map { ($0.nested || $0.settledCollapsed) && !popOnlyShowsList($0) } == true
-    }
 
     /// The detail column's first route, whose authored Back control the list column's root carries as UIKit's Back
     /// item for it: the installed one where the split shows N1, else none, or the one about to be installed
@@ -768,7 +780,7 @@ extension NavigationHost {
     }
 
     /// The header shape and the bar a route shows in its stack
-    private func barShape(of c: RouteController, in nav: UINavigationController?) -> (HeaderShape?, NavigationRules.Bar) {
+    func barShape(of c: RouteController, in nav: UINavigationController?) -> (HeaderShape?, NavigationRules.Bar) {
         guard nav.map(barShows) ?? false else { return (nil, .hidden) }
         return (HeaderShape.bar(of: c.node, back: backName, backIsUIKits: c.pushed), bar(of: c.node, pushed: c.pushed))
     }
@@ -1094,20 +1106,8 @@ extension NavigationHost {
     #endif
 
     #if os(iOS)
-    private func reconcileHostedBarEdges(_ c: RouteController) {
+    func reconcileHostedBarEdges(_ c: RouteController) {
         c.reconcileHostedBarEdges()
-    }
-
-    @discardableResult
-    private func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) -> Bool {
-        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-        guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return false }
-        c.projectedHidesBack = hidesBack
-        let wasWriting = c.writingHidesBack
-        c.writingHidesBack = true
-        defer { c.writingHidesBack = wasWriting }
-        c.navigationItem.hidesBackButton = hidesBack
-        return true
     }
 
     private func reapplyLiveHeaderFamily(_ c: RouteController, in nav: UINavigationController?,
@@ -1135,7 +1135,8 @@ extension NavigationHost {
         // Skip hatching while UIKit's `backAction` or `hidesBackButton` setter is notifying observers.
         if c.writingBackAction || c.writingHidesBack { return }
         #endif
-        guard isLiveRoute(c) else { return }
+        let wasManaged = isLiveRoute(c)
+        guard isProjectableRoute(c, wasManaged: wasManaged) else { return }
         let dataset = c.node.props["dataset"]
         let nav = stack as? UINavigationController
         let signature = HatchSource(bar: source, navigation: ObjectIdentifier(stack), dataset: dataset ?? "",
@@ -1152,7 +1153,7 @@ extension NavigationHost {
         #endif
         hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
-        guard c.hatched, isLiveRoute(c) else { return }
+        guard c.hatched, isProjectableRoute(c, wasManaged: wasManaged) else { return }
         #if os(iOS)
         reconcileHostedBarEdges(c)
         if c.hatchEpoch == epoch && c.prepareEpoch == prepareEpoch {

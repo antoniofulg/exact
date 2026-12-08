@@ -229,9 +229,7 @@ extension NavigationHost {
             let requestEpoch = route.backActionRequestEpoch
             DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak route] in
                 guard let self, presenter != nil, let route,
-                      self.controllers[route.node.id] === route,
-                      self.presenter.views[route.node.id] === route.node,
-                      self.routeIDs.contains(route.node.id),
+                      self.isLiveRoute(route),
                       route.prepareEpoch == prepareEpoch,
                       route.backActionRequestEpoch == requestEpoch else { return }
                 if self.projectBackAction(route, canGoBack: overflow.canGoBack, ownsBack: overflow.ownsBack),
@@ -316,6 +314,74 @@ extension NavigationHost {
             self.invokeBack(from: route.node)
         }
     }
+
+    @discardableResult
+    func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) -> Bool {
+        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return false }
+        c.projectedHidesBack = hidesBack
+        c.projected = nil
+        let wasWriting = c.writingHidesBack
+        c.writingHidesBack = true
+        defer { c.writingHidesBack = wasWriting }
+        c.navigationItem.hidesBackButton = hidesBack
+        return true
+    }
+
+    /// Set or clear Exact's `backAction` on each of the detail column's routes as the split collapses, expands or takes
+    /// a new stack, once UIKit holds it: the projection before the write read the detail installed then. A changed
+    /// `backAction` runs the route hatch again for live already-hatched routes and reapplies any header font family.
+    /// A route that has left the router only loses Exact's action.
+    func syncSplitBack(_ columns: SplitIOS) {
+        let detailRoutes = columns.detailRoutes
+        let listRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
+        for (index, c) in detailRoutes.enumerated() {
+            c.expandedSplitRoot = index == 0 && !columns.nested && !columns.settledCollapsed
+            guard isLiveRoute(c) else {
+                projectBackAction(c, canGoBack: false, ownsBack: false)
+                continue
+            }
+            let (initialShape, _) = barShape(of: c, in: columns.detail)
+            let liveAuthoredBack = authoredBack(of: c, shape: initialShape)
+            let liveCanGoBack = canInvokeBack(from: c.node) && !liveAuthoredBack
+            if let projected = c.projectedSource,
+               projected.canGoBack != liveCanGoBack || projected.authoredBack != liveAuthoredBack {
+                prepareRoutes(columns.detailRoutes, in: columns.detail, splitListRoot: listRoot)
+                return
+            }
+            let changed = projectBackAction(c, canGoBack: liveCanGoBack,
+                                            ownsBack: routerOwnsBack(at: index, in: columns, detailRoutes: detailRoutes, listRoot: listRoot))
+            guard isLiveRoute(c) else { continue }
+            reconcileHostedBarEdges(c)
+            if changed {
+                let (liveShape, liveBar) = barShape(of: c, in: columns.detail)
+                let postAuthoredBack = authoredBack(of: c, shape: liveShape)
+                let postCanGoBack = canInvokeBack(from: c.node) && !postAuthoredBack
+                if postCanGoBack != liveCanGoBack || postAuthoredBack != liveAuthoredBack {
+                    prepareRoutes(columns.detailRoutes, in: columns.detail, splitListRoot: listRoot)
+                    return
+                }
+                if c.hatched, let source = c.projectedSource {
+                    hatchRouteReapplyingHeaderFamily(c, in: columns.detail, source: source, shape: liveShape, shows: liveBar != .hidden)
+                }
+            }
+        }
+    }
+    #endif
+
+    func authoredBack(of c: RouteController, shape: HeaderShape?) -> Bool {
+        shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: c.pushed)
+    }
+
+    /// Whether Back from the route at `index` of a stack is the router's: any pushed route's, and the detail column's
+    /// first route's while N0's pop of it is its own Back (LLP 1127 D9, D11)
+    func routerOwnsBack(at index: Int, in columns: SplitIOS?, detailRoutes: [RouteController]? = nil,
+                        listRoot: RouteController? = nil) -> Bool {
+        index > 0 || columns.map { ($0.nested || $0.settledCollapsed) && !popOnlyShowsList($0, detailRoutes: detailRoutes, listRoot: listRoot) } == true
+    }
+
+    #if !os(iOS)
+    func syncSplitBack(_ columns: SplitIOS) {}
     #endif
 }
 

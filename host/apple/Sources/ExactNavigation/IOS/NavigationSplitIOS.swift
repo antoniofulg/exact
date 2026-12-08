@@ -147,7 +147,7 @@ extension NavigationHost {
         let list = split.list, detail = split.detail
         let firstDetail = first.dropFirst().first
         prepareRoutes(Array(first.prefix(1)), in: list, splitDetail: .incoming(firstDetail))
-        prepareRoutes(Array(first.dropFirst()), in: detail)
+        prepareRoutes(Array(first.dropFirst()), in: detail, splitListRoot: first.first)
         // The detail's column keeps its bar, the empty detail's too (LLP 1127 D7)
         let hidden = !barShows(detail)
         detail.setNavigationBarHidden(hidden, animated: false)
@@ -183,7 +183,7 @@ extension NavigationHost {
         let stack = wanted
         let firstDetail = stack.dropFirst().first
         prepareRoutes(Array(stack.prefix(1)), in: split.list, splitDetail: .incoming(firstDetail))
-        prepareRoutes(Array(stack.dropFirst()), in: split.detail)
+        prepareRoutes(Array(stack.dropFirst()), in: split.detail, splitListRoot: stack.first)
         let priorDetail = split.detailRoutes
         let changingRoutes: Bool
         #if os(iOS)
@@ -273,7 +273,7 @@ extension NavigationHost {
         }
         let firstDetail = routes.dropFirst().first
         prepareRoutes(Array(routes.prefix(1)), in: columns.list, splitDetail: .incoming(firstDetail))
-        prepareRoutes(Array(routes.dropFirst()), in: columns.detail)
+        prepareRoutes(Array(routes.dropFirst()), in: columns.detail, splitListRoot: routes.first)
         guard columns.show(routes, animated: false) else { tabsHeld = true; return }
         columns.paintSidebar()
         syncSplitPlaceholder(columns)
@@ -417,14 +417,15 @@ extension NavigationHost {
     /// history choice of the list while N1 holds more keeps N1 whole. It is asked as a pop is decided
     /// (`SplitIOS.keepsOnPop`) and by the agent's `back` before its pop; every later read takes the decision,
     /// `SplitIOS.listPop`.
-    func popOnlyShowsList(_ split: SplitIOS) -> Bool {
-        let routes = split.detailRoutes
+    func popOnlyShowsList(_ split: SplitIOS, detailRoutes: [RouteController]? = nil, listRoot: RouteController? = nil) -> Bool {
+        let routes = detailRoutes ?? split.detailRoutes
         guard let first = routes.first else { return false }
         // Each route's node as the tree holds it now: a route written anew keeps its controller
         func live(_ route: RouteController) -> NodeView {
             routeIDs.compactMap { presenter.views[$0] }.first { $0.props["navigationKey"] == route.key } ?? route.node
         }
-        if let root = split.list.stackRoutes.first as? RouteController, live(root).props["navigationSplitRestore"] == "none" { return false }
+        let root = listRoot ?? (split.list.stackRoutes.first as? RouteController) ?? split.held.first
+        if let root, live(root).props["navigationSplitRestore"] == "none" { return false }
         return routes.count > 1 || !declaresBack(live(first))
     }
 

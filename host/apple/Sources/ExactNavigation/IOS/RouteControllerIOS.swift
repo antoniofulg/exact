@@ -35,16 +35,21 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// what the route hatch last saw; whether the hatch has run; the header
     /// lifted into the bar; the content scroll view a hatch was handed.
     var projectedSource: BarSource?, projected: HatchSource?
+    /// True once `NavigationHost.end(_:)` has retired this route controller.
+    var ended = false
     #if os(iOS)
     private var navItemObservations: [NSKeyValueObservation] = []
+    private var barItemHiddenObservations: [NSKeyValueObservation] = []
+    private var observedBarItemIDs: [ObjectIdentifier] = []
     private var backActionKVODepth = 0
     private var backActionPriorCounterStack: [UInt64] = []
+    private var backActionPriorValueStack: [UIAction?] = []
     private var backActionExactWriteCounter: UInt64 = 0
-    private var exactBackWritePhase = 0
     private var exactBackBaseKVODepth = 0
     private var exactBackOuterDidChangeCount = 0
-    private weak var exactBackLastNestedNew: UIAction?
-    private var exactBackSawExternalPostWrite = false
+    private weak var exactBackExpectedPriorOld: UIAction?
+    private var exactBackInPostSetPhase = false
+    private var exactBackSawPostSetWrite = false
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
@@ -205,26 +210,37 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if change.isPrior {
+                    let before = self.navigationItem.backAction
                     self.backActionKVODepth += 1
                     self.backActionPriorCounterStack.append(self.backActionExactWriteCounter)
+                    self.backActionPriorValueStack.append(before)
+                    if self.writingBackAction, self.backActionKVODepth == self.exactBackBaseKVODepth + 2,
+                       before !== self.exactBackExpectedPriorOld {
+                        self.exactBackInPostSetPhase = true
+                    }
                     return
                 }
                 let depthAfter = max(0, self.backActionKVODepth - 1)
                 self.backActionKVODepth = depthAfter
                 let priorCounter = self.backActionPriorCounterStack.popLast() ?? self.backActionExactWriteCounter
+                let priorValue = self.backActionPriorValueStack.popLast() ?? nil
                 let current = self.navigationItem.backAction
-                if self.exactBackWritePhase != 0 {
+                if self.writingBackAction {
                     if depthAfter > self.exactBackBaseKVODepth {
-                        self.exactBackLastNestedNew = current
+                        if self.exactBackInPostSetPhase {
+                            if priorValue !== current { self.exactBackSawPostSetWrite = true }
+                        } else {
+                            self.exactBackExpectedPriorOld = current
+                        }
                     } else {
                         self.exactBackOuterDidChangeCount += 1
-                        if self.exactBackOuterDidChangeCount > 1 {
-                            self.exactBackSawExternalPostWrite = true
-                        }
+                        if self.exactBackOuterDidChangeCount > 1 { self.exactBackSawPostSetWrite = true }
                     }
                     return
                 }
-                guard !self.writingBackAction, let projected = self.projectedBackAction else { return }
+                guard let projected = self.projectedBackAction else { return }
+                // Ignore no-op writes (e.g. conditional `backAction = cond ? custom : nil` writing nil -> nil).
+                guard priorValue !== current else { return }
                 if priorCounter != self.backActionExactWriteCounter
                     && ((projected.active && projected.owns(current)) || (!projected.active && current == nil)) {
                     return
@@ -239,60 +255,80 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             backObs,
             item.observe(\.hidesBackButton, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.leftItemsSupplementBackButton, options: []) { item, change in edgeReconcile(item, change) },
+            item.observe(\.leftBarButtonItem, options: []) { item, change in edgeReconcile(item, change) },
+            item.observe(\.rightBarButtonItem, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.leftBarButtonItems, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.rightBarButtonItems, options: []) { item, change in edgeReconcile(item, change) },
         ]
     }
 
-    private func withExactBackWrite<T>(phase: Int, _ body: () -> T) -> T {
+    private func withExactBackWrite<T>(_ body: () -> T) -> T {
         let prevWriting = writingBackAction
-        let prevPhase = exactBackWritePhase
         let prevBase = exactBackBaseKVODepth
         let prevCount = exactBackOuterDidChangeCount
-        let prevNested = exactBackLastNestedNew
-        let prevPost = exactBackSawExternalPostWrite
+        let prevExpected = exactBackExpectedPriorOld
+        let prevInPost = exactBackInPostSetPhase
+        let prevSawPost = exactBackSawPostSetWrite
         writingBackAction = true
-        exactBackWritePhase = phase
         exactBackBaseKVODepth = backActionKVODepth
         exactBackOuterDidChangeCount = 0
-        exactBackLastNestedNew = nil
-        exactBackSawExternalPostWrite = false
+        exactBackExpectedPriorOld = navigationItem.backAction
+        exactBackInPostSetPhase = false
+        exactBackSawPostSetWrite = false
         backActionExactWriteCounter &+= 1
         defer {
             writingBackAction = prevWriting
-            exactBackWritePhase = prevPhase
             exactBackBaseKVODepth = prevBase
             exactBackOuterDidChangeCount = prevCount
-            exactBackLastNestedNew = prevNested
-            exactBackSawExternalPostWrite = prevPost
+            exactBackExpectedPriorOld = prevExpected
+            exactBackInPostSetPhase = prevInPost
+            exactBackSawPostSetWrite = prevSawPost
         }
         return body()
     }
 
     func installExactBackAction(_ action: UIAction) -> (installed: UIAction?, replaced: Bool) {
-        withExactBackWrite(phase: 1) {
+        withExactBackWrite {
             navigationItem.backAction = action
             let current = navigationItem.backAction
-            let replaced = current == nil
-                || exactBackSawExternalPostWrite
-                || (exactBackLastNestedNew != nil && current === exactBackLastNestedNew)
+            let replaced = current == nil || exactBackSawPostSetWrite
             return (replaced ? nil : current, replaced)
         }
     }
 
     func clearExactBackAction() -> Bool {
-        withExactBackWrite(phase: 2) {
+        withExactBackWrite {
             navigationItem.backAction = nil
-            return navigationItem.backAction != nil
+            return navigationItem.backAction != nil || exactBackSawPostSetWrite
         }
+    }
+
+    func clearBarItemObservations() {
+        barItemHiddenObservations = []
+        observedBarItemIDs = []
     }
 
     /// Align each hosted bar item's edge from the currently visible items and effective Back presence.
     func reconcileHostedBarEdges() {
         let item = navigationItem
+        let left = item.leftBarButtonItems ?? []
+        let right = item.rightBarButtonItems ?? []
+        let allItems = left + right
+        if allItems.contains(where: { $0.customView is HostedItemView }) {
+            let itemIDs = allItems.map(ObjectIdentifier.init)
+            if itemIDs != observedBarItemIDs {
+                observedBarItemIDs = itemIDs
+                barItemHiddenObservations = allItems.map { barItem in
+                    barItem.observe(\.isHidden, options: []) { [weak self] _, _ in
+                        MainActor.assumeIsolated { self?.reconcileHostedBarEdges() }
+                    }
+                }
+            }
+        } else if !barItemHiddenObservations.isEmpty {
+            clearBarItemObservations()
+        }
         let back = pushed && !expandedSplitRoot && !item.hidesBackButton && item.leftItemsSupplementBackButton
-        for (list, edge) in [(item.leftBarButtonItems, HostedItemView.Edge.leading), (item.rightBarButtonItems, .trailing)] {
-            let items = list ?? []
+        for (items, edge) in [(left, HostedItemView.Edge.leading), (right, .trailing)] {
             let firstVisible = items.firstIndex { !$0.isHidden }
             for (index, bar) in items.enumerated() {
                 guard let hosted = bar.customView as? HostedItemView else { continue }

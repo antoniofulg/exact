@@ -1307,5 +1307,115 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             endCurrentSession()
         }
     }
+
+    func testHidesBackOverflowDefersContradictoryHatchAndReconcilesLeadingHostedEdge() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+
+        // 1. Alternating Back eligibility 8 times inside a .prior hidesBackButton observer must defer
+        // projection and hatch delivery together so .changed never observes contradictory Back state.
+        do {
+            let stub = RouteHatchBackStub()
+            let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+            let host = session.presenter.navigationHost
+            let tabs = try XCTUnwrap(host.tabController)
+            session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+            until("sessions tab selected for overflow") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+            let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+            session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+            until("detail pushed for overflow") {
+                nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+                    && (nav.topViewController as? RouteController)?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+            let testWindow = try XCTUnwrap(window)
+            let backNode = try XCTUnwrap(node("back-detail"))
+            var flips = 0
+            var observedPairs: [(canGoBack: Bool, hidesBack: Bool)] = []
+            let hidesObserver = detail.navigationItem.observe(\.hidesBackButton, options: [.prior]) { _, change in
+                guard change.isPrior, flips < 8 else { return }
+                flips += 1
+                let disable = flips.isMultiple(of: 2)
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": Int(backNode.id), "set": disable ? ["disabled": "true"] : [:], "clear": disable ? [] : ["disabled"]],
+                ]))
+                testWindow.overrideUserInterfaceStyle = disable ? .dark : .light
+                testWindow.updateTraitsIfNeeded()
+            }
+            stub.onRoute = { event, controller, _ in
+                guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+                let canGoBack = vc.projectedSource?.canGoBack ?? false
+                observedPairs.append((canGoBack, vc.navigationItem.hidesBackButton))
+            }
+            session.presenter.press(try XCTUnwrap(node("detail-toggle-disabled")).id)
+            until("deferred overflow prepare settled with hidden back") {
+                flips == 8 && detail.navigationItem.hidesBackButton && detail.projectedSource?.canGoBack == false
+                    && !observedPairs.isEmpty
+            }
+            hidesObserver.invalidate()
+            for pair in observedPairs {
+                XCTAssertEqual(pair.hidesBack, !pair.canGoBack,
+                               "hatch must never observe contradictory canGoBack=\(pair.canGoBack) with hidesBackButton=\(pair.hidesBack)")
+            }
+            endCurrentSession()
+        }
+
+        // 2. routeHatch hiding and revealing Back must immediately reconcile a leading HostedItemView.edge.
+        do {
+            let stub = RouteHatchBackStub()
+            let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+            let host = session.presenter.navigationHost
+            let tabs = try XCTUnwrap(host.tabController)
+            session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+            until("sessions tab selected for hosted edge") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+            let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+            session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+            until("detail pushed for hosted edge") {
+                nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+            }
+            let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+            let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": 9491, "kind": "view", "props": ["accessibilityRole": "status", "testId": "leading-readout"], "style": ["width": 60, "height": 22]],
+                ["op": "create", "id": 9492, "kind": "text", "props": ["text": "OK"]],
+                ["op": "children", "id": 9491, "ids": [9492]],
+                ["op": "children", "id": Int(detailHeader.id), "ids": [9491] + existingKids],
+            ]))
+            session.presenter.apply(wireBatch([
+                ["op": "frame", "id": 9491, "x": 0.0, "y": 0.0, "w": 60.0, "h": 22.0],
+            ]))
+            until("leading hosted status readout installed") {
+                (detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView) != nil
+            }
+            let hosted = try XCTUnwrap(detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView)
+            XCTAssertNil(hosted.edge, "leading hosted readout has no edge while Back is visible")
+
+            var wantHidden = true
+            var hatchCount = 0
+            stub.onRoute = { event, controller, _ in
+                guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+                hatchCount += 1
+                vc.navigationItem.hidesBackButton = wantHidden
+            }
+            // Trigger a .changed hatch via harmless dataset edit; hatch hides Back.
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":1}"], "clear": []],
+            ]))
+            until("first edge hatch ran") { hatchCount == 1 }
+            XCTAssertTrue(detail.navigationItem.hidesBackButton)
+            XCTAssertEqual(hosted.edge, .leading, "hiding Back in routeHatch must set leading HostedItemView.edge to .leading")
+            host.prepareRoutes(nav.stackRoutes.compactMap { $0 as? RouteController }, in: nav)
+            XCTAssertEqual(hosted.edge, .leading, "subsequent prepareRoutes must keep .leading edge")
+
+            wantHidden = false
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":2}"], "clear": []],
+            ]))
+            until("second edge hatch ran") { hatchCount == 2 }
+            XCTAssertFalse(detail.navigationItem.hidesBackButton)
+            XCTAssertNil(hosted.edge, "revealing Back in routeHatch must clear leading HostedItemView.edge")
+            endCurrentSession()
+        }
+    }
 }
 #endif

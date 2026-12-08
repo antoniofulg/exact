@@ -22,7 +22,7 @@ style DisclosureBtn
     border-color="var(--color-border-hover)"
 
 style AnchorLink
-  padding=4 margin=-4 border-radius="var(--radius-md)" opacity=0.45 transition="opacity 120ms ease, background-color 120ms ease"
+  padding=4 margin=-4 border-radius="var(--radius-md)" opacity=0.72 transition="opacity 120ms ease, background-color 120ms ease"
   :hover
     opacity=1
     background-color="var(--color-background-element)"
@@ -57,12 +57,12 @@ component Runs
     for r in runs key=r.id
       if r.code
         if r.href != ""
-          text r.text font-family="var(--font-mono)" font-size="0.86em" color="var(--color-text-default)" background-color="var(--color-background-subtle)" border="0.5px solid var(--color-border-secondary)" border-radius=5 padding="1px 5px" text-decoration="underline" text-underline-offset="3px" text-decoration-color="var(--color-border-hover)" href=r.href
+          text r.text font-family="var(--font-mono)" font-size="0.86em" color="var(--color-text-default)" background-color="var(--color-background-subtle)" border="0.5px solid var(--color-border-secondary)" border-radius=5 padding="1px 5px" text-decoration="underline" text-underline-offset="3px" text-decoration-color="var(--color-text-secondary)" href=r.href
         else
           text r.text font-family="var(--font-mono)" font-size="0.86em" color="var(--color-text-default)" background-color="var(--color-background-subtle)" border="0.5px solid var(--color-border-secondary)" border-radius=5 padding="1px 5px"
       else
         if r.href != ""
-          text r.text font-weight=(r.strong ? 600 : weight) font-style=(r.em ? "italic" : "normal") text-decoration="underline" text-underline-offset="3px" text-decoration-color="var(--color-border-hover)" color="var(--color-text-default)" href=r.href
+          text r.text font-weight=(r.strong ? 600 : weight) font-style=(r.em ? "italic" : "normal") text-decoration="underline" text-underline-offset="3px" text-decoration-color="var(--color-text-secondary)" color="var(--color-text-default)" href=r.href
         else
           text r.text font-weight=(r.strong ? 600 : weight) font-style=(r.em ? "italic" : "normal")
 

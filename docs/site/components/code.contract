@@ -29,11 +29,6 @@ style PromptCopyBtn
     background-color="var(--color-background-selected)"
     -exact-press-scale=0.97
 
-style PromptCopyDone
-  display="flex" align-items="center" gap=6 padding="6px 14px" border="0.5px solid var(--color-border-success)" border-radius="var(--radius-full)" background-color="var(--color-background-success)" color="var(--color-text-success)"
-  :hover
-    background-color="var(--color-background-success)"
-
 style PromptToggleBtn
   display="flex" align-items="center" gap=6 align-self="flex-start" padding="4px 8px" margin="-4px -8px" border-radius="var(--radius-md)" color="var(--color-text-secondary)" transition="background-color 120ms ease, color 120ms ease"
   :hover
@@ -116,14 +111,9 @@ component AgentPrompt
           column gap=2 min-width=0 data-markdown-ignore="true"
             text title font-size="var(--text-base)" font-weight=600 line-height=1.35 color="var(--color-text-default)"
             text "Paste this into Claude, Cursor, Codex, or another agent." font-size="var(--text-sm)" line-height=1.4 color="var(--color-text-secondary)"
-        if copiedId == id
-          button press=copyBlock(id, source) appearance="none" class=PromptCopyDone testId="agent-prompt-copy"
-            image "symbol:icon.check" aria-hidden=true width="0.95rem" height="0.95rem" color="var(--color-text-success)"
-            text "Copied" font-size="var(--text-sm)" font-weight=500 color="var(--color-text-success)"
-        else
-          button press=copyBlock(id, source) appearance="none" class=PromptCopyBtn testId="agent-prompt-copy"
-            image "symbol:icon.copy" aria-hidden=true width="0.95rem" height="0.95rem" color="var(--color-icon-default)"
-            text "Copy prompt" font-size="var(--text-sm)" font-weight=500 color="var(--color-text-default)"
+        button press=copyBlock(id, source) appearance="none" class=PromptCopyBtn background-color=(copiedId == id ? "var(--color-background-success)" : "var(--color-background-default)") border-color=(copiedId == id ? "var(--color-border-success)" : "var(--color-border-default)") color=(copiedId == id ? "var(--color-text-success)" : "var(--color-text-default)") testId="agent-prompt-copy"
+          image (copiedId == id ? "symbol:icon.check" : "symbol:icon.copy") aria-hidden=true width="0.95rem" height="0.95rem" color=(copiedId == id ? "var(--color-text-success)" : "var(--color-icon-default)")
+          text (copiedId == id ? "Copied" : "Copy prompt") font-size="var(--text-sm)" font-weight=500 color=(copiedId == id ? "var(--color-text-success)" : "var(--color-text-default)")
       column padding=10 gap=10 border-top="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-default)"
         button press=toggle appearance="none" aria-expanded=shown class=PromptToggleBtn margin="-4px 0" testId="agent-prompt-toggle"
           image "symbol:icon.chevronleft" aria-hidden=true width="0.9rem" height="0.9rem" color="var(--color-icon-tertiary)" transition="rotate 200ms ease" rotate=(shown ? "90deg" : "270deg")

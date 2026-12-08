@@ -125,6 +125,24 @@ export function registerArticleLayoutTests({ visit, withPage }) {
       return { focused: document.activeElement === tab, selected: tab.getAttribute('aria-selected') };
     });
     expect(articleTab).toEqual({ focused: true, selected: 'true' });
+
+    await visit(page, '/start');
+    const promptCopy = page.getByTestId('agent-prompt-copy');
+    await promptCopy.focus();
+    await page.evaluate(() => { window.promptCopyEl = document.querySelector('[data-testid="agent-prompt-copy"]'); });
+    await page.keyboard.press('Enter');
+    await page.waitForFunction(() => document.querySelector('[data-testid="agent-prompt-copy"]')?.textContent.trim() === 'Copied');
+    const copiedState = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid="agent-prompt-copy"]');
+      return { sameNode: btn === window.promptCopyEl, focused: document.activeElement === btn };
+    });
+    expect(copiedState).toEqual({ sameNode: true, focused: true });
+    await page.waitForFunction(() => document.querySelector('[data-testid="agent-prompt-copy"]')?.textContent.trim() === 'Copy prompt', null, { timeout: 4000 });
+    const resetState = await page.evaluate(() => {
+      const btn = document.querySelector('[data-testid="agent-prompt-copy"]');
+      return { sameNode: btn === window.promptCopyEl, focused: document.activeElement === btn };
+    });
+    expect(resetState).toEqual({ sameNode: true, focused: true });
   }));
 
   test('prerendered home illustrations respect prefers-reduced-motion without JavaScript', () => withPage({ reducedMotion: 'reduce', javaScriptEnabled: false }, async page => {

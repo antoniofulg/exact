@@ -35,7 +35,9 @@ export function registerArticleLayoutTests({ visit, withPage }) {
       const nav = document.querySelector('[data-testid="breadcrumbs"]');
       const middle = box => (box.top + box.bottom) / 2;
       const crumbs = [...nav.firstElementChild.children].filter(element => element.dataset.testid !== 'crumb-current');
+      const homeIcon = nav.querySelector('img').getBoundingClientRect();
       return {
+        homeIconOpensHome: document.elementFromPoint(homeIcon.left + homeIcon.width / 2, homeIcon.top + homeIcon.height / 2).closest('a')?.getAttribute('href') === '/',
         wraps: nav.getBoundingClientRect().height > 40,
         overflows: nav.firstElementChild.scrollWidth > nav.firstElementChild.clientWidth,
         separators: crumbs.map(crumb => {
@@ -45,7 +47,7 @@ export function registerArticleLayoutTests({ visit, withPage }) {
         }),
       };
     });
-    expect(trail).toEqual({ wraps: true, overflows: false, separators: trail.separators.map(([title]) => [title, true]) });
+    expect(trail).toEqual({ homeIconOpensHome: true, wraps: true, overflows: false, separators: trail.separators.map(([title]) => [title, true]) });
     expect(trail.separators.length).toBeGreaterThan(1);
   }));
 }

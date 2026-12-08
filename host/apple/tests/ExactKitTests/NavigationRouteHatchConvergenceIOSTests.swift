@@ -235,7 +235,7 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         host.tabStacks.removeValue(forKey: panelID)
         host.retireStack(nav)
         XCTAssertNil(host.prepareSweeps[ObjectIdentifier(nav)], "retireStack must remove prepareSweeps entry")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        waitForMainQueue()
         stub.onRoute = nil
         XCTAssertEqual(hatchedAfterRetire, 0, "retired stack continuation must not re-hatch routes")
         XCTAssertEqual(detail.projectedSource?.bar, .header,
@@ -985,7 +985,8 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
             endCurrentSession()
         }
 
-        // 2. .prior observer projects NestedHeading, then outer post-set observer writes Temporary -> OuterHeading.
+        // 2. .prior observer changes authored heading to NestedHeading; deferring until outer OuterHeading
+        //    setter (and its post-set callback) unwinds lets sweep 2 project NestedHeading cleanly.
         do {
             let stub = RouteHatchBackStub()
             let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
@@ -1020,7 +1021,7 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
             host.prepareRoutes([root, detail], in: nav)
             obs.invalidate()
             XCTAssertTrue(ranPrior && ranPost)
-            XCTAssertEqual(detail.navigationItem.title, "OuterHeading")
+            XCTAssertEqual(detail.navigationItem.title, "NestedHeading")
             endCurrentSession()
         }
 

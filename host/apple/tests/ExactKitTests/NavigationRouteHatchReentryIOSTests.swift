@@ -820,5 +820,145 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
                       "expanding split must not clear an observer's wrapper that copied all public fields")
         endCurrentSession()
     }
+
+    func testHatchReplacingStackInSetRoutesAndPlacementObserverRemovingRouteDoNotResurrectOrDispatchStale() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("preferredSearchBarPlacement requires iOS 26") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "requires hosted window scene") }
+
+        // 1. .changed hatch replacing [root, detail] with [detail] during setRoutes stays [detail].
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            detail.projected = nil
+            var replaced = false
+            stub.onRoute = { event, controller, _ in
+                if !replaced, event == .changed, controller === detail {
+                    replaced = true
+                    nav.setViewControllers([detail], animated: false)
+                }
+            }
+            host.setRoutes([root, detail], in: nav)
+            stub.onRoute = nil
+            XCTAssertTrue(replaced)
+            XCTAssertEqual(nav.viewControllers.count, 1, "setRoutes must consume authoritative routes from prepareRoutes")
+            XCTAssertTrue(nav.topViewController === detail)
+            XCTAssertFalse(detail.pushed)
+            _ = session
+            endCurrentSession()
+        }
+
+        // 2. preferredSearchBarPlacement observer removing detail with pending dataset change suppresses stale .changed hatch.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let searchID = 985_101
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Remove"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            var removed = false
+            var staleDetailHatch = 0
+            stub.onRoute = { event, controller, _ in
+                if removed, controller === detail, event == .changed { staleDetailHatch += 1 }
+            }
+            let obs = detail.navigationItem.observe(\.preferredSearchBarPlacement, options: [.new]) { _, _ in
+                guard !removed else { return }
+                removed = true
+                nav.setViewControllers([root], animated: false)
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": searchID, "set": ["searchStyle": "minimized"]],
+                ["op": "props", "id": Int(detail.node.id), "set": ["data-trigger": "changed"]],
+            ]))
+            obs.invalidate()
+            stub.onRoute = nil
+            XCTAssertTrue(removed)
+            XCTAssertEqual(staleDetailHatch, 0, "search write removing route must revalidate membership before routeHatch")
+            _ = session
+            endCurrentSession()
+        }
+    }
+
+    func testPriorTitleMutationPostSetPlacementLoopAndHatchDefinesPresentationContext() throws {
+        guard #available(iOS 26.0, *) else { throw XCTSkip("preferredSearchBarPlacement requires iOS 26") }
+        guard let scene = hostedWindowScene() else { throw missing("scene", "requires hosted window scene") }
+
+        // 1. .prior title observer changing heading Outer -> Nested keeps Nested displayed and cached.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let heading = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.heading)
+            var priorSwitched = false
+            let obs = detail.navigationItem.observe(\.title, options: [.prior]) { _, change in
+                guard change.isPrior, !priorSwitched else { return }
+                priorSwitched = true
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": Int(heading.id), "set": ["text": "Nested"], "clear": []],
+                ]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(heading.id), "set": ["text": "Outer"], "clear": []],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertTrue(priorSwitched)
+            XCTAssertEqual(detail.navigationItem.title, "Nested", "outer uncommitted title setter must not overwrite Nested")
+            XCTAssertEqual(detail.projectedSource?.title, "Nested")
+            host.appearanceChanged()
+            XCTAssertEqual(detail.navigationItem.title, "Nested")
+            _ = session
+            endCurrentSession()
+        }
+
+        // 2. Repeated post-set searchStyle placement flips stay iterative (no unbounded preparePasses depth)
+        //    and unchanged search refreshes preserve hatch-written definesPresentationContext = false.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let searchID = 985_201
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Loop"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertTrue(detail.definesPresentationContext)
+            detail.definesPresentationContext = false
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertFalse(detail.definesPresentationContext, "unchanged search refresh must preserve hatch definesPresentationContext")
+
+            var flips = 0
+            var maxDepth = 0
+            let obs = detail.navigationItem.observe(\.preferredSearchBarPlacement, options: [.new]) { _, _ in
+                if let depth = host.preparePasses[ObjectIdentifier(nav)]?.depth {
+                    maxDepth = max(maxDepth, depth)
+                }
+                guard flips < 12 else { return }
+                flips += 1
+                let nextStyle = flips % 2 == 1 ? "automatic" : "minimized"
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": searchID, "set": ["searchStyle": nextStyle]],
+                ]))
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": searchID, "set": ["searchStyle": "minimized"]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertLessThanOrEqual(maxDepth, 2, "post-set search placement flips must join active sweep without recursing (maxDepth=\(maxDepth))")
+            _ = session
+            endCurrentSession()
+        }
+    }
 }
 #endif

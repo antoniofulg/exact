@@ -1036,7 +1036,8 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             endCurrentSession()
         }
 
-        // 2. .built hatch scheduling nil-to-nil clear on next main turn while expanded must survive split collapse.
+        // 2. Conditional nil-to-nil write while expanded (already nil) must NOT opt out of Exact's backAction;
+        // collapsing the split must still install Exact's backAction.
         do {
             let stub = RouteHatchBackStub()
             var asyncCleared = false
@@ -1054,19 +1055,18 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             }
             let columns = try XCTUnwrap(host.split)
             session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-            until("expanded detail built and async clear ran") {
+            until("expanded detail built and async nil write ran") {
                 columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning && asyncCleared
             }
             let detail = try XCTUnwrap(columns.detailRoutes.first)
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
-                           "external nil-to-nil write after .built returned must be tracked for route lifetime")
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false,
+                           "no-op nil-to-nil write while expanded must not opt out of Exact's backAction")
             let testWindow = try XCTUnwrap(window)
             resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
-            until("collapsed split settled after async clear") {
+            until("collapsed split installed Exact backAction after nil-to-nil no-op") {
                 columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                    && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
             }
-            XCTAssertNil(detail.navigationItem.backAction,
-                         "split collapse must preserve an explicit nil-to-nil clear performed on a later turn")
             endCurrentSession()
         }
 

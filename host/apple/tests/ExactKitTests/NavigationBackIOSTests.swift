@@ -491,7 +491,7 @@ final class NavigationBackIOSTests: XCTestCase {
 
     private func hasVisibleLeadingControl(in bar: UINavigationBar, item: UINavigationItem) -> Bool {
         let excluded = Set(((item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])).compactMap(\.customView))
-        let titleControl: UIControl? = item.title.flatMap(bar.drawnTitleLabel).flatMap { label in
+        let titleControl: UIControl? = item.title.flatMap { try? bar.drawnTitleLabel($0)?.get() }.flatMap { label in
             sequence(first: label as UIView, next: \.superview)
                 .prefix { $0 !== bar }
                 .first { $0 is UIControl } as? UIControl

@@ -1310,5 +1310,113 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             endCurrentSession()
         }
     }
+
+    func testChainedHatchRouteInsertionsExceedingFourSweepsContinueAsync() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+        until("detail pushed") { nav.stackRoutes.count == 2 && nav.transitionCoordinator == nil && !host.transitioning }
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let top = try XCTUnwrap(nav.stackRoutes.last as? RouteController)
+
+        // Register 4 additional live routes under the sessions tab panel so all 6 are managed routes.
+        let panelID = host.tabPanels[1]
+        let originalChildIDs = host.logicalChildren[panelID] ?? (session.presenter.views[panelID]?.childNodes.map(\.id) ?? [])
+        var extraNodeIDs: [UInt32] = []
+        var ops: [[String: Any]] = []
+        for idx in 0..<4 {
+            let routeID = 900_100 + idx * 10
+            extraNodeIDs.append(UInt32(routeID))
+            ops += [
+                ["op": "create", "id": routeID, "kind": "view", "props": ["navigationKey": "extra-\(idx)"]],
+                ["op": "create", "id": routeID + 1, "kind": "view", "props": ["semanticTag": "header"]],
+                ["op": "create", "id": routeID + 2, "kind": "text", "props": ["text": "Extra \(idx)", "accessibilityRole": "heading"]],
+                ["op": "children", "id": routeID + 1, "ids": [routeID + 2]],
+                ["op": "children", "id": routeID, "ids": [routeID + 1]],
+            ]
+        }
+        var updatedIDs = originalChildIDs.map(Int.init)
+        if let topPos = updatedIDs.firstIndex(of: Int(top.node.id)) {
+            updatedIDs.insert(contentsOf: extraNodeIDs.map(Int.init), at: topPos)
+        } else {
+            updatedIDs += extraNodeIDs.map(Int.init)
+        }
+        ops.append(["op": "children", "id": Int(panelID), "ids": updatedIDs])
+        session.presenter.apply(wireBatch(ops))
+        until("all 6 routes live in host") {
+            extraNodeIDs.allSatisfy { host.controllers[$0] != nil } && nav.stackRoutes.count == 6 && !host.transitioning
+        }
+        let extras = try extraNodeIDs.map { try XCTUnwrap(host.controllers[$0]) }
+        nav.setViewControllers([root, top], animated: false)
+        for extra in extras {
+            extra.pushed = false
+            extra.projectedSource = nil
+        }
+        var insertCursor = 0
+        stub.onRoute = { event, _, _ in
+            guard event == .changed, insertCursor < extras.count else { return }
+            let nextExtra = extras[insertCursor]
+            insertCursor += 1
+            var current = nav.stackRoutes.compactMap { $0 as? RouteController }
+            if let topIdx = current.firstIndex(where: { $0 === top }) {
+                current.insert(nextExtra, at: topIdx)
+                nav.setViewControllers(current, animated: false)
+            }
+        }
+        root.projectedSource = nil
+        top.projectedSource = nil
+        host.prepareRoutes([root, top], in: nav)
+        until("async sweep continuation projects all 6 chained routes") {
+            nav.stackRoutes.count == 6 && extras.allSatisfy { $0.projectedSource != nil && $0.pushed }
+        }
+        stub.onRoute = nil
+        XCTAssertEqual(insertCursor, 4)
+        XCTAssertEqual(nav.stackRoutes.count, 6)
+        for extra in extras {
+            XCTAssertNotNil(extra.projectedSource, "chained route beyond 4 synchronous sweeps must still be projected")
+            XCTAssertTrue(extra.pushed, "chained route inserted above root must become pushed")
+        }
+        endCurrentSession()
+    }
+
+    func testReconcileHostedBarEdgesDetachesRemovedHostedItemViewWhenSiblingSurvives() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: nil)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+        until("detail pushed") { nav.stackRoutes.count == 2 && nav.transitionCoordinator == nil && !host.transitioning }
+        let detail = try XCTUnwrap(nav.stackRoutes.last as? RouteController)
+
+        let h1 = HostedItemView(node: detail.node, parent: detail.node)
+        let h2 = HostedItemView(node: detail.node, parent: detail.node)
+        let i1 = UIBarButtonItem(customView: h1)
+        let i2 = UIBarButtonItem(customView: h2)
+        detail.navigationItem.rightBarButtonItems = [i1, i2]
+        detail.reconcileHostedBarEdges()
+        XCTAssertEqual(h1.edge, .trailing)
+        XCTAssertTrue(h1.reconcileEdgeOwner === detail)
+        XCTAssertNotNil(h1.reconcileEdge)
+        XCTAssertTrue(h2.reconcileEdgeOwner === detail)
+
+        // Removing i1 while i2 remains must detach h1's edge, closure, and owner immediately.
+        detail.navigationItem.rightBarButtonItems = [i2]
+        detail.reconcileHostedBarEdges()
+        XCTAssertNil(h1.edge, "removed HostedItemView must clear its stale edge")
+        XCTAssertNil(h1.reconcileEdge, "removed HostedItemView must clear its reconcileEdge closure")
+        XCTAssertNil(h1.reconcileEdgeOwner, "removed HostedItemView must clear its reconcileEdgeOwner")
+        XCTAssertEqual(h2.edge, .trailing, "surviving HostedItemView must claim the trailing edge")
+        XCTAssertTrue(h2.reconcileEdgeOwner === detail)
+        endCurrentSession()
+    }
 }
 #endif

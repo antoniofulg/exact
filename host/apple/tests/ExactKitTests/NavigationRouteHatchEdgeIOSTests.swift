@@ -1366,5 +1366,106 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         XCTAssertTrue(d2.expandedSplitRoot, "d2 promoted to index 0 of expanded split during d1 hatch must set expandedSplitRoot")
         XCTAssertNil(d2.navigationItem.backAction, "d2 promoted to expanded split root must clear Exact backAction")
     }
+
+    func testFiniteFortyChangeHidesBackObserverConvergesConsistentBackBeforeHatch() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        var hatchSnapshots: [(canGoBack: Bool?, hides: Bool, hasAction: Bool)] = []
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "route-detail" else { return }
+            hatchSnapshots.append((vc.projectedSource?.canGoBack, vc.navigationItem.hidesBackButton, vc.navigationItem.backAction != nil))
+        }
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let backNode = try XCTUnwrap(node("back-detail"))
+        // Start with Back disabled while UIKit still shows Back so pass 1 writes hidesBackButton = true
+        // and pass 40 (5 turns x 8 passes) flips back to disabled (canGoBack == false) while UIKit holds false.
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(backNode.id), "set": ["disabled": "true"], "clear": []],
+        ]))
+        detail.navigationItem.hidesBackButton = false
+        hatchSnapshots.removeAll()
+        detail.projectedSource = nil
+        detail.projectedHidesBack = nil
+        var changes = 0
+        let obs = detail.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+            guard changes < 40 else { return }
+            changes += 1
+            let setDisabled = (changes % 2 == 0)
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backNode.id),
+                 "set": setDisabled ? ["disabled": "true"] : [:],
+                 "clear": setDisabled ? [] : ["disabled"]],
+            ]))
+        }
+        host.prepareRoutes([root, detail], in: nav)
+        until("finite 40-change hidesBackButton observer converged") {
+            changes == 40 && !hatchSnapshots.isEmpty && detail.projectedSource?.canGoBack == false
+        }
+        obs.invalidate()
+        XCTAssertEqual(changes, 40)
+        XCTAssertEqual(detail.hidesBackDeferCount, 0, "converged finite observer must reset hidesBackDeferCount")
+        XCTAssertTrue(detail.navigationItem.hidesBackButton, "converged Back must be hidden when disabled")
+        XCTAssertNil(detail.navigationItem.backAction, "converged Back must clear Exact backAction when disabled")
+        let last = try XCTUnwrap(hatchSnapshots.last)
+        XCTAssertEqual(last.canGoBack, false)
+        XCTAssertTrue(last.hides, ".changed hatch must observe hidesBackButton == true after 40-change convergence")
+        XCTAssertFalse(last.hasAction, ".changed hatch must observe backAction == nil after 40-change convergence")
+    }
+
+    func testAppearanceChangedSplitRootRestoreNoneAndProjectBackKVOAppend() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let session = try boot("SPLIT_BACK", in: scene, frame: compactFrame, horizontal: .compact, natives: nil)
+        let host = session.presenter.navigationHost
+        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("row-a")).id)
+        until("book-a pushed") { columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning }
+        session.presenter.press(try XCTUnwrap(node("notes-a")).id)
+        until("notes-a pushed") { columns.detailRoutes.count == 2 && columns.nested && !columns.adapting && !host.transitioning }
+        let d1 = try XCTUnwrap(columns.detailRoutes.first)
+        let d2 = try XCTUnwrap(columns.detailRoutes.last)
+        let listRoot = try XCTUnwrap(columns.list.stackRoutes.first as? RouteController)
+
+        // 1. Flipping listRoot navigationSplitRestore="none" during d2's backAction install inside appearanceChanged() must reconcile d1.
+        d2.projectedBackAction = nil
+        d2.navigationItem.backAction = nil
+        var flipped = false
+        let obs1 = d2.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            guard !flipped, item.backAction?.identifier == NavigationHost.exactBackActionID else { return }
+            flipped = true
+            listRoot.node.props["navigationSplitRestore"] = "none"
+        }
+        host.appearanceChanged()
+        obs1.invalidate()
+        XCTAssertTrue(flipped)
+        XCTAssertTrue(host.routerOwnsBack(at: 0, in: columns))
+        XCTAssertEqual(d1.projectedBackAction?.active, true)
+        XCTAssertEqual(d1.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "appearanceChanged/prepareRoutes must revisit d1 when d2 KVO flips root ownership")
+
+        // 2. With hatchesConnected == false and unchanged d1.projectedSource, appending d2 inside projectBack's backButtonTitle KVO must project d2.
+        columns.detail.setViewControllers([d1], animated: false)
+        d2.pushed = false
+        d2.projectedSource = nil
+        d2.projectedBackAction = nil
+        d2.navigationItem.backAction = nil
+        d1.navigationItem.backButtonTitle = "StaleBackTitle"
+        var appended = false
+        let obs2 = d1.navigationItem.observe(\.backButtonTitle, options: []) { _, _ in
+            guard !appended else { return }
+            appended = true
+            columns.detail.setViewControllers([d1, d2], animated: false)
+        }
+        host.prepareRoutes([d1], in: columns.detail, splitListRoot: listRoot)
+        obs2.invalidate()
+        XCTAssertTrue(appended, "projectBack backButtonTitle KVO must fire")
+        XCTAssertTrue(d2.pushed, "appended d2 must become pushed without hatches connected")
+        XCTAssertNotNil(d2.projectedSource, "appended d2 must be projected on follow-up sweep")
+        XCTAssertEqual(d2.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "appended d2 must receive Exact backAction")
+    }
 }
 #endif

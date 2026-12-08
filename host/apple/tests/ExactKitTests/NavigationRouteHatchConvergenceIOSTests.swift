@@ -5,8 +5,8 @@ import XCTest
 @testable import ExactNavigation
 
 /// Regression tests for `prepareRoutes` re-entrancy validation, retired stack sweep cleanup,
-/// 41-change finite `hidesBackButton` convergence, split-detail/list-root projection carry,
-/// `BackActionWriteTracker` `.prior` clear preservation, and `HostedItemView` edge updates.
+/// finite `hidesBackButton` and sweep-progress convergence, split-detail/list-root projection carry,
+/// zero UIKit `UINavigationItem` KVO, and `HostedItemView` edge updates.
 final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
     private var window: UIWindow?
     private var session: ExactSession?
@@ -322,30 +322,13 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         _ = session
     }
 
-    func testBackActionPriorClearPreservesOverrideAndHostedItemCustomViewAndRootBackActionEdges() throws {
+    func testHostedItemCustomViewReplacementAndRootBackActionEdges() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
-        let (_, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let (_, _, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
         let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
 
-        // 1. Explicit navigationItem.backAction = nil with a .prior observer calling projectBackAction(ownsBack: false) keeps overriddenByHatch == true.
-        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
-        var clearedInPrior = false
-        let priorObs = detail.navigationItem.observe(\.backAction, options: [.prior]) { _, change in
-            guard change.isPrior, !clearedInPrior else { return }
-            clearedInPrior = true
-            host.projectBackAction(detail, canGoBack: true, ownsBack: false)
-        }
-        detail.navigationItem.backAction = nil
-        priorObs.invalidate()
-        XCTAssertTrue(clearedInPrior)
-        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
-                       "explicit external nil write must mark overriddenByHatch even when .prior ran ownsBack: false")
-        host.projectBackAction(detail, canGoBack: true, ownsBack: true)
-        XCTAssertNil(detail.navigationItem.backAction,
-                     "subsequent ownsBack: true must respect the app's explicit nil override")
-
-        // 2. Custom stock backAction on a stack root or expanded split detail root keeps .leading (UIKit shows no Back button).
+        // 1. Custom stock backAction on a stack root or expanded split detail root keeps .leading (UIKit shows no Back button).
         let leadHosted = HostedItemView(node: root.node, parent: root.node)
         let leadItem = UIBarButtonItem(customView: leadHosted)
         root.navigationItem.leftBarButtonItems = [leadItem]
@@ -364,7 +347,7 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         root.pushed = false
         root.expandedSplitRoot = false
 
-        // 3. Replacing barButtonItem.customView detaches the former HostedItemView's edge, closure, and owner.
+        // 2. Replacing barButtonItem.customView detaches the former HostedItemView's edge, closure, and owner.
         let oldHosted = HostedItemView(node: detail.node, parent: detail.node)
         let newHosted = HostedItemView(node: detail.node, parent: detail.node)
         let rightItem = UIBarButtonItem(customView: oldHosted)
@@ -1076,16 +1059,15 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         }
     }
 
-    func testOrdinaryNonHatchedRouteAttachesZeroNavigationItemKVO() throws {
+    func testOrdinaryAndHatchedRoutesAttachZeroNavigationItemKVO() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
         stub.hatchesConnected = false
         let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
         let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
-        XCTAssertFalse(root.hasHatchedBackActionWatch, "ordinary non-hatched root must attach zero navigationItem KVO")
-        XCTAssertFalse(detail.hasHatchedBackActionWatch, "ordinary non-hatched detail must attach zero navigationItem KVO")
+        XCTAssertNil(root.navigationItem.observationInfo, "ordinary non-hatched root must attach zero navigationItem KVO")
+        XCTAssertNil(detail.navigationItem.observationInfo, "ordinary non-hatched detail must attach zero navigationItem KVO")
         XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
-        // Update title and bar items on ordinary route; watch must remain nil.
         let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
         let heading = try XCTUnwrap(header.childNodes.first { $0.isHeading })
         session.presenter.apply(wireBatch([
@@ -1093,44 +1075,50 @@ final class NavigationRouteHatchConvergenceIOSTests: XCTestCase {
         ]))
         host.prepareRoutes([root, detail], in: nav)
         XCTAssertEqual(detail.navigationItem.title, "PlainRouteUpdated")
-        XCTAssertFalse(detail.hasHatchedBackActionWatch, "ordinary route projection must never attach KVO")
-        // Once hatches connect, only hatched routes attach the lightweight backAction watch, cleared on end().
+        XCTAssertNil(detail.navigationItem.observationInfo, "ordinary route projection must never attach KVO")
+        // Connecting hatches and running routeHatch must still attach zero UINavigationItem KVO.
+        var hatchCalls = 0
+        stub.onRoute = { _, controller, _ in
+            if controller === detail { hatchCalls += 1 }
+        }
         stub.hatchesConnected = true
         host.prepareRoutes([root, detail], in: nav)
-        XCTAssertTrue(detail.hasHatchedBackActionWatch)
+        XCTAssertGreaterThan(hatchCalls, 0)
+        XCTAssertNil(root.navigationItem.observationInfo, "hatched root must attach zero navigationItem KVO")
+        XCTAssertNil(detail.navigationItem.observationInfo, "hatched detail must attach zero navigationItem KVO")
         endCurrentSession()
-        XCTAssertFalse(detail.hasHatchedBackActionWatch, "ending route must invalidate hatched backAction watch")
     }
 
     func testFiniteMultiStepPrepareChainOnSameRoutesConvergesPastFourDefers() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
         let stub = RouteHatchBackStub()
-        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let (_, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
         let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
         let header = try XCTUnwrap(detail.node.childNodes.first { $0.props["semanticTag"] == "header" })
         let heading = try XCTUnwrap(header.childNodes.first { $0.isHeading })
-        // Drive 20 sequential authored heading updates on the SAME RouteController instance
-        // (4 synchronous sweeps per turn -> 5 deferred turns, past the old stagnantDefers == 4 route-ID cap).
+        // Drive 25 sequential authored heading updates by mutating `heading.props["text"]` during
+        // `prepareRoutes` (forcing `postSource != source`, which clears `projectedSource` and queues
+        // real `finishPrepareSweeps` deferrals at 4 synchronous sweeps per turn -> >= 6 deferred turns).
         var step = 0
-        let targetSteps = 20
-        stub.onRoute = { event, controller, _ in
-            guard event == .changed, controller === detail, step < targetSteps else { return }
+        let targetSteps = 25
+        var maxDefers = 0
+        let obs = detail.navigationItem.observe(\.title, options: [.new]) { item, _ in
+            guard step < targetSteps, item.title == "Step \(step)" else { return }
+            maxDefers = max(maxDefers, host.prepareSweeps[ObjectIdentifier(nav)]?.totalDefers ?? 0)
             step += 1
-            session.presenter.apply(wireBatch([
-                ["op": "props", "id": Int(heading.id), "set": ["text": "Step \(step)"], "clear": []],
-            ]))
+            heading.props["text"] = "Step \(step)"
         }
-        step = 1
-        session.presenter.apply(wireBatch([
-            ["op": "props", "id": Int(heading.id), "set": ["text": "Step 1"], "clear": []],
-        ]))
+        heading.props["text"] = "Step 0"
         host.prepareRoutes([root, detail], in: nav)
-        until("finite 20-step chain on same RouteController converged") {
+        until("finite 25-step chain on same RouteController converged past 4 deferrals") {
             step == targetSteps && detail.navigationItem.title == "Step \(targetSteps)"
-                && detail.projected?.bar.title == "Step \(targetSteps)"
+                && detail.projectedSource?.title == "Step \(targetSteps)"
+                && host.prepareSweeps[ObjectIdentifier(nav)] == nil
         }
-        stub.onRoute = nil
-        XCTAssertEqual(step, targetSteps, "progress-based prepareSweeps must converge finite chains past 4 defers")
+        obs.invalidate()
+        XCTAssertGreaterThanOrEqual(maxDefers, 5,
+                                    "regression must exercise finishPrepareSweeps past the old stagnantDefers == 4 cap (saw \(maxDefers))")
+        XCTAssertEqual(step, targetSteps)
         XCTAssertEqual(detail.navigationItem.title, "Step \(targetSteps)")
         XCTAssertEqual(detail.projectedSource?.title, "Step \(targetSteps)")
         endCurrentSession()

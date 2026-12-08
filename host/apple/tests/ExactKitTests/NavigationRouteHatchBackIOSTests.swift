@@ -1036,51 +1036,96 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             endCurrentSession()
         }
 
-        // 2. Explicit built-only and async `navigationItem.backAction = nil` on an initially expanded split
-        // detail opts out so collapsing the split preserves `nil` at unchanged Back eligibility, and changing
-        // `canGoBack` re-enables Exact's `backAction`.
-        for syncInBuilt in [true, false] {
+        // 2. On an initially expanded split detail (zero UIKit KVO):
+        //    (a) A custom non-nil `backAction` installed during `.built` survives collapse.
+        //    (b) Clearing `navigationItem.backAction = nil` in `.changed` when collapse installs Exact's
+        //        action preserves `nil` across re-expand/re-collapse, and toggling real Back eligibility
+        //        (`disabled` on `split-back`) restores Exact's `backAction`.
+        do {
             let stub = RouteHatchBackStub()
-            var cleared = false
+            let custom = UIAction(title: "ExpandedCustom") { _ in }
             stub.onRoute = { event, controller, _ in
-                guard event == .built, let vc = controller as? RouteController, vc.node.props["testId"] == "route-detail" else { return }
-                if syncInBuilt {
-                    vc.navigationItem.backAction = nil
-                    cleared = true
-                } else {
-                    DispatchQueue.main.async {
-                        vc.navigationItem.backAction = nil
-                        cleared = true
-                    }
-                }
+                guard event == .built, let vc = controller as? RouteController,
+                      vc.node.props["testId"] == "route-detail" else { return }
+                vc.navigationItem.backAction = custom
             }
             let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, horizontal: .regular, natives: stub)
             let host = session.presenter.navigationHost
-            until("expanded split root 2 settled") {
+            until("expanded split root 2a settled") {
                 host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
             }
             let columns = try XCTUnwrap(host.split)
             session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
-            until("expanded detail built and nil write ran") {
-                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning && cleared
+            until("expanded detail built with custom backAction") {
+                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning
+                    && columns.detailRoutes.first?.navigationItem.backAction != nil
             }
             let detail = try XCTUnwrap(columns.detailRoutes.first)
-            XCTAssertTrue(detail.hasHatchedBackActionWatch, "hatched route must attach lightweight backAction watch")
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
-                           "explicit backAction = nil while expanded (syncInBuilt=\(syncInBuilt)) must opt out")
             let testWindow = try XCTUnwrap(window)
             resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
-            until("collapsed split settled after expanded nil opt-out") {
+            until("collapsed split settled preserving expanded custom backAction") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                    && detail.projectedBackAction?.active == true
+            }
+            XCTAssertEqual(detail.navigationItem.backAction?.title, "ExpandedCustom",
+                           "collapsing split at unchanged eligibility must preserve custom backAction installed in .built")
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
+            endCurrentSession()
+        }
+        do {
+            let stub = RouteHatchBackStub()
+            var clearedOnCollapse = false
+            stub.onRoute = { event, controller, _ in
+                guard event == .changed, !clearedOnCollapse,
+                      let vc = controller as? RouteController,
+                      vc.node.props["testId"] == "route-detail",
+                      vc.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID else { return }
+                clearedOnCollapse = true
+                vc.navigationItem.backAction = nil
+            }
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, horizontal: .regular, natives: stub)
+            let host = session.presenter.navigationHost
+            until("expanded split root 2b settled") {
+                host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
+            }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("expanded detail built") {
+                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            let testWindow = try XCTUnwrap(window)
+            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+            until("collapsed split fired .changed and cleared backAction") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                    && clearedOnCollapse
+            }
+            XCTAssertNil(detail.navigationItem.backAction)
+            resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+            until("re-expanded split settled") {
+                !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
+            }
+            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+            until("re-collapsed split preserved cleared nil backAction") {
                 columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
                     && detail.projectedBackAction?.active == true
             }
             XCTAssertNil(detail.navigationItem.backAction,
-                         "collapsing split at unchanged eligibility must preserve explicit expanded backAction = nil (syncInBuilt=\(syncInBuilt))")
+                         "re-collapsing split at unchanged eligibility must preserve backAction = nil cleared in .changed")
             XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
-            // Eligibility change (canGoBack false -> true) resets override and restores Exact's backAction.
-            _ = host.projectBackAction(detail, canGoBack: false, ownsBack: true)
-            _ = host.projectBackAction(detail, canGoBack: true, ownsBack: true)
-            XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+            let backBtn = try XCTUnwrap(node("split-back"))
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backBtn.id), "set": ["disabled": "true"], "clear": []],
+            ]))
+            until("disabled back button updated canGoBack to false") {
+                detail.projectedBackAction?.allowed == false
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backBtn.id), "set": [:], "clear": ["disabled"]],
+            ]))
+            until("re-enabled back button restored Exact backAction") {
+                detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
             endCurrentSession()
         }
 

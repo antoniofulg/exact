@@ -4,10 +4,9 @@ import XCTest
 @testable import ExactKit
 @testable import ExactNavigation
 
-/// Regression tests for superseded deferred `backAction` KVO validation, zero-size hosted readout
-/// invalidation during projection, chained `writePriorSafe` recovery, nested same-source in-flight
-/// sweep retry, kept bar-button title KVO guards, nested `replacesRoutes` preservation, `searchField`
-/// liveness guards, weak-keyed `stackPrepareRevisions`, and UIKit KVO ordering invariants.
+/// Regression tests for nested `prepareRoutes` sweeps, zero-size hosted readout invalidation,
+/// nested `replacesRoutes` preservation, `searchField` placement and attach/detach ownership,
+/// and direct stack mutation guards during `routeHatch`.
 final class NavigationRouteHatchReentryIOSTests: XCTestCase {
     private var window: UIWindow?
     private var session: ExactSession?
@@ -267,33 +266,82 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
         }
     }
 
-    func testPlainTabRetirementReleasesStackPrepareRevisionAndUIKitKVOOrderHolds() throws {
-        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+    func testHatchOwnedSearchControllerPreservedAcrossBarVisibilityAndFieldReplacement() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "searchController ownership requires a hosted window scene") }
         let stub = RouteHatchBackStub()
-        let (session, host, _, _) = try pushNavBackDetail(in: scene, natives: stub)
-
-        // 1. PlainTab containers must not leak keys in stackPrepareRevisions after deallocation.
-        autoreleasepool {
-            for _ in 0..<16 {
-                let plain = PlainTab()
-                plain.host = host
-                host.prepareRoutes([], in: plain)
-            }
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let baseKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let custom = UISearchController(searchResultsController: nil)
+        var installedCustom = false
+        stub.onRoute = { _, controller, _ in
+            guard controller === detail, !installedCustom, detail.search != nil else { return }
+            installedCustom = true
+            detail.navigationItem.searchController = custom
         }
-        let livePlainCount = host.stackPrepareRevisions.keyEnumerator().allObjects.filter { $0 is PlainTab }.count
-        XCTAssertEqual(livePlainCount, 0, "deallocated PlainTab instances must leave zero entries in stackPrepareRevisions")
+        // 1. Attach first search field, hatch installs custom searchController.
+        let search1 = 984001
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": search1, "kind": "input", "props": ["type": "search", "placeholder": "Find"]],
+            ["op": "children", "id": Int(header.id), "ids": baseKids + [search1]],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        XCTAssertTrue(installedCustom)
+        XCTAssertTrue(detail.navigationItem.searchController === custom)
 
-        // 2. Foundation KVO delivery order contract on UINavigationItem (FIFO .prior, LIFO post-set).
-        let item = UINavigationItem(title: "Start")
-        var events: [String] = []
-        let obsA = item.observe(\.title, options: [.prior]) { _, c in events.append(c.isPrior ? "A.prior" : "A.post") }
-        let obsB = item.observe(\.title, options: [.prior]) { _, c in events.append(c.isPrior ? "B.prior" : "B.post") }
-        item.title = "End"
-        obsA.invalidate()
-        obsB.invalidate()
-        XCTAssertEqual(events, ["A.prior", "B.prior", "B.post", "A.post"],
-                       "backAction and writePriorSafe rely on Foundation FIFO .prior / LIFO post-set delivery order")
-        _ = session
+        // 2. Hide navigation bar, then restore it: custom searchController must survive both transitions.
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        XCTAssertTrue(detail.navigationItem.searchController === custom,
+                      "hiding navigation bar must preserve hatch-owned searchController")
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": Int(detail.node.id), "set": [:], "clear": ["navigationBar"]],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        XCTAssertTrue(detail.navigationItem.searchController === custom,
+                      "restoring navigation bar must not overwrite hatch-owned searchController")
+
+        // 3. Replace the authored search field with a new node: custom searchController must remain intact.
+        let search2 = 984002
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": search2, "kind": "input", "props": ["type": "search", "placeholder": "Filter"]],
+            ["op": "children", "id": Int(header.id), "ids": baseKids + [search2]],
+        ]))
+        host.prepareRoutes([root, detail], in: nav)
+        XCTAssertTrue(detail.navigationItem.searchController === custom,
+                      "replacing authored search field must not overwrite hatch-owned searchController")
+        endCurrentSession()
+    }
+
+    func testSearchFieldRemovedMidAttachDoesNotStrandController() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "searchController mid-attach removal requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let baseKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        let searchID = 984003
+        var removedMidAttach = false
+        let obs = detail.navigationItem.observe(\.searchController, options: [.prior]) { _, change in
+            guard change.isPrior, !removedMidAttach else { return }
+            removedMidAttach = true
+            session.presenter.apply(wireBatch([["op": "children", "id": Int(header.id), "ids": baseKids]]))
+            host.prepareRoutes([root, detail], in: nav)
+        }
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Find"]],
+            ["op": "children", "id": Int(header.id), "ids": baseKids + [searchID]],
+        ]))
+        obs.invalidate()
+        host.prepareRoutes([root, detail], in: nav)
+        XCTAssertTrue(removedMidAttach)
+        XCTAssertNil(detail.search)
+        XCTAssertNil(detail.navigationItem.searchController,
+                     "removing a search field during attachment must clear Exact's retired searchController")
+        endCurrentSession()
     }
 
     func testDirectNavMutationInsideDetailHatchBumpsStackRevisionAndDropsStaleDeferredReplay() throws {

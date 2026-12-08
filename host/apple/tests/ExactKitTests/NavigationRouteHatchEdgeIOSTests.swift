@@ -212,7 +212,6 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         let backNode = try XCTUnwrap(node("back-detail"))
         for phasePrior in [true, false] {
             detail.navigationItem.backAction = nil
-            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
             var reenabled = false
             var sawContradiction = false
             let token = detail.navigationItem.observe(\.hidesBackButton, options: phasePrior ? [.prior] : []) { _, change in
@@ -918,6 +917,22 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
                        "visibility:hidden opted-out Back button must not hide UIKit's visible Back button")
         XCTAssertEqual(HeaderShape.hasAuthoredBack(of: unseenOptedOutSingleHeading, back: "back", backIsUIKits: true),
                        unseenSingleShape.authoredBack)
+
+        // Kernel parity (`bars.rs` UNSHOWN = LAYER | HIDDEN): a `visibility: hidden` first search field
+        // inside an opted-out header still consumes the header's single search slot so a second visible
+        // search field named `id="back"` does not count as authored Back.
+        let hiddenSearchSlotRoute = try buildRoute(
+            id: 9670,
+            headerStyle: ["appearance": "none", "written": ["appearance"]],
+            headerChildren: [
+                ["op": "create", "id": 9673, "kind": "input", "props": ["type": "search"],
+                 "style": ["visibility": "hidden", "written": ["visibility"]]],
+                ["op": "create", "id": 9674, "kind": "input", "props": ["type": "search", "id": "back"]],
+            ],
+            childIDs: [9673, 9674]
+        )
+        XCTAssertFalse(HeaderShape.hasAuthoredBack(of: hiddenSearchSlotRoute, back: "back", backIsUIKits: true),
+                       "visibility:hidden first search must still consume the search role slot to match kernel/src/bars.rs")
     }
 
     func testTraitRefreshDuringCollapsedSplitPushPreservesIncomingDetailRoutesAndListRoot() throws {

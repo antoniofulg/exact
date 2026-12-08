@@ -1178,3 +1178,83 @@ test('a scroller squeezed along its axis to less than a row is squeezed; one sho
     expect(squeezed((await checkOp(session, ['light'])).check[0])).toEqual([]);
   } finally { await session.close(); }
 }, 900000);
+
+const MODAL_DIALOGS = `component ModalDialogsFixture
+  action openFirst
+    showModal("first")
+  action openSecond
+    showModal("second")
+  action closeFirst
+    close("first")
+  action closeSecond
+    close("second")
+  action noop
+    let _ = 1
+  view
+    column testId="root" gap=12 padding=16
+      text testId="page-title" "Background page"
+      button testId="open-first" press=openFirst
+        text "Open first"
+      button testId="open-second" press=openSecond
+        text "Open second"
+      row gap=4
+        column testId="bg-tiny" press=noop width=16 height=16 background-color="-exact-secondary-background"
+        column testId="bg-tiny2" press=noop width=16 height=16 background-color="-exact-secondary-background"
+      dialog id="first" testId="first-dialog" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" padding=24 background-color="-exact-background" border-width=0
+        column gap=12
+          text testId="first-title" "First modal"
+          button testId="first-open-second" press=openSecond
+            text "Open second from first"
+          button testId="first-close" press=closeFirst
+            text "Close first"
+      dialog id="second" testId="second-dialog" margin=0 width="100%" height="100%" max-width="100%" max-height="100%" box-sizing="border-box" padding=24 background-color="-exact-background" border-width=0
+        column gap=12
+          text testId="second-title" "Second modal"
+          button testId="second-open-first" press=openFirst
+            text "Open first from second"
+          button testId="second-close" press=closeSecond
+            text "Close second"
+`;
+
+test('check judges only the topmost open modal dialog and ignores inert content beneath it', async () => {
+  const session = await open({ host: 'web', url: await built('modal-dialogs', MODAL_DIALOGS), size: [390, 844] });
+  try {
+    // Closed: background defects are reported.
+    const closed = (await checkOp(session, ['light'])).check[0];
+    expect(closed.findings.some(f => f.node === 'bg-tiny' && f.kind === 'target')).toBe(true);
+
+    // First modal open: background page is inert and produces no findings.
+    await session.tap('open-first');
+    await session.clock('settle');
+    const first = (await checkOp(session, ['light'])).check[0];
+    expect(first.findings).toEqual([]);
+
+    // Second modal stacked over first (later in DOM order): first modal is inert behind second.
+    await session.tap('first-open-second');
+    await session.clock('settle');
+    const stacked = (await checkOp(session, ['light'])).check[0];
+    expect(stacked.findings).toEqual([]);
+    const stackedObs = await session.op({ op: 'check' });
+    const tree = await session.tree();
+    const byId = new Map(tree.nodes.map(n => [n.id, n.props?.testId]));
+    const observed = new Set(stackedObs.items.map(it => byId.get(it.id)).filter(Boolean));
+    expect(observed.has('second-title')).toBe(true);
+    expect(observed.has('first-title')).toBe(false);
+    expect(observed.has('page-title')).toBe(false);
+
+    // Reverse DOM order: open second first, then open first on top of second.
+    await session.tap('second-close');
+    await session.tap('first-close');
+    await session.clock('settle');
+    await session.tap('open-second');
+    await session.tap('second-open-first');
+    await session.clock('settle');
+    const reversed = (await checkOp(session, ['light'])).check[0];
+    expect(reversed.findings).toEqual([]);
+    const reversedObs = await session.op({ op: 'check' });
+    const reversedSeen = new Set(reversedObs.items.map(it => byId.get(it.id)).filter(Boolean));
+    expect(reversedSeen.has('first-title')).toBe(true);
+    expect(reversedSeen.has('second-title')).toBe(false);
+    expect(reversedSeen.has('page-title')).toBe(false);
+  } finally { await session.close(); }
+}, 120000);

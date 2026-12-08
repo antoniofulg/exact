@@ -52,10 +52,35 @@ extension Agent {
             if let presented = current as? UIAlertController { alert = presented }
             controller = current.presentedViewController
         }
-        // While a sheet is up, it is what is presented; the screen under it is not.
-        let scope: UIView = presenter.modals.coordinateView ?? win
-        // A dialog's sheet, and a popover over it, can be above a route's sheet and outside it.
-        let roots = [scope] + presenter.presentations().filter { !$0.isDescendant(of: scope) && !presenter.modals.inertBehind($0) }
+        // While a modal route or modal <dialog> (showModal()) is open, everything beneath it is inert
+        // (HTML §6.3 "Modal dialogs and inert subtrees"): judge only the topmost modal presentation
+        // and any popover lifted above it.
+        let topDialog = presenter.dialogs.top
+        let dialogPresented = topDialog.map { $0.navigationController ?? $0 }
+        let dialogView = dialogPresented?.viewIfLoaded.flatMap { $0.window === win ? $0 : nil }
+        let routeController = presenter.modals.owner
+        let routeView = presenter.modals.coordinateView.flatMap { $0.window === win ? $0 : nil }
+        let dialogOnTop: Bool
+        if let dialogPresented, dialogView != nil {
+            dialogOnTop = routeController.map { !ViewPresentation.isPresented($0, above: dialogPresented) } ?? true
+        } else {
+            dialogOnTop = false
+        }
+        let scope: UIView = dialogOnTop ? dialogView! : (routeView ?? win)
+        let roots: [UIView]
+        if dialogOnTop, let topDialog {
+            roots = [scope] + presenter.menus.sheetLayers.filter {
+                !$0.isDescendant(of: scope) && ($0 as? PopoverLayer)?.sheet === topDialog
+            }
+        } else if let routeController, routeView != nil {
+            roots = [scope] + presenter.presentations().filter { view in
+                guard !view.isDescendant(of: scope), !presenter.modals.inertBehind(view) else { return false }
+                let owner = ViewPresentation.controller(for: view, layout: true).map { $0.navigationController ?? $0 }
+                return owner.map { !ViewPresentation.isPresented(routeController, above: $0) } ?? true
+            }
+        } else {
+            roots = [scope] + presenter.presentations().filter { !$0.isDescendant(of: scope) && !presenter.modals.inertBehind($0) }
+        }
         let keyboard = keyboardTopForCheck()
         let r2 = { (v: CGFloat) in Agent.r2(v) }
         // The bars drawn over the content: what lies under one, scrolled there, is covered, not presented (LLP 1116.007 D3.8).

@@ -1059,5 +1059,106 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
             endCurrentSession()
         }
     }
+
+    func testAbortedKeptImageRevertAbortedNewConfigureAndHeaderFamilyAppearanceReentry() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "requires hosted window scene") }
+
+        // 1. Aborted kept-item image change A -> B still restores A on retry instead of leaving stale B.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let btnID = 985_401
+            let iconID = 985_402
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnID, "kind": "button", "props": [:]],
+                ["op": "create", "id": iconID, "kind": "image", "props": ["symbolName": "heart"]],
+                ["op": "children", "id": btnID, "ids": [iconID]],
+            ]))
+            let btn = try XCTUnwrap(session.presenter.views[UInt32(btnID)])
+            let itemA = HeaderShape.Item(btn)
+            let barA = host.barItem(itemA, detail)
+            let imageA = try XCTUnwrap(barA.image)
+
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": iconID, "set": ["symbolName": "star"]],
+            ]))
+            let itemB = HeaderShape.Item(btn)
+            var current = true
+            let barAborted = host.barItem(itemB, detail) {
+                let value = current
+                current = false
+                return value
+            }
+            XCTAssertTrue(barAborted === barA)
+            XCTAssertTrue(detail.dirtyBarItems.contains(UInt32(btnID)), "aborted kept-item image update must remain dirty")
+            XCTAssertNotEqual(barA.image?.pngData(), imageA.pngData(), "aborted pass wrote image B onto kept bar item")
+
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": iconID, "set": ["symbolName": "heart"]],
+            ]))
+            let retried = host.barItem(itemA, detail)
+            XCTAssertTrue(retried === barA)
+            XCTAssertFalse(detail.dirtyBarItems.contains(UInt32(btnID)), "completed retry must clear dirtyBarItems")
+            XCTAssertEqual(barA.image?.pngData(), imageA.pngData(), "retry reverting to image A must overwrite stale image B")
+            _ = (nav, session)
+            endCurrentSession()
+        }
+
+        // 2. Aborted new-item configure marks the item dirty so the retry completes configure instead of hitting cache.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let btnID = 985_411
+            let labelID = 985_412
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": btnID, "kind": "button", "props": ["testId": "fresh-btn", "disabled": "true"]],
+                ["op": "create", "id": labelID, "kind": "text", "props": ["text": "Fresh"]],
+                ["op": "children", "id": btnID, "ids": [labelID]],
+            ]))
+            let btn = try XCTUnwrap(session.presenter.views[UInt32(btnID)])
+            let shapeItem = HeaderShape.Item(btn)
+            let aborted = host.barItem(shapeItem, detail) { false }
+            XCTAssertTrue(detail.dirtyBarItems.contains(UInt32(btnID)), "aborted new-item configure must stay dirty")
+            XCTAssertNil(aborted.accessibilityIdentifier)
+            XCTAssertTrue(aborted.isEnabled)
+
+            let completed = host.barItem(shapeItem, detail) { true }
+            XCTAssertTrue(completed === aborted)
+            XCTAssertFalse(detail.dirtyBarItems.contains(UInt32(btnID)))
+            XCTAssertEqual(completed.accessibilityIdentifier, "fresh-btn", "retry must run configure to completion")
+            XCTAssertFalse(completed.isEnabled)
+            _ = (nav, session)
+            endCurrentSession()
+        }
+
+        // 3. Re-entrant prepareRoutes fired during HeaderFamily typography refresh replays after applyingAppearance resets.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let heading = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.heading)
+            session.presenter.apply(wireBatch([
+                ["op": "style", "id": Int(header.id), "style": ["font_family": 2, "written": ["font_family"]]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertTrue(detail.titleInk.hasHeaderFamily)
+            detail.navigationItem.standardAppearance = UINavigationBarAppearance()
+            var reentered = false
+            let obs = detail.navigationItem.observe(\.standardAppearance, options: [.new]) { _, _ in
+                guard !reentered else { return }
+                reentered = true
+                heading.props["text"] = "AfterFamilyRefresh"
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            (nav.navigationBar as? RouteNavigationBar)?.appearanceChanged?()
+            obs.invalidate()
+            XCTAssertTrue(reentered, "HeaderFamily refresh must trigger appearance observer")
+            XCTAssertEqual(detail.navigationItem.title, "AfterFamilyRefresh",
+                           "prepareRoutes deferred during out-of-band updateFamily must replay once applyingAppearance clears")
+            _ = session
+            endCurrentSession()
+        }
+    }
 }
 #endif

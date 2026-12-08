@@ -31,6 +31,7 @@ theme
   color-border-tip = light-dark(#a6dec0, #23593f)
   color-border-warning = light-dark(#f2d291, #5c4217)
   color-border-success = light-dark(#8eceaa, #2b6e4e)
+  color-border-danger = light-dark(#e5484d, #ff6369)
   color-accent = #1e8fff  scheme=fixed
   spacing-1 = 4px
   spacing-1-5 = 6px

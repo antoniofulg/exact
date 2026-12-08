@@ -974,5 +974,262 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         XCTAssertFalse(HeaderShape.hasAuthoredBack(of: hiddenBackRoute, back: "back", backIsUIKits: true),
                        "display:none button inside opted-out header must not count as authored Back")
     }
+
+    func testTraitRefreshDuringCollapsedSplitPushPreservesIncomingDetailRoutesAndListRoot() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        ExactGroupedLists.install()
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let stub = RouteHatchBackStub()
+        var notesBuiltBeforeInstall: Bool?
+        var bookChangedSawBackAction: [Bool] = []
+        var trackEvents = false
+        weak var trackedDetailNav: UINavigationController?
+        stub.onRoute = { event, controller, _ in
+            guard trackEvents, let vc = controller as? RouteController, let testId = vc.node.props["testId"] else { return }
+            if event == .built, testId == "notes-page", notesBuiltBeforeInstall == nil {
+                notesBuiltBeforeInstall = trackedDetailNav?.viewControllers.contains(where: { $0 === vc }) == false
+            } else if event == .changed, testId == "book-a" {
+                bookChangedSawBackAction.append(vc.navigationItem.backAction != nil)
+            }
+        }
+        let session = try boot("SPLIT_BACK", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split back root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        trackedDetailNav = columns.detail
+
+        session.presenter.press(try XCTUnwrap(node("row-a")).id)
+        until("book-a pushed with Exact backAction") {
+            columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.first?.node.props["testId"] == "book-a"
+                && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        let bookA = try XCTUnwrap(columns.detailRoutes.first)
+        let testWindow = try XCTUnwrap(window)
+        var flippedTraits = false
+        let token = bookA.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            // Trigger trait refresh once during Exact's clear of book-a's backAction.
+            guard !flippedTraits, item.backAction == nil else { return }
+            flippedTraits = true
+            testWindow.overrideUserInterfaceStyle = .dark
+            testWindow.updateTraitsIfNeeded()
+        }
+        trackEvents = true
+        session.presenter.press(try XCTUnwrap(node("notes-a")).id)
+        until("notes-a pushed after trait refresh during backAction clear") {
+            columns.detailRoutes.count == 2 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.last?.node.props["testId"] == "notes-page" && flippedTraits
+        }
+        token.invalidate()
+        testWindow.overrideUserInterfaceStyle = .unspecified
+        XCTAssertTrue(flippedTraits)
+        XCTAssertEqual(notesBuiltBeforeInstall, true,
+                       "appearance refresh inside backAction KVO must not displace incoming notes-a before .built")
+        XCTAssertFalse(bookChangedSawBackAction.contains(true),
+                       "book-a .changed hatch during appearance refresh must see backAction == nil, not stale Exact Back")
+        XCTAssertNil(bookA.navigationItem.backAction)
+        XCTAssertEqual(columns.detailRoutes.last?.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+    }
+
+    func testSplitDetailAppendOrPopDuringBackActionKVOConvergesOwnershipInPrepareRoutesAndSyncSplitBack() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        ExactGroupedLists.install()
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+        let stub = RouteHatchBackStub()
+        var bookChangedBackActions: [Bool] = []
+        var trackBookChanged = false
+        stub.onRoute = { event, controller, _ in
+            guard trackBookChanged, event == .changed, let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "book-a" else { return }
+            bookChangedBackActions.append(vc.navigationItem.backAction != nil)
+        }
+        let session = try boot("SPLIT_BACK", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("row-a")).id)
+        until("book-a pushed") {
+            columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.first?.node.props["testId"] == "book-a"
+        }
+        session.presenter.press(try XCTUnwrap(node("notes-a")).id)
+        until("notes-a pushed over book-a") {
+            columns.detailRoutes.count == 2 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.last?.node.props["testId"] == "notes-page"
+        }
+        let bookA = try XCTUnwrap(columns.detailRoutes.first)
+        let notesA = try XCTUnwrap(columns.detailRoutes.last)
+        let listRoot = try XCTUnwrap(columns.list.stackRoutes.first as? RouteController)
+        XCTAssertNil(bookA.navigationItem.backAction)
+
+        // 1. prepareRoutes: appending d2 during d1's backAction install KVO must settle backAction back to nil.
+        columns.detail.setViewControllers([bookA], animated: false)
+        bookChangedBackActions.removeAll()
+        trackBookChanged = true
+        var appendedInPrepare = false
+        var obs = bookA.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            // Mutate detail stack once when Exact installs backAction on book-a.
+            guard !appendedInPrepare, item.backAction?.identifier == NavigationHost.exactBackActionID else { return }
+            appendedInPrepare = true
+            columns.detail.setViewControllers([bookA, notesA], animated: false)
+        }
+        host.prepareRoutes([bookA], in: columns.detail, splitListRoot: listRoot, replacesRoutes: true)
+        obs.invalidate()
+        trackBookChanged = false
+        XCTAssertTrue(appendedInPrepare)
+        XCTAssertNil(bookA.navigationItem.backAction,
+                     "prepareRoutes must clear Exact backAction once d2 is appended during install KVO")
+        XCTAssertFalse(bookChangedBackActions.contains(true),
+                       "prepareRoutes must not dispatch .changed with stale Exact backAction after d2 append")
+
+        // 2. prepareRoutes: popping d2 during d1's backAction clear KVO must re-install Exact backAction.
+        columns.detail.setViewControllers([bookA], animated: false)
+        host.prepareRoutes([bookA], in: columns.detail, splitListRoot: listRoot, replacesRoutes: true)
+        XCTAssertEqual(bookA.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+        columns.detail.setViewControllers([bookA, notesA], animated: false)
+        bookChangedBackActions.removeAll()
+        trackBookChanged = true
+        var poppedInPrepare = false
+        obs = bookA.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            // Pop d2 once when Exact clears backAction on book-a.
+            guard !poppedInPrepare, item.backAction == nil else { return }
+            poppedInPrepare = true
+            columns.detail.setViewControllers([bookA], animated: false)
+        }
+        host.prepareRoutes([bookA, notesA], in: columns.detail, splitListRoot: listRoot, replacesRoutes: true)
+        obs.invalidate()
+        trackBookChanged = false
+        XCTAssertTrue(poppedInPrepare)
+        XCTAssertEqual(bookA.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "prepareRoutes must re-install Exact backAction once d2 is popped during clear KVO")
+        XCTAssertFalse(bookChangedBackActions.contains(false),
+                       "prepareRoutes must not dispatch .changed with nil backAction after d2 pop")
+
+        // 3. syncSplitBack: appending d2 during d1's backAction install KVO must settle via prepareRoutes before hatching.
+        let testWindow = try XCTUnwrap(window)
+        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+        until("expanded split cleared book-a backAction") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting
+                && !host.splitRecordsPending && bookA.navigationItem.backAction == nil
+        }
+        columns.detail.setViewControllers([bookA], animated: false)
+        bookChangedBackActions.removeAll()
+        trackBookChanged = true
+        var appendedInSync = false
+        obs = bookA.navigationItem.observe(\.backAction, options: [.new]) { item, _ in
+            // Append d2 once during syncSplitBack's install of Exact backAction on re-collapse.
+            guard !appendedInSync, item.backAction?.identifier == NavigationHost.exactBackActionID else { return }
+            appendedInSync = true
+            columns.detail.setViewControllers([bookA, notesA], animated: false)
+        }
+        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        until("re-collapsed split settled after syncSplitBack append") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting
+                && !host.splitRecordsPending && appendedInSync
+        }
+        obs.invalidate()
+        trackBookChanged = false
+        XCTAssertNil(bookA.navigationItem.backAction,
+                     "syncSplitBack must clear Exact backAction when d2 is appended during install KVO")
+        XCTAssertFalse(bookChangedBackActions.contains(true),
+                       "syncSplitBack must not dispatch .changed with stale Exact backAction after d2 append")
+    }
+
+    func testStackFrontOnlyMutationDuringPushPrepareRoutesKeepsIncomingRoutesProjected() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        var detailBuiltCount = 0
+        stub.onRoute = { event, controller, _ in
+            guard event == .built, let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "route-detail" else { return }
+            detailBuiltCount += 1
+        }
+        let (_, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let nativePredecessor = UIViewController()
+        nav.setViewControllers([nativePredecessor, root], animated: false)
+        host.prepareRoutes([root], in: nav, replacesRoutes: true)
+        XCTAssertTrue(root.pushed)
+
+        // Reset detail so we can verify prepareRoutes([root, detail], in: nav) still projects & .built-hatches it.
+        detailBuiltCount = 0
+        detail.hatched = false
+        detail.pushed = false
+        detail.projectedSource = nil
+        detail.projectedFaces = nil
+        detail.projected = nil
+        detail.projectedBackAction = nil
+        detail.projectedHidesBack = nil
+        detail.navigationItem.backAction = nil
+
+        var removedFront = false
+        let obs = root.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+            // Remove only the native predecessor from stackFront during root's hidesBackButton write.
+            guard !removedFront else { return }
+            removedFront = true
+            nav.setViewControllers([root], animated: false)
+        }
+        root.projectedHidesBack = true
+        host.prepareRoutes([root, detail], in: nav, replacesRoutes: true)
+        obs.invalidate()
+
+        XCTAssertTrue(removedFront)
+        XCTAssertFalse(root.pushed, "removing native predecessor must clear root.pushed")
+        XCTAssertTrue(detail.pushed, "stackFront-only mutation must not drop incoming detail route from projection")
+        XCTAssertNotNil(detail.projectedSource, "incoming detail route must receive bar projection")
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+        XCTAssertEqual(detailBuiltCount, 1, "incoming detail route must still receive .built hatch")
+    }
+
+    func testOscillatingHidesBackObserverExhaustingDeferBudgetStillProjectsHeaderAndItems() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        var detailChangedCount = 0
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "route-detail" else { return }
+            detailChangedCount += 1
+        }
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+        let backNode = try XCTUnwrap(node("back-detail"))
+
+        let expectedTitle = try XCTUnwrap(detail.navigationItem.title)
+        let expectedRightCount = detail.navigationItem.rightBarButtonItems?.count ?? 0
+        detailChangedCount = 0
+        detail.projectedSource = nil
+        detail.projectedFaces = nil
+        detail.navigationItem.title = nil
+        detail.navigationItem.rightBarButtonItems = nil
+
+        var flipDisabled = true
+        var observerHits = 0
+        let obs = detail.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+            observerHits += 1
+            let setDisabled = flipDisabled
+            flipDisabled.toggle()
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backNode.id),
+                 "set": setDisabled ? ["disabled": "true"] : [:],
+                 "clear": setDisabled ? [] : ["disabled"]],
+            ]))
+        }
+        detail.projectedHidesBack = nil
+        host.prepareRoutes([root, detail], in: nav)
+        until("deferral budget exhausted and header projected") {
+            detail.hidesBackDeferCount >= 4 && detail.projectedSource != nil && detailChangedCount >= 1
+        }
+        obs.invalidate()
+
+        XCTAssertGreaterThanOrEqual(observerHits, 8)
+        XCTAssertEqual(detail.hidesBackDeferCount, 4)
+        XCTAssertNotNil(detail.projectedSource, "exhausted defer budget must still project the route header")
+        XCTAssertEqual(detail.navigationItem.title, expectedTitle,
+                       "route title must be projected when defer budget is exhausted")
+        XCTAssertEqual(detail.navigationItem.rightBarButtonItems?.count ?? 0, expectedRightCount,
+                       "route bar items must be projected when defer budget is exhausted")
+        XCTAssertGreaterThanOrEqual(detailChangedCount, 1, "route .changed hatch must run when defer budget is exhausted")
+    }
 }
 #endif

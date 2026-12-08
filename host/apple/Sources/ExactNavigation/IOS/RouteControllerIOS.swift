@@ -25,6 +25,20 @@ struct ProjectedBackAction {
         return action === exactAction
     }
 }
+
+/// Exact's `UIAction` subclass used only while assigning `UINavigationItem.backAction` so
+/// `copy(with:)` reports the exact `UIAction` instance UIKit's `@NSCopying` setter stored.
+final class ExactBackAction: UIAction {
+    var onCopy: ((UIAction) -> Void)?
+
+    override func copy(with zone: NSZone? = nil) -> Any {
+        let copied = super.copy(with: zone)
+        if let action = copied as? UIAction {
+            onCopy?(action)
+        }
+        return copied
+    }
+}
 #endif
 
 final class RouteController: UIViewController, UIScrollViewDelegate {
@@ -228,25 +242,21 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         trackedHostedViews = []
     }
 
-    private static var backActionMarkerCounter: UInt64 = 0
-
-    func installExactBackAction(_ action: UIAction) -> (installed: UIAction?, replaced: Bool) {
+    func installExactBackAction(_ action: ExactBackAction) -> (installed: UIAction?, replaced: Bool) {
         let wasWriting = writingBackAction
         writingBackAction = true
         defer { writingBackAction = wasWriting }
-        Self.backActionMarkerCounter &+= 1
-        let marker = "exact.back.write.\(Self.backActionMarkerCounter)"
-        action.accessibilityIdentifier = marker
+        var copiedByUIKit: UIAction?
+        action.onCopy = { copied in
+            if copiedByUIKit == nil { copiedByUIKit = copied }
+        }
+        defer { action.onCopy = nil }
         navigationItem.backAction = action
         let current = navigationItem.backAction
-        // `UINavigationItem.backAction` is `@NSCopying`, so UIKit stores a copy that preserves
-        // `accessibilityIdentifier`. Matching the per-write marker distinguishes Exact's copy
-        // from an observer's same-title/same-identifier wrapper; clearing it keeps accessibility clean.
-        if current?.accessibilityIdentifier == marker {
-            current?.accessibilityIdentifier = nil
-            return (current, false)
-        }
-        return (nil, true)
+        // `UINavigationItem.backAction` is `@NSCopying`, so `ExactBackAction.copy(with:)` captures
+        // the exact stored copy without writing any public marker property on the action.
+        let matched = current != nil && (current === copiedByUIKit || current === action)
+        return (matched ? current : nil, !matched)
     }
 
     func clearExactBackAction() -> Bool {

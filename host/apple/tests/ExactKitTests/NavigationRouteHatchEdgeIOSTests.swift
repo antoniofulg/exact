@@ -1318,7 +1318,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         }
         // Clear d1's projectedBackAction and install Exact Back on d1 so syncSplitBack clears it and runs d1's .changed hatch.
         d1.projectedBackAction = ProjectedBackAction(allowed: true, active: true, overriddenByHatch: false,
-                                                     exactAction: d1.installExactBackAction(UIAction(title: "") { _ in }).installed)
+                                                     exactAction: d1.installExactBackAction(ExactBackAction(title: "") { _ in }).installed)
         d1.projected = nil
         promoteD2OnD1Changed = true
         host.syncSplitBack(columns)

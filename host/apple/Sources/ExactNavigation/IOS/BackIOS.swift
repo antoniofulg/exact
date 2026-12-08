@@ -297,6 +297,11 @@ extension NavigationHost {
                                                         exactAction: active ? state?.exactAction : nil)
 
         if active {
+            if !overridden, existing != nil {
+                route.projectedBackAction?.overriddenByHatch = true
+                route.projectedBackAction?.exactAction = nil
+                return false
+            }
             guard !overridden, existing == nil else { return false }
             // Clear `projected` before writing `backAction` so the outer `prepareRoutes` /
             // `syncSplitBack` runs `hatchRoute` once after the setter and any pending replay settle.
@@ -321,7 +326,7 @@ extension NavigationHost {
     }
 
     private func installExactBackAction(on route: RouteController) -> (installed: UIAction?, replaced: Bool) {
-        let action = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
+        let action = ExactBackAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
             guard let self, presenter != nil, let route else { return }
             self.backActionTriggered(from: route)
         }
@@ -499,7 +504,7 @@ extension NavigationHost {
                                            detailRoutes: detail ? after.routes : nil,
                                            listRoot: after.listRoot)
             let effectiveCanGoBack = resolved.canGoBack && !c.navigationItem.hidesBackButton
-            _ = projectBackAction(c, canGoBack: effectiveCanGoBack, ownsBack: finalOwns)
+            projectBackAction(c, canGoBack: effectiveCanGoBack, ownsBack: finalOwns)
             guard !stackRetired(), isProjectableRoute(c, wasManaged: wasManaged), syncPosition(true) else { return .dropped }
             return .settled(resolve())
         case .dropped:
@@ -629,8 +634,16 @@ extension NavigationHost {
     func flushDeferredSearchHatch(for c: RouteController, in stack: UIViewController) {
         guard livePresenter != nil, isProjectableRoute(c, wasManaged: isLiveRoute(c)) else { return }
         if let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return }
-        let liveRoutes = preparePasses[ObjectIdentifier(stack)]?.routes
-            ?? stack.stackRoutes.compactMap { $0 as? RouteController }
+        let installed = stack.stackRoutes.compactMap { $0 as? RouteController }
+        let liveRoutes: [RouteController]
+        if let pass = preparePasses[ObjectIdentifier(stack)] {
+            let navMutated = stack is UINavigationController
+                && !installed.elementsEqual(pass.baselineNavRoutes, by: ===)
+                && !installed.elementsEqual(pass.routes, by: ===)
+            liveRoutes = navMutated ? installed : pass.routes
+        } else {
+            liveRoutes = installed
+        }
         guard liveRoutes.contains(where: { $0 === c }) else { return }
         prepareRoutes(liveRoutes, in: stack)
     }
@@ -640,7 +653,8 @@ extension NavigationHost {
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?,
                     afterHatch: () -> Void = {}) -> Bool {
         #if os(iOS)
-        // Re-entry while `backAction` or `hidesBackButton` is being written returns early;
+        // Re-entry while `backAction` or `hidesBackButton` is being written returns early (the outer
+        // pass cleared `projected = nil` before the write so `hatchRoute` runs again once it settles);
         // search attachment or placement defers until `searchField` finishes committing `c.search`.
         if c.writingBackAction || c.writingHidesBack { return false }
         if c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 {
@@ -909,8 +923,8 @@ extension NavigationHost {
         !c.ended && presenter.views[c.node.id] === c.node && (wasManaged ? isLiveRoute(c) : container == nil || isLiveRoute(c))
     }
 
-    func authoredBack(of c: RouteController, shape: HeaderShape?) -> Bool {
-        shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: c.pushed)
+    func authoredBack(of c: RouteController, shape: HeaderShape?, pushed: Bool? = nil) -> Bool {
+        shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: pushed ?? c.pushed)
     }
 
     /// Whether Back from the route at `index` of a stack is the router's: any pushed route's, and the detail column's

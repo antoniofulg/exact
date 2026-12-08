@@ -11,9 +11,23 @@ import ExactKit
 final class RouteNavigationItem: UINavigationItem {
     private weak var exactIncoming: UIAction?
     private weak var exactInstalled: UIAction?
-    private var exactClearPending = false
-    private var sawExternalWrite = false
+    private var inExactClear = false
+    private var kvoWillChangeDepth = 0
+    private var kvoDidChangeDepth = 0
+    private var sawExternalWriteAfterExactClear = false
     var onExternalBackActionWrite: ((UIAction?) -> Void)?
+
+    override func willChangeValue(forKey key: String) {
+        if key == "backAction" { kvoWillChangeDepth += 1 }
+        super.willChangeValue(forKey: key)
+        if key == "backAction" { kvoWillChangeDepth -= 1 }
+    }
+
+    override func didChangeValue(forKey key: String) {
+        if key == "backAction" { kvoDidChangeDepth += 1 }
+        super.didChangeValue(forKey: key)
+        if key == "backAction" { kvoDidChangeDepth -= 1 }
+    }
 
     @objc dynamic override var backAction: UIAction? {
         get { super.backAction }
@@ -21,11 +35,11 @@ final class RouteNavigationItem: UINavigationItem {
             super.backAction = newValue
             if let incoming = exactIncoming, newValue === incoming {
                 exactInstalled = super.backAction
-            } else if exactClearPending, newValue == nil {
-                exactClearPending = false
-                sawExternalWrite = false
+            } else if inExactClear && kvoWillChangeDepth == 0 && kvoDidChangeDepth == 0 && newValue == nil {
+                // Exact's own outer clear setter ran after any `.prior` writes; reset prior attribution.
+                sawExternalWriteAfterExactClear = false
             } else {
-                sawExternalWrite = true
+                if inExactClear { sawExternalWriteAfterExactClear = true }
                 onExternalBackActionWrite?(super.backAction)
             }
         }
@@ -34,17 +48,17 @@ final class RouteNavigationItem: UINavigationItem {
     func installExactBackAction(_ action: UIAction) -> (installed: UIAction?, replaced: Bool) {
         let previousIncoming = exactIncoming
         let previousInstalled = exactInstalled
-        let previousClear = exactClearPending
-        let previousExternal = sawExternalWrite
+        let previousClear = inExactClear
+        let previousExternal = sawExternalWriteAfterExactClear
         exactIncoming = action
         exactInstalled = nil
-        exactClearPending = false
-        sawExternalWrite = false
+        inExactClear = false
+        sawExternalWriteAfterExactClear = false
         defer {
             exactIncoming = previousIncoming
             exactInstalled = previousInstalled
-            exactClearPending = previousClear
-            sawExternalWrite = previousExternal
+            inExactClear = previousClear
+            sawExternalWriteAfterExactClear = previousExternal
         }
         self.backAction = action
         let current = super.backAction
@@ -55,20 +69,20 @@ final class RouteNavigationItem: UINavigationItem {
     func clearExactBackAction() -> Bool {
         let previousIncoming = exactIncoming
         let previousInstalled = exactInstalled
-        let previousClear = exactClearPending
-        let previousExternal = sawExternalWrite
+        let previousClear = inExactClear
+        let previousExternal = sawExternalWriteAfterExactClear
         exactIncoming = nil
         exactInstalled = nil
-        exactClearPending = true
-        sawExternalWrite = false
+        inExactClear = true
+        sawExternalWriteAfterExactClear = false
         defer {
             exactIncoming = previousIncoming
             exactInstalled = previousInstalled
-            exactClearPending = previousClear
-            sawExternalWrite = previousExternal
+            inExactClear = previousClear
+            sawExternalWriteAfterExactClear = previousExternal
         }
         self.backAction = nil
-        return sawExternalWrite || super.backAction != nil
+        return sawExternalWriteAfterExactClear || super.backAction != nil
     }
 }
 
@@ -110,14 +124,30 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         return item
     }()
     override var navigationItem: UINavigationItem { exactNavigationItem }
+    private static let titleForwardSentinel = "\u{FFFF}exact.title.sentinel"
+    private static let titleForwardAltSentinel = "\u{FFFE}exact.title.sentinel"
+    /// Delegate title-forwarding decisions to stock `UIViewController.setTitle:` via
+    /// `super.navigationItem` so `nil -> nil`, pointer-equal strings, and separately constructed
+    /// equal heap strings match UIKit byte-for-byte.
     override var title: String? {
-        didSet { if title != oldValue { exactNavigationItem.title = title } }
+        get { super.title }
+        set {
+            let stock = super.navigationItem
+            let sentinel = newValue == Self.titleForwardSentinel ? Self.titleForwardAltSentinel : Self.titleForwardSentinel
+            stock.title = sentinel
+            super.title = newValue
+            if stock.title != sentinel {
+                exactNavigationItem.title = stock.title
+            }
+        }
     }
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
     /// True while Exact itself assigns `navigationItem.backAction` so `hatchRoute` ignores Exact's own re-entrant writes.
     var writingBackAction = false
+    /// True while Exact itself assigns `navigationItem.hidesBackButton` so `hatchRoute` waits for the setter and observers to settle.
+    var writingHidesBack = false
     /// Latest `(canGoBack, ownsBack)` requested while `writingBackAction` is true; replayed once the setter returns.
     var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool)?
     /// Incremented on every non-reentrant `projectBackAction` entry so a newer projection cancels any queued overflow turn.
@@ -125,6 +155,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// Incremented at each `prepareRoutes` entry for this route to detect re-entrant trait updates.
     var prepareEpoch: UInt64 = 0
     #endif
+    /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
+    var hatchEpoch: UInt64 = 0
     #if !os(tvOS)
     /// Exact's last desired `hidesBackButton` state; a change projects it again.
     var projectedHidesBack: Bool?
@@ -215,6 +247,12 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         navigationItem.leftItemsSupplementBackButton = true
         #endif
         #if os(iOS)
+        exactNavigationItem.onExternalBackActionWrite = { [weak self] current in
+            guard let self, !self.writingBackAction else { return }
+            if let projected = self.projectedBackAction {
+                self.projectedBackAction?.overriddenByHatch = !projected.owns(current)
+            }
+        }
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (c: RouteController, _: UITraitCollection) in c.reopenTitle() }
         registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (c: RouteController, _: UITraitCollection) in c.widthClassChanged() }
         let moves = [UIScene.didEnterBackgroundNotification, UIScene.didActivateNotification, UIScene.didDisconnectNotification]

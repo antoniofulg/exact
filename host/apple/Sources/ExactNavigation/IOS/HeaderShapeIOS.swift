@@ -484,23 +484,37 @@ struct HeaderShape: Equatable {
     }
 
     /// Mirrors `kernel/src/bars.rs` `Walk::walk` role boundaries when `<header>` opts out
-    /// as a whole or `HeaderRule` returns `nil` (for example, multiple headings): never
-    /// descends into headings, search fields, tablists, bar buttons, or status readouts, and
-    /// ignores non-role text/box nodes so heading-count edits never flip `authoredBack`.
-    private static func containsAuthoredNamedBack(_ node: NodeView, named back: String, optedOut: Bool) -> Bool {
+    /// as a whole or `HeaderRule` returns `nil` (for example, multiple headings): omits
+    /// `appearance: none` search/tablist nodes from bar roles, assigns only the first non-kept
+    /// tablist and first heading-wrapping `tap`, never descends into leaf roles, and ignores
+    /// non-role text/box nodes so heading-count or header-appearance edits never flip `authoredBack`.
+    private static func containsAuthoredNamedBack(
+        _ node: NodeView,
+        named back: String,
+        headerOptedOut: Bool,
+        descendantOptedOut: Bool,
+        seenSegments: inout Bool,
+        seenTap: inout Bool
+    ) -> Bool {
         for child in node.authoredChildNodes {
             guard child.style["display"]?.string != "none",
                   child.props["popover"] == nil,
                   child.props["semanticTag"] != "dialog" else { continue }
-            let childOptedOut = optedOut || (child.wrote("appearance") && child.style["appearance"]?.string == "none")
+            let childDescendantOptedOut = descendantOptedOut
+                || (child.wrote("appearance") && child.style["appearance"]?.string == "none")
+            let childOptedOut = headerOptedOut || childDescendantOptedOut
             if child.isHeading {
                 if childOptedOut && child.props["id"] == back { return true }
                 continue
             }
-            if (child.kind == "input" && child.props["type"] == "search")
-                || child.props["accessibilityRole"] == "tablist" {
-                let keptTablist = child.props["accessibilityRole"] == "tablist" && isInteractiveSegments(child)
-                if (childOptedOut || keptTablist) && child.props["id"] == back { return true }
+            if child.kind == "input" && child.props["type"] == "search" {
+                continue
+            }
+            if child.props["accessibilityRole"] == "tablist" {
+                if !childDescendantOptedOut && !seenSegments {
+                    seenSegments = true
+                    if isInteractiveSegments(child) && child.props["id"] == back { return true }
+                }
                 continue
             }
             let isButton = child.kind == "button" || (child.kind == "control" && child.props["type"] == "button")
@@ -510,9 +524,12 @@ struct HeaderShape: Equatable {
             let isDisabledButton = isButton && child.props["accessibilityRole"] == "button" && child.disabled
             let hasHeading = holdsShownHeading(child)
             if hasPress || hasCommands || (hasHref && isButton && !hasHeading) || (isDisabledButton && !hasHeading) {
-                if hasPress && hasHeading {
+                if !seenTap && hasPress && hasHeading {
+                    seenTap = true
                     if childOptedOut && child.props["id"] == back { return true }
-                    if containsAuthoredNamedBack(child, named: back, optedOut: childOptedOut) { return true }
+                    if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
+                                                 descendantOptedOut: childDescendantOptedOut,
+                                                 seenSegments: &seenSegments, seenTap: &seenTap) { return true }
                 } else if childOptedOut && child.props["id"] == back {
                     return true
                 }
@@ -522,7 +539,9 @@ struct HeaderShape: Equatable {
                 if childOptedOut && child.props["id"] == back { return true }
                 continue
             }
-            if containsAuthoredNamedBack(child, named: back, optedOut: childOptedOut) { return true }
+            if containsAuthoredNamedBack(child, named: back, headerOptedOut: headerOptedOut,
+                                         descendantOptedOut: childDescendantOptedOut,
+                                         seenSegments: &seenSegments, seenTap: &seenTap) { return true }
         }
         return false
     }
@@ -546,7 +565,11 @@ struct HeaderShape: Equatable {
                 node.props["id"] == back && authored.contains { Self.inside(node, $0) }
             }
         }
-        return containsAuthoredNamedBack(header, named: back, optedOut: optedOutHeader)
+        var seenSegments = false
+        var seenTap = false
+        return containsAuthoredNamedBack(header, named: back, headerOptedOut: optedOutHeader,
+                                         descendantOptedOut: false,
+                                         seenSegments: &seenSegments, seenTap: &seenTap)
     }
 
     /// Whether `node` is `box` or inside it in the authored tree, where an

@@ -533,18 +533,16 @@ extension NavigationHost {
             }
             #if os(iOS)
             c.prepareEpoch &+= 1
-            let beforePrepareEpoch = c.prepareEpoch
-            let initial = resolveRouteHeader()
-            projectBackAction(c, canGoBack: initial.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
-            let resolved: (transparent: Bool, shape: HeaderShape?, bar: NavigationRules.Bar, shows: Bool, authoredBack: Bool, canGoBack: Bool)
-            if c.prepareEpoch != beforePrepareEpoch {
-                // Re-entrant `prepareRoutes` (for example, an observer triggering `appearanceChanged`)
-                // updated traits during `projectBackAction`; recompute from live traits before projecting
-                // so the outer pass never reverts bar items to pre-trait faces or fires a duplicate hatch.
-                resolved = resolveRouteHeader()
+            var resolved = resolveRouteHeader()
+            for _ in 0..<4 {
+                let beforePrepareEpoch = c.prepareEpoch
+                applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
                 projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
-            } else {
-                resolved = initial
+                if c.prepareEpoch == beforePrepareEpoch { break }
+                // Re-entrant `prepareRoutes` (for example, a KVO observer on `hidesBackButton` or
+                // `backAction` triggering `appearanceChanged`) updated traits; recompute from live
+                // traits before projecting so the outer pass never reverts bar items or fires a duplicate hatch.
+                resolved = resolveRouteHeader()
             }
             let (transparent, shape, bar, shows, authoredBack, canGoBack) = resolved
             #else
@@ -582,7 +580,7 @@ extension NavigationHost {
                 let faces = barSource(\.face)
                 if !(shows && c.projectedFaces == faces && shape.map { enable($0, in: c) } == true) {
                     c.projectedFaces = faces
-                    project(shape, into: c, canGoBack: canGoBack, authoredBack: authoredBack, shows: shows)
+                    project(shape, into: c, shows: shows)
                 }
             }
             #if os(iOS)
@@ -823,7 +821,7 @@ extension NavigationHost {
     /// route that shows the bar with no header of the bar's (`shape` nil)
     /// is left UIKit's Back button alone: no title and no items, the
     /// button's title read from the route beneath, as UIKit reads it.
-    private func project(_ shape: HeaderShape?, into c: RouteController, canGoBack: Bool, authoredBack: Bool, shows: Bool) {
+    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool) {
         let item = c.navigationItem
         // A header the bar stops standing for shows its native buttons.
         defer { presenter.controls.syncShown() }
@@ -837,13 +835,6 @@ extension NavigationHost {
             lifted.isHidden = false
             c.lifted = nil
         }
-        #if !os(tvOS)
-        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-        if c.projectedHidesBack != hidesBack {
-            c.projectedHidesBack = hidesBack
-            item.hidesBackButton = hidesBack
-        }
-        #endif
         guard shows else {
             // No stale items: the agent aims at a bar item by its press.
             c.barPresses = []
@@ -1066,11 +1057,34 @@ extension NavigationHost {
     }
     #endif
 
+    #if os(iOS)
+    private func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) {
+        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        guard c.projectedHidesBack != hidesBack else { return }
+        c.projectedHidesBack = hidesBack
+        let wasWriting = c.writingHidesBack
+        c.writingHidesBack = true
+        defer { c.writingHidesBack = wasWriting }
+        c.navigationItem.hidesBackButton = hidesBack
+    }
+
+    private func reapplyLiveHeaderFamily(_ c: RouteController, in nav: UINavigationController?) {
+        guard let source = c.projectedSource, source.bar != .hidden, c.titleInk.hasHeaderFamily else { return }
+        let (shape, bar) = barShape(of: c, in: nav)
+        guard bar != .hidden, source.family == shape?.family,
+              let family = shape.flatMap(HeaderFamily.init) else { return }
+        c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
+                                color: shape?.heading?.ownUIColor("text_color"),
+                                fonts: barFonts(of: shape, in: c),
+                                transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
+    }
+    #endif
+
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?, afterHatch: () -> Void = {}) {
         #if os(iOS)
-        // Re-entry while UIKit's `backAction` setter is notifying observers skips hatching;
-        // the outer `prepareRoutes` / `syncSplitBack` runs once with the settled `backAction` and traits.
-        if c.writingBackAction { return }
+        // Re-entry while UIKit's `backAction` or `hidesBackButton` setter is notifying observers skips hatching;
+        // the outer `prepareRoutes` / `syncSplitBack` runs once with settled item state and traits.
+        if c.writingBackAction || c.writingHidesBack { return }
         #endif
         let dataset = c.node.props["dataset"]
         let nav = stack as? UINavigationController
@@ -1081,20 +1095,20 @@ extension NavigationHost {
         guard presenter.session?.natives.hatchesConnected == true else { return }
         let event: RouteHatchEvent = c.hatched ? .changed : .built
         c.hatched = true
-        #if os(iOS)
-        let previousBackWrite = c.exactNavigationItem.onExternalBackActionWrite
-        c.exactNavigationItem.onExternalBackActionWrite = { [weak c] current in
-            guard let c, !c.writingBackAction else { return }
-            if let projected = c.projectedBackAction {
-                c.projectedBackAction?.overriddenByHatch = !projected.owns(current)
-            }
-        }
-        defer { c.exactNavigationItem.onExternalBackActionWrite = previousBackWrite }
-        #endif
+        c.hatchEpoch &+= 1
+        let epoch = c.hatchEpoch
         hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
-        guard c.hatched, c.projected == signature else { return }
-        afterHatch()
+        guard c.hatched else { return }
+        if c.hatchEpoch == epoch {
+            afterHatch()
+        } else {
+            #if os(iOS)
+            // A nested hatch (for example, trait change inside `.built`) ran first; the outer callback
+            // may still have overwritten `standardAppearance` after it returned, so reapply the live family.
+            reapplyLiveHeaderFamily(c, in: nav)
+            #endif
+        }
         c.ownedScroll = contentScroller(of: c)
         // A selection the hatch made can owe the edge passes before UIKit lays out the stack.
         if !changing, !moreChanging, !presenter.modalHost.inTransition { runOwedScrollEdges(of: c) }

@@ -12,6 +12,8 @@ final class RouteNavigationItem: UINavigationItem {
     private weak var exactIncoming: UIAction?
     private weak var exactInstalled: UIAction?
     private var inExactClear = false
+    private var exactClearBaseWillDepth = 0
+    private var exactClearBaseDidDepth = 0
     private var kvoWillChangeDepth = 0
     private var kvoDidChangeDepth = 0
     private var sawExternalWriteAfterExactClear = false
@@ -35,7 +37,10 @@ final class RouteNavigationItem: UINavigationItem {
             super.backAction = newValue
             if let incoming = exactIncoming, newValue === incoming {
                 exactInstalled = super.backAction
-            } else if inExactClear && kvoWillChangeDepth == 0 && kvoDidChangeDepth == 0 && newValue == nil {
+            } else if inExactClear
+                        && kvoWillChangeDepth == exactClearBaseWillDepth
+                        && kvoDidChangeDepth == exactClearBaseDidDepth
+                        && newValue == nil {
                 // Exact's own outer clear setter ran after any `.prior` writes; reset prior attribution.
                 sawExternalWriteAfterExactClear = false
             } else {
@@ -49,15 +54,21 @@ final class RouteNavigationItem: UINavigationItem {
         let previousIncoming = exactIncoming
         let previousInstalled = exactInstalled
         let previousClear = inExactClear
+        let previousBaseWill = exactClearBaseWillDepth
+        let previousBaseDid = exactClearBaseDidDepth
         let previousExternal = sawExternalWriteAfterExactClear
         exactIncoming = action
         exactInstalled = nil
         inExactClear = false
+        exactClearBaseWillDepth = kvoWillChangeDepth
+        exactClearBaseDidDepth = kvoDidChangeDepth
         sawExternalWriteAfterExactClear = false
         defer {
             exactIncoming = previousIncoming
             exactInstalled = previousInstalled
             inExactClear = previousClear
+            exactClearBaseWillDepth = previousBaseWill
+            exactClearBaseDidDepth = previousBaseDid
             sawExternalWriteAfterExactClear = previousExternal
         }
         self.backAction = action
@@ -70,15 +81,21 @@ final class RouteNavigationItem: UINavigationItem {
         let previousIncoming = exactIncoming
         let previousInstalled = exactInstalled
         let previousClear = inExactClear
+        let previousBaseWill = exactClearBaseWillDepth
+        let previousBaseDid = exactClearBaseDidDepth
         let previousExternal = sawExternalWriteAfterExactClear
         exactIncoming = nil
         exactInstalled = nil
         inExactClear = true
+        exactClearBaseWillDepth = kvoWillChangeDepth
+        exactClearBaseDidDepth = kvoDidChangeDepth
         sawExternalWriteAfterExactClear = false
         defer {
             exactIncoming = previousIncoming
             exactInstalled = previousInstalled
             inExactClear = previousClear
+            exactClearBaseWillDepth = previousBaseWill
+            exactClearBaseDidDepth = previousBaseDid
             sawExternalWriteAfterExactClear = previousExternal
         }
         self.backAction = nil
@@ -126,19 +143,43 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     override var navigationItem: UINavigationItem { exactNavigationItem }
     private static let titleForwardSentinel = "\u{FFFF}exact.title.sentinel"
     private static let titleForwardAltSentinel = "\u{FFFE}exact.title.sentinel"
+    private var writingStockTitleSentinel = false
+    private var stockTitleForwardDepth = 0
+    private var activeStockTitleSentinel: String?
     /// Delegate title-forwarding decisions to stock `UIViewController.setTitle:` via
-    /// `super.navigationItem` so `nil -> nil`, pointer-equal strings, and separately constructed
-    /// equal heap strings match UIKit byte-for-byte.
+    /// `super.navigationItem` and forward synchronously as UIKit writes it, so `nil -> nil`,
+    /// pointer-equal strings, equal heap strings, `tabBarItem.title` observers, and `title`
+    /// observers all match stock `UIViewController` ordering without leaving a sentinel behind.
     override var title: String? {
         get { super.title }
         set {
             let stock = super.navigationItem
             let sentinel = newValue == Self.titleForwardSentinel ? Self.titleForwardAltSentinel : Self.titleForwardSentinel
+            let previousSentinel = activeStockTitleSentinel
+            stockTitleForwardDepth += 1
+            let myDepth = stockTitleForwardDepth
+            activeStockTitleSentinel = sentinel
+            writingStockTitleSentinel = true
             stock.title = sentinel
-            super.title = newValue
-            if stock.title != sentinel {
-                exactNavigationItem.title = stock.title
+            writingStockTitleSentinel = false
+            var observer: NSKeyValueObservation?
+            observer = stock.observe(\.title, options: [.new]) { [weak self] _, change in
+                guard let self, !self.writingStockTitleSentinel, self.stockTitleForwardDepth == myDepth else { return }
+                MainActor.assumeIsolated {
+                    observer?.invalidate()
+                    observer = nil
+                    self.exactNavigationItem.title = change.newValue ?? nil
+                }
             }
+            defer {
+                observer?.invalidate()
+                stockTitleForwardDepth -= 1
+                activeStockTitleSentinel = previousSentinel
+                writingStockTitleSentinel = true
+                stock.title = stockTitleForwardDepth > 0 ? previousSentinel : nil
+                writingStockTitleSentinel = false
+            }
+            super.title = newValue
         }
     }
     var backHistory: BackHistory?

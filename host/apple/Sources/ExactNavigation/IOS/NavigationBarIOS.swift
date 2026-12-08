@@ -533,10 +533,21 @@ extension NavigationHost {
             }
             #if os(iOS)
             c.prepareEpoch &+= 1
+            if c.writingHidesBack {
+                // Re-entry while UIKit's `hidesBackButton` setter is notifying `.prior` or post-KVO
+                // observers: let the outer `prepareRoutes` settle loop recompute from live state once
+                // the outer setter commits, so neither `hidesBackButton` nor `HostedItemView.edge` /
+                // `projectedSource` commits against pre-setter UIKit state.
+                continue
+            }
             var resolved = resolveRouteHeader()
-            for _ in 0..<4 {
+            for pass in 0..<8 {
                 let beforePrepareEpoch = c.prepareEpoch
                 applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
+                if c.prepareEpoch != beforePrepareEpoch {
+                    resolved = resolveRouteHeader()
+                    if pass < 7 { continue }
+                }
                 projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: routerOwnsBack(at: index, in: columns))
                 if c.prepareEpoch == beforePrepareEpoch { break }
                 // Re-entrant `prepareRoutes` (for example, a KVO observer on `hidesBackButton` or
@@ -1060,7 +1071,7 @@ extension NavigationHost {
     #if os(iOS)
     private func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) {
         let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
-        guard c.projectedHidesBack != hidesBack else { return }
+        guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return }
         c.projectedHidesBack = hidesBack
         let wasWriting = c.writingHidesBack
         c.writingHidesBack = true

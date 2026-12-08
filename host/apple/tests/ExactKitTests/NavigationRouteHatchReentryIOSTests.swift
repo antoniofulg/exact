@@ -955,7 +955,106 @@ final class NavigationRouteHatchReentryIOSTests: XCTestCase {
             ]))
             host.prepareRoutes([root, detail], in: nav)
             obs.invalidate()
+            XCTAssertEqual(flips, 12, "all 12 placement flips must execute")
+            XCTAssertEqual(detail.navigationItem.preferredSearchBarPlacement, .integratedButton)
             XCTAssertLessThanOrEqual(maxDepth, 2, "post-set search placement flips must join active sweep without recursing (maxDepth=\(maxDepth))")
+            _ = session
+            endCurrentSession()
+        }
+    }
+
+    /// Re-entry during `scrollEdgeAppearance` stays bounded without recursing, direct nav removal
+    /// during `hidesSearchBarWhenScrolling` aborts the stale route before its hatch, and replacing
+    /// a search field preserves a hatch-cleared `definesPresentationContext`.
+    func testScrollEdgeReentryRemovalRevalidationAndFirstSearchContext() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "requires hosted window scene") }
+
+        // 1. scrollEdgeAppearance observer calling prepareRoutes does not recurse.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            var reentries = 0
+            var maxDepth = 0
+            let obs = detail.navigationItem.observe(\.scrollEdgeAppearance, options: [.new]) { _, _ in
+                if let depth = host.preparePasses[ObjectIdentifier(nav)]?.depth {
+                    maxDepth = max(maxDepth, depth)
+                }
+                guard reentries < 12 else { return }
+                reentries += 1
+                host.prepareRoutes([root, detail], in: nav)
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(detail.node.id), "set": ["navigationBar": "transparent"]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertEqual(reentries, 1, "scrollEdgeAppearance observer must not recurse into repeated appearance writes")
+            XCTAssertLessThanOrEqual(maxDepth, 2)
+            XCTAssertNotNil(detail.navigationItem.scrollEdgeAppearance)
+            _ = session
+            endCurrentSession()
+        }
+
+        // 2. Direct nav removal during hidesSearchBarWhenScrolling aborts detail's hatch and returns [root].
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let searchID = 985_301
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": searchID, "kind": "input", "props": ["type": "search", "placeholder": "Hide"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [searchID]],
+            ]))
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": searchID, "set": ["value": "query"]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertFalse(detail.navigationItem.hidesSearchBarWhenScrolling)
+            detail.navigationItem.hidesSearchBarWhenScrolling = true
+            var detailHatched = false
+            stub.onRoute = { _, controller, _ in
+                if controller === detail { detailHatched = true }
+            }
+            var removed = false
+            let obs = detail.navigationItem.observe(\.hidesSearchBarWhenScrolling, options: [.new]) { _, _ in
+                guard !removed else { return }
+                removed = true
+                nav.setViewControllers([root], animated: false)
+            }
+            let winning = host.prepareRoutes([root, detail], in: nav)
+            obs.invalidate()
+            XCTAssertTrue(removed)
+            XCTAssertEqual(winning.map(ObjectIdentifier.init), [ObjectIdentifier(root)])
+            XCTAssertFalse(detailHatched, "removed detail must not receive a route hatch callback")
+            _ = session
+            endCurrentSession()
+        }
+
+        // 3. Replacing a search field preserves hatch-cleared definesPresentationContext.
+        do {
+            let stub = RouteHatchBackStub()
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingKids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+            let firstID = 985_311
+            let secondID = 985_312
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": firstID, "kind": "input", "props": ["type": "search", "placeholder": "First"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [firstID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertTrue(detail.definesPresentationContext)
+            detail.definesPresentationContext = false
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": secondID, "kind": "input", "props": ["type": "search", "placeholder": "Second"]],
+                ["op": "children", "id": Int(header.id), "ids": existingKids + [secondID]],
+            ]))
+            host.prepareRoutes([root, detail], in: nav)
+            XCTAssertFalse(detail.definesPresentationContext, "replacing search field must preserve hatch definesPresentationContext = false")
             _ = session
             endCurrentSession()
         }

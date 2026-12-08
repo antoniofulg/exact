@@ -1279,7 +1279,8 @@ final class NavigationBackIOSTests: XCTestCase {
                     host.projectBackAction(c, canGoBack: true, ownsBack: false)
                 } else if phase == 2, !triggeredClearBeforeNestedCollapse {
                     triggeredClearBeforeNestedCollapse = true
-                    // Clear nil while active == false, then synchronously re-enter projectBackAction(ownsBack: true).
+                    // Install then clear a custom action while active == false, then synchronously re-enter projectBackAction(ownsBack: true).
+                    c.navigationItem.backAction = UIAction(title: "Temp") { _ in }
                     c.navigationItem.backAction = nil
                     host.projectBackAction(c, canGoBack: true, ownsBack: true)
                 }

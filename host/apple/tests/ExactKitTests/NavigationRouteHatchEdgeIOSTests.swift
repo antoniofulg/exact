@@ -1,0 +1,481 @@
+#if os(iOS)
+import UIKit
+import XCTest
+@testable import ExactKit
+@testable import ExactNavigation
+@testable import ExactGroupedLists
+
+/// Focused regression tests for stock `UINavigationItem` collapsed-split default Back,
+/// `syncSplitBack` KVO re-entrancy, cold header font reapplication, `HostedItemView.edge`
+/// visibility/next-turn alignment, `HeaderRule.walked` cost, route liveness, and inactive tab splits.
+final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
+    private var window: UIWindow?
+    private var session: ExactSession?
+
+    override func tearDown() {
+        endCurrentSession()
+        UIView.setAnimationsEnabled(true)
+        super.tearDown()
+    }
+
+    private func endCurrentSession() {
+        session?.destroy()
+        session = nil
+        window?.isHidden = true
+        window?.rootViewController = nil
+        window?.windowScene = nil
+        window = nil
+    }
+
+    private func until(_ what: String, _ seconds: Double = 8, file: StaticString = #filePath, line: UInt = #line, _ done: () -> Bool) {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !done(), Date() < deadline { RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.01)) }
+        XCTAssertTrue(done(), what, file: file, line: line)
+    }
+
+    private func node(_ testId: String) -> NodeView? {
+        session?.presenter.views.values.first { $0.props["testId"] == testId }
+    }
+
+    private func boot(_ fixture: String, in scene: UIWindowScene, frame: CGRect, horizontal: UIUserInterfaceSizeClass? = nil,
+                      natives: (any NativeModuleHosting)? = nil) throws -> ExactSession {
+        let plan = try fixturePlan(fixture)
+        let previousMake = NativeModuleLink.make
+        defer { NativeModuleLink.make = previousMake }
+        if let natives { NativeModuleLink.make = { natives } }
+        let session = ExactApp.shared.makeSession(label: fixture)
+        self.session = session
+        let view = ExactView(session: session)
+        let host = UIViewController()
+        let window = UIWindow(windowScene: scene)
+        window.frame = frame
+        if let horizontal { window.traitOverrides.horizontalSizeClass = horizontal }
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        host.view.addSubview(view)
+        self.window = window
+        XCTAssertNil(session.boot(plan: plan, size: window.bounds.size).error)
+        view.frame = host.view.bounds
+        view.layoutIfNeeded()
+        if session.firstDrawMs == nil { session.firstDrawMs = ExactEnv.wall() }
+        return session
+    }
+
+    private func resizeSplitWindow(_ window: UIWindow, frame: CGRect, horizontal: UIUserInterfaceSizeClass) {
+        window.frame = frame
+        window.rootViewController?.view.subviews.first?.frame = window.bounds
+        window.traitOverrides.horizontalSizeClass = horizontal
+        window.layoutIfNeeded()
+    }
+
+    private func pushNavBackDetail(in scene: UIWindowScene, natives: RouteHatchBackStub) throws -> (ExactSession, NavigationHost, UINavigationController, RouteController) {
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: natives)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+        until("detail pushed") {
+            nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+                && (nav.topViewController as? RouteController) != nil
+        }
+        let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+        return (session, host, nav, detail)
+    }
+
+    func testHidesBackOverflowDefersContradictoryHatch() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, _, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let testWindow = try XCTUnwrap(window)
+        let backNode = try XCTUnwrap(node("back-detail"))
+        var flips = 0
+        var observedPairs: [(canGoBack: Bool, hidesBack: Bool)] = []
+        let hidesObserver = detail.navigationItem.observe(\.hidesBackButton, options: [.prior]) { _, change in
+            guard change.isPrior, flips < 8 else { return }
+            flips += 1
+            let disable = flips.isMultiple(of: 2)
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backNode.id), "set": disable ? ["disabled": "true"] : [:], "clear": disable ? [] : ["disabled"]],
+            ]))
+            testWindow.overrideUserInterfaceStyle = disable ? .dark : .light
+            testWindow.updateTraitsIfNeeded()
+        }
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+            observedPairs.append((vc.projectedSource?.canGoBack ?? false, vc.navigationItem.hidesBackButton))
+        }
+        session.presenter.press(try XCTUnwrap(node("detail-toggle-disabled")).id)
+        until("deferred overflow prepare settled with hidden back") {
+            flips == 8 && detail.navigationItem.hidesBackButton && detail.projectedSource?.canGoBack == false && !observedPairs.isEmpty
+        }
+        hidesObserver.invalidate()
+        for pair in observedPairs {
+            XCTAssertEqual(pair.hidesBack, !pair.canGoBack,
+                           "hatch must never observe contradictory canGoBack=\(pair.canGoBack) with hidesBackButton=\(pair.hidesBack)")
+        }
+    }
+
+    func testRouteHatchAndPostHatchChangesReconcileLeadingHostedEdge() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let existingKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9491, "kind": "view", "props": ["accessibilityRole": "status", "testId": "leading-readout"], "style": ["width": 60, "height": 22]],
+            ["op": "create", "id": 9492, "kind": "text", "props": ["text": "OK"]],
+            ["op": "children", "id": 9491, "ids": [9492]],
+            ["op": "children", "id": Int(detailHeader.id), "ids": [9491] + existingKids],
+        ]))
+        session.presenter.apply(wireBatch([["op": "frame", "id": 9491, "x": 0.0, "y": 0.0, "w": 60.0, "h": 22.0]]))
+        until("leading hosted status readout installed") {
+            (detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView) != nil
+        }
+        let hosted = try XCTUnwrap(detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView)
+        XCTAssertNil(hosted.edge, "leading hosted readout has no edge while Back is visible")
+
+        var wantHidden = true
+        var wantSupplement = true
+        var hatchCount = 0
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+            hatchCount += 1
+            vc.navigationItem.hidesBackButton = wantHidden
+            vc.navigationItem.leftItemsSupplementBackButton = wantSupplement
+        }
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":1}"], "clear": []]]))
+        until("first edge hatch ran") { hatchCount == 1 }
+        XCTAssertEqual(hosted.edge, .leading)
+        host.prepareRoutes(nav.stackRoutes.compactMap { $0 as? RouteController }, in: nav)
+        XCTAssertEqual(hosted.edge, .leading)
+
+        wantHidden = false
+        wantSupplement = false
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":2}"], "clear": []]]))
+        until("second edge hatch ran") { hatchCount == 2 }
+        XCTAssertEqual(hosted.edge, .leading, "leftItemsSupplementBackButton=false replaces Back so leading readout sits at .leading")
+
+        wantSupplement = true
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(detail.node.id), "set": ["dataset": "{\"edge\":3}"], "clear": []]]))
+        until("third edge hatch ran") { hatchCount == 3 }
+        XCTAssertNil(hosted.edge)
+
+        // Post-hatch changes on the next main turn must update HostedItemView.edge without an unrelated prepareRoutes.
+        detail.navigationItem.hidesBackButton = true
+        nav.navigationBar.layoutIfNeeded()
+        XCTAssertEqual(hosted.edge, .leading, "next-turn hidesBackButton=true must align leading readout")
+        detail.navigationItem.hidesBackButton = false
+        detail.navigationItem.leftItemsSupplementBackButton = false
+        nav.navigationBar.layoutIfNeeded()
+        XCTAssertEqual(hosted.edge, .leading, "next-turn leftItemsSupplementBackButton=false must align leading readout")
+
+        // Prepending a hidden bar button item leaves the hosted readout as the first visible leading item.
+        let hiddenItem = UIBarButtonItem(title: "Hidden", style: .plain, target: nil, action: nil)
+        hiddenItem.isHidden = true
+        let originalLeft = try XCTUnwrap(detail.navigationItem.leftBarButtonItems)
+        detail.navigationItem.leftBarButtonItems = [hiddenItem] + originalLeft
+        hosted.setNeedsLayout()
+        hosted.layoutIfNeeded()
+        XCTAssertEqual(hosted.edge, .leading, "prepended hidden bar item must not push first visible hosted readout off .leading")
+
+        // Making the prepended item visible moves the hosted readout off the leading edge at layout.
+        hiddenItem.isHidden = false
+        hosted.setNeedsLayout()
+        hosted.layoutIfNeeded()
+        XCTAssertNil(hosted.edge, "visible prepended bar item precedes hosted readout")
+    }
+
+    func testNoTraitHidesBackReenablePreservesExplicitNilBackAction() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, _, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let backNode = try XCTUnwrap(node("back-detail"))
+        for phasePrior in [true, false] {
+            detail.navigationItem.backAction = nil
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
+            var reenabled = false
+            var sawContradiction = false
+            let token = detail.navigationItem.observe(\.hidesBackButton, options: phasePrior ? [.prior] : []) { _, change in
+                guard !reenabled, (!phasePrior || change.isPrior) else { return }
+                reenabled = true
+                session.presenter.apply(wireBatch([
+                    ["op": "props", "id": Int(backNode.id), "set": [:], "clear": ["disabled"]],
+                ]))
+            }
+            stub.onRoute = { event, controller, _ in
+                guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+                if vc.projectedSource?.canGoBack == false || vc.navigationItem.hidesBackButton {
+                    sawContradiction = true
+                }
+            }
+            session.presenter.apply(wireBatch([["op": "props", "id": Int(backNode.id), "set": ["disabled": "true"], "clear": []]]))
+            until("no-trait hidesBackButton re-enable settled (prior=\(phasePrior))") { reenabled && !host.transitioning }
+            token.invalidate()
+            XCTAssertFalse(sawContradiction, "observer phase prior=\(phasePrior) must not fire contradictory .changed")
+            XCTAssertFalse(detail.navigationItem.hidesBackButton)
+            XCTAssertNil(detail.navigationItem.backAction, "explicit nil backAction must survive phase prior=\(phasePrior) re-enable")
+        }
+    }
+
+    func testExpandedSplitRootReconcilesLeadingHostedEdgeAcrossCollapse() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
+        let host = session.presenter.navigationHost
+        until("compact split root settled") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+        until("compact detail pushed") { columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning }
+        let detail = try XCTUnwrap(columns.detailRoutes.first)
+        let header = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let kids = (host.logicalChildren[header.id] ?? header.authoredChildNodes.map(\.id)).map(Int.init)
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9495, "kind": "view", "props": ["accessibilityRole": "status"], "style": ["width": 60, "height": 22]],
+            ["op": "create", "id": 9496, "kind": "text", "props": ["text": "SP"]],
+            ["op": "children", "id": 9495, "ids": [9496]],
+            ["op": "children", "id": Int(header.id), "ids": [9495] + kids],
+        ]))
+        session.presenter.apply(wireBatch([["op": "frame", "id": 9495, "x": 0.0, "y": 0.0, "w": 60.0, "h": 22.0]]))
+        until("split leading readout installed") { (detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView) != nil }
+        let hosted = try XCTUnwrap(detail.navigationItem.leftBarButtonItems?.first?.customView as? HostedItemView)
+        XCTAssertNil(hosted.edge)
+
+        let testWindow = try XCTUnwrap(window)
+        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+        until("expanded split settled") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
+                && detail.navigationItem.backAction == nil
+        }
+        XCTAssertEqual(hosted.edge, .leading)
+
+        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        until("re-collapsed split settled") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        XCTAssertNil(hosted.edge)
+    }
+
+    func testCollapsedSplitClearedBackActionPopsOnlyTopDetailRoute() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        ExactGroupedLists.install()
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let stub = RouteHatchBackStub()
+        var d1Ready = false
+        var clearedSecond = false
+        stub.onRoute = { event, controller, _ in
+            guard d1Ready, event == .built, let vc = controller as? RouteController else { return }
+            vc.navigationItem.backAction = nil
+            clearedSecond = true
+        }
+        let session = try boot("SPLIT_BACK", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("row-a")).id)
+        until("first detail pushed") { columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning }
+        let d1 = try XCTUnwrap(columns.detailRoutes.first)
+        d1Ready = true
+        session.presenter.press(try XCTUnwrap(node("notes-a")).id)
+        until("second detail pushed with cleared backAction") {
+            columns.detailRoutes.count == 2 && columns.nested && clearedSecond
+                && columns.detailRoutes.last?.viewIfLoaded?.window != nil
+                && columns.detail.transitionCoordinator == nil && columns.list.transitionCoordinator == nil && !host.transitioning
+        }
+        let d2 = try XCTUnwrap(columns.detailRoutes.last)
+        XCTAssertNil(d2.navigationItem.backAction)
+        XCTAssertFalse(d2.navigationItem.hidesBackButton)
+        XCTAssertTrue(type(of: d2.navigationItem) == UINavigationItem.self,
+                      "RouteController must keep stock UINavigationItem so UIKit links _viewController")
+
+        // Press UIKit's real rendered navigation-bar Back control on the active nested bar:
+        // stock UINavigationItem keeps `_viewController` linked so UIKit pops only d2 -> [d1]
+        // rather than popping the entire nested detail column back to the list root.
+        window?.layoutIfNeeded()
+        columns.list.navigationBar.layoutIfNeeded()
+        columns.detail.navigationBar.layoutIfNeeded()
+        func activeBackControl() -> UIControl? {
+            columns.detail.navigationBar.drawnBackControl() ?? columns.list.navigationBar.drawnBackControl()
+        }
+        until("collapsed split rendered Back control (listHidden=\(columns.list.isNavigationBarHidden), detailHidden=\(columns.detail.isNavigationBarHidden), listTop=\(String(describing: columns.list.navigationBar.topItem?.title)), detailTop=\(String(describing: columns.detail.navigationBar.topItem?.title)))") {
+            self.window?.layoutIfNeeded()
+            return activeBackControl() != nil
+        }
+        let control = try XCTUnwrap(activeBackControl())
+        let events: UIControl.Event = control.allControlEvents.contains(.touchUpInside) ? .touchUpInside : .primaryActionTriggered
+        control.sendActions(for: events)
+        until("default Back popped only d2 leaving detail column nested with d1") {
+            columns.detailRoutes.count == 1 && columns.detail.viewControllers.count == 1
+                && columns.detail.transitionCoordinator == nil && columns.list.transitionCoordinator == nil && !host.transitioning
+        }
+        XCTAssertTrue(columns.nested, "default Back from d2 must keep detail column nested inside list")
+        XCTAssertTrue(columns.detail.viewControllers.first === d1, "default Back from d2 must leave d1 on detail stack")
+        XCTAssertTrue(columns.list.viewControllers.contains(where: { $0 === columns.detail }),
+                      "list navigationController must still hold nested detail column")
+    }
+
+    func testSyncSplitBackPostKVODisablingBackDoesNotEmitContradictoryHatch() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let stub = RouteHatchBackStub()
+        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+        let host = session.presenter.navigationHost
+        until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+        until("first detail pushed") {
+            columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        let d1 = try XCTUnwrap(columns.detailRoutes.first)
+        let backNode = try XCTUnwrap(node("split-back"))
+        var disabledInKVO = false
+        var sawContradiction = false
+        let obs = d1.navigationItem.observe(\.backAction, options: []) { item, _ in
+            guard !disabledInKVO, item.backAction == nil else { return }
+            disabledInKVO = true
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backNode.id), "set": ["disabled": "true"], "clear": []],
+            ]))
+        }
+        stub.onRoute = { event, controller, _ in
+            guard event == .changed, let vc = controller as? RouteController, vc === d1 else { return }
+            if backNode.props["disabled"] == "true",
+               (vc.projectedSource?.canGoBack == true || !vc.navigationItem.hidesBackButton) {
+                sawContradiction = true
+            }
+        }
+        // Trigger syncSplitBack clearing d1's backAction while sync holds a nested batch (e.g., via expansion during sync).
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+        resizeSplitWindow(try XCTUnwrap(window), frame: regularFrame, horizontal: .regular)
+        until("expanded and post-KVO disabled Back settled") {
+            disabledInKVO && !columns.controller.isCollapsed && !columns.nested && !columns.adapting
+                && d1.navigationItem.hidesBackButton && d1.projectedSource?.canGoBack == false
+        }
+        obs.invalidate()
+        XCTAssertFalse(sawContradiction, "syncSplitBack must not emit .changed with canGoBack=true after post-KVO disabled Back")
+    }
+
+    func testColdBuiltHatchMutatingHeaderFontSizePreservesUpdatedFontSize() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        stub.hatchesConnected = false
+        let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+        let host = session.presenter.navigationHost
+        let tabs = try XCTUnwrap(host.tabController)
+        session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+        until("sessions tab selected cold") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+        let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+        session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+        until("detail pushed cold") {
+            nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+        }
+        let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+        let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        let heading = try XCTUnwrap(node("title-detail"))
+        session.presenter.apply(wireBatch([
+            ["op": "style", "id": Int(detailHeader.id), "style": ["font_family": 99, "written": ["font_family"]]],
+            ["op": "style", "id": Int(heading.id), "style": ["font_size": 19, "written": ["font_size"]]],
+        ]))
+        until("header family applied at 19pt before replay") { detail.titleInk.hasHeaderFamily }
+        var builtUpdatedFont = false
+        stub.onRoute = { event, controller, _ in
+            guard event == .built, let vc = controller as? RouteController, vc === detail, !builtUpdatedFont else { return }
+            builtUpdatedFont = true
+            session.presenter.apply(wireBatch([
+                ["op": "style", "id": Int(heading.id), "style": ["font_size": 35, "written": ["font_size"]]],
+            ]))
+            host.prepareRoutes(nav.stackRoutes.compactMap { $0 as? RouteController }, in: nav)
+        }
+        stub.hatchesConnected = true
+        host.replayHatches()
+        XCTAssertTrue(builtUpdatedFont)
+        let appliedFont = detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont
+        XCTAssertEqual(appliedFont?.pointSize ?? 0, 35, accuracy: 0.5,
+                       "outer afterHatch must not revert heading font size written by nested prepare during .built")
+    }
+
+    func testNoOpPrepareRoutesWalksEachRoutesHeaderOnce() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (_, host, nav, _) = try pushNavBackDetail(in: scene, natives: stub)
+        let routes = nav.stackRoutes.compactMap { $0 as? RouteController }
+        // Warm once so steady state has zero Back writes.
+        host.prepareRoutes(routes, in: nav)
+        let before = HeaderRule.walked
+        for _ in 0..<10 {
+            host.prepareRoutes(routes, in: nav)
+        }
+        let perPass = (HeaderRule.walked - before) / 10
+        XCTAssertEqual(perPass, 19,
+                       "no-op prepareRoutes must stay at baseline 19 header walks per pass (got \(perPass))")
+    }
+
+    func testNonSyncingPrepareEndingRouteInHidesBackKVOSkipsZombieBuiltHatch() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        let stub = RouteHatchBackStub()
+        let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: stub)
+        let backNode = try XCTUnwrap(node("back-detail"))
+        var events: [RouteHatchEvent] = []
+        var poppedInKVO = false
+        stub.onRoute = { event, controller, _ in
+            guard let vc = controller as? RouteController, vc === detail else { return }
+            events.append(event)
+        }
+        // Disable Back via wire op on the node without running sync yet, then invoke non-syncing prepareRoutes.
+        let token = detail.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+            guard !poppedInKVO else { return }
+            poppedInKVO = true
+            let panel = session.presenter.views.values.first { $0.props["id"] == "panel-sessions" }
+            let app = session.presenter.views.values.first { $0.props["testId"] == "app" }
+            if let panel, let app, let root = (host.logicalChildren[panel.id] ?? []).first {
+                session.presenter.apply(wireBatch([
+                    ["op": "children", "id": Int(panel.id), "ids": [Int(root)]],
+                    ["op": "props", "id": Int(app.id), "set": ["navigationKey": "sessions"], "clear": []],
+                ]))
+            }
+        }
+        backNode.props["disabled"] = "true"
+        host.prepareRoutes(nav.stackRoutes.compactMap { $0 as? RouteController }, in: nav)
+        token.invalidate()
+        XCTAssertTrue(poppedInKVO)
+        XCTAssertEqual(events, [.ended], "ending a route during non-syncing prepareRoutes must not emit a zombie .built after .ended")
+    }
+
+    func testInactiveTabSplitPostureChangeUpdatesSplitBackAndHostedEdge() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split tab requires a hosted window scene") }
+        let regularFrame = CGRect(x: 0, y: 0, width: 1032, height: 1376)
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let session = try boot("SPLIT_TABS", in: scene, frame: regularFrame, horizontal: .regular, natives: RouteHatchBackStub())
+        let host = session.presenter.navigationHost
+        until("split tab ready") { host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning }
+        let splitColumns = try XCTUnwrap(host.split)
+        // Open a detail route inside the Library split tab first.
+        let openRow = try XCTUnwrap(node("Second") ?? session.presenter.views.values.first { $0.props["testId"]?.hasPrefix("row-") == true })
+        session.presenter.press(openRow.id)
+        until("split tab expanded with detail") {
+            splitColumns.detailRoutes.isEmpty == false && !splitColumns.adapting && !host.transitioning
+        }
+        let detail = try XCTUnwrap(splitColumns.detailRoutes.first)
+        XCTAssertTrue(detail.expandedSplitRoot)
+
+        // Switch to Profile tab so the Library split becomes an inactive tab split.
+        session.presenter.press(try XCTUnwrap(node("tab-profile")).id)
+        until("switched away from split tab") { host.split == nil && host.primaryNavigation != nil }
+
+        // Collapse the window and lay out the inactive split so its posture changes while offscreen.
+        resizeSplitWindow(try XCTUnwrap(window), frame: compactFrame, horizontal: .compact)
+        splitColumns.controller.traitOverrides.horizontalSizeClass = .compact
+        splitColumns.controller.view.frame = compactFrame
+        splitColumns.controller.view.setNeedsLayout()
+        splitColumns.controller.view.layoutIfNeeded()
+        until("inactive split collapsed and updated expandedSplitRoot") {
+            splitColumns.controller.isCollapsed && !splitColumns.adapting && !detail.expandedSplitRoot
+        }
+        XCTAssertFalse(detail.expandedSplitRoot, "inactive tab split collapsing must clear expandedSplitRoot")
+    }
+}
+#endif

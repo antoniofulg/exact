@@ -146,7 +146,6 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         }
         let detail = try XCTUnwrap(nav.topViewController as? RouteController)
 
-        // 1. Install -> synchronous nested clear must leave backAction nil and not latch overriddenByHatch.
         host.projectBackAction(detail, canGoBack: true, ownsBack: false)
         XCTAssertNil(detail.navigationItem.backAction)
         var nestedClearFired = false
@@ -163,7 +162,6 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false)
         XCTAssertNil(detail.projectedBackAction?.exactAction)
 
-        // 2. Clear -> synchronous nested install must leave Exact's action owned and clearable.
         host.projectBackAction(detail, canGoBack: true, ownsBack: true)
         XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
         var nestedInstallFired = false
@@ -322,7 +320,8 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertTrue(priorReentryVerified, ".prior observer must have synchronously re-entered prepareRoutes")
         XCTAssertEqual(changedCount, 1, "disabling Back with .prior trait re-entry must deliver routeHatch(.changed) once")
         XCTAssertEqual(changedActions.count, 1)
-        XCTAssertNil(changedActions[0], "routeHatch(.changed) must see the cleared nil backAction, never the stale pre-clear action")
+        let recordedAction = try XCTUnwrap(changedActions.first)
+        XCTAssertNil(recordedAction, "routeHatch(.changed) must see the cleared nil backAction, never the stale pre-clear action")
         XCTAssertEqual(detail.projectedSource?.trailing.contains(where: { $0.contains("AB|") && $0.contains("|true|") }), true,
                        "outer prepareRoutes must keep the dark-mode BadgeFace after synchronous trait re-entry")
 
@@ -403,10 +402,39 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             host.projectBackAction(detail, canGoBack: true, ownsBack: wantActive)
         }
         host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+        XCTAssertEqual(toggles, 9, "observer must have requested the 9th pass synchronously")
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "the 9th toggle must defer to the next main-queue turn rather than clearing synchronously")
         until("overflow pass converged on next main-queue turn") {
             toggles == 9 && detail.navigationItem.backAction == nil && detail.projectedBackAction?.active == false
         }
         chainObserver.invalidate()
+
+        // A newer no-op split projection must cancel any queued overflow clear before the next turn fires.
+        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        until("split re-collapsed with Exact backAction") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+        }
+        host.projectBackAction(detail, canGoBack: true, ownsBack: false)
+        XCTAssertNil(detail.navigationItem.backAction)
+        toggles = 0
+        let cancelObserver = detail.navigationItem.observe(\.backAction, options: []) { [weak host, weak detail] item, _ in
+            guard toggles < 9, let host, let detail else { return }
+            toggles += 1
+            host.projectBackAction(detail, canGoBack: true, ownsBack: item.backAction == nil)
+        }
+        host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+        cancelObserver.invalidate()
+        XCTAssertEqual(toggles, 9)
+        XCTAssertNotNil(detail.navigationItem.backAction)
+        // Confirming the already-active collapsed split posture advances requestEpoch with no setter write.
+        host.syncSplitBack(columns)
+        let drained = expectation(description: "main turn drained after cancelled overflow")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+        XCTAssertEqual(detail.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID,
+                       "newer no-op syncSplitBack must cancel the queued overflow clear")
     }
 
     func testWholeHeaderAndButtonAppearanceNoneWithMultipleHeadingsPreservesAuthoredBack() throws {
@@ -474,9 +502,54 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             ["op": "props", "id": 9401, "set": ["navigationBar": "none"], "clear": []],
         ]))
         until("two-heading route hid bar") { nav.isNavigationBarHidden }
+        // Move appearance="none" onto an intermediate wrapper around #back while keeping both headings.
+        session.presenter.apply(wireBatch([
+            ["op": "style", "id": 9403, "style": ["appearance": "auto", "written": []]],
+            ["op": "create", "id": 9406, "kind": "view"],
+            ["op": "style", "id": 9406, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "children", "id": 9406, "ids": [9403]],
+            ["op": "children", "id": 9402, "ids": [9406, 9404, 9405]],
+            ["op": "props", "id": 9401, "set": ["navigationBar": "auto"], "clear": []],
+        ]))
+        until("two-heading ancestor appearance=none synced") {
+            !nav.isNavigationBarHidden && session.presenter.views[9406]?.superview != nil
+        }
         XCTAssertEqual(route.projectedSource?.authoredBack, true)
         XCTAssertTrue(route.navigationItem.hidesBackButton)
         XCTAssertNil(route.navigationItem.backAction)
+
+        // Single-heading header with #back as a tab inside an appearance="none" tablist must agree across bar visibility flips.
+        session.presenter.apply(wireBatch([
+            ["op": "create", "id": 9411, "kind": "view", "props": ["navigationKey": "tablist-back-consistency"]],
+            ["op": "create", "id": 9412, "kind": "view", "props": ["semanticTag": "header"]],
+            ["op": "create", "id": 9413, "kind": "text", "props": ["text": "Segmented Header", "accessibilityRole": "heading"]],
+            ["op": "create", "id": 9414, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "style", "id": 9414, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "create", "id": 9415, "kind": "button", "props": ["id": "back", "accessibilityRole": "tab"], "handlers": ["press"]],
+            ["op": "create", "id": 9416, "kind": "text", "props": ["text": "Tab A"]],
+            ["op": "children", "id": 9415, "ids": [9416]],
+            ["op": "children", "id": 9414, "ids": [9415]],
+            ["op": "children", "id": 9412, "ids": [9413, 9414]],
+            ["op": "children", "id": 9411, "ids": [9412]],
+            ["op": "children", "id": Int(panel.id), "ids": existingChildren + [9401, 9411]],
+            ["op": "props", "id": Int(appNode.id), "set": ["navigationKey": "tablist-back-consistency"], "clear": []],
+        ]))
+        until("tablist-back route pushed with visible bar") {
+            (nav.topViewController as? RouteController)?.node.id == 9411 && nav.transitionCoordinator == nil && !host.transitioning
+        }
+        let tablistRoute = try XCTUnwrap(nav.topViewController as? RouteController)
+        XCTAssertEqual(tablistRoute.projectedSource?.authoredBack, false)
+        XCTAssertFalse(tablistRoute.navigationItem.hidesBackButton)
+        XCTAssertEqual(tablistRoute.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
+
+        session.presenter.apply(wireBatch([
+            ["op": "props", "id": 9411, "set": ["navigationBar": "none"], "clear": []],
+        ]))
+        until("tablist-back route hid bar") { nav.isNavigationBarHidden }
+        XCTAssertEqual(tablistRoute.projectedSource?.authoredBack, false,
+                       "hiding the bar must keep the same authoredBack decision as HeaderShape.init")
+        XCTAssertFalse(tablistRoute.navigationItem.hidesBackButton)
+        XCTAssertEqual(tablistRoute.navigationItem.backAction?.identifier, NavigationHost.exactBackActionID)
     }
 
     func testHeldBatchDuringSplitCollapseReconcilesHeaderFamilyAndDisabledBackAtomically() throws {
@@ -586,10 +659,96 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             }
             XCTAssertNil(detail.navigationItem.backAction, "disabled Back must never receive Exact backAction on collapse")
             XCTAssertTrue(detail.navigationItem.hidesBackButton)
+            XCTAssertTrue(observedDuringCollapse.contains(where: { $0.event == .changed && !$0.hadBackAction && $0.hidesBack }),
+                          "routeHatch(.changed) must run once Back is disabled (\(observedDuringCollapse))")
             XCTAssertFalse(observedDuringCollapse.contains(where: \.hadBackAction),
                            "routeHatch must never observe a premature Exact backAction before runHeldSync reconciles disabled Back")
             endCurrentSession()
         }
+    }
+
+    func testRetainedOriginalWrapperAndOverflowHeaderFamilyReapplication() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+
+        let stub = RouteHatchBackStub()
+        var setMenloOnChanged = false
+        var changedSeen = false
+        stub.onRoute = { event, controller, _ in
+            guard setMenloOnChanged, event == .changed,
+                  let vc = controller as? RouteController,
+                  vc.node.props["testId"] == "route-detail" else { return }
+            changedSeen = true
+            let custom = UINavigationBarAppearance()
+            custom.configureWithDefaultBackground()
+            custom.titleTextAttributes = [.font: UIFont(name: "Menlo-Regular", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)]
+            vc.navigationItem.standardAppearance = custom
+        }
+        let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, horizontal: .regular, natives: stub)
+        let host = session.presenter.navigationHost
+        until("expanded split settled") {
+            host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
+        }
+        let columns = try XCTUnwrap(host.split)
+        session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+        until("detail shown in expanded split") {
+            columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning
+        }
+        let detail = try XCTUnwrap(columns.detailRoutes.first)
+        let headerNode = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        headerNode.text?.catalog[99] = TextEngine.installedFaces("Georgia")
+        session.presenter.apply(wireBatch([
+            ["op": "style", "id": Int(headerNode.id), "style": ["font_family": 99, "written": ["font_family"]]],
+        ]))
+        until("Georgia header family projected") {
+            (detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName == "Georgia"
+        }
+
+        // Deferred 9-pass overflow hatch must reapply the route's authored Georgia header family after hatch writes Menlo.
+        setMenloOnChanged = true
+        var toggles = 0
+        let overflowObserver = detail.navigationItem.observe(\.backAction, options: []) { [weak host, weak detail] item, _ in
+            guard toggles < 9, let host, let detail else { return }
+            toggles += 1
+            host.projectBackAction(detail, canGoBack: true, ownsBack: item.backAction == nil)
+        }
+        host.projectBackAction(detail, canGoBack: true, ownsBack: true)
+        until("overflow hatch ran and reapplied Georgia") {
+            toggles == 9 && detail.navigationItem.backAction == nil && changedSeen
+        }
+        overflowObserver.invalidate()
+        setMenloOnChanged = false
+        XCTAssertEqual((detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName, "Georgia",
+                       "overflow deferred hatch must reapply authored header font family after hatch customization")
+
+        // Post-KVO wrapper that retains Exact's original action and reuses exactBackActionID must survive split expansion.
+        let testWindow = try XCTUnwrap(window)
+        var retainedOriginal: UIAction?
+        var wrapped = false
+        let wrapperObserver = detail.navigationItem.observe(\.backAction, options: []) { item, _ in
+            guard !wrapped, let original = item.backAction else { return }
+            wrapped = true
+            retainedOriginal = original
+            item.backAction = UIAction(title: "Wrapped", identifier: NavigationHost.exactBackActionID) { _ in
+                _ = original
+            }
+        }
+        resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+        until("collapsed split installed and observer wrapped backAction") {
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending && wrapped
+        }
+        wrapperObserver.invalidate()
+        XCTAssertEqual(detail.navigationItem.backAction?.title, "Wrapped")
+        XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
+
+        resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+        until("expanded split settled") {
+            !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending
+        }
+        XCTAssertEqual(detail.navigationItem.backAction?.title, "Wrapped",
+                       "split expansion must preserve a post-KVO wrapper even when it retains Exact's original action and reuses exactBackActionID")
+        withExtendedLifetime(retainedOriginal) {}
     }
 }
 #endif

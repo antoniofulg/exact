@@ -262,6 +262,7 @@ extension NavigationHost {
                         if let nav = activeStack as? UINavigationController, self.stacks[ObjectIdentifier(nav)] == nil { return }
                         if activeStack == nil { return }
                     }
+                    if let activeStack, !activeStack.stackRoutes.contains(where: { $0 === route }) { return }
                     let mutated = self.projectBackAction(route, canGoBack: overflow.canGoBack, ownsBack: overflow.ownsBack)
                     guard self.isProjectableRoute(route, wasManaged: wasManaged) else { return }
                     route.reconcileHostedBarEdges()
@@ -965,6 +966,7 @@ extension NavigationHost {
                 continue
             }
             guard let item = c.barItemsMade[i.id]?.bar else { continue }
+            c.dirtyBarItems.insert(i.id)
             item.isEnabled = !i.disabled
             if stillCurrent?() == false { return .aborted }
             #if os(iOS)
@@ -979,6 +981,7 @@ extension NavigationHost {
             if stillCurrent?() == false { return .aborted }
             // The kept item now shows `i`, so a later projection that finds it unchanged keeps it as it is.
             c.barItemsMade[i.id]?.item = i
+            c.dirtyBarItems.remove(i.id)
         }
         return stillCurrent?() == false ? .aborted : .applied
     }
@@ -1029,7 +1032,7 @@ extension NavigationHost {
         presenter.views[i.id]?.rejectNativeActiveProperties(on: "UIBarButtonItem", supporting: i.supportsActiveColor ? ["press_color"] : [])
         // A menu reads its rows through the button's view: a new view, a new menu.
         let button = i.menu ? presenter.views[i.id] : nil
-        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom {
+        if let made = c.barItemsMade[i.id], !c.dirtyBarItems.contains(i.id), made.item == i, button?.incarnation == made.menuFrom {
             c.barPresses.append(made.press)
             #if os(iOS)
             if (made.bar as? BadgeBarItem)?.paintBadge != nil { ensureBadgeOverlay(for: c, prepare: true) }
@@ -1043,6 +1046,7 @@ extension NavigationHost {
         // picture or words: its item is kept and changed, as a hand-built
         // bar's is, so the glass animates what changed (a heart filling).
         if let made = c.barItemsMade[i.id], made.item.menu == i.menu, (made.bar.image != nil) == (image != nil) {
+            c.dirtyBarItems.insert(i.id)
             if let image, !made.item.hasSameImage(as: i) {
                 if #available(iOS 17.0, tvOS 17.0, *), image.isSymbolImage {
                     made.bar.setSymbolImage(image, contentTransition: .replace)
@@ -1066,6 +1070,7 @@ extension NavigationHost {
             if stillCurrent?() == false { return configured }
             c.barPresses.append(made.press)
             c.barItemsMade[i.id] = (i, made.bar, made.press, button?.incarnation)
+            c.dirtyBarItems.remove(i.id)
             #if os(iOS)
             updateBadgeOverlay(made.bar, for: i, in: c, accent: accent)
             #endif
@@ -1168,8 +1173,8 @@ extension NavigationHost {
         } else if let saved = press.activeForeground {
             highlighted[.foregroundColor] = saved.value
             item.setTitleTextAttributes(highlighted.isEmpty ? nil : highlighted, for: .highlighted)
-            press.activeForeground = nil
             guard stillCurrent?() != false else { return item }
+            press.activeForeground = nil
         }
         if #available(iOS 26.0, tvOS 26.0, *) {
             item.style = prominent ? .prominent : .plain

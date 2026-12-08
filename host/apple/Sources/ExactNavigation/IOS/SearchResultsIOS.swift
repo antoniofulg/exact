@@ -374,5 +374,130 @@ extension NavigationHost {
     func settleSearches() {
         for search in controllers.values.compactMap(\.search) { search.settle() }
     }
+
+    #if os(iOS)
+    @discardableResult
+    func searchField(_ field: NodeView?, in c: RouteController, stack: UIViewController, covered: Bool,
+                     resultsOwner: RouteController?,
+                     routeLive: @escaping @MainActor () -> Bool,
+                     stillCurrent: @escaping @MainActor () -> Bool) -> Bool {
+        // A covered ordinary route keeps its search until its bar returns.
+        let needsDetach = c.search.map {
+            $0.results?.owner !== resultsOwner || ($0.field !== field && (field != nil || !covered || $0.paired))
+        } ?? false
+        let needsAttach = field != nil && (c.search == nil || needsDetach)
+        let desiredPlacement: UINavigationItem.SearchBarPlacement?
+        if #available(iOS 26.0, *), let field {
+            desiredPlacement = field.props["searchStyle"] == "minimized" ? .integratedButton : .automatic
+        } else {
+            desiredPlacement = nil
+        }
+        let controlsLiveSearch = c.search.map { c.navigationItem.searchController === $0.controller } ?? (c.navigationItem.searchController == nil)
+        let needsPlacement = controlsLiveSearch && desiredPlacement.map { c.navigationItem.preferredSearchBarPlacement != $0 } == true
+        var enteredPlacement = false
+        if needsDetach || needsAttach || needsPlacement {
+            // Re-entry while detaching, attaching, or updating search placement defers until the outer search write commits.
+            if c.searchPlacementDepth > 0 || c.writingSearchControllerDepth > 0 {
+                c.deferredSearchHatchHost = self
+                c.deferredSearchHatchStack = stack
+                return false
+            }
+            c.searchPlacementDepth += 1
+            enteredPlacement = true
+        }
+        defer {
+            if enteredPlacement {
+                c.searchPlacementDepth = max(0, c.searchPlacementDepth - 1)
+                c.flushDeferredSearchHatchIfReady()
+            }
+        }
+        var wrote = false
+        if needsDetach, let search = c.search {
+            wrote = true
+            c.detachSearch()
+            if routeLive() {
+                let transition = search.controller.transitionCoordinator ?? c.navigationController?.transitionCoordinator
+                transition?.animate(alongsideTransition: nil) { [weak self, weak presenter = livePresenter, weak c] _ in
+                    guard let self, presenter != nil, let c, let nav = c.navigationController else { return }
+                    self.showBar(nav, animated: false)
+                    self.coversChanged()
+                }
+            }
+            guard stillCurrent() else { return wrote }
+        }
+        guard let field else { return wrote }
+        let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
+                                             detailPlacement: field.props["searchResultsPlacement"] == "detail")
+        if c.search !== search {
+            if #available(iOS 26.0, *), c.navigationItem.searchController == nil {
+                let external = !search.paired
+                if c.navigationItem.searchBarPlacementAllowsExternalIntegration != external {
+                    c.navigationItem.searchBarPlacementAllowsExternalIntegration = external
+                    wrote = true
+                    guard stillCurrent() else { return wrote }
+                }
+                if search.paired, !c.navigationItem.searchBarPlacementAllowsToolbarIntegration {
+                    c.navigationItem.searchBarPlacementAllowsToolbarIntegration = true
+                    wrote = true
+                    guard stillCurrent() else { return wrote }
+                }
+            }
+            search.field = field
+            c.search = search
+            var attachedNow = false
+            let hadInitializedPresentationContext = c.initializedSearchPresentationContext
+            let savedDefinesPresentationContext = c.definesPresentationContext
+            c.withSearchControllerWrite {
+                // Preserve any app-owned searchController already installed (for example across
+                // bar hide/show or search-field replacement).
+                if c.navigationItem.searchController == nil {
+                    c.navigationItem.searchController = search.controller
+                    wrote = true
+                    attachedNow = true
+                }
+                if c.search !== search, c.navigationItem.searchController === search.controller {
+                    c.navigationItem.searchController = nil
+                }
+            }
+            // Set presentation context default once on the route's first successful Exact attachment
+            // (even if `.prior` re-entry bumped `prepareEpoch` while unattached), and preserve a
+            // hatch-cleared `false` across later search-field replacements where UIKit resets it.
+            if attachedNow, c.navigationItem.searchController === search.controller, routeLive() {
+                if !hadInitializedPresentationContext {
+                    c.initializedSearchPresentationContext = true
+                    c.definesPresentationContext = true
+                } else if !savedDefinesPresentationContext, c.definesPresentationContext {
+                    c.definesPresentationContext = false
+                }
+            }
+            guard c.search === search, stillCurrent() else { return wrote }
+        }
+        let ownsSearch = c.navigationItem.searchController === search.controller
+        #if EXACT_AGENT
+        if #available(iOS 26.0, *), search.paired, ownsSearch {
+            c.navigationItem.searchBarPlacementBarButtonItem.accessibilityIdentifier = "exact-search-button-\(field.id)"
+        }
+        #endif
+        search.field = field
+        if #available(iOS 26.0, *), ownsSearch, let placement = desiredPlacement {
+            if c.navigationItem.preferredSearchBarPlacement != placement {
+                c.navigationItem.preferredSearchBarPlacement = placement
+                wrote = true
+            }
+            guard c.search === search, stillCurrent() else { return wrote }
+        }
+        search.bindResults(in: c, field: field)
+        if !builtTabs.isEmpty { followSearchTab() }
+        search.scope(c.scoped)
+        search.dress()
+        search.ink()
+        search.setValue(field.props["value"] ?? "")
+        if c.search === search, c.navigationItem.searchController === search.controller, stillCurrent() {
+            search.item = c.navigationItem
+            if !searching(c), search.applyHiding() { wrote = true }
+        }
+        return wrote
+    }
+    #endif
 }
 #endif

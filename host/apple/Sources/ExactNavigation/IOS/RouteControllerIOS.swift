@@ -164,6 +164,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// The bar items last made, by node: one whose kind is unchanged is
     /// updated in place, so UIKit's glass animates the change (`barItemMade`).
     var barItemsMade: [UInt32: (item: HeaderShape.Item, bar: UIBarButtonItem, press: BarPress, menuFrom: UInt64?)] = [:]
+    /// Kept bar item IDs currently mid-write so an aborted projection never trusts stale cache on retry.
+    var dirtyBarItems: Set<UInt32> = []
     /// Whether the bar has been projected: the items of a later projection animate where it shows.
     var barProjected = false
     /// The space before each group, by the item that follows it.
@@ -171,6 +173,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// The header's search field as UIKit's search controller (§9.6).
     var search: HeaderSearch?
     #if os(iOS)
+    /// Whether Exact has already applied its one-time `definesPresentationContext = true` search default.
+    var initializedSearchPresentationContext = false
     /// Where UIKit had put the search field when the route's filter was last projected (`searchLayout`, `scope`).
     var searchLayoutRead: SearchLayout?
     /// The last `searchLayout` read while the scene was not in the background.
@@ -256,7 +260,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         // `UINavigationItem.backAction` is `@NSCopying`, so `ExactBackAction.copy(with:)` captures
         // every synchronous copy UIKit makes without writing any public marker property on the action.
         let matched = current.map {
-            $0 === action || $0 is ExactBackAction || copiedIDs.contains(ObjectIdentifier($0))
+            $0 === action || copiedIDs.contains(ObjectIdentifier($0))
         } ?? false
         return (matched ? current : nil, !matched)
     }

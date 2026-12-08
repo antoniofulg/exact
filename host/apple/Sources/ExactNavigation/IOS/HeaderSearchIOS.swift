@@ -615,17 +615,22 @@ final class HeaderSearch: NSObject, UISearchBarDelegate, UISearchControllerDeleg
     /// scrolls (React Navigation's `hideWhenScrolling={false}`): `position:
     /// sticky` with a `top` or `bottom` that is not `auto` (CSS Positioned
     /// Layout 3 §3.4: a box with both `auto` does not stick on that axis).
-    func applyHiding() {
+    @discardableResult
+    func applyHiding() -> Bool {
         #if os(iOS)
-        guard let item else { return }
+        guard let item, item.searchController === controller else { return false }
         let sticks = field.map { f in
             f.layoutPosition == "sticky" && ["top", "bottom"].contains { f.style[$0]?.length(basis: 0) != nil }
         } ?? false
         let closing = acceptingDismissal ? "" : closingText
         let text = (valueOwed ? value : nil) ?? closing ?? controller.searchBar.text ?? ""
         let hides = text.isEmpty && !sticks && !backgroundedAtTop
-        if item.hidesSearchBarWhenScrolling != hides { item.hidesSearchBarWhenScrolling = hides }
+        if item.hidesSearchBarWhenScrolling != hides {
+            item.hidesSearchBarWhenScrolling = hides
+            return true
+        }
         #endif
+        return false
     }
     func willPresentSearchController(_ search: UISearchController) {
         #if os(iOS)

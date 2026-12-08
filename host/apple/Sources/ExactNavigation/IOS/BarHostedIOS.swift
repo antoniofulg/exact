@@ -344,6 +344,7 @@ final class BarHosted: LiftedNodes {
                stillCurrent: (@MainActor () -> Bool)? = nil) -> Bool {
         guard let entry = hosted[i.id] else { return true }
         let current = { MainActor.assumeIsolated { stillCurrent?() != false } }
+        guard current() else { return false }
         entry.item.accessibilityIdentifier = i.testId
         guard current() else { return false }
         // Leave spring loading to the hosted view's own interaction, which a `springload="true"` button carries (LLP 1094.002 D5)
@@ -361,6 +362,7 @@ final class BarHosted: LiftedNodes {
             guard current() else { return false }
             if i.disabled || i.accessibilityDisabled { entry.item.accessibilityTraits.insert(.notEnabled) }
             else { entry.item.accessibilityTraits.remove(.notEnabled) }
+            guard current() else { return false }
             entry.item.accessibilityTraits.insert(.button)
             guard current() else { return false }
             if #available(iOS 26.0, *) {
@@ -387,7 +389,7 @@ final class BarHosted: LiftedNodes {
                 guard current() else { return false }
             }
             syncHostedSpringLoad(i)
-            return true
+            return current()
         }
         detachHostedSpringLoad(i.id)
         // A readout presses nothing: it is content on the bar, with no glass
@@ -397,7 +399,7 @@ final class BarHosted: LiftedNodes {
             guard current() else { return false }
         }
         name(i.id)
-        return true
+        return current()
     }
 
     private func syncHostedSpringLoad(_ i: HeaderShape.Item) {

@@ -496,6 +496,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         let nav = makeNavigation(first: first.first?.node)
         primaryNavigation = nav
         let finalFirst = prepareRoutes(first, in: nav, replacesRoutes: true)
+        guard stacks[ObjectIdentifier(nav)] != nil else { return }
         if !nav.stackRoutes.elementsEqual(finalFirst, by: ===) { nav.setViewControllers(finalFirst, animated: false) }
         watchPops(nav)
         parent.addChild(nav)
@@ -866,8 +867,9 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
             nav.view.frame = root.bounds
             presentedNavigations.append(nav)
             let partRoutes = prepareRoutes(Array(wanted[part]), in: nav, replacesRoutes: true)
+            guard stacks[ObjectIdentifier(nav)] != nil else { presentedNavigations.removeAll { $0 === nav }; return }
             if !nav.stackRoutes.elementsEqual(partRoutes, by: ===) { nav.setViewControllers(partRoutes, animated: false) }
-            presenter.pressShows(wanted[part].last?.node) // a route pushed in the sheet as it opens
+            presenter.pressShows(partRoutes.last?.node) // a route pushed in the sheet as it opens
             watchPops(nav)
             layoutNavigation(nav)
             let preceding = part.lowerBound > 0 ? wanted[part.lowerBound - 1].node : nil
@@ -875,7 +877,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                                               preceding: preceding, owner: owner) else {
                 retireNavigation(nav, preserving: false)
                 nav.setViewControllers([], animated: false)
-                for controller in wanted[part] { controller.held = false }
+                for controller in partRoutes { controller.held = false }
                 waitForOwner()
                 return
             }

@@ -814,6 +814,38 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         until("opted-out header with plain text #back settled") { !host.transitioning && nav.isNavigationBarHidden }
         XCTAssertEqual(route.projectedSource?.authoredBack, false,
                        "plain text id=back inside an opted-out header is not a header role")
+
+        // Opted-out tablist and search with id="back" on the element itself must stay authoredBack == false
+        // across heading-count 1 -> 2 -> 1 transitions (matching HeaderRule omitting kept search/tablist).
+        session.presenter.apply(wireBatch([
+            ["op": "style", "id": 9422, "style": ["appearance": "auto", "written": []]],
+            ["op": "create", "id": 9429, "kind": "view", "props": ["id": "back", "accessibilityRole": "tablist"], "handlers": ["press"]],
+            ["op": "style", "id": 9429, "style": ["appearance": "none", "written": ["appearance"]]],
+            ["op": "create", "id": 9430, "kind": "button", "props": ["accessibilityRole": "tab"], "handlers": ["press"]],
+            ["op": "create", "id": 9431, "kind": "text", "props": ["text": "Tab B"]],
+            ["op": "children", "id": 9430, "ids": [9431]],
+            ["op": "children", "id": 9429, "ids": [9430]],
+            ["op": "children", "id": 9422, "ids": [9423, 9429]],
+        ]))
+        until("opted-out tablist #back with one heading settled") { !host.transitioning && !nav.isNavigationBarHidden }
+        XCTAssertEqual(route.projectedSource?.authoredBack, false)
+        XCTAssertNil(route.navigationItem.backAction)
+
+        session.presenter.apply(wireBatch([
+            ["op": "children", "id": 9422, "ids": [9423, 9427, 9429]],
+        ]))
+        until("opted-out tablist #back with two headings settled") { !host.transitioning && route.projectedSource?.title == "" }
+        XCTAssertEqual(route.projectedSource?.authoredBack, false,
+                       "adding a second heading must keep authoredBack == false for an appearance:none tablist with id=back")
+        XCTAssertNil(route.navigationItem.backAction)
+
+        session.presenter.apply(wireBatch([
+            ["op": "children", "id": 9422, "ids": [9423, 9429]],
+        ]))
+        until("opted-out tablist #back returned to one heading") { !host.transitioning && route.projectedSource?.title == "Heading One" }
+        XCTAssertEqual(route.projectedSource?.authoredBack, false)
+        XCTAssertNil(route.navigationItem.backAction,
+                     "heading-count 1->2->1 on opted-out tablist #back must preserve .built clear")
     }
 
     func testPostKVONilClearDuringSplitExpansionAndRouteControllerTitleForwarding() throws {
@@ -864,20 +896,177 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         XCTAssertNil(detail.navigationItem.backAction,
                      "re-collapsing split must preserve explicit post-KVO nil clear")
 
-        // RouteController.title forwarding must match stock UIViewController on no-op writes.
-        detail.title = nil
-        detail.navigationItem.title = "Custom"
-        detail.title = nil
-        XCTAssertEqual(detail.navigationItem.title, "Custom", "nil-to-nil title write must keep custom navigationItem.title")
-        detail.title = "Route"
-        XCTAssertEqual(detail.navigationItem.title, "Route")
-        detail.navigationItem.title = "Custom"
-        detail.title = "Route"
-        XCTAssertEqual(detail.navigationItem.title, "Custom", "same-value title write must keep custom navigationItem.title")
-        detail.title = "Changed"
-        XCTAssertEqual(detail.navigationItem.title, "Changed")
-        detail.title = nil
-        XCTAssertNil(detail.navigationItem.title)
+        // RouteController.title forwarding must match stock UIViewController across all 7 transitions
+        // (including separately constructed equal long heap Strings).
+        let stock = UIViewController()
+        func runTitleSequence(_ vc: UIViewController) -> [String?] {
+            var out: [String?] = []
+            vc.title = nil
+            vc.navigationItem.title = "Custom"
+            vc.title = nil
+            out.append(vc.navigationItem.title)
+            vc.title = "Route"
+            out.append(vc.navigationItem.title)
+            vc.navigationItem.title = "Custom"
+            vc.title = "Route"
+            out.append(vc.navigationItem.title)
+            let dyn1 = String(repeating: "L", count: 40)
+            let dyn2 = String(repeating: "L", count: 40)
+            vc.title = dyn1
+            vc.navigationItem.title = "Custom"
+            vc.title = dyn2
+            out.append(vc.navigationItem.title)
+            vc.navigationItem.title = "Custom"
+            vc.title = dyn2
+            out.append(vc.navigationItem.title)
+            vc.title = "Changed"
+            out.append(vc.navigationItem.title)
+            vc.title = nil
+            out.append(vc.navigationItem.title)
+            return out
+        }
+        XCTAssertEqual(runTitleSequence(detail), runTitleSequence(stock),
+                       "RouteController.title forwarding must match stock UIViewController")
+    }
+
+    func testPriorNilPlusCustomClearAsyncBuiltClearAndPriorHidesBackObserver() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+
+        // 1. .prior observer writing nil then custom during split expansion clear is overwritten by Exact's outer nil;
+        // re-collapsing must still reinstall Exact's backAction.
+        do {
+            let stub = RouteHatchBackStub()
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: stub)
+            let host = session.presenter.navigationHost
+            until("compact split root settled") {
+                host.split != nil && host.split?.controller.isCollapsed == true && !host.transitioning
+            }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("compact detail pushed with Exact backAction") {
+                columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                    && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            var firedPrior = false
+            let priorObserver = detail.navigationItem.observe(\.backAction, options: [.prior]) { item, change in
+                guard change.isPrior, !firedPrior else { return }
+                firedPrior = true
+                item.backAction = nil
+                item.backAction = UIAction(title: "PriorCustom") { _ in }
+            }
+            let testWindow = try XCTUnwrap(window)
+            resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+            until("expanded split cleared backAction over .prior nil+custom") {
+                !columns.controller.isCollapsed && !columns.nested && !columns.adapting && !host.splitRecordsPending && firedPrior
+            }
+            priorObserver.invalidate()
+            XCTAssertNil(detail.navigationItem.backAction)
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, false,
+                           "Exact's outer clear must not be misattributed to a .prior observer writing nil then custom")
+
+            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+            until("re-collapsed split reinstalled Exact backAction") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+                    && detail.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            endCurrentSession()
+        }
+
+        // 2. .built hatch scheduling nil-to-nil clear on next main turn while expanded must survive split collapse.
+        do {
+            let stub = RouteHatchBackStub()
+            var asyncCleared = false
+            stub.onRoute = { event, controller, _ in
+                guard event == .built, let vc = controller as? RouteController, vc.node.props["testId"] == "route-detail" else { return }
+                DispatchQueue.main.async {
+                    vc.navigationItem.backAction = nil
+                    asyncCleared = true
+                }
+            }
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: regularFrame, horizontal: .regular, natives: stub)
+            let host = session.presenter.navigationHost
+            until("expanded split root 2 settled") {
+                host.split != nil && host.split?.controller.isCollapsed == false && !host.transitioning
+            }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("expanded detail built and async clear ran") {
+                columns.detailRoutes.count == 1 && !columns.nested && !columns.adapting && !host.transitioning && asyncCleared
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
+                           "external nil-to-nil write after .built returned must be tracked for route lifetime")
+            let testWindow = try XCTUnwrap(window)
+            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+            until("collapsed split settled after async clear") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+            }
+            XCTAssertNil(detail.navigationItem.backAction,
+                         "split collapse must preserve an explicit nil-to-nil clear performed on a later turn")
+            endCurrentSession()
+        }
+
+        // 3. .prior hidesBackButton observer switching light -> dark when Back is disabled must deliver a single
+        // .changed hatch with hidesBackButton == true and matching projected / projectedSource.
+        do {
+            let stub = RouteHatchBackStub()
+            let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: stub)
+            let host = session.presenter.navigationHost
+            let tabs = try XCTUnwrap(host.tabController)
+            session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+            until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+            let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+            session.presenter.press(try XCTUnwrap(node("open-detail")).id)
+            until("detail pushed with Exact backAction") {
+                nav.viewControllers.count == 2 && nav.transitionCoordinator == nil && !host.transitioning
+                    && (nav.topViewController as? RouteController)?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            let detail = try XCTUnwrap(nav.topViewController as? RouteController)
+            let testWindow = try XCTUnwrap(window)
+            let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+            let existingHeaderKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
+            session.presenter.apply(wireBatch([
+                ["op": "create", "id": 9471, "kind": "button", "props": ["testId": "hides-badge-pill"], "handlers": ["press"]],
+                ["op": "create", "id": 9472, "kind": "view", "style": [
+                    "background_color": [[255, 0, 0, 255], [0, 0, 255, 255]],
+                ]],
+                ["op": "create", "id": 9473, "kind": "text", "props": ["text": "HB"]],
+                ["op": "children", "id": 9472, "ids": [9473]],
+                ["op": "children", "id": 9471, "ids": [9472]],
+                ["op": "children", "id": Int(detailHeader.id), "ids": existingHeaderKids + [9471]],
+            ]))
+            testWindow.overrideUserInterfaceStyle = .light
+            testWindow.updateTraitsIfNeeded()
+            until("light-mode hidesBack detail projected") {
+                detail.projectedSource?.trailing.contains(where: { $0.contains("HB|") && $0.contains("|false|") }) == true
+            }
+            var observedHides: [Bool] = []
+            var switchedStyle = false
+            let hidesObserver = detail.navigationItem.observe(\.hidesBackButton, options: [.prior]) { _, change in
+                guard change.isPrior, !switchedStyle else { return }
+                switchedStyle = true
+                testWindow.overrideUserInterfaceStyle = .dark
+                testWindow.updateTraitsIfNeeded()
+            }
+            stub.onRoute = { event, controller, _ in
+                guard event == .changed, let vc = controller as? RouteController, vc === detail else { return }
+                observedHides.append(vc.navigationItem.hidesBackButton)
+            }
+            session.presenter.press(try XCTUnwrap(node("detail-toggle-disabled")).id)
+            until("disabled back and dark traits settled") {
+                switchedStyle && detail.navigationItem.hidesBackButton && detail.navigationItem.backAction == nil
+                    && detail.projectedSource?.trailing.contains(where: { $0.contains("HB|") && $0.contains("|true|") }) == true
+            }
+            hidesObserver.invalidate()
+            XCTAssertEqual(observedHides, [true],
+                           ".prior hidesBackButton appearance switch must deliver one settled .changed hatch")
+            XCTAssertEqual(detail.projected?.bar, detail.projectedSource,
+                           "final hatch signature must match projectedSource")
+            endCurrentSession()
+        }
     }
 
     func testColdHatchReplayBuiltWithSynchronousAppearanceChangeDeliversBuiltOnce() throws {
@@ -898,8 +1087,10 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         let detail = try XCTUnwrap(nav.topViewController as? RouteController)
         let testWindow = try XCTUnwrap(window)
         let detailHeader = try XCTUnwrap(HeaderShape.bar(of: detail.node)?.header)
+        detailHeader.text?.catalog[99] = TextEngine.installedFaces("Georgia")
         let existingHeaderKids = (host.logicalChildren[detailHeader.id] ?? detailHeader.authoredChildNodes.map(\.id)).map(Int.init)
         session.presenter.apply(wireBatch([
+            ["op": "style", "id": Int(detailHeader.id), "style": ["font_family": 99, "written": ["font_family"]]],
             ["op": "create", "id": 9461, "kind": "button", "props": ["testId": "cold-badge-pill"], "handlers": ["press"]],
             ["op": "create", "id": 9462, "kind": "view", "style": [
                 "background_color": [[255, 0, 0, 255], [0, 0, 255, 255]],
@@ -911,8 +1102,9 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
         ]))
         testWindow.overrideUserInterfaceStyle = .light
         testWindow.updateTraitsIfNeeded()
-        until("light-mode cold detail projected") {
+        until("light-mode cold detail projected with Georgia") {
             detail.projectedSource?.trailing.contains(where: { $0.contains("CD|") && $0.contains("|false|") }) == true
+                && (detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName == "Georgia"
         }
 
         var events: [RouteHatchEvent] = []
@@ -928,6 +1120,12 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
             events.append(event)
             if event == .built {
                 vc.navigationItem.backAction = nil
+                // Overwrite standardAppearance AFTER nested dark-mode .changed returned:
+                // outermost hatchRoute must reapply authored Georgia over Menlo.
+                let custom = UINavigationBarAppearance()
+                custom.configureWithDefaultBackground()
+                custom.titleTextAttributes = [.font: UIFont(name: "Menlo-Regular", size: 17) ?? UIFont.monospacedSystemFont(ofSize: 17, weight: .regular)]
+                vc.navigationItem.standardAppearance = custom
             }
         }
         stub.hatchesConnected = true
@@ -939,6 +1137,8 @@ final class NavigationRouteHatchBackIOSTests: XCTestCase {
                        "cold hatch replay with synchronous appearance flip during .built must deliver [.built, .changed], never [.built, .built]")
         XCTAssertNil(detail.navigationItem.backAction)
         XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true)
+        XCTAssertEqual((detail.navigationItem.standardAppearance?.titleTextAttributes[.font] as? UIFont)?.familyName, "Georgia",
+                       "outermost .built returning after nested .changed must reapply live authored header font family")
     }
 }
 #endif

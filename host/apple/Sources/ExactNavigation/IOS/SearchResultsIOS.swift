@@ -339,15 +339,14 @@ extension RouteController {
 
     func detachSearch() {
         guard let search else { return }
-        searchEpoch &+= 1
         self.search = nil
         searchControllerAttachPending = false
         search.field = nil
         search.editorBoundsObservation = nil
         search.results?.bind(nil)
-        search.close()
-        if self.search == nil, navigationItem.searchController === search.controller {
-            withSearchControllerWrite {
+        withSearchControllerWrite {
+            search.close()
+            if self.search == nil, navigationItem.searchController === search.controller {
                 navigationItem.searchController = nil
             }
         }

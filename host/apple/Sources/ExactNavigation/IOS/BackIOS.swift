@@ -214,7 +214,6 @@ extension NavigationHost {
             let origin = route.stack ?? route.arriving
             route.pendingBackOriginStack = origin
             route.pendingBackOriginRegistered = (origin as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
-            route.pendingBackProjectionHost = self
             return false
         }
         let entryStack = route.stack ?? route.arriving
@@ -230,7 +229,6 @@ extension NavigationHost {
             route.pendingBackProjection = nil
             route.pendingBackOriginStack = nil
             route.pendingBackOriginRegistered = false
-            route.pendingBackProjectionHost = nil
             guard isProjectableRoute(route, wasManaged: pending.wasManaged) else { break }
             if pendingRegistered {
                 if let entryNav = entryStack as? UINavigationController, stacks[ObjectIdentifier(entryNav)] == nil { break }
@@ -248,7 +246,6 @@ extension NavigationHost {
             route.pendingBackProjection = nil
             route.pendingBackOriginStack = nil
             route.pendingBackOriginRegistered = false
-            route.pendingBackProjectionHost = nil
             if route.backActionOverflowRetries < 8 {
                 route.backActionOverflowRetries += 1
                 let wasManaged = overflow.wasManaged
@@ -353,8 +350,8 @@ extension NavigationHost {
     @discardableResult
     func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) -> Bool {
         let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on stack/list roots
-        // Re-entry while UIKit notifies `hidesBackButton` observers returns false; the enclosing
-        // `prepareRoutes` settle loop re-resolves and re-applies once the outer setter returns.
+        // Re-entry while `hidesBackButton` is being written returns false; the enclosing
+        // `prepareRoutes` settle loop re-resolves and re-applies once the outer write returns.
         guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return false }
         c.projectedHidesBack = hidesBack
         c.projected = nil
@@ -619,7 +616,6 @@ extension NavigationHost {
                                 transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
     }
 
-    /// Run `hatchRoute` and reapply any active header `font_family` afterward.
     func hatchRouteReapplyingHeaderFamily(_ c: RouteController, in stack: UIViewController, source: BarSource,
                                           shape: HeaderShape? = nil, shows: Bool? = nil) {
         let nav = stack as? UINavigationController
@@ -633,7 +629,8 @@ extension NavigationHost {
     func flushDeferredSearchHatch(for c: RouteController, in stack: UIViewController) {
         guard livePresenter != nil, isProjectableRoute(c, wasManaged: isLiveRoute(c)) else { return }
         if let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return }
-        let liveRoutes = stack.stackRoutes.compactMap { $0 as? RouteController }
+        let liveRoutes = preparePasses[ObjectIdentifier(stack)]?.routes
+            ?? stack.stackRoutes.compactMap { $0 as? RouteController }
         guard liveRoutes.contains(where: { $0 === c }) else { return }
         prepareRoutes(liveRoutes, in: stack)
     }
@@ -643,7 +640,7 @@ extension NavigationHost {
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?,
                     afterHatch: () -> Void = {}) -> Bool {
         #if os(iOS)
-        // Re-entry while UIKit notifies `backAction` or `hidesBackButton` observers returns early;
+        // Re-entry while `backAction` or `hidesBackButton` is being written returns early;
         // search attachment or placement defers until `searchField` finishes committing `c.search`.
         if c.writingBackAction || c.writingHidesBack { return false }
         if c.writingSearchControllerDepth > 0 || c.searchPlacementDepth > 0 || c.searchControllerAttachPending {
@@ -666,7 +663,6 @@ extension NavigationHost {
         c.hatchEpoch &+= 1
         let epoch = c.hatchEpoch
         #if os(iOS)
-        c.ensureHatchedBackActionWatch()
         let prepareEpoch = c.prepareEpoch
         #endif
         hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
@@ -713,23 +709,10 @@ extension NavigationHost {
         }
     }
 
-    func stackPrepareRevision(of stack: UIViewController) -> UInt64 {
-        stackPrepareRevisions.object(forKey: stack)?.uint64Value ?? 0
-    }
-
-    @discardableResult
-    func bumpStackPrepareRevision(of stack: UIViewController) -> UInt64 {
-        let next = stackPrepareRevision(of: stack) &+ 1
-        stackPrepareRevisions.setObject(NSNumber(value: next), forKey: stack)
-        return next
-    }
-
     struct PreparePass {
         var depth = 0
         var epoch: UInt64 = 0
-        var revision: UInt64 = 0
         var routes: [RouteController] = []
-        var replacesRoutes = false
         var retryRouteIDs: Set<ObjectIdentifier> = []
         var splitListRoot: RouteController?
         var baselineListRoot: RouteController?
@@ -745,6 +728,7 @@ extension NavigationHost {
         let pushed: Bool
         let listRootID: ObjectIdentifier?
         let successorID: ObjectIdentifier?
+        let desiredSource: BarSource?
         let projectedSource: BarSource?
         let projectedHatch: HatchSource?
         let projectedHidesBack: Bool?
@@ -807,8 +791,6 @@ extension NavigationHost {
                 if navMutatedAfterEpoch {
                     updated.routes = currentNav
                     updated.baselineNavRoutes = currentNav
-                    updated.replacesRoutes = false
-                    if let nav { updated.revision = bumpStackPrepareRevision(of: nav) }
                 }
                 if listRootMutated {
                     updated.baselineListRoot = currentListRoot
@@ -850,8 +832,6 @@ extension NavigationHost {
                     if superseded {
                         updated.routes = currentNav
                         updated.baselineNavRoutes = currentNav
-                        updated.replacesRoutes = false
-                        updated.revision = bumpStackPrepareRevision(of: nav)
                     }
                     if listRootMutated {
                         updated.baselineListRoot = currentListRoot
@@ -864,8 +844,6 @@ extension NavigationHost {
                     updated.baselineNavRoutes = currentNav
                     preparePasses[stackID] = updated
                 }
-            } else if routesChanged {
-                _ = bumpStackPrepareRevision(of: nav)
             }
             if routesChanged {
                 snap.activeRoutes = currentNav

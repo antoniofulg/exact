@@ -207,7 +207,6 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var stackCount = 0
     var preparePasses: [ObjectIdentifier: PreparePass] = [:]
     var prepareSweeps: [ObjectIdentifier: PrepareSweepState] = [:]
-    let stackPrepareRevisions = NSMapTable<UIViewController, NSNumber>.weakToStrongObjects()
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
@@ -1414,7 +1413,6 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         exhaustedStackWrites.removeValue(forKey: id)
         prepareSweeps.removeValue(forKey: id)
         preparePasses.removeValue(forKey: id)
-        stackPrepareRevisions.removeObject(forKey: nav)
         unwatchPops(nav)
         guard let stack = stacks.removeValue(forKey: id) else { return }
         stack.retire()
@@ -1480,7 +1478,6 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         exhaustedStackWrites.removeAll()
         prepareSweeps.removeAll()
         preparePasses.removeAll()
-        stackPrepareRevisions.removeAllObjects()
         if clearFocus { presenter.cancelPendingFocus() }
         #if os(iOS)
         scrollsToTopSelection?.scrollsToTop = false

@@ -515,11 +515,9 @@ extension NavigationHost {
         let updatesAuthoritative = routesAuthoritative || splitDetailOverride || listRootOverrideChanged || liveListRootChanged
         if updatesAuthoritative {
             pass.epoch &+= 1
-            pass.revision = bumpStackPrepareRevision(of: stack)
             if routesAuthoritative {
                 pass.routes = routes
                 pass.baselineNavRoutes = initialNavRoutes
-                pass.replacesRoutes = replacesRoutes
             }
             pass.baselineListRoot = initialListRoot
             if let splitListRoot {
@@ -768,7 +766,7 @@ extension NavigationHost {
                     }
                     if !handledByEnable {
                         // Publish cached source/faces only after the full projection completes so
-                        // nested KVO refreshes cannot run `routeHatch` or `enable` on a partial bar.
+                        // nested re-entrant refreshes cannot run `routeHatch` or `enable` on a partial bar.
                         c.projectedFaces = nil
                         if project(shape, into: c, shows: shows, inFlightSource: source, stackRetired: stackRetired) {
                             c.projectedSource = source
@@ -914,37 +912,56 @@ extension NavigationHost {
         }
         guard !stackRetired() else { return }
         if depth == 1 {
-            let stateSignature = snap.activeRoutes.enumerated().map { idx, r -> PendingRouteSignature in
-                let pos = positionKey(at: idx)
-                #if os(iOS)
-                let hidesBack = r.projectedHidesBack
-                let backAllowed = r.projectedBackAction?.allowed
-                let backActive = r.projectedBackAction?.active
-                let backOverridden = r.projectedBackAction?.overriddenByHatch
-                #else
-                let hidesBack: Bool? = nil
-                let backAllowed: Bool? = nil
-                let backActive: Bool? = nil
-                let backOverridden: Bool? = nil
-                #endif
-                return PendingRouteSignature(
-                    routeID: ObjectIdentifier(r),
-                    index: pos.index,
-                    count: pos.count,
-                    front: pos.front,
-                    pushed: r.pushed,
-                    listRootID: pos.listRootID,
-                    successorID: pos.successorID,
-                    projectedSource: r.projectedSource,
-                    projectedHatch: r.projected,
-                    projectedHidesBack: hidesBack,
-                    backAllowed: backAllowed,
-                    backActive: backActive,
-                    backOverridden: backOverridden
-                )
+            if pending.isEmpty {
+                prepareSweeps.removeValue(forKey: stackID)
+            } else if updatesAuthoritative {
+                let stateSignature = snap.activeRoutes.enumerated().map { idx, r -> PendingRouteSignature in
+                    let pos = positionKey(at: idx)
+                    let (rShape, rBar) = barShape(of: r, in: nav)
+                    let rAuthoredBack = authoredBack(of: r, shape: rShape)
+                    let rCanGoBack = canInvokeBack(from: r.node) && !rAuthoredBack
+                    let desiredSource = BarSource(
+                        bar: rBar, family: rShape?.family,
+                        authored: rShape?.authored.map(\.id) ?? [],
+                        placed: rShape?.placed.map(\.id) ?? [],
+                        header: rShape?.header.id, heading: rShape?.heading?.id,
+                        title: rShape?.title ?? "", level: rShape?.level ?? 0,
+                        leading: rShape?.leading.map(\.source) ?? [],
+                        trailing: rShape?.trailing.map(\.source) ?? [],
+                        group: rShape?.group?.source ?? "",
+                        canGoBack: rCanGoBack, pushed: r.pushed, authoredBack: rAuthoredBack
+                    )
+                    #if os(iOS)
+                    let hidesBack = r.projectedHidesBack
+                    let backAllowed = r.projectedBackAction?.allowed
+                    let backActive = r.projectedBackAction?.active
+                    let backOverridden = r.projectedBackAction?.overriddenByHatch
+                    #else
+                    let hidesBack: Bool? = nil
+                    let backAllowed: Bool? = nil
+                    let backActive: Bool? = nil
+                    let backOverridden: Bool? = nil
+                    #endif
+                    return PendingRouteSignature(
+                        routeID: ObjectIdentifier(r),
+                        index: pos.index,
+                        count: pos.count,
+                        front: pos.front,
+                        pushed: r.pushed,
+                        listRootID: pos.listRootID,
+                        successorID: pos.successorID,
+                        desiredSource: desiredSource,
+                        projectedSource: r.projectedSource,
+                        projectedHatch: r.projected,
+                        projectedHidesBack: hidesBack,
+                        backAllowed: backAllowed,
+                        backActive: backActive,
+                        backOverridden: backOverridden
+                    )
+                }
+                finishPrepareSweeps(stackID: stackID, stack: stack, pending: pending,
+                                    updatesAuthoritative: updatesAuthoritative, stateSignature: stateSignature)
             }
-            finishPrepareSweeps(stackID: stackID, stack: stack, pending: pending,
-                                updatesAuthoritative: updatesAuthoritative, stateSignature: stateSignature)
         }
         let finalRoutes = (preparePasses[stackID]?.routes ?? routes).filter { !$0.ended }
         coverLifted(finalRoutes)
@@ -1308,35 +1325,24 @@ extension NavigationHost {
                 }
             }
             search.field = field
-            c.searchEpoch &+= 1
             c.search = search
             c.searchControllerAttachPending = true
-            c.attachingSearchControllerDepth += 1
-            defer { c.attachingSearchControllerDepth = max(0, c.attachingSearchControllerDepth - 1) }
             c.withSearchControllerWrite {
-                c.navigationItem.searchController = search.controller
-                if c.search === search, c.navigationItem.searchController === search.controller {
+                // Preserve any app-owned searchController already installed (for example across
+                // bar hide/show or search-field replacement).
+                if c.navigationItem.searchController == nil {
+                    c.navigationItem.searchController = search.controller
+                }
+                if c.search === search {
                     c.searchControllerAttachPending = false
                     c.definesPresentationContext = true
+                } else if c.navigationItem.searchController === search.controller {
+                    // A re-entrant pass detached or replaced `c.search` while `searchController` was
+                    // assigned; clear our retired controller so it is not stranded on `navigationItem`.
+                    c.navigationItem.searchController = nil
                 }
             }
             guard stillCurrent() else { return }
-        } else if c.searchControllerAttachPending, c.attachingSearchControllerDepth == 0 {
-            search.field = field
-            if c.navigationItem.searchController !== search.controller {
-                c.attachingSearchControllerDepth += 1
-                defer { c.attachingSearchControllerDepth = max(0, c.attachingSearchControllerDepth - 1) }
-                c.withSearchControllerWrite {
-                    c.navigationItem.searchController = search.controller
-                    if c.search === search, c.navigationItem.searchController === search.controller {
-                        c.searchControllerAttachPending = false
-                        c.definesPresentationContext = true
-                    }
-                }
-                guard stillCurrent() else { return }
-            } else {
-                c.searchControllerAttachPending = false
-            }
         }
         if !c.searchControllerAttachPending {
             c.definesPresentationContext = true

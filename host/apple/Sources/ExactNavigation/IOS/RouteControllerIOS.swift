@@ -9,7 +9,12 @@ struct ProjectedBackAction {
     var allowed: Bool
     /// Whether Exact's `backAction` was active (`canGoBack && ownsBack`) at the last projection.
     var active: Bool
-    /// Whether app code explicitly cleared or replaced `navigationItem.backAction` since `allowed` last changed.
+    /// Whether app code replaced or cleared `navigationItem.backAction` since `allowed` last changed.
+    /// Public-API boundary (`AGENTS.md`): Exact attaches no UIKit KVO on `UINavigationItem.backAction`
+    /// and keeps stock `UINavigationItem` for collapsed split Back compatibility. A non-nil custom action
+    /// written during `.built` on an initially expanded split detail is preserved on collapse; a no-op
+    /// `nil` to `nil` write while expanded cannot be observed until collapse installs Exact's action and
+    /// fires `routeHatch(.changed)`, where clearing `backAction = nil` is then detected and preserved.
     var overriddenByHatch = false
     /// The `UIAction` read back from `navigationItem.backAction` after Exact installed it,
     /// compared by object identity so a hatch-built action reusing `exactBackActionID` is kept.
@@ -42,24 +47,17 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         weak var hosted: HostedItemView?
     }
     private var trackedHostedViews: [WeakHostedBox] = []
-    /// Lazily attached ONLY for hatched routes (`hatchesConnected == true`) so an explicit
-    /// `navigationItem.backAction = nil` written by app code when `backAction` is already `nil`
-    /// (for example on an initially expanded split detail) marks `overriddenByHatch`. Ordinary
-    /// non-hatched routes attach zero KVO observations.
-    private var hatchedBackActionObservation: NSKeyValueObservation?
-    var hasHatchedBackActionWatch: Bool { hatchedBackActionObservation != nil }
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
-    /// True while Exact itself assigns `navigationItem.backAction` so re-entrant writes and hatches defer cleanly.
+    /// True while Exact assigns `navigationItem.backAction` so re-entrant calls defer cleanly.
     var writingBackAction = false
-    /// True while Exact itself assigns `navigationItem.hidesBackButton` so `hatchRoute` waits for the setter to settle.
+    /// True while Exact assigns `navigationItem.hidesBackButton` so re-entrant hatches wait for the write to settle.
     var writingHidesBack = false
-    /// Latest `(canGoBack, ownsBack, wasManaged)` requested while `writingBackAction` is true; replayed once the outer setter finishes.
+    /// Latest `(canGoBack, ownsBack, wasManaged)` requested while `writingBackAction` is true; replayed once the outer write finishes.
     var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool, wasManaged: Bool)?
     weak var pendingBackOriginStack: UIViewController?
     var pendingBackOriginRegistered = false
-    weak var pendingBackProjectionHost: NavigationHost?
     /// Incremented on every non-reentrant `projectBackAction` entry so a newer projection cancels any queued overflow turn.
     var backActionRequestEpoch: UInt64 = 0
     /// Bounds consecutive async `projectBackAction` overflow retries when a re-entrant callback oscillates `backAction`.
@@ -73,14 +71,10 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// premature same-source `routeHatch` calls before writes commit.
     var inFlightProject: (source: BarSource, epoch: UInt64)?
     #if os(iOS)
-    /// Incremented whenever `c.search` is attached or detached.
-    var searchEpoch: UInt64 = 0
     /// True while Exact's initial `navigationItem.searchController` attach is pending completion.
     var searchControllerAttachPending = false
     /// Nesting counter while `searchField` is inside iOS 26 placement setters before `c.search` is assigned.
     var searchPlacementDepth = 0
-    /// Nesting counter while `searchField` is attaching the same `c.search` to coalesce unchanged refreshes.
-    var attachingSearchControllerDepth = 0
     /// Nesting counter while Exact is writing `navigationItem.searchController` (attach or detach) so
     /// re-entrant `prepareRoutes` defers `routeHatch` until after the outer setter commits.
     var writingSearchControllerDepth = 0
@@ -226,23 +220,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     private weak var backgroundedScene: UIScene?
     deinit { for observer in sceneObservers { NotificationCenter.default.removeObserver(observer) } }
 
-    /// Attach a lightweight `backAction` watch ONLY for routes that participate in `routeHatch`
-    /// (`hatchesConnected == true`), so an explicit `navigationItem.backAction = nil` written
-    /// when `backAction` is already `nil` (for example on an initially expanded split detail's
-    /// `.built` hatch) marks `overriddenByHatch`. Ordinary non-hatched routes attach no KVO.
-    func ensureHatchedBackActionWatch() {
-        guard hatchedBackActionObservation == nil else { return }
-        hatchedBackActionObservation = navigationItem.observe(\.backAction, options: []) { [weak self] _, _ in
-            MainActor.assumeIsolated {
-                guard let self, !self.writingBackAction, let projected = self.projectedBackAction else { return }
-                self.projectedBackAction?.overriddenByHatch = !projected.owns(self.navigationItem.backAction)
-            }
-        }
-    }
-
     func clearHatchedObservations() {
-        hatchedBackActionObservation?.invalidate()
-        hatchedBackActionObservation = nil
         for box in trackedHostedViews {
             guard let hosted = box.hosted, hosted.reconcileEdgeOwner === self else { continue }
             hosted.edge = nil

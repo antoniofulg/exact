@@ -654,9 +654,17 @@ extension NavigationHost {
                 }
                 #if os(iOS)
                 c.prepareEpoch &+= 1
-                // Let the enclosing `prepareRoutes` settle loop recompute once UIKit's `hidesBackButton` or appearance setter commits.
+                // Let the enclosing `prepareRoutes` settle loop (or `titleInk`'s post-apply replay) recompute
+                // once UIKit's `hidesBackButton` or appearance setter commits.
                 if c.writingHidesBack || c.titleInk.applyingAppearance {
-                    if c.titleInk.applyingAppearance { markRetry(ObjectIdentifier(c)) }
+                    if c.titleInk.applyingAppearance {
+                        markRetry(ObjectIdentifier(c))
+                        c.titleInk.recordDeferredPrepare(
+                            host: self, stack: stack, routes: snap.activeRoutes,
+                            splitDetail: snap.activeSplitDetail, splitListRoot: snap.activeListRoot,
+                            replacesRoutes: replacesRoutes
+                        )
+                    }
                     deferredIDs.insert(ObjectIdentifier(c))
                     continue
                 }

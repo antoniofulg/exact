@@ -1026,6 +1026,7 @@ extension NavigationHost {
         #if os(iOS)
         if i.hosted, let c = c as? RouteController {
             c.barItemsMade[i.id] = nil
+            c.dirtyBarItems.remove(i.id)
             return barHosted.item(i, in: c, stillCurrent: stillCurrent)
         }
         #endif
@@ -1046,8 +1047,9 @@ extension NavigationHost {
         // picture or words: its item is kept and changed, as a hand-built
         // bar's is, so the glass animates what changed (a heart filling).
         if let made = c.barItemsMade[i.id], made.item.menu == i.menu, (made.bar.image != nil) == (image != nil) {
+            let wasDirty = c.dirtyBarItems.contains(i.id)
             c.dirtyBarItems.insert(i.id)
-            if let image, !made.item.hasSameImage(as: i) {
+            if let image, wasDirty || !made.item.hasSameImage(as: i) {
                 if #available(iOS 17.0, tvOS 17.0, *), image.isSymbolImage {
                     made.bar.setSymbolImage(image, contentTransition: .replace)
                 } else { made.bar.image = image }
@@ -1092,11 +1094,14 @@ extension NavigationHost {
                 ?? BadgeBarItem(title: i.title, style: .plain, target: press, action: action)
         }
         c.barItemsMade[i.id] = (i, item, press, button?.incarnation)
+        c.dirtyBarItems.insert(i.id)
         #if os(iOS)
         updateBadgeOverlay(item, for: i, in: c, accent: accent)
         if hadOverlayBadge, !i.paintsAuthoredBadge { ensureBadgeOverlay(for: c, prepare: false) }
         #endif
-        return configure(item, i, image: image, press: press, stillCurrent: stillCurrent)
+        let configured = configure(item, i, image: image, press: press, stillCurrent: stillCurrent)
+        if stillCurrent?() != false { c.dirtyBarItems.remove(i.id) }
+        return configured
     }
 
     /// What a bar item says of its control besides its face.

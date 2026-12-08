@@ -49,12 +49,51 @@ final class NavigationTitleInk {
     }
     #endif
 
+    private struct DeferredPrepare {
+        weak var host: NavigationHost?
+        weak var stack: UIViewController?
+        let routes: [RouteController]
+        let splitDetail: NavigationHost.SplitDetailProjection
+        weak var splitListRoot: RouteController?
+        let replacesRoutes: Bool
+    }
+
     private(set) var applyingAppearance = false
+    private var deferredPrepare: DeferredPrepare?
+
+    func recordDeferredPrepare(host: NavigationHost, stack: UIViewController, routes: [RouteController],
+                               splitDetail: NavigationHost.SplitDetailProjection, splitListRoot: RouteController?,
+                               replacesRoutes: Bool) {
+        let keepPrevRoutes = deferredPrepare?.stack === stack && deferredPrepare?.replacesRoutes == true && !replacesRoutes
+        deferredPrepare = DeferredPrepare(
+            host: host,
+            stack: stack,
+            routes: keepPrevRoutes ? (deferredPrepare?.routes ?? routes) : routes,
+            splitDetail: splitDetail,
+            splitListRoot: splitListRoot,
+            replacesRoutes: replacesRoutes || keepPrevRoutes
+        )
+    }
+
+    private func finishApplyingAppearance() {
+        applyingAppearance = false
+        guard let deferred = deferredPrepare else { return }
+        deferredPrepare = nil
+        guard let host = deferred.host, let stack = deferred.stack,
+              host.preparePasses[ObjectIdentifier(stack)] == nil,
+              host.presenter.session != nil else { return }
+        if let nav = stack as? UINavigationController, host.stacks[ObjectIdentifier(nav)] == nil { return }
+        let liveRoutes = stack.stackRoutes.compactMap { $0 as? RouteController }
+        let replayRoutes = deferred.replacesRoutes ? deferred.routes.filter { !$0.ended } : liveRoutes
+        guard !replayRoutes.isEmpty else { return }
+        host.prepareRoutes(replayRoutes, in: stack, splitDetail: deferred.splitDetail,
+                           splitListRoot: deferred.splitListRoot, replacesRoutes: deferred.replacesRoutes)
+    }
 
     @discardableResult
     func update(_ color: UIColor?, fonts: Fonts? = nil, item: UINavigationItem, bar: UINavigationBar?, transparent: Bool) -> Bool {
         // Re-entry while appearance setters are mid-write defers until the outer write commits
-        // (the outer `prepareRoutes` retry re-applies the latest values).
+        // (the outer `prepareRoutes` retry or post-apply replay re-applies the latest values).
         if applyingAppearance { return false }
         let current = [item.standardAppearance, item.compactAppearance, item.scrollEdgeAppearance, item.compactScrollEdgeAppearance]
         if color == ink, fonts == self.fonts, transparent == self.transparent, current == projected { return false }
@@ -66,10 +105,10 @@ final class NavigationTitleInk {
         guard let saved else { return false }
         let next = appearances(saved, color: color, fonts: fonts, bar: bar, transparent: transparent)
         applyingAppearance = true
-        defer { applyingAppearance = false }
         apply(next, over: current, to: item, bar: bar)
         projected = next
         if !styled, !transparent { self.saved = nil }
+        finishApplyingAppearance()
         return true
     }
 
@@ -179,7 +218,6 @@ final class NavigationTitleInk {
         if next != current {
             wrote = true
             applyingAppearance = true
-            defer { applyingAppearance = false }
             apply(next, over: current, to: item, bar: bar)
             if #available(iOS 26, *), bar?.topItem === item, zip(current, next).contains(where: {
                 $0?.buttonAppearance != $1?.buttonAppearance || $0?.doneButtonAppearance != $1?.doneButtonAppearance
@@ -198,6 +236,7 @@ final class NavigationTitleInk {
         projected = bases
         written = family != nil ? next : nil
         if family == nil, color == nil, fonts == nil, !transparent { self.saved = nil }
+        if applyingAppearance { finishApplyingAppearance() }
         return wrote
     }
     #endif

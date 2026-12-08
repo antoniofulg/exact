@@ -1,7 +1,24 @@
 use Nav, NavItem from "./shapes.contract"
 
+style TabLink
+  padding="8px 12px" border-radius="var(--radius-lg)" transition="background-color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+
+style TabLinkActive
+  padding="8px 12px" border-radius="var(--radius-lg)" background-color="var(--color-background-selected)"
+  :hover
+    background-color="var(--color-background-selected)"
+
 style Item
-  padding-top=8 padding-bottom=8 padding-right=12 border-radius="var(--radius-lg)"
+  padding-top=8 padding-bottom=8 padding-right=12 border-radius="var(--radius-lg)" transition="background-color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+
+style ActiveItem
+  padding-top=8 padding-bottom=8 padding-right=12 border-radius="var(--radius-lg)" background-color="var(--color-background-selected)"
+  :hover
+    background-color="var(--color-background-selected)"
 
 style GroupItem
   padding-top=8 padding-bottom=8 padding-right=12 border-radius="var(--radius-lg)"
@@ -23,10 +40,16 @@ component Tabs
       column gap=2 margin="0 16px" padding-bottom=10 border-bottom="0.5px solid var(--color-border-default)"
         position="relative" z-index=1 box-shadow=(raised ? "0 4px 4px -4px rgba(0, 0, 0, 0.14)" : "none")
         for t in nav.tabs key=t.id
-          link href=t.href id=`${prefix}tab-${t.id}` testId=`${prefix}tab-${t.id}` aria-current=(t.id == tab ? "true" : "false") padding="8px 12px" border-radius="var(--radius-lg)" background-color=(t.id == tab ? "var(--color-background-selected)" : "transparent")
-            row align-items="center" gap=8
-              image t.icon aria-hidden=true width="1rem" height="1rem" color="var(--color-icon-default)"
-              text t.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)"
+          if t.id == tab
+            link href=t.href id=`${prefix}tab-${t.id}` testId=`${prefix}tab-${t.id}` aria-current="true" class=TabLinkActive
+              row align-items="center" gap=8
+                image t.icon aria-hidden=true width="1rem" height="1rem" color="var(--color-text-default)"
+                text t.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)"
+          else
+            link href=t.href id=`${prefix}tab-${t.id}` testId=`${prefix}tab-${t.id}` aria-current="false" class=TabLink
+              row align-items="center" gap=8
+                image t.icon aria-hidden=true width="1rem" height="1rem" color="var(--color-icon-default)"
+                text t.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)"
 
 component NavLink
   props
@@ -35,14 +58,24 @@ component NavLink
     prefix: string
     group: bool
   view
-    if item.route == current
-      link href=item.href aria-current="page" id=`${prefix}nav-${item.route}` testId=`${prefix}nav-${item.route}` class=(group ? GroupItem : Item) flex=1 min-width=0 padding-left=(12 + item.depth * 14) padding-right=(group ? 0 : 12) background-color=(group ? "transparent" : "var(--color-background-selected)")
-        row
-          text item.title font-size="var(--text-sm)" font-weight=(item.depth == 0 ? 500 : 400) line-height=1.4 color=(item.depth == 0 ? "var(--color-text-default)" : "var(--color-text-secondary)")
+    if group
+      if item.route == current
+        link href=item.href aria-current="page" id=`${prefix}nav-${item.route}` testId=`${prefix}nav-${item.route}` class=GroupItem flex=1 min-width=0 padding-left=12 padding-right=0
+          row
+            text item.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)"
+      else
+        link href=item.href id=`${prefix}nav-${item.route}` testId=`${prefix}nav-${item.route}` class=GroupItem flex=1 min-width=0 padding-left=12 padding-right=0
+          row
+            text item.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)"
     else
-      link href=item.href id=`${prefix}nav-${item.route}` testId=`${prefix}nav-${item.route}` class=(group ? GroupItem : Item) flex=1 min-width=0 padding-left=(12 + item.depth * 14) padding-right=(group ? 0 : 12)
-        row
-          text item.title font-size="var(--text-sm)" font-weight=(item.depth == 0 ? 500 : 400) line-height=1.4 color=(item.depth == 0 ? "var(--color-text-default)" : "var(--color-text-secondary)")
+      if item.route == current
+        link href=item.href aria-current="page" id=`${prefix}nav-${item.route}` testId=`${prefix}nav-${item.route}` class=ActiveItem flex=1 min-width=0 padding-left=(item.depth == 0 ? 12 : 10) padding-right=12
+          row
+            text item.title font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-default)"
+      else
+        link href=item.href id=`${prefix}nav-${item.route}` testId=`${prefix}nav-${item.route}` class=Item flex=1 min-width=0 padding-left=(item.depth == 0 ? 12 : 10) padding-right=12
+          row
+            text item.title font-size="var(--text-sm)" font-weight=(item.depth == 0 ? 500 : 400) line-height=1.4 color=(item.depth == 0 ? "var(--color-text-default)" : "var(--color-text-secondary)")
 
 component Sidebar
   props
@@ -60,7 +93,7 @@ component Sidebar
           for g in nav.groups.filter(x => x.tab == tab) key=g.id
             column gap=2 -exact-layout-transition=(still ? "none" : "250ms cubic-bezier(0.23, 1, 0.32, 1)")
               if nav.groups.filter(x => x.tab == g.tab).length > 1
-                text g.title text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 line-height=1 letter-spacing="-0.5px" color="var(--color-text-secondary)" padding="8px 12px"
+                text g.title text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 line-height=1 letter-spacing="-0.25px" color="var(--color-text-secondary)" padding="8px 12px"
               for i in g.items.filter(x => x.depth == 0) key=i.id
                 if i.children > 0
                   column -exact-layout-transition=(still ? "none" : "250ms cubic-bezier(0.23, 1, 0.32, 1)")
@@ -73,7 +106,7 @@ component Sidebar
                           :hover
                             background-color="transparent"
                           image "symbol:icon.chevronleft" aria-hidden=true width="1rem" height="1rem" color="var(--color-icon-default)" transition=(still ? "none" : "rotate 200ms cubic-bezier(0.23, 1, 0.32, 1)") rotate=(isOpen(i.route, toggled) ? "90deg" : "270deg")
-                    column overflow="hidden" inert=(not isOpen(i.route, toggled)) max-height=(isOpen(i.route, toggled) ? `${i.children * 64}px` : "0px") opacity=(isOpen(i.route, toggled) ? 1 : 0) -exact-layout-transition=(still ? "none" : "250ms cubic-bezier(0.23, 1, 0.32, 1)") transition=(still ? "opacity 120ms ease-out" : "opacity 200ms cubic-bezier(0.23, 1, 0.32, 1)")
+                    column overflow="hidden" inert=(not isOpen(i.route, toggled)) max-height=(isOpen(i.route, toggled) ? `${i.children * 64}px` : "0px") opacity=(isOpen(i.route, toggled) ? 1 : 0) margin-left=14 padding-left=6 border-left=(isOpen(i.route, toggled) ? "0.5px solid var(--color-border-default)" : "0.5px solid transparent") -exact-layout-transition=(still ? "none" : "250ms cubic-bezier(0.23, 1, 0.32, 1)") transition=(still ? "opacity 120ms ease-out" : "opacity 200ms cubic-bezier(0.23, 1, 0.32, 1)")
                       for c in g.items.filter(x => x.parent == i.route) key=c.id
                         view display="flex" testId=(isOpen(i.route, toggled) ? `${prefix}nav-open-${c.route}` : `${prefix}nav-item-${c.route}`)
                           NavLink(item=c, current=current, prefix=prefix, group=false)

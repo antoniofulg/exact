@@ -251,6 +251,49 @@ shape ShownPage
   home: bool
   holding: bool
 
+style ShellIconButton
+  display="flex" align-items="center" justify-content="center" width=32 height=32 border-radius="var(--radius-lg)" color="var(--color-icon-default)" transition="background-color 120ms ease, color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+    color="var(--color-text-default)"
+  :active
+    background-color="var(--color-background-selected)"
+    -exact-press-scale=0.95
+
+style SearchTrigger
+  flex=1 display="flex" align-items="center" gap=8 height=36 box-sizing="border-box" padding="0 8px 0 10px"
+  border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)"
+  background-color="var(--color-background-default)" box-shadow="0 1px 2px rgba(0, 0, 0, 0.04)"
+  transition="background-color 120ms ease, border-color 120ms ease"
+  :hover
+    background-color="var(--color-background-subtle)"
+    border-color="var(--color-border-hover)"
+  :active
+    background-color="var(--color-background-element)"
+
+style MobileMenuButton
+  padding="6px 12px" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)"
+  background-color="var(--color-background-subtle)" transition="background-color 120ms ease, border-color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+    border-color="var(--color-border-hover)"
+
+style SearchHitItem
+  display="block" border-radius="var(--radius-lg)" transition="background-color 100ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+
+style SearchHitSelected
+  display="block" border-radius="var(--radius-lg)" background-color="var(--color-background-element)" transition="background-color 100ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+
+style SearchCloseButton
+  position="absolute" right=8 display="flex" align-items="center" justify-content="center" width=28 height=28 border-radius="var(--radius-full)" color="var(--color-icon-tertiary)" transition="background-color 120ms ease, color 120ms ease"
+  :hover
+    background-color="var(--color-background-element)"
+    color="var(--color-text-default)"
+
 component App
   resource page = loadPage(top(nav).name) as shape Page else empty()
   // While the next page's module downloads, keep the already-mounted outgoing route in place so the detail pane
@@ -560,7 +603,7 @@ component App
       // The article's border and corners, and the screen's background outside them, fixed over the page. The page's
       // background is the article's, so scrolling past either end moves only the article's text. In the narrow layout
       // the box is larger than the window, so its edges, and what lies outside them, are off-screen.
-      view pointer-events="none" position="fixed" border="1px solid var(--color-border-secondary)" border-radius="var(--radius-xl)" box-shadow="0 0 0 10000px var(--color-background-screen)" testId="page-frame"
+      view pointer-events="none" position="fixed" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-xl)" box-shadow="0 0 0 10000px var(--color-background-screen)" testId="page-frame"
         -exact-layout-transition=(not sliding or still ? "none" : sidebar ? "240ms cubic-bezier(0.32, 0.72, 0, 1)" : "200ms cubic-bezier(0.32, 0.72, 0, 1)")
         top=`calc(16px - ${below(wideFrom(), "100vh")})` right=`calc(16px - ${below(wideFrom(), "100vw")})` bottom=`calc(16px - ${below(wideFrom(), "100vh")})`
         left=`calc(${sidebar ? 266 : 56}px + var(--exact-safe-area-inset-left) - ${below(wideFrom(), "100vw")})`
@@ -568,18 +611,21 @@ component App
       // the page (31 points on an open iPhone Duo), so a bar padded by it would grow and jump as the reader scrolls. The
       // collapsed toolbar is a small field over the bar's middle, clear of its controls.
       header appearance="none" inert=wide display="flex" align-items="center" justify-content="space-between" overflow="hidden" position="fixed" top=0 left=0 right=0
-        height=below(wideFrom(), "57px") padding="0 calc(16px + var(--exact-safe-area-inset-right)) 0 calc(16px + var(--exact-safe-area-inset-left))" border-bottom="1px solid var(--color-border-secondary)" background-color="var(--color-background-default)"
+        height=below(wideFrom(), "57px") padding="0 calc(16px + var(--exact-safe-area-inset-right)) 0 calc(16px + var(--exact-safe-area-inset-left))" border-bottom="0.5px solid var(--color-border-default)" background-color="var(--color-background-default)"
         link href="/" class=Hit testId="home-bar"
           row align-items="center" gap=8
             image "symbol:icon.exactmarksmall" aria-hidden=true width="1.65625rem" height="0.96875rem" color="var(--color-text-default)"
-            text "Exact Docs" font-size="var(--text-base)" font-weight=600 color="var(--color-text-default)"
-        row gap=8 align-items="center"
-          button press=openSearch appearance="none" aria-keyshortcuts="Meta+K Control+K" aria-label="Search the docs" padding=6 border-radius="var(--radius-lg)" testId="search-bar"
-            image "symbol:icon.search" aria-hidden=true width="1.2rem" height="1.2rem" color="var(--color-icon-default)"
-          button press=toggleMenu appearance="none" aria-expanded=menu aria-controls="site-menu" padding="6px 12px" border="1px solid var(--color-border-secondary)" border-radius="var(--radius-lg)" testId="menu"
+            row align-items="center" gap=6
+              text "Exact" font-size="var(--text-base)" font-weight=600 letter-spacing="-0.02em" color="var(--color-text-default)"
+              text "/" aria-hidden=true font-size="var(--text-sm)" color="var(--color-text-quaternary)"
+              text "Docs" font-size="var(--text-base)" font-weight=500 color="var(--color-text-secondary)"
+        row gap=6 align-items="center"
+          button press=openSearch appearance="none" aria-keyshortcuts="Meta+K Control+K" aria-label="Search the docs" class=ShellIconButton testId="search-bar"
+            image "symbol:icon.search" aria-hidden=true width="1.15rem" height="1.15rem"
+          button press=toggleMenu appearance="none" aria-expanded=menu aria-controls="site-menu" class=MobileMenuButton testId="menu"
             row gap=6 align-items="center"
-              image (menu ? "symbol:icon.xclose" : "symbol:icon.menu") aria-hidden=true width="1.05rem" height="1.05rem" color="var(--color-icon-default)"
-              text (menu ? "Close" : "Menu") font-size="var(--text-sm)"
+              image (menu ? "symbol:icon.xclose" : "symbol:icon.menu") aria-hidden=true width="1rem" height="1rem" color="var(--color-icon-default)"
+              text (menu ? "Close" : "Menu") font-size="var(--text-sm)" font-weight=500 color="var(--color-text-default)"
       // The sidebar and the rail keep their controls clear of the left safe area, beside the sensor housing in landscape.
       // Both keep their widths and the sidebar moves by `left`: a rail that narrowed would re-centre its icons past the
       // window's edge, and a layout transition on `left` keeps step with the frame's when a toggle reverses midway.
@@ -587,19 +633,21 @@ component App
         -exact-layout-transition=(not sliding or still ? "none" : sidebar ? "240ms cubic-bezier(0.32, 0.72, 0, 1)" : "200ms cubic-bezier(0.32, 0.72, 0, 1)")
         transition=(not sidebarAnimated ? "none" : still ? (sidebar ? "opacity 120ms cubic-bezier(0.23, 1, 0.32, 1)" : "none") : sidebar ? "opacity 160ms 60ms cubic-bezier(0.23, 1, 0.32, 1)" : "opacity 100ms cubic-bezier(0.23, 1, 0.32, 1)")
         overflow="hidden" inert=(not wide or not sidebar) testId=(sidebar ? "sidebar-shown" : "sidebar-hidden") position="fixed" top=0 bottom=0 left=(sidebar ? "0px" : "calc(-266px - var(--exact-safe-area-inset-left))")
-        row align-items="center" justify-content="space-between" padding="16px 24px 12px" width=266 box-sizing="border-box"
+        row align-items="center" justify-content="space-between" padding="14px 16px 8px 20px" width=266 box-sizing="border-box"
           link href="/" class=Hit testId="home"
             row align-items="center" gap=8
               image "symbol:icon.exactmarksmall" aria-hidden=true width="1.65625rem" height="0.96875rem" color="var(--color-text-default)"
-              text "Exact Docs" font-size="var(--text-base)" font-weight=600 color="var(--color-text-default)"
-          button press=toggleSidebar appearance="none" aria-label="Hide the sidebar" title="Hide the sidebar" padding=8 border-radius="var(--radius-lg)" testId="sidebar-hide"
-            image "symbol:icon.sidebar" aria-hidden=true font-size="var(--text-base)" color="var(--color-icon-default)"
-        row padding="10px 16px" width=266 box-sizing="border-box"
-          button press=openSearch appearance="none" aria-keyshortcuts="Meta+K Control+K" testId="search-open"
-            flex=1 display="flex" align-items="center" gap=8 height=36 box-sizing="border-box" padding="0 16px 0 8px" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)" background-color="var(--color-background-default)" box-shadow="0 1px 2px rgba(0, 0, 0, 0.05), 0 1px 3px rgba(0, 0, 0, 0.024)"
-            image "symbol:icon.search" aria-hidden=true width="1.25rem" height="1.25rem" color="var(--color-icon-default)"
+              row align-items="center" gap=6
+                text "Exact" font-size="var(--text-base)" font-weight=600 letter-spacing="-0.02em" color="var(--color-text-default)"
+                text "/" aria-hidden=true font-size="var(--text-sm)" color="var(--color-text-quaternary)"
+                text "Docs" font-size="var(--text-base)" font-weight=500 color="var(--color-text-secondary)"
+          button press=toggleSidebar appearance="none" aria-label="Hide the sidebar" title="Hide the sidebar" class=ShellIconButton testId="sidebar-hide"
+            image "symbol:icon.sidebar" aria-hidden=true font-size="var(--text-base)"
+        row padding="8px 16px 10px" width=266 box-sizing="border-box"
+          button press=openSearch appearance="none" aria-keyshortcuts="Meta+K Control+K" class=SearchTrigger testId="search-open"
+            image "symbol:icon.search" aria-hidden=true width="1.05rem" height="1.05rem" color="var(--color-icon-default)"
             text "Search" flex=1 text-align="left" font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-secondary)"
-            text "⌘K" aria-hidden=true font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-secondary)"
+            text "⌘K" aria-hidden=true font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 line-height=1 color="var(--color-text-secondary)" padding="4px 7px" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)" background-color="var(--color-background-subtle)"
         row width=266 box-sizing="border-box"
           Tabs(nav=site, tab=tab, prefix="", raised=navScrolled)
         scroll scroll=scrollNav flex=1 min-height=0 min-width=266 box-sizing="border-box" overflow-x="hidden" overscroll-behavior="contain" padding-bottom="var(--exact-safe-area-inset-bottom)" testId="sidebar-list"
@@ -607,11 +655,11 @@ component App
             Sidebar(nav=site, current=top(nav).name, tab=tab, toggled=navToggled, toggle=toggleNav, prefix="", still=still)
       column width=atLeast(wideFrom(), "calc(48px + var(--exact-safe-area-inset-left))") box-sizing="border-box" padding-left=atLeast(wideFrom(), "var(--exact-safe-area-inset-left)") translate=(still or not sidebar ? "0px 0" : "-6px 0") opacity=(sidebar ? 0 : 1) pointer-events=(sidebar ? "none" : "auto")
         transition=(not sidebarAnimated ? "none" : still ? (sidebar ? "none" : "opacity 120ms cubic-bezier(0.23, 1, 0.32, 1)") : sidebar ? "opacity 70ms cubic-bezier(0.23, 1, 0.32, 1), translate 100ms cubic-bezier(0.23, 1, 0.32, 1)" : "opacity 140ms 80ms cubic-bezier(0.23, 1, 0.32, 1), translate 160ms 80ms cubic-bezier(0.23, 1, 0.32, 1)")
-        overflow="hidden" inert=(not wide or sidebar) padding-top=18 align-items="center" testId=(sidebar ? "sidebar-rail" : "sidebar-rail-shown") position="fixed" top=0 bottom=0 left=0
-        button press=toggleSidebar appearance="none" aria-label="Show the sidebar" title="Show the sidebar" padding=6 border-radius="var(--radius-lg)" testId="sidebar-show"
-          image "symbol:icon.sidebar" aria-hidden=true font-size="var(--text-base)" color="var(--color-icon-default)"
-        button press=openSearch appearance="none" aria-keyshortcuts="Meta+K Control+K" aria-label="Search the docs" title="Search" padding=6 margin-top=8 border-radius="var(--radius-lg)" testId="search-rail"
-          image "symbol:icon.search" aria-hidden=true width="1.2rem" height="1.2rem" color="var(--color-icon-default)"
+        overflow="hidden" inert=(not wide or sidebar) padding-top=14 align-items="center" gap=6 testId=(sidebar ? "sidebar-rail" : "sidebar-rail-shown") position="fixed" top=0 bottom=0 left=0
+        button press=toggleSidebar appearance="none" aria-label="Show the sidebar" title="Show the sidebar" class=ShellIconButton testId="sidebar-show"
+          image "symbol:icon.sidebar" aria-hidden=true font-size="var(--text-base)"
+        button press=openSearch appearance="none" aria-keyshortcuts="Meta+K Control+K" aria-label="Search the docs" title="Search" class=ShellIconButton testId="search-rail"
+          image "symbol:icon.search" aria-hidden=true width="1.1rem" height="1.1rem"
       if menu and not wide
         scroll id="site-menu" background-color="var(--color-background-screen)" testId="site-menu" position="fixed" top=below(wideFrom(), "57px") left=0 right=0 bottom=0
           overscroll-behavior="contain" padding="0 var(--exact-safe-area-inset-right) var(--exact-safe-area-inset-bottom) var(--exact-safe-area-inset-left)"
@@ -620,47 +668,48 @@ component App
           Sidebar(nav=site, current=top(nav).name, tab=tab, toggled=navToggled, toggle=toggleNav, prefix="menu-", still=still)
       dialog id="search" close=searchClosed closedby="any" aria-label="Search the docs" padding=0 margin=0 left="50%" transform="translate(-50%, -50%)"
         top="calc(45vh + clamp(0px, (789px - 100vw) * 1000, 5vh))" height="calc(75vh + clamp(0px, (789px - 100vw) * 1000, 21vh))" width="calc(max(40vw, 680px) + clamp(0px, (789px - 100vw) * 1000, max(0px, 96vw - max(40vw, 680px))) - clamp(0px, (789px - 100vw) * 1000, max(0px, max(40vw, 680px) - 96vw)))" max-width="none" max-height="none" overflow="hidden"
-        border="1px solid var(--color-border-default)" border-radius=40 background-color="var(--color-background-default)" color="var(--color-text-default)" font-family="var(--font-sans)"
+        border="0.5px solid var(--color-border-default)" border-radius="var(--radius-2xl)" box-shadow="0 20px 50px rgba(0, 0, 0, 0.16), 0 4px 12px rgba(0, 0, 0, 0.06)" background-color="var(--color-background-default)" color="var(--color-text-default)" font-family="var(--font-sans)"
         if searchOpen
           column height="100%"
-            row padding="0 16px" border-bottom="1px solid var(--color-border-secondary)"
-              row position="relative" flex=1 align-items="center" margin="16px 0 12px"
+            row padding="12px 14px" border-bottom="0.5px solid var(--color-border-secondary)"
+              row position="relative" flex=1 align-items="center"
                 input id="search-input" role="combobox" aria-expanded=(hits.length > 0) aria-controls="search-hits"
-                  aria-activedescendant=(match hits.at(chosen) { case some(h) => `search-hit-${h.id}`, case none => "" }) type="text" value=query input=ask key=searchKey placeholder="Search…" aria-label="Search the docs" testId="search-input"
-                  flex=1 min-width=0 min-height=46 box-sizing="border-box" padding="0 40px" font-size="var(--text-base)" border="1px solid var(--color-border-default)" border-radius=24 outline="none" background-color="transparent" color="var(--color-text-default)"
-                image "symbol:icon.search" aria-hidden=true position="absolute" left=13 width="1.2rem" height="1.2rem" color="var(--color-icon-tertiary)"
-                button press=clearOrClose appearance="none" aria-label=(query != "" ? "Clear search" : "Close search") position="absolute" right=9 padding=4 border-radius="var(--radius-full)" testId="search-close"
-                  image "symbol:icon.xclose" aria-hidden=true width="1.2rem" height="1.2rem" color="var(--color-icon-tertiary)"
+                  aria-activedescendant=(match hits.at(chosen) { case some(h) => `search-hit-${h.id}`, case none => "" }) type="text" value=query input=ask key=searchKey placeholder="Search the docs…" aria-label="Search the docs" testId="search-input"
+                  flex=1 min-width=0 min-height=44 box-sizing="border-box" padding="0 40px" font-size="var(--text-base)" border="0.5px solid var(--color-border-default)" border-radius=12 outline="none" background-color="var(--color-background-subtle)" color="var(--color-text-default)"
+                image "symbol:icon.search" aria-hidden=true position="absolute" left=13 width="1.15rem" height="1.15rem" color="var(--color-icon-tertiary)"
+                button press=clearOrClose appearance="none" aria-label=(query != "" ? "Clear search" : "Close search") class=SearchCloseButton testId="search-close"
+                  image "symbol:icon.xclose" aria-hidden=true width="1.1rem" height="1.1rem"
             row height=2 flex-shrink=0
               if searching
                 progress aria-label="Searching" flex=1 height=2 testId="search-loading"
-            scroll flex=1 min-height=0 padding="0 16px 12px" overscroll-behavior="contain"
+            scroll flex=1 min-height=0 padding="8px 14px 12px" overscroll-behavior="contain"
               if query.trim().length == 1
-                text "Type at least two letters to search every page." padding="16px 8px" font-size="var(--text-sm)" color="var(--color-text-secondary)" testId="search-hint"
+                text "Type at least two letters to search every page." padding="16px 10px" font-size="var(--text-sm)" color="var(--color-text-secondary)" testId="search-hint"
               else if hits.length == 0 and not searching
-                text "No results found." padding="16px 8px" font-size="var(--text-sm)" color="var(--color-text-secondary)" testId="search-empty"
+                text "No results found." padding="16px 10px" font-size="var(--text-sm)" color="var(--color-text-secondary)" testId="search-empty"
               else
-                column id="search-hits" role="listbox" aria-label=(query.trim() == "" ? "Suggested pages" : "Search results") gap=8 padding-top=4
+                column id="search-hits" role="listbox" aria-label=(query.trim() == "" ? "Suggested pages" : "Search results") gap=10 padding-top=2
                   for s in results key=s.id
                     column role="group" aria-label=s.title gap=2 testId=`search-section-${s.id}`
-                      text s.title aria-hidden=true padding="8px 10px 4px" font-size="var(--text-xs)" font-weight=500 color="var(--color-text-secondary)"
+                      text s.title aria-hidden=true padding="6px 10px 4px" text-transform="uppercase" font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 letter-spacing="-0.25px" color="var(--color-text-secondary)"
                       for h in s.hits key=h.id
-                        link id=`search-hit-${h.id}` href=h.href role="option" aria-selected=(h.index == chosen) tabindex=-1 retainFocus=true display="block" padding=(h.nested ? "6px 10px 6px 42px" : "8px 10px") border-radius="var(--radius-lg)" background-color=(h.index == chosen ? "var(--color-background-element)" : "transparent") testId=`search-hit-${h.id}`
+                        link id=`search-hit-${h.id}` href=h.href role="option" aria-selected=(h.index == chosen) tabindex=-1 retainFocus=true class=(h.index == chosen ? SearchHitSelected : SearchHitItem) padding=(h.nested ? "6px 10px 6px 46px" : "9px 10px") testId=`search-hit-${h.id}`
                           if h.nested
                             row align-items="center" gap=8
-                              text "#" aria-hidden=true font-size="var(--text-xs)" color="var(--color-text-quaternary)"
+                              text "#" aria-hidden=true font-family="var(--font-mono)" font-size="var(--text-xs)" color="var(--color-text-quaternary)"
                               text font-size="var(--text-xs)" color="var(--color-text-default)" min-width=0
                                 Marked(parts=h.title)
                           else
                             row align-items="flex-start" gap=12
-                              image "symbol:icon.file" aria-hidden=true width="1.2rem" height="1.2rem" color="var(--color-icon-default)" margin-top=2
+                              view display="flex" align-items="center" justify-content="center" width=28 height=28 flex-shrink=0 border="0.5px solid var(--color-border-secondary)" border-radius="var(--radius-md)" background-color=(h.index == chosen ? "var(--color-background-default)" : "var(--color-background-subtle)")
+                                image "symbol:icon.file" aria-hidden=true width="0.95rem" height="0.95rem" color="var(--color-icon-default)"
                               column gap=2 flex=1 min-width=0
                                 text font-size="var(--text-sm)" font-weight=500 color="var(--color-text-default)"
                                   Marked(parts=h.title)
                                 if h.description.length > 0
-                                  text font-size="var(--text-xs)" color="var(--color-text-secondary)" line-clamp=2
+                                  text font-size="var(--text-xs)" line-height=1.45 color="var(--color-text-secondary)" line-clamp=2
                                     Marked(parts=h.description)
-            row align-items="center" gap=16 height=44 flex-shrink=0 padding="0 24px" border-top="1px solid var(--color-border-secondary)"
+            row align-items="center" gap=16 height=44 flex-shrink=0 padding="0 20px" border-top="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
               row align-items="center" gap=16 max-width="clamp(0px, (100vw - 768px) * 1000, 600px)" overflow-x="clip" min-width=0 margin-left=-1 white-space="nowrap" testId="search-keys"
                 row align-items="center" gap=6 padding-left=1
                   text "↵" class=Key

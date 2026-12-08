@@ -437,6 +437,15 @@ struct HeaderShape: Equatable {
                   + (HeaderShape.presented(group, segments: segments)?.placed ?? [])).filter(projects)
     }
 
+    private static let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
+
+    private static func isInteractiveSegments(_ seg: NodeView) -> Bool {
+        guard !seg.hiddenWhole else { return false }
+        let tabs = HeaderShape.titleTabs(seg)
+        return (!seg.cssVisibilityHidden && (seg.props["springload"] != nil || !seg.handlers.isDisjoint(with: dragEvents)))
+            || tabs.contains { !$0.hiddenWhole && !$0.cssVisibilityHidden && ($0.props["springload"] != nil || !$0.handlers.isDisjoint(with: dragEvents)) }
+    }
+
     /// The roles `rule` assigns and the elements that stay authored in the header
     /// (`appearance: none`, or an interactive tablist that declares `springload` or drag handlers).
     private static func authoredNodes(for rule: HeaderRule) -> (roles: [NodeView], authored: [NodeView]) {
@@ -444,13 +453,7 @@ struct HeaderShape: Equatable {
         // particular the title's tap target is not one of its bar items.
         let buttons = rule.items + rule.unseen
         let roles = buttons + rule.hosted + [rule.heading, rule.tap, rule.search, rule.segments].compactMap { $0 }
-        let dragEvents: Set<String> = ["drop", "dragenter", "dragover", "dragleave"]
-        let interactiveSegments: Bool = rule.segments.map { seg in
-            guard !seg.hiddenWhole else { return false }
-            let tabs = HeaderShape.titleTabs(seg)
-            return (!seg.cssVisibilityHidden && (seg.props["springload"] != nil || !seg.handlers.isDisjoint(with: dragEvents)))
-                || tabs.contains { !$0.hiddenWhole && !$0.cssVisibilityHidden && ($0.props["springload"] != nil || !$0.handlers.isDisjoint(with: dragEvents)) }
-        } ?? false
+        let interactiveSegments = rule.segments.map(isInteractiveSegments) ?? false
         let keeps = { (node: NodeView) in
             (node.wrote("appearance") && node.style["appearance"]?.string == "none")
                 || (interactiveSegments && node === rule.segments)
@@ -470,14 +473,53 @@ struct HeaderShape: Equatable {
         return (roles, authored)
     }
 
+    private static func holdsShownHeading(_ node: NodeView) -> Bool {
+        for child in node.authoredChildNodes {
+            guard child.style["display"]?.string != "none",
+                  child.props["popover"] == nil,
+                  child.props["semanticTag"] != "dialog" else { continue }
+            if child.isHeading || holdsShownHeading(child) { return true }
+        }
+        return false
+    }
+
+    /// Mirrors `kernel/src/bars.rs` `Walk::walk` role boundaries when `<header>` opts out
+    /// as a whole or `HeaderRule` returns `nil` (for example, multiple headings): never
+    /// descends into headings, search fields, tablists, bar buttons, or status readouts, and
+    /// ignores non-role text/box nodes so heading-count edits never flip `authoredBack`.
     private static func containsAuthoredNamedBack(_ node: NodeView, named back: String, optedOut: Bool) -> Bool {
         for child in node.authoredChildNodes {
             guard child.style["display"]?.string != "none",
                   child.props["popover"] == nil,
                   child.props["semanticTag"] != "dialog" else { continue }
             let childOptedOut = optedOut || (child.wrote("appearance") && child.style["appearance"]?.string == "none")
-            if child.props["id"] == back {
-                if childOptedOut { return true }
+            if child.isHeading {
+                if childOptedOut && child.props["id"] == back { return true }
+                continue
+            }
+            if (child.kind == "input" && child.props["type"] == "search")
+                || child.props["accessibilityRole"] == "tablist" {
+                let keptTablist = child.props["accessibilityRole"] == "tablist" && isInteractiveSegments(child)
+                if (childOptedOut || keptTablist) && child.props["id"] == back { return true }
+                continue
+            }
+            let isButton = child.kind == "button" || (child.kind == "control" && child.props["type"] == "button")
+            let hasPress = child.handlers.contains("press")
+            let hasCommands = child.presenter?.invocation(of: child).map { $0.opens || $0.action == .close } == true
+            let hasHref = child.props["href"]?.isEmpty == false
+            let isDisabledButton = isButton && child.props["accessibilityRole"] == "button" && child.disabled
+            let hasHeading = holdsShownHeading(child)
+            if hasPress || hasCommands || (hasHref && isButton && !hasHeading) || (isDisabledButton && !hasHeading) {
+                if hasPress && hasHeading {
+                    if childOptedOut && child.props["id"] == back { return true }
+                    if containsAuthoredNamedBack(child, named: back, optedOut: childOptedOut) { return true }
+                } else if childOptedOut && child.props["id"] == back {
+                    return true
+                }
+                continue
+            }
+            if child.props["accessibilityRole"] == "status" && !hasHeading {
+                if childOptedOut && child.props["id"] == back { return true }
                 continue
             }
             if containsAuthoredNamedBack(child, named: back, optedOut: childOptedOut) { return true }

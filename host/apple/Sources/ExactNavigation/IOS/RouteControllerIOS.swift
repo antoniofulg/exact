@@ -11,6 +11,8 @@ import ExactKit
 final class RouteNavigationItem: UINavigationItem {
     private weak var exactIncoming: UIAction?
     private weak var exactInstalled: UIAction?
+    private var exactClearPending = false
+    private var sawExternalWrite = false
     var onExternalBackActionWrite: ((UIAction?) -> Void)?
 
     @objc dynamic override var backAction: UIAction? {
@@ -19,7 +21,11 @@ final class RouteNavigationItem: UINavigationItem {
             super.backAction = newValue
             if let incoming = exactIncoming, newValue === incoming {
                 exactInstalled = super.backAction
+            } else if exactClearPending, newValue == nil {
+                exactClearPending = false
+                sawExternalWrite = false
             } else {
+                sawExternalWrite = true
                 onExternalBackActionWrite?(super.backAction)
             }
         }
@@ -28,16 +34,41 @@ final class RouteNavigationItem: UINavigationItem {
     func installExactBackAction(_ action: UIAction) -> (installed: UIAction?, replaced: Bool) {
         let previousIncoming = exactIncoming
         let previousInstalled = exactInstalled
+        let previousClear = exactClearPending
+        let previousExternal = sawExternalWrite
         exactIncoming = action
         exactInstalled = nil
+        exactClearPending = false
+        sawExternalWrite = false
         defer {
             exactIncoming = previousIncoming
             exactInstalled = previousInstalled
+            exactClearPending = previousClear
+            sawExternalWrite = previousExternal
         }
-        (self as UINavigationItem).backAction = action
+        self.backAction = action
         let current = super.backAction
         let replaced = exactInstalled == nil || current !== exactInstalled
         return (replaced ? nil : current, replaced)
+    }
+
+    func clearExactBackAction() -> Bool {
+        let previousIncoming = exactIncoming
+        let previousInstalled = exactInstalled
+        let previousClear = exactClearPending
+        let previousExternal = sawExternalWrite
+        exactIncoming = nil
+        exactInstalled = nil
+        exactClearPending = true
+        sawExternalWrite = false
+        defer {
+            exactIncoming = previousIncoming
+            exactInstalled = previousInstalled
+            exactClearPending = previousClear
+            sawExternalWrite = previousExternal
+        }
+        self.backAction = nil
+        return sawExternalWrite || super.backAction != nil
     }
 }
 
@@ -80,7 +111,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     }()
     override var navigationItem: UINavigationItem { exactNavigationItem }
     override var title: String? {
-        didSet { exactNavigationItem.title = title }
+        didSet { if title != oldValue { exactNavigationItem.title = title } }
     }
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.

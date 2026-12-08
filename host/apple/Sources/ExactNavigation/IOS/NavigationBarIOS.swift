@@ -1079,6 +1079,8 @@ extension NavigationHost {
         guard c.projected != signature || !c.hatched else { return }
         c.projected = signature
         guard presenter.session?.natives.hatchesConnected == true else { return }
+        let event: RouteHatchEvent = c.hatched ? .changed : .built
+        c.hatched = true
         #if os(iOS)
         let previousBackWrite = c.exactNavigationItem.onExternalBackActionWrite
         c.exactNavigationItem.onExternalBackActionWrite = { [weak c] current in
@@ -1089,13 +1091,10 @@ extension NavigationHost {
         }
         defer { c.exactNavigationItem.onExternalBackActionWrite = previousBackWrite }
         #endif
-        hatching(nav) { presenter.session?.natives.routeHatch(c.hatched ? .changed : .built, controller: c, navigation: nav, scroll: scroll,
+        hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
-        #if os(iOS)
-        c.exactNavigationItem.onExternalBackActionWrite = previousBackWrite
-        #endif
+        guard c.hatched, c.projected == signature else { return }
         afterHatch()
-        c.hatched = true
         c.ownedScroll = contentScroller(of: c)
         // A selection the hatch made can owe the edge passes before UIKit lays out the stack.
         if !changing, !moreChanging, !presenter.modalHost.inTransition { runOwedScrollEdges(of: c) }

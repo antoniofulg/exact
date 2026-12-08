@@ -301,8 +301,7 @@ extension NavigationHost {
         let wasWriting = route.writingBackAction
         route.writingBackAction = true
         defer { route.writingBackAction = wasWriting }
-        route.navigationItem.backAction = nil
-        return route.navigationItem.backAction != nil
+        return route.exactNavigationItem.clearExactBackAction()
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

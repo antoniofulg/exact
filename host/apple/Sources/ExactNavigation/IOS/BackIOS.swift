@@ -200,8 +200,6 @@ extension NavigationHost {
     /// action reusing this identifier is neither overwritten nor cleared.
     static let exactBackActionID = UIAction.Identifier("exact.navigation.back")
 
-    private final class ExactBackActionToken {}
-
     /// Route UIKit's navigation-bar Back tap through Exact before UIKit pops:
     /// track Back eligibility (`canGoBack`) apart from stack/split posture (`ownsBack`)
     /// so split expand/collapse preserves a hatch-cleared or hatch-owned `backAction`,
@@ -214,6 +212,7 @@ extension NavigationHost {
             route.pendingBackProjection = (canGoBack, ownsBack)
             return false
         }
+        route.backActionRequestEpoch &+= 1
         var changed = projectBackActionOnce(route, canGoBack: canGoBack, ownsBack: ownsBack)
         // Bound synchronous replay passes; carry any remaining observer-requested update to the next turn.
         var passes = 0
@@ -227,17 +226,17 @@ extension NavigationHost {
         if let overflow = route.pendingBackProjection {
             route.pendingBackProjection = nil
             let prepareEpoch = route.prepareEpoch
-            let writeEpoch = route.backActionWriteEpoch
+            let requestEpoch = route.backActionRequestEpoch
             DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak route] in
                 guard let self, presenter != nil, let route,
                       self.controllers[route.node.id] === route,
                       self.presenter.views[route.node.id] === route.node,
                       self.routeIDs.contains(route.node.id),
                       route.prepareEpoch == prepareEpoch,
-                      route.backActionWriteEpoch == writeEpoch else { return }
+                      route.backActionRequestEpoch == requestEpoch else { return }
                 if self.projectBackAction(route, canGoBack: overflow.canGoBack, ownsBack: overflow.ownsBack),
                    route.hatched, let source = route.projectedSource, let stack = route.stack {
-                    self.hatchRoute(route, in: stack, source: source, scroll: self.contentScrollView(of: route))
+                    self.hatchRouteReapplyingHeaderFamily(route, in: stack, source: source)
                 }
             }
         }
@@ -267,23 +266,17 @@ extension NavigationHost {
             // Clear `projected` before writing `backAction` so the outer `prepareRoutes` /
             // `syncSplitBack` runs `hatchRoute` once after the setter and any pending replay settle.
             route.projected = nil
-            let replacedByObserver = writeBackAction({ token in
-                UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = self.livePresenter, weak route] _ in
-                    _ = token
-                    guard let self, presenter != nil, let route else { return }
-                    self.backActionTriggered(from: route)
-                }
-            }, on: route)
-            if replacedByObserver {
+            let result = installExactBackAction(on: route)
+            if result.replaced {
                 route.projectedBackAction?.exactAction = nil
                 route.projectedBackAction?.overriddenByHatch = true
             } else {
-                route.projectedBackAction?.exactAction = route.navigationItem.backAction
+                route.projectedBackAction?.exactAction = result.installed
             }
             return true
         } else if existing != nil, state?.owns(existing) == true {
             route.projected = nil
-            let replacedByObserver = writeBackAction(nil, on: route)
+            let replacedByObserver = clearExactBackAction(on: route)
             route.projectedBackAction?.exactAction = nil
             if replacedByObserver {
                 route.projectedBackAction?.overriddenByHatch = true
@@ -293,28 +286,23 @@ extension NavigationHost {
         return false
     }
 
-    /// Assigns `navigationItem.backAction` while suppressing `hatchRoute`'s observer on Exact's own write.
-    /// Captures a weak token owned exclusively by Exact's action handler closure so ownership follows the
-    /// surviving action after UIKit's `copy` setter completes — distinguishing `.prior` observer writes
-    /// overwritten by Exact from post-set observer replacements without relying on KVO notification counts.
-    @discardableResult
-    private func writeBackAction(_ makeAction: ((ExactBackActionToken) -> UIAction)?, on route: RouteController) -> Bool {
+    private func installExactBackAction(on route: RouteController) -> (installed: UIAction?, replaced: Bool) {
         let wasWriting = route.writingBackAction
         route.writingBackAction = true
-        route.backActionWriteEpoch &+= 1
         defer { route.writingBackAction = wasWriting }
-        guard let makeAction else {
-            route.navigationItem.backAction = nil
-            return route.navigationItem.backAction != nil
+        let action = UIAction(title: "", identifier: Self.exactBackActionID) { [weak self, weak presenter = livePresenter, weak route] _ in
+            guard let self, presenter != nil, let route else { return }
+            self.backActionTriggered(from: route)
         }
-        weak var tokenRef: ExactBackActionToken?
-        autoreleasepool {
-            let token = ExactBackActionToken()
-            tokenRef = token
-            route.navigationItem.backAction = makeAction(token)
-        }
-        guard let installed = route.navigationItem.backAction else { return true }
-        return tokenRef == nil || installed.identifier != Self.exactBackActionID
+        return route.exactNavigationItem.installExactBackAction(action)
+    }
+
+    private func clearExactBackAction(on route: RouteController) -> Bool {
+        let wasWriting = route.writingBackAction
+        route.writingBackAction = true
+        defer { route.writingBackAction = wasWriting }
+        route.navigationItem.backAction = nil
+        return route.navigationItem.backAction != nil
     }
 
     /// Invoked when UIKit's navigation-bar Back button fires Exact's `backAction`.

@@ -662,19 +662,39 @@ extension NavigationHost {
                     (shape, bar) = barShape(of: c, in: columns.detail)
                     shows = bar != .hidden
                 }
-                hatchRoute(c, in: columns.detail, source: source, scroll: contentScrollView(of: c)) {
-                    if shows, c.titleInk.hasHeaderFamily, source.bar != .hidden, source.family == shape?.family,
-                       let family = shape.flatMap(HeaderFamily.init) {
-                        c.titleInk.updateFamily(family, shape: shape, route: c, bar: columns.detail.navigationBar,
-                                                color: shape?.heading?.ownUIColor("text_color"),
-                                                fonts: self.barFonts(of: shape, in: c),
-                                                transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
-                    }
-                }
+                hatchRouteReapplyingHeaderFamily(c, in: columns.detail, source: source, shape: shape, shows: shows)
             }
         }
         #endif
     }
+
+    #if os(iOS)
+    /// Run `hatchRoute` and reapply any active header `font_family` afterward so split posture
+    /// updates and deferred `backAction` overflow passes share the same completion path.
+    func hatchRouteReapplyingHeaderFamily(_ c: RouteController, in stack: UIViewController, source: BarSource,
+                                          shape: HeaderShape? = nil, shows: Bool? = nil) {
+        let nav = stack as? UINavigationController
+        let resolvedShape: HeaderShape?
+        let resolvedShows: Bool
+        if let shows {
+            resolvedShape = shape
+            resolvedShows = shows
+        } else {
+            let (computedShape, bar) = barShape(of: c, in: nav)
+            resolvedShape = computedShape
+            resolvedShows = bar != .hidden
+        }
+        hatchRoute(c, in: stack, source: source, scroll: contentScrollView(of: c)) {
+            if resolvedShows, c.titleInk.hasHeaderFamily, source.bar != .hidden, source.family == resolvedShape?.family,
+               let family = resolvedShape.flatMap(HeaderFamily.init) {
+                c.titleInk.updateFamily(family, shape: resolvedShape, route: c, bar: nav?.navigationBar,
+                                        color: resolvedShape?.heading?.ownUIColor("text_color"),
+                                        fonts: self.barFonts(of: resolvedShape, in: c),
+                                        transparent: RouteGeometry.transparentBar(c.node), afterHatch: true)
+            }
+        }
+    }
+    #endif
 
     private func authoredBack(of c: RouteController, shape: HeaderShape?) -> Bool {
         shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: c.pushed)
@@ -1060,35 +1080,19 @@ extension NavigationHost {
         c.projected = signature
         guard presenter.session?.natives.hatchesConnected == true else { return }
         #if os(iOS)
-        let beforeBackAction = c.navigationItem.backAction
-        let beforeWriteEpoch = c.backActionWriteEpoch
-        var kvoObservedWrite = false
-        // Update `overriddenByHatch` immediately inside KVO so nil-to-nil clears while `active == false`
-        // and re-entrant projections before `routeHatch` returns see the hatch's write at once.
-        // Because Apple does not formally guarantee KVO on UIKit properties, the post-hatch identity
-        // snapshot below also catches any value change if KVO does not notify.
-        let backObserver = c.navigationItem.observe(\.backAction, options: []) { item, _ in
-            guard !c.writingBackAction else { return }
-            kvoObservedWrite = true
+        let previousBackWrite = c.exactNavigationItem.onExternalBackActionWrite
+        c.exactNavigationItem.onExternalBackActionWrite = { [weak c] current in
+            guard let c, !c.writingBackAction else { return }
             if let projected = c.projectedBackAction {
-                c.projectedBackAction?.overriddenByHatch = !projected.owns(item.backAction)
+                c.projectedBackAction?.overriddenByHatch = !projected.owns(current)
             }
         }
-        defer { backObserver.invalidate() }
+        defer { c.exactNavigationItem.onExternalBackActionWrite = previousBackWrite }
         #endif
         hatching(nav) { presenter.session?.natives.routeHatch(c.hatched ? .changed : .built, controller: c, navigation: nav, scroll: scroll,
                                                               key: c.key, dataset: dataset) }
         #if os(iOS)
-        backObserver.invalidate()
-        if !kvoObservedWrite, let projected = c.projectedBackAction {
-            if c.backActionWriteEpoch == beforeWriteEpoch {
-                if c.navigationItem.backAction !== beforeBackAction {
-                    c.projectedBackAction?.overriddenByHatch = !projected.owns(c.navigationItem.backAction)
-                }
-            } else if projected.active ? !projected.owns(c.navigationItem.backAction) : c.navigationItem.backAction != nil {
-                c.projectedBackAction?.overriddenByHatch = true
-            }
-        }
+        c.exactNavigationItem.onExternalBackActionWrite = previousBackWrite
         #endif
         afterHatch()
         c.hatched = true

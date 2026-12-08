@@ -486,23 +486,25 @@ struct HeaderShape: Equatable {
     }
 
     /// Whether `route`'s header keeps the named Back control authored, evaluated
-    /// independently of `navigationBar="none"`, `navigationHatch` `showsBar`, and
-    /// `HeaderRule`'s single-heading constraint (for explicit `appearance: none` on
-    /// the header, an ancestor, or the Back control itself) so hidden-to-shown or
-    /// multi-heading transitions do not flap `canGoBack` or `hidesBackButton`.
+    /// independently of `navigationBar="none"` and `navigationHatch` `showsBar` so
+    /// hidden-to-shown transitions never flap `canGoBack` or `hidesBackButton`.
+    /// Runs `HeaderRule` first on headers it recognizes so visibility flips use the
+    /// exact same role/subtree rules as `HeaderShape.init`, falling back to a direct
+    /// opt-out scan only when `<header>` opts out as a whole or `HeaderRule` returns nil.
     static func hasAuthoredBack(of route: NodeView, back: String?, backIsUIKits: Bool) -> Bool {
         guard let back = NavigationBack.name(back),
               let header = route.childNodes.first,
               header.props["semanticTag"] == "header",
               header.style["display"]?.string != "none" else { return false }
-        if containsAuthoredNamedBack(header, named: back, optedOut: HeaderRule.keepsAuthoredHeader(route)) {
-            return true
+        let optedOutHeader = HeaderRule.keepsAuthoredHeader(route)
+        if !optedOutHeader,
+           let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) {
+            let (roles, authored) = Self.authoredNodes(for: rule)
+            return roles.contains { node in
+                node.props["id"] == back && authored.contains { Self.inside(node, $0) }
+            }
         }
-        guard let rule = HeaderRule(route: route, back: back, backIsPlatforms: backIsUIKits, projected: false) else { return false }
-        let (roles, authored) = Self.authoredNodes(for: rule)
-        return roles.contains { node in
-            node.props["id"] == back && authored.contains { Self.inside(node, $0) }
-        }
+        return containsAuthoredNamedBack(header, named: back, optedOut: optedOutHeader)
     }
 
     /// Whether `node` is `box` or inside it in the authored tree, where an

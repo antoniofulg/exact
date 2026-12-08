@@ -4,6 +4,43 @@ import UIKit
 import ExactKit
 
 #if os(iOS)
+/// Tracks Exact's own `backAction` installs inside UIKit's setter before post-KVO observers run,
+/// so a post-set wrapper retaining Exact's original action and reusing `exactBackActionID` is
+/// never misclassified as Exact-owned, and external writes (including nil-to-nil) are observed
+/// directly without relying on Foundation KVO delivery.
+final class RouteNavigationItem: UINavigationItem {
+    private weak var exactIncoming: UIAction?
+    private weak var exactInstalled: UIAction?
+    var onExternalBackActionWrite: ((UIAction?) -> Void)?
+
+    @objc dynamic override var backAction: UIAction? {
+        get { super.backAction }
+        set {
+            super.backAction = newValue
+            if let incoming = exactIncoming, newValue === incoming {
+                exactInstalled = super.backAction
+            } else {
+                onExternalBackActionWrite?(super.backAction)
+            }
+        }
+    }
+
+    func installExactBackAction(_ action: UIAction) -> (installed: UIAction?, replaced: Bool) {
+        let previousIncoming = exactIncoming
+        let previousInstalled = exactInstalled
+        exactIncoming = action
+        exactInstalled = nil
+        defer {
+            exactIncoming = previousIncoming
+            exactInstalled = previousInstalled
+        }
+        (self as UINavigationItem).backAction = action
+        let current = super.backAction
+        let replaced = exactInstalled == nil || current !== exactInstalled
+        return (replaced ? nil : current, replaced)
+    }
+}
+
 struct ProjectedBackAction {
     /// Whether Back was eligible from this route at the last projection (`canGoBack`).
     var allowed: Bool
@@ -36,15 +73,24 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// lifted into the bar; the content scroll view a hatch was handed.
     var projectedSource: BarSource?, projected: HatchSource?
     #if os(iOS)
+    let exactNavigationItem: RouteNavigationItem = {
+        let item = RouteNavigationItem(title: "")
+        item.title = nil
+        return item
+    }()
+    override var navigationItem: UINavigationItem { exactNavigationItem }
+    override var title: String? {
+        didSet { exactNavigationItem.title = title }
+    }
     var backHistory: BackHistory?
     /// Exact's last projected `backAction` state; separates Back eligibility from stack/split posture.
     var projectedBackAction: ProjectedBackAction?
-    /// True while Exact itself assigns `navigationItem.backAction` so `hatchRoute`'s observer ignores Exact's own re-entrant writes.
+    /// True while Exact itself assigns `navigationItem.backAction` so `hatchRoute` ignores Exact's own re-entrant writes.
     var writingBackAction = false
     /// Latest `(canGoBack, ownsBack)` requested while `writingBackAction` is true; replayed once the setter returns.
     var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool)?
-    /// Incremented whenever Exact itself assigns `navigationItem.backAction`.
-    var backActionWriteEpoch: UInt64 = 0
+    /// Incremented on every non-reentrant `projectBackAction` entry so a newer projection cancels any queued overflow turn.
+    var backActionRequestEpoch: UInt64 = 0
     /// Incremented at each `prepareRoutes` entry for this route to detect re-entrant trait updates.
     var prepareEpoch: UInt64 = 0
     #endif

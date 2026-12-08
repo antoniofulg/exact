@@ -545,7 +545,7 @@ test('small labels have at least 4.5:1 contrast in light and dark (WCAG 1.4.3)',
       const leaf = (scope, text) => [...document.querySelectorAll(`${scope} *`)].find(node => !node.childElementCount && node.textContent.trim() === text);
       return labels.map(([scope, text]) => [text, leaf(scope, text) ? contrast(leaf(scope, text)) : 'missing']);
     }, labels);
-    const onPage = await ratios([['body', 'Previous'], ['body', 'Next'], ['body', 'Is this helpful?'], ['body', 'On this page'], ['[data-testid="search-open"]', '⌘K'], ['[data-testid="sidebar-shown"]', 'Get started']]);
+    const onPage = await ratios([['body', 'Previous'], ['body', 'Next'], ['body', 'Is this helpful?'], ['body', 'On this page'], ['[data-testid="search-open"]', '⌘'], ['[data-testid="search-open"]', 'K'], ['[data-testid="sidebar-shown"]', 'Get started']]);
     await page.getByTestId('search-open').click();
     await page.getByTestId('search-section-Get started').waitFor();
     const inDialog = await ratios(['Home › Get started', 'to select', 'to navigate', 'to close', 'Search by'].map(text => ['dialog', text]));

@@ -475,3 +475,182 @@ component App
     after(&mut p, 250.0);
     assert_eq!(sample(&mut p), 0);
 }
+
+/// The last keyboard request emitted to the shell: `(state, field)`.
+pub(super) fn keyboard_request(p: &mut Presenter<()>) -> Option<(i32, i32)> {
+    p.tell_shell();
+    let words = p.take_requests()?;
+    let (mut at, mut last) = (0, None);
+    while at + 3 <= words.len() {
+        if words[at] == 6 {
+            last = Some((words[at + 3], words[at + 4]));
+        }
+        at += 3 + words[at + 2] as usize;
+    }
+    last
+}
+
+#[test]
+fn an_authored_entrance_autofocuses_and_requests_keyboard_on_landing() {
+    let source = r##"routes nav
+  home "/"
+    search "/search"
+keyframes enter
+  from translate="50% 0"
+style Slides
+  ::view-transition-new
+    animation="enter 400ms linear both"
+component App
+  state q = ""
+  action open
+    nav = push(nav, "/search")
+  action edit(v: string)
+    q = v
+  view
+    main navigationKey=`${top(nav).id}` viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` testId="route-home" position="absolute" inset=0 background-color="#ffffff"
+            button press=open testId="open" height=40
+              text "Open"
+        if e.name == "search"
+          column navigationKey=`${e.id}` class=Slides testId="route-search" position="absolute" inset=0 background-color="#ffffff"
+            input id="search-input" testId="search-input" value=q input=edit autofocus=true height=44
+"##;
+    // Phone shell with bars (Android).
+    let mut p = phone_source(source);
+    p.serve_requests();
+    let _ = keyboard_request(&mut p);
+    tap(&mut p, "open");
+    after(&mut p, 200.0);
+    assert!(p.stage_moving() && inert(&p, "route-search"));
+    assert_eq!(
+        p.focus(),
+        None,
+        "arriving route stays unfocused mid-entrance"
+    );
+    assert_eq!(keyboard_request(&mut p), None);
+
+    // On the landing tick itself, autofocus takes focus and emits the keyboard request.
+    let field = id(&p, "search-input");
+    p.tick(p.host().now() + 250.0);
+    assert!(!p.stage_moving() && !inert(&p, "route-search"));
+    assert_eq!(p.focus(), Some(field));
+    assert_eq!(keyboard_request(&mut p), Some((1, 0)));
+
+    // Desktop painted shell without bars plays ::view-transition-new too.
+    let mut desktop = boot_source(source);
+    desktop.frame();
+    assert!(!desktop.stage_presents());
+    tap(&mut desktop, "open");
+    after(&mut desktop, 200.0);
+    assert!(desktop.stage_moving());
+    assert_eq!(desktop.focus(), None);
+    let desktop_field = id(&desktop, "search-input");
+    desktop.tick(desktop.host().now() + 250.0);
+    assert!(!desktop.stage_moving());
+    assert_eq!(desktop.focus(), Some(desktop_field));
+}
+
+#[test]
+fn an_authored_entrance_defers_explicit_focus_until_landing_and_cancels_on_blur() {
+    let source = r##"routes nav
+  home "/"
+    search "/search"
+keyframes enter
+  from translate="50% 0"
+style Slides
+  ::view-transition-new
+    animation="enter 400ms linear both"
+component App
+  state q = ""
+  action open
+    nav = push(nav, "/search")
+    focus("target")
+  action cancel
+    blur()
+  action back
+    nav = back(nav)
+  action edit(v: string)
+    q = v
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` position="absolute" inset=0 background-color="#ffffff"
+            button press=open testId="open" height=40
+              text "Open"
+        if e.name == "search"
+          column navigationKey=`${e.id}` class=Slides position="absolute" inset=0 background-color="#ffffff"
+            input id="target" testId="target" value=q input=edit height=44
+            button press=cancel testId="cancel" height=40
+              text "Cancel"
+"##;
+    let mut p = phone_source(source);
+    tap(&mut p, "open");
+    after(&mut p, 200.0);
+    assert_eq!(p.focus(), None, "deferred focus waits while arriving");
+    let journal = crate::agent::handle(&mut p, r#"{"op":"logs"}"#);
+    assert!(
+        !journal.contains("refused"),
+        "focus during arrival must defer, not refuse: {journal}"
+    );
+    let target = id(&p, "target");
+    p.tick(p.host().now() + 250.0);
+    assert_eq!(p.focus(), Some(target));
+
+    // A blur before landing cancels the deferred focus.
+    back(&mut p);
+    after(&mut p, 500.0);
+    tap(&mut p, "open");
+    after(&mut p, 100.0);
+    p.blur_command(&[]);
+    p.tick(p.host().now() + 400.0);
+    assert_eq!(
+        p.focus(),
+        None,
+        "blur before landing must cancel deferred focus"
+    );
+}
+
+#[test]
+fn an_authored_entrance_without_autofocus_focuses_the_routes_header_heading_on_landing() {
+    let source = r##"routes nav
+  home "/"
+    detail "/detail"
+keyframes enter
+  from translate="50% 0"
+style Slides
+  ::view-transition-new
+    animation="enter 400ms linear both"
+component App
+  action open
+    nav = push(nav, "/detail")
+  view
+    main navigationKey=`${top(nav).id}` viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` position="absolute" inset=0 background-color="#ffffff"
+            button press=open testId="open" height=40
+              text "Open"
+        if e.name == "detail"
+          column navigationKey=`${e.id}` navigationBar="none" class=Slides testId="route-detail" position="absolute" inset=0 background-color="#ffffff"
+            header
+              text "Detail" role="heading" aria-level=1 testId="detail-heading"
+"##;
+    let mut p = phone_source(source);
+    tap(&mut p, "open");
+    after(&mut p, 200.0);
+    assert_eq!(
+        p.focus(),
+        None,
+        "inert arriving route does not take route focus yet"
+    );
+    let heading = id(&p, "detail-heading");
+    p.tick(p.host().now() + 250.0);
+    assert_eq!(
+        p.focus(),
+        Some(heading),
+        "header heading takes focus on landing"
+    );
+}

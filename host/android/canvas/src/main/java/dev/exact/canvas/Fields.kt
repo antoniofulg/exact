@@ -143,6 +143,8 @@ internal class Fields(context: Context) : FrameLayout(context) {
     private var wanted = 0
     private var wantedKeyboard = true
     private var wantedPreventScroll = false
+    private var pendingIme = 0
+    private var showSeq = 0
     private var scheduled = false
     private var flushing = false
     /** `x_log_fields=1` (exact2's EXACT_LOG_FIELDS): each edit told to exact2, with the composing region, to the log. */
@@ -208,8 +210,23 @@ internal class Fields(context: Context) : FrameLayout(context) {
     /** The fields leave the window: their reader is being made again (the activity starts after a stop), or their
      * activity goes. A field that loses the focus that way has not lost it in the app: exact2 is told nothing, and
      * asks the reader that comes for the focus and the keyboard again ([focus]). */
-    fun leaving() { away = true }
+    fun leaving() { away = true; pendingIme = 0; showSeq++ }
     private var away = false
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        if (wanted != 0) focus(wanted, wantedKeyboard, wantedPreventScroll)
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (!hasWindowFocus) return
+        if (wanted != 0) focus(wanted, wantedKeyboard, wantedPreventScroll)
+        else if (pendingIme != 0) {
+            val f = fields[pendingIme]
+            if (f != null && f.text.isFocused && !f.noKeyboard) showKeyboard(f) else pendingIme = 0
+        }
+    }
 
     /** The reader was made again: its stream draws these nodes anew, and Android has discarded what they held. */
     fun adopted(by: ExactView) {
@@ -791,12 +808,38 @@ internal class Fields(context: Context) : FrameLayout(context) {
                 return
             }
         }
-        wanted = 0
         if (keyboard && !f.noKeyboard) {
-            if (android.os.Build.VERSION.SDK_INT >= 30) f.text.windowInsetsController?.show(WindowInsets.Type.ime()) else Legacy.showKeyboard(f.text)
+            if (!f.text.isAttachedToWindow) return
+            wanted = 0
+            showKeyboard(f)
         } else {
+            wanted = 0
             hide()
         }
+    }
+
+    /** Show the soft keyboard bound to [f]'s editor: calling `windowInsetsController.show(ime())` before
+     * `InputMethodManager` has started input on a newly focused `EditText` opens the IME on `DecorView`'s dummy
+     * `InputConnection`, dropping keystrokes until `ViewRootImpl` rebinds it. */
+    private fun showKeyboard(f: Field) {
+        val token = ++showSeq
+        pendingIme = 0
+        if (tryShowKeyboard(f)) return
+        pendingIme = f.id
+        post {
+            if (showSeq != token || away || fields[f.id] !== f || !f.text.isFocused || f.noKeyboard) return@post
+            if (tryShowKeyboard(f)) pendingIme = 0
+        }
+    }
+
+    private fun tryShowKeyboard(f: Field): Boolean {
+        if (!imm.isActive(f.text)) imm.restartInput(f.text)
+        if (imm.showSoftInput(f.text, 0)) return true
+        if (android.os.Build.VERSION.SDK_INT >= 30 && imm.isActive(f.text)) {
+            f.text.windowInsetsController?.show(WindowInsets.Type.ime())
+            return true
+        }
+        return false
     }
 
     /** exact2 says no hosted field holds the focus: the one that did lets go of it and the keyboard goes. Where
@@ -804,6 +847,8 @@ internal class Fields(context: Context) : FrameLayout(context) {
      * lost it by another road may have left its keyboard up. */
     fun blur(down: Boolean = true) {
         wanted = 0
+        pendingIme = 0
+        showSeq++
         val f = focused
         if (f != null) yielded(f)
         if (f != null || down) hide()
@@ -812,12 +857,14 @@ internal class Fields(context: Context) : FrameLayout(context) {
     /** [f] lets go of the focus because exact2 took it away, so exact2 is told nothing. The reader's own view takes
      * the focus where it can, so keys go on to exact2. */
     private fun yielded(f: Field) {
+        pendingIme = 0
+        showSeq++
         quiet = true
         try { if (view?.requestFocus() != true) f.text.clearFocus() } finally { quiet = false }
         if (focused === f) focused = null
     }
 
-    private fun hide() { imm.hideSoftInputFromWindow(windowToken, 0) }
+    private fun hide() { pendingIme = 0; showSeq++; imm.hideSoftInputFromWindow(windowToken, 0) }
 
     /** A drag put the keyboard away ([Dismissal]): the field that holds the focus lets go of it, which exact2 hears
      * as the person's, and the keyboard goes. */

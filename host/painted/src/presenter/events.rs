@@ -459,6 +459,8 @@ impl<D: DataSource> Presenter<D> {
         if applies {
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
+            self.route_focus.pending = None;
+            self.route_focus.arrived = None;
             self.blur();
         }
     }
@@ -477,13 +479,9 @@ impl<D: DataSource> Presenter<D> {
         }
         let kernel = self.host.kernel();
         let shown = self.alert_roots();
-        let (hidden, inert) = self.host.route_visibility_to(id, &shown);
+        let (hidden, inert, arriving) = self.host.route_visibility_parts(id, &shown);
         if hidden || inert {
             return Some("not rendered");
-        }
-        // A flight's content takes no input until it lands, pointer or key.
-        if self.host.flying(id) {
-            return Some(crate::host::flights::IN_FLIGHT);
         }
         let region = self.host.content_region();
         let content = region.map(|r| r.binding().content);
@@ -517,7 +515,7 @@ impl<D: DataSource> Presenter<D> {
                 return Some("content region is not live");
             }
             if shown.contains(&node.id) {
-                return None;
+                break;
             }
             if node.props.str(PropId::SemanticTag) == Some("dialog")
                 || node.props.str(PropId::Popover).is_some()
@@ -525,6 +523,13 @@ impl<D: DataSource> Presenter<D> {
                 return Some("not rendered");
             }
             at = node.parent.and_then(|parent| kernel.node(parent));
+        }
+        // An arriving route's or flight's content takes no focus until it lands.
+        if arriving {
+            return Some(crate::navigation::ARRIVING);
+        }
+        if self.host.flying(id) {
+            return Some(crate::host::flights::IN_FLIGHT);
         }
         None
     }
@@ -578,8 +583,10 @@ impl<D: DataSource> Presenter<D> {
             Some(id) if !self.focusable(id) => "not focusable",
             Some(id) => {
                 if let Some(reason) = self.focus_refusal(id) {
-                    // A flying node is focused when it lands (`focus_landed`).
-                    if reason == crate::host::flights::IN_FLIGHT {
+                    // A flying or arriving node is focused when it lands (`focus_landed`).
+                    if reason == crate::host::flights::IN_FLIGHT
+                        || reason == crate::navigation::ARRIVING
+                    {
                         self.host.flights.focus = self.host.kernel().node(id).map(|n| n.key);
                         self.host.flights.focus_prevent_scroll = prevent_scroll;
                         return None;
@@ -713,8 +720,12 @@ impl<D: DataSource> Presenter<D> {
         if next.is_some() {
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
+            self.route_focus.pending = None;
         }
         let previous = self.focus;
+        if previous != next {
+            self.route_focus.arrived = None;
+        }
         if previous == next {
             if next.is_none() {
                 self.focus_state.moves = self.focus_state.moves.wrapping_add(1);

@@ -116,6 +116,9 @@ pub fn sheet_of(kinds: &[Presented], index: usize) -> Option<usize> {
         .filter(|i| kinds[*i] == Presented::Sheet)
 }
 
+/// Why a node inside an arriving route takes no focus until the entrance lands.
+pub(crate) const ARRIVING: &str = "in an arriving route";
+
 /// Hidden and inert, respectively, for each direct route child, `kinds`
 /// saying how each is presented. A route that shows what it sits over (a
 /// sheet, a route pushed inside one, a full-screen route with an authored
@@ -478,6 +481,19 @@ impl Navigation {
         lifted: bool,
         roots: &[ViewId],
     ) -> (bool, bool) {
+        let (hidden, inert, arriving) = self.visibility_with(kernel, id, lifted, roots, &[]);
+        (hidden, inert || arriving)
+    }
+
+    /// Like [`Navigation::visibility_to`], keeping an arriving route's temporary
+    /// inertness separate from permanent inertness so `focus()` can wait for it.
+    pub(crate) fn visibility_parts(
+        &self,
+        kernel: &Kernel,
+        id: ViewId,
+        lifted: bool,
+        roots: &[ViewId],
+    ) -> (bool, bool, bool) {
         self.visibility_with(kernel, id, lifted, roots, &[])
     }
 
@@ -571,11 +587,11 @@ impl Navigation {
         lifted: bool,
         roots: &[ViewId],
         shown: &[ViewId],
-    ) -> (bool, bool) {
+    ) -> (bool, bool, bool) {
         if self.climb_free(kernel, lifted) {
-            return (false, false);
+            return (false, false, false);
         }
-        let mut result = (false, false);
+        let mut result = (false, false, false);
         let mut at = Some(id);
         // Whether the climb has passed a shown popover, which a closed one
         // above it does not hide: the menu a shell shows in its own window,
@@ -596,10 +612,8 @@ impl Navigation {
             // What a shell's bar stands for shows in the bar, not the page.
             let gone = closed || lifted && self.lifted.contains(&id);
             result.0 |= hidden || gone;
-            result.1 |= inert
-                || gone
-                || Some(id) == self.arriving
-                || node.props.bool(PropId::Inert) == Some(true);
+            result.1 |= inert || gone || node.props.bool(PropId::Inert) == Some(true);
+            result.2 |= Some(id) == self.arriving;
             if roots.contains(&id) {
                 break;
             }

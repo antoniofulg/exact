@@ -1429,6 +1429,20 @@ impl<D: DataSource> Host<D> {
             .visibility_to(self.runner.kernel(), id, true, roots)
     }
 
+    pub(crate) fn route_visibility_parts(
+        &self,
+        id: ViewId,
+        roots: &[ViewId],
+    ) -> (bool, bool, bool) {
+        self.navigation
+            .visibility_parts(self.runner.kernel(), id, true, roots)
+    }
+
+    /// Whether `id` lies inside an arriving route whose entrance still holds input.
+    pub(crate) fn arriving(&self, id: ViewId) -> bool {
+        self.route_visibility_parts(id, &[]).2
+    }
+
     /// The first navigation root's stack as its key last named it: its
     /// routes through the one that shows (`presenter/arrive.rs`).
     pub(crate) fn shown_stack(&self) -> Option<&[ViewId]> {

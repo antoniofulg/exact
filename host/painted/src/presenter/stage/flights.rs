@@ -177,6 +177,15 @@ impl<D: DataSource> Presenter<D> {
         }
     }
 
+    /// Settle a finished route shift and release its arriving hold on a motion tick.
+    pub(in crate::presenter) fn settle_stage_shift(&mut self, now: f64) {
+        if self.stage.shift.is_none() {
+            return;
+        }
+        self.settle_shift(now);
+        self.hold_arriving();
+    }
+
     /// The route on top of the stage.
     pub(in crate::presenter) fn stage_top(&self) -> Option<NodeKey> {
         self.stage.seen.last().copied()
@@ -188,6 +197,7 @@ impl<D: DataSource> Presenter<D> {
         if self.stage.shift.take().is_some_and(|s| s.names.is_some()) {
             self.host.land_seeking();
         }
+        self.hold_arriving();
     }
 
     /// Fly the names a crossing from `old` to `new` pairs; `kind`: whether

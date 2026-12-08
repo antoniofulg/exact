@@ -1155,7 +1155,8 @@ impl<D: DataSource> Presenter<D> {
             self.retire_pointer();
             self.arrange_settled();
             self.dirty |= error.is_some();
-            // The focus a commit leaves: its `autofocus`, then the route's.
+            // The focus a commit leaves: any landed arrival, its `autofocus`, then the route's.
+            error = error.or(self.focus_landed());
             error = error.or(self.autofocus());
             self.arrive();
         }

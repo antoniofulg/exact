@@ -82,10 +82,14 @@ impl<D: DataSource> Presenter<D> {
         self.settle_wheel_zooms();
         self.step_glides(now_ms);
         self.step_zooms(now_ms);
+        self.settle_stage_shift(self.host.now());
         if let Some(error) = self.deliver_scroll_ends() {
             self.host.log(error);
         }
         self.dirty |= paint || animating || (display && self.host.canvas_wants_frame());
+        if let Some(error) = self.focus_landed() {
+            self.host.log(error);
+        }
         if !self.dirty
             && self
                 .lowered_svg_hover_due_ms()
@@ -148,7 +152,9 @@ impl<D: DataSource> Presenter<D> {
         }
         self.release_overdue();
         // Asked on every turn: a replaced reader ends flights with no tick after.
-        self.focus_landed();
+        if let Some(error) = self.focus_landed() {
+            self.host.log(error);
+        }
         date_error.or(error)
     }
 

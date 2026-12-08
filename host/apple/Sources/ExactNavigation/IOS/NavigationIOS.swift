@@ -1469,6 +1469,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         stackWriteRefusals.removeAll()
         exhaustedStackWrites.removeAll()
         prepareSweeps.removeAll()
+        preparePasses.removeAll()
         if clearFocus { presenter.cancelPendingFocus() }
         #if os(iOS)
         scrollsToTopSelection?.scrollsToTop = false

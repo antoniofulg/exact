@@ -82,6 +82,7 @@ package struct HeaderRule {
         // An `href` that is not empty (`fact::HREF`): what the item follows.
         if node.props["href"]?.isEmpty == false { facts |= Fact.href }
         if node.props["accessibilityRole"] == "status" { facts |= Fact.status }
+        if node.props["semanticTag"] == "nav" { facts |= Fact.nav }
         if node.props["popover"] != nil || node.props["semanticTag"] == "dialog" { facts |= Fact.layer }
         if node.handlers.contains("press") { facts |= Fact.press }
         // A disabled button, native or bare: a dimmed bar item, pressed or not, never the title's tap.

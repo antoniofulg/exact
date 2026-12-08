@@ -660,15 +660,19 @@ extension NavigationHost {
                                                    shows: r.shows, authoredBack: r.authoredBack, canGoBack: r.canGoBack)
                     },
                     position: { (activeIndex, snap.activeFront, snap.activeRoutes, snap.activeListRoot) },
-                    syncPosition: { force in syncRoutePosition(force: force) }
+                    syncPosition: { force in syncRoutePosition(force: force) },
+                    stackRetired: stackRetired
                 ) {
                 case .settled(let header): resolved = header
                 case .deferNextTurn:
                     deferredIDs.insert(ObjectIdentifier(c))
                     continue
                 case .dropped:
+                    guard !stackRetired() else { return }
                     continue
                 }
+                guard !stackRetired() else { return }
+                let prepareEpoch = c.prepareEpoch
                 let transparent = resolved.transparent, shape = resolved.shape, bar = resolved.bar
                 let shows = resolved.shows, authoredBack = resolved.authoredBack, canGoBack = resolved.canGoBack
                 #else
@@ -702,6 +706,10 @@ extension NavigationHost {
                     }
                     guard !stackRetired() else { return }
                     guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
+                    if c.prepareEpoch != prepareEpoch {
+                        projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                        continue
+                    }
                 }
                 #endif
                 // The hatch runs again after anything Exact wrote to the item (the
@@ -712,17 +720,26 @@ extension NavigationHost {
                     // A button that only turned enabled or disabled (Refresh while it refreshes) changes on its kept
                     // item, as UIKit's own `isEnabled` does, and the header is not projected again.
                     let faces = makeBarSource(\.face, bar: bar, shape: shape, canGoBack: canGoBack, authoredBack: authoredBack)
-                    if !(shows && c.projectedFaces == faces && shape.map { enable($0, in: c) } == true) {
+                    if !(shows && c.projectedFaces == faces && shape.map {
+                        c.projectEpoch &+= 1
+                        return enable($0, in: c)
+                    } == true) {
                         c.projectedFaces = faces
-                        project(shape, into: c, shows: shows)
+                        project(shape, into: c, shows: shows, stackRetired: stackRetired)
                     }
                     snap.dirty = true
                     wroteItem = true
                     guard !stackRetired() else { return }
                     guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
+                    #if os(iOS)
+                    if c.prepareEpoch != prepareEpoch {
+                        projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                        continue
+                    }
+                    #endif
                 }
                 #if os(iOS)
-                reconcileHostedBarEdges(c)
+                c.reconcileHostedBarEdges()
                 #endif
                 #if os(iOS)
                 let field = shows ? shape?.search : nil
@@ -764,13 +781,16 @@ extension NavigationHost {
                 guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 if wroteItem {
                     refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
+                    guard let liveIdx = snap.activeIndices[ObjectIdentifier(c)],
+                          positionKey(at: liveIdx) == usedPos else {
+                        projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                        continue
+                    }
                     let postWriteHeader = resolveRouteHeader()
                     let postSource = makeBarSource(\.source, bar: postWriteHeader.bar, shape: postWriteHeader.shape,
                                                    canGoBack: postWriteHeader.canGoBack, authoredBack: postWriteHeader.authoredBack)
-                    guard let liveIdx = snap.activeIndices[ObjectIdentifier(c)],
-                          positionKey(at: liveIdx) == usedPos,
-                          postSource == source else {
-                        if postSource != source, c.projectedSource == source { c.projectedSource = nil }
+                    guard postSource == source else {
+                        if c.projectedSource == source { c.projectedSource = nil }
                         projectedPositions.removeValue(forKey: ObjectIdentifier(c))
                         continue
                     }
@@ -922,11 +942,11 @@ extension NavigationHost {
     /// route that shows the bar with no header of the bar's (`shape` nil)
     /// is left UIKit's Back button alone: no title and no items, the
     /// button's title read from the route beneath, as UIKit reads it.
-    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool) {
+    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool, stackRetired: () -> Bool) {
         c.projectEpoch &+= 1
         let epoch = c.projectEpoch
         func stillCurrent() -> Bool {
-            !c.ended && presenter.views[c.node.id] === c.node && c.projectEpoch == epoch
+            !stackRetired() && !c.ended && presenter.views[c.node.id] === c.node && c.projectEpoch == epoch
         }
         let item = c.navigationItem
         // A header the bar stops standing for shows its native buttons.
@@ -956,7 +976,16 @@ extension NavigationHost {
             return
         }
         item.title = shape?.title
-        guard stillCurrent() else { return }
+        if !stillCurrent() {
+            // If a `.prior` title observer triggered a newer projection before UIKit committed this
+            // outer setter, restore the latest projected title so the bar matches `projectedSource`.
+            if !stackRetired(), !c.ended, presenter.views[c.node.id] === c.node,
+               let latest = c.projectedSource, latest.bar != .hidden {
+                let wantedTitle: String? = latest.header != nil ? latest.title : nil
+                if item.title != wantedTitle { item.title = wantedTitle }
+            }
+            return
+        }
         #if EXACT_INSPECT
         c.shownHeader = shape?.header
         c.itemNodes = [:]
@@ -1009,7 +1038,7 @@ extension NavigationHost {
         if !Self.same(item.rightBarButtonItems, trailing) { item.setRightBarButtonItems(trailing, animated: animated) }
         guard stillCurrent() else { return }
         #if os(iOS)
-        reconcileHostedBarEdges(c)
+        c.reconcileHostedBarEdges()
         #endif
         if let shape {
             if shape.authored.isEmpty {
@@ -1162,53 +1191,6 @@ extension NavigationHost {
         if !searching(c) { search.applyHiding() }
     }
     #endif
-
-    @discardableResult
-    func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?, afterHatch: () -> Void = {}) -> Bool {
-        #if os(iOS)
-        // Re-entry while UIKit notifies `backAction` or `hidesBackButton` observers returns early;
-        // external `backAction` KVO schedules a synchronous replay at `depthAfter == 0`.
-        if c.writingBackAction || c.writingHidesBack { return false }
-        if c.inBackActionKVO {
-            c.needsPrepareAfterBackActionKVO = true
-            c.pendingBackProjectionHost = self
-            return false
-        }
-        #endif
-        let wasManaged = isLiveRoute(c)
-        guard isProjectableRoute(c, wasManaged: wasManaged) else { return false }
-        let dataset = c.node.props["dataset"]
-        let nav = stack as? UINavigationController
-        let signature = HatchSource(bar: source, navigation: ObjectIdentifier(stack), dataset: dataset ?? "",
-                                    scroll: scroll.map(ObjectIdentifier.init))
-        guard c.projected != signature || !c.hatched else { return false }
-        c.projected = signature
-        guard presenter.session?.natives.hatchesConnected == true else { return false }
-        let event: RouteHatchEvent = c.hatched ? .changed : .built
-        c.hatched = true
-        c.hatchEpoch &+= 1
-        let epoch = c.hatchEpoch
-        #if os(iOS)
-        let prepareEpoch = c.prepareEpoch
-        #endif
-        hatching(nav) { presenter.session?.natives.routeHatch(event, controller: c, navigation: nav, scroll: scroll,
-                                                              key: c.key, dataset: dataset) }
-        guard c.hatched, isProjectableRoute(c, wasManaged: wasManaged) else { return true }
-        #if os(iOS)
-        reconcileHostedBarEdges(c)
-        if c.hatchEpoch == epoch && c.prepareEpoch == prepareEpoch {
-            afterHatch()
-        } else {
-            reapplyLiveHeaderFamily(c, in: (c.stack as? UINavigationController) ?? nav)
-        }
-        #else
-        if c.hatchEpoch == epoch { afterHatch() }
-        #endif
-        c.ownedScroll = contentScroller(of: c)
-        // A selection the hatch made can owe the edge passes before UIKit lays out the stack.
-        if !changing, !moreChanging, !presenter.modalHost.inTransition { runOwedScrollEdges(of: c) }
-        return true
-    }
 
     /// Select the top edge's scroller again where the route's selection differs (an app gave the edge back with nil), and
     /// lay the bar out for a pushed large title. A large title collapses with the scroller the route registers on its top

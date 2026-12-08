@@ -69,6 +69,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var pendingBackProjection: (canGoBack: Bool, ownsBack: Bool, wasManaged: Bool)?
     /// True when `hatchRoute` deferred during an external `backAction` KVO setter and must re-project at `depthAfter == 0`.
     var needsPrepareAfterBackActionKVO = false
+    weak var pendingBackOriginStack: UIViewController?
+    var pendingBackOriginRegistered = false
     weak var pendingBackProjectionHost: NavigationHost?
     /// Incremented on every non-reentrant `projectBackAction` entry so a newer projection cancels any queued overflow turn.
     var backActionRequestEpoch: UInt64 = 0
@@ -262,10 +264,15 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                    self.pendingBackProjection != nil || self.needsPrepareAfterBackActionKVO {
                     let pending = self.pendingBackProjection
                     let needsPrepare = self.needsPrepareAfterBackActionKVO
+                    let originStack = self.pendingBackOriginStack
+                    let originRegistered = self.pendingBackOriginRegistered
                     self.pendingBackProjection = nil
                     self.needsPrepareAfterBackActionKVO = false
+                    self.pendingBackOriginStack = nil
+                    self.pendingBackOriginRegistered = false
                     self.pendingBackProjectionHost = nil
-                    host.finishDeferredBackActionKVO(self, pending: pending, needsPrepare: needsPrepare)
+                    host.finishDeferredBackActionKVO(self, pending: pending, needsPrepare: needsPrepare,
+                                                     originStack: originStack, originRegistered: originRegistered)
                 }
             }
         }

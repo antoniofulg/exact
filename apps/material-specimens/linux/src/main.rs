@@ -153,9 +153,16 @@ fn draw(
         .map_err(|e| format!("compile: {e:?}"))?
         .encode();
     let size = (window_px.0 as f32 / density, window_px.1 as f32 / density);
-    let (mut p, error) =
-        Presenter::boot_with(&plan, (), size, density, PathBuf::new(), PainterChoice::Cpu)
-            .map_err(|e| format!("boot: {e:?}"))?;
+    let (mut p, error) = Presenter::boot_with_services(
+        &plan,
+        (),
+        size,
+        density,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+        exact_painted::app::Services::default().with_fold_accents(),
+    )
+    .map_err(|e| format!("boot: {e:?}"))?;
     if let Some(error) = error {
         return Err(format!("boot: {error}"));
     }
@@ -362,4 +369,23 @@ fn png_size(path: &Path) -> (u32, u32) {
     let bytes = std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let word = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
     (word(16), word(20))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn specimen_calling_fold_accents_boots_and_renders() {
+        let palette: Value = ROLES
+            .iter()
+            .map(|role| ((*role).to_string(), json!(0xff000000u32)))
+            .collect::<serde_json::Map<String, Value>>()
+            .into();
+        let schemes = json!({ "light": palette, "dark": palette });
+        let source = "component Specimen\n  view\n    column testId=\"specimen\"\n      text foldAccents(\"Café\") testId=\"label\"\n";
+        let (_picture, facts) = draw("fold-accents", source, &schemes, "light", (320, 120), 1.0)
+            .expect("specimen calling foldAccents must boot");
+        assert_eq!(facts["texts"][0]["text"], "Cafe");
+    }
 }

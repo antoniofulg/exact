@@ -7,7 +7,7 @@
 //! through `PropValue` by the prop's declared kind, style rows through the
 //! kernel's own generated `StyleProps::set_dynamic`. Nothing is redeclared.
 
-use exact_kernel::{PropId, PropValue, StyleId, StyleProps, StyleValue, StyleValueError};
+use exact_kernel::{NodeType, PropId, PropValue, StyleId, StyleProps, StyleValue, StyleValueError};
 use exact_plan::{Value, HOST_FONT_STACK};
 use std::collections::HashMap;
 
@@ -248,13 +248,17 @@ pub fn icon_source(plan: &exact_plan::Plan, prop: PropId, value: PropValue) -> P
     }
 }
 
-/// A prop value by the prop's declared kind.
-pub fn prop_value(id: u16, value: &Value) -> Result<(PropId, PropValue), BridgeError> {
+/// A prop value by the prop's declared kind on `node_type`.
+pub fn prop_value(
+    node_type: NodeType,
+    id: u16,
+    value: &Value,
+) -> Result<(PropId, PropValue), BridgeError> {
     let prop = PropId::from_wire(id).ok_or(BridgeError::UnknownProp(id))?;
     if prop == PropId::Popover || prop == PropId::NavigationVisit {
         match value {
             Value::Option(None) => return Err(BridgeError::Unset(prop)),
-            Value::Option(Some(inner)) => return prop_value(id, inner),
+            Value::Option(Some(inner)) => return prop_value(node_type, id, inner),
             _ => {}
         }
     }
@@ -262,6 +266,27 @@ pub fn prop_value(id: u16, value: &Value) -> Result<(PropId, PropValue), BridgeE
         prop,
         value: value.clone(),
     };
+    if prop.admits_option_bool() {
+        match value {
+            Value::Option(None) => return Err(BridgeError::Unset(prop)),
+            Value::Option(Some(inner)) => {
+                let Value::Bool(b) = inner.as_ref() else {
+                    return Err(mismatch());
+                };
+                return Ok((
+                    prop,
+                    match prop.kind() {
+                        exact_kernel::PropKind::Bool => PropValue::Bool(*b),
+                        exact_kernel::PropKind::Str => {
+                            PropValue::Str(if *b { "true" } else { "false" }.into())
+                        }
+                        _ => unreachable!("admits_option_bool props are Bool or Str"),
+                    },
+                ));
+            }
+            _ => {}
+        }
+    }
     let out = if prop == PropId::Decorations {
         PropValue::Str(
             crate::decorations::from_value(value)
@@ -294,7 +319,7 @@ pub fn prop_value(id: u16, value: &Value) -> Result<(PropId, PropValue), BridgeE
                     && n.fract() == 0.0
                     && *n >= i64::MIN as f64
                     && *n < -(i64::MIN as f64)
-                    && prop.aria_set_number().is_none_or(|(_, min)| {
+                    && prop.aria_number().is_none_or(|(_, min)| {
                         (f64::from(min)..=f64::from(i32::MAX)).contains(n)
                     }) =>
             {
@@ -308,6 +333,11 @@ pub fn prop_value(id: u16, value: &Value) -> Result<(PropId, PropValue), BridgeE
         if !out.as_str().is_some_and(|text| grammar.accepts(text)) {
             return Err(mismatch());
         }
+    }
+    // An empty ARIA word or field hint is no value: the web leaves the
+    // attribute out, so every host's kernel holds no prop (decorative `<img alt="">` stays).
+    if prop.omits_empty(node_type) && matches!(&out, PropValue::Str(s) if s.is_empty()) {
+        return Err(BridgeError::Unset(prop));
     }
     // `none` is no material, as CSS's `backdrop-filter: none` is no backdrop.
     if prop == PropId::BackgroundMaterial
@@ -1429,54 +1459,11 @@ mod tests {
         .unwrap();
         assert_eq!(style.rare.grid_template_columns.css(), "100%");
     }
-
-    /// A computed `none` is no material: the row cleared, nothing journaled
-    /// (euxy's capsule, glass at rest and none while a charge holds).
-    #[test]
-    fn a_computed_none_material_clears_the_row() {
-        use crate::{DataError, DataSource, Event, Runner};
-        struct NoData;
-        impl DataSource for NoData {
-            fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
-                Err(DataError::UnknownSource(source.into()))
-            }
-        }
-        let plan = contract::compile("component App\n  state on = false\n  action flip\n    on = not on\n  view\n    button press=flip testId=\"cap\" backgroundMaterial=(on ? \"none\" : \"glass\")\n      text \"x\"\n").unwrap();
-        let mut r = Runner::boot(
-            plan,
-            NoData,
-            exact_kernel::Kernel::with_monospace(),
-            Default::default(),
-            "/",
-        )
-        .unwrap();
-        let material = |r: &Runner<NoData>| {
-            let k = r.kernel();
-            let node = k.node_by_key(k.find_by_test_id("cap")[0]).unwrap();
-            (
-                node.id,
-                node.props
-                    .str(PropId::BackgroundMaterial)
-                    .map(str::to_owned),
-            )
-        };
-        let (id, glass) = material(&r);
-        assert_eq!(glass.as_deref(), Some("glass"));
-        r.dispatch(id, Event::Press).unwrap();
-        assert_eq!(material(&r).1, None);
-        assert!(
-            !r.journal().any(|l| l.contains("invalid")),
-            "{:?}",
-            r.journal().collect::<Vec<_>>()
-        );
-        r.dispatch(id, Event::Press).unwrap();
-        assert_eq!(material(&r).1.as_deref(), Some("glass"));
-        assert_eq!(
-            prop_value(PropId::BackgroundMaterial as u16, &Value::str("none")),
-            Err(BridgeError::Unset(PropId::BackgroundMaterial))
-        );
-    }
 }
+
+#[cfg(test)]
+#[path = "bridge_tests.rs"]
+mod option_tests;
 
 #[cfg(test)]
 #[path = "bridge_color_mix_tests.rs"]

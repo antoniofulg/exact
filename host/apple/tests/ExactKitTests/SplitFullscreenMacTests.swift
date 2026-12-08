@@ -38,10 +38,10 @@ extension SplitMacTests {
         ], in: source)
         func dialog(_ name: String) -> [String] {
             [
-                "button commandfor=\"\(name)\" command=\"show-modal\" testId=\"open-\(name)\"",
+                "button commandfor=`\(name)-${e.id}` command=\"show-modal\" testId=\"open-\(name)\"",
                 "  text \"Open details\"",
-                "dialog id=\"\(name)\" width=260 testId=\"\(name)\"",
-                "  button commandfor=\"\(name)\" command=\"close\" testId=\"close-\(name)\"",
+                "dialog id=`\(name)-${e.id}` width=260 testId=\"\(name)\"",
+                "  button commandfor=`\(name)-${e.id}` command=\"close\" testId=\"close-\(name)\"",
                 "    text \"Close details\"",
             ]
         }
@@ -692,7 +692,7 @@ extension SplitMacTests {
 
     func testFocusReturnsWhenTheFullscreenRouteAndItsSheetCloseTogether() throws {
         let source = viewerApp(tabs: false, dialogs: true).replacingOccurrences(
-            of: #"commandfor="viewer-dialog" command="close" testId="close-viewer-dialog""#,
+            of: #"commandfor=`viewer-dialog-${e.id}` command="close" testId="close-viewer-dialog""#,
             with: #"press=back testId="close-viewer-dialog""#)
         let session = try boot(tabs: false, size: CGSize(width: 900, height: 500), source: source)
         let p = session.presenter, columns = compose(ExactView(session: session), width: 900, sidebar: false)

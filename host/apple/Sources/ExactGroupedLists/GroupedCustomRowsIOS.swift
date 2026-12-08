@@ -7,13 +7,11 @@ import ExactKit
 import UIKit
 
 /// What a custom row draws as a standard cell would: the leading symbol it
-/// marked (`NodeView.listSymbol`), what it presses, marked as a cell's
-/// (`NodeView.listRow`), and where its line started when last carried, to
-/// know when it moves.
+/// marked (`NodeView.listSymbol`) and what it presses, marked as a cell's
+/// (`NodeView.listRow`).
 struct CustomLook {
     weak var symbol: NodeView?
     weak var press: NodeView?
-    var line: CGFloat?
 }
 
 extension GroupedListModel.Look {
@@ -63,11 +61,11 @@ extension GroupedListView {
             press.listRow = true
             customLooks[id]?.press = press
         }
+        #if os(iOS)
         let line = lineStart(id)
-        // The separator handler read the same line as the layout ran: only
-        // a line that moved since it was noted lays the list out again.
-        if let noted = customLooks[id]?.line, noted != line { resized = true }
-        customLooks[id]?.line = line
+        // Only invalidate when UIKit's current layout read a different leading inset for this row's separator.
+        if let applied = separatorLines[id], applied != line { needsLayoutInvalidation = true }
+        #endif
     }
 
     /// The row's own `link` when the row is not one, beside its buttons (an

@@ -3,17 +3,21 @@
 import { rt as Link } from './rt-link.js';
 import { committedCanvas } from './request-send.js';
 import { releaseAsset as rel, assetUrl } from './elements.js';
-import { liveById, sheetLeaves, inertAncestor } from './navigation.js';
+import { liveById, sheetLeaves, inertAncestor, installFits, installSymbolEffects } from './navigation.js';
 import { startDecoration, decorationPiece } from './editor.js';
-import { Owner, onEnd, onMount, preparedScope, effect, eq, say, inflight, data, journal, After, Before, Finishes, Hosts, Probes, Media } from './rt.js';
+import { Owner, onEnd, onMount, preparedScope, effect, eq, say, inflight, data, journal, After, Before, Finishes, Hosts, Probes, Media, Flushing, Publishing } from './rt.js';
 import { clock, advance } from './clock.js';
 import { Views, Ids, viewId, Hooks } from './tree.js';
-import { OnHooks } from './events.js';
+import { OnHooks, DEFERRED, orderedPiece, withoutEvent } from './events.js';
 import { start, replaceRowNode } from './mount.js';
 import { replaced } from './focus.js';
 import { loadOnce, retryTransient, isTransientLoadError, classifyScriptError, nextTry, armOnline, clearOnline, watchOnline } from '../web/load-once.js';
 
 const loads = {};
+/** `-exact-fit` (LLP 1116.001 D1.4): fitted texts are scaled after each tree update (navigation.js `fitText`). */
+export const fitTexts = () => installFits(After);
+/** SF Symbol effects' stand-ins (LLP 1077 D12) play after each tree update (navigation.js `playSymbolEffects`). */
+export const symbolEffects = () => installSymbolEffects(After);
 /** A canvas's surface (LLP 1009 D2): its inputs, evaluated as the runner
  * evaluates them (records as arrays), to the app's GPU module — the web
  * host's own `gpu-glue.js` over `gpu.js`, fetched after the first painted
@@ -306,10 +310,17 @@ export let Pres = null,
   // shared.js runs a commit's tree update in a view transition (LLP 1013.000 D7), in a plan that links it (`useShared`)
   Sh = null;
 let loadShared = null;
+function installShared(m) {
+  m.installContinuations?.({
+    inflight, say, deferred: DEFERRED, withoutEvent,
+    busy: () => Flushing || Publishing,
+  });
+  return m;
+}
 /** Link shared.js, which then loads with the presence piece: for a plan that names a `sharedElement`, declares a
  * route's own entrance or exit, or calls `startViewTransition()` (emit.rs). No other plan's commits need it. */
 export function useShared() {
-  loadShared = () => import('./shared.js').then(m => { Sh = m; });
+  loadShared = () => import('./shared.js').then(m => { Sh = installShared(m); });
 }
 /** The after-paint pieces on their way (the agent waits for them before an
  * operation, as glue.js's `agentSettled` waits for `pieces.pending()`). */
@@ -416,27 +427,27 @@ export function mo(e, f) {
 /** `swiperight` and `swipeleft`: the motion piece's (motion-glue.js `attachSwipe`, one
  * for both); the action runs when the hold passes the knee that way (motion.js `action`). */
 export function onSwipe(e, f) {
-  e.$swipe = f;
+  e.$swipe = orderedPiece(e, f, true);
   motion(m => m.swipe(e));
 }
 export function onSwipeLeft(e, f) {
-  e.$swipeleft = f;
+  e.$swipeleft = orderedPiece(e, f, true);
   motion(m => m.swipe(e));
 }
 /** `heightrelease`: motion-glue's height drag on the handle's named ancestor. */
 export function onHeight(e, f) {
-  e.$heightrelease = f;
+  e.$heightrelease = orderedPiece(e, f, true);
   onEnd(() => motion(m => m.gone(viewId(e))));
   motion(m => m.heightDrag(e));
 }
 /** `transformgeometry`: the pair's geometry, the page's observation. */
 export function onTGeom(e, f) {
-  e.$tgeom = f;
+  e.$tgeom = orderedPiece(e, f);
 }
 /** `transformrelease`: motion-glue's transform drag on the handle, holding
  * its named ancestor's translate and scale inside its parent clip (LLP 1057.001 §4). */
 export function onTRelease(e, f) {
-  e.$trelease = f;
+  e.$trelease = orderedPiece(e, f, true);
   onEnd(() => motion(m => m.gone(viewId(e))));
   motion(m => m.transformDrag(e));
 }
@@ -452,15 +463,15 @@ export function onReorder(e) {
   motion(m => m.reorderHandle(e));
 }
 export function onReorderTarget(e, f) {
-  e.$reordertargetchange = f;
+  e.$reordertargetchange = orderedPiece(e, f);
 }
 export function onDrop(e, f) {
-  e.$reorderdrop = f;
+  e.$reorderdrop = orderedPiece(e, run => run(f), true);
   motion(() => {});
 }
 /** `pan`: the web host's input piece's (input-glue.js), after first paint. */
 export function onPan(e, f) {
-  e.$pan = f;
+  e.$pan = orderedPiece(e, f);
   e.exactHandlers ??= e.dataset.exactOn.split(' ');
   const id = viewId(e);
   let p;
@@ -470,7 +481,7 @@ export function onPan(e, f) {
 }
 /** `panrelease`: its velocity is the motion piece's tracker (LLP 1057 §10.6). */
 export function onPanRelease(e, f) {
-  e.$panrelease = f;
+  e.$panrelease = orderedPiece(e, f);
   motion(() => {});
 }
 /** A node's `wrap-flow` (LLP 1043.000): an absolutely positioned `both`
@@ -623,7 +634,7 @@ export function mde(e) {
               const v = e.getAttribute(m.attributeName);
               v == null ? n.removeAttribute(m.attributeName) : n.setAttribute(m.attributeName, v);
             }
-            n.exactMarkup?.sync();
+            n.exactMarkup?.sync(ms.some(m => m.attributeName === 'aria-disabled'));
           });
           obs.observe(e, { attributes: true });
         },

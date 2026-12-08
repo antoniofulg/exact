@@ -85,6 +85,7 @@ impl<D: DataSource> Host<D> {
             ),
             Some("node") => self.node_reply(request),
             Some("state") => self.state_reply(request),
+            Some("boxLayout") => self.box_layout_reply(),
             Some("clockCounts") => format!(
                 "{{\"inflight\":{},\"background\":{}}}",
                 self.runner.in_flight().len(),
@@ -120,6 +121,56 @@ impl<D: DataSource> Host<D> {
         reply
     }
 
+    /// Layout inputs for UIKit's `boxes` read, independent of the presenter's cache.
+    fn box_layout_reply(&self) -> String {
+        use exact_kernel::LayoutAnchor;
+        use serde_json::{json, Map};
+        let kernel = self.runner.kernel();
+        let anchor = |anchor| match anchor {
+            LayoutAnchor::Flow => json!("flow"),
+            LayoutAnchor::ContainingBlock(owner) => json!(owner),
+        };
+        let anchors: Map<_, _> = kernel
+            .layout_anchors()
+            .into_iter()
+            .map(|(id, x, y)| (id.to_string(), json!([anchor(x), anchor(y)])))
+            .collect();
+        let spacers = match self.runner.collection_spacers(1 << 20) {
+            Ok(spacers) => spacers,
+            Err(reason) => return json!({"error": format!("boxes: {reason}")}).to_string(),
+        };
+        let spacers: Map<_, _> = spacers
+            .into_iter()
+            .map(|(id, axis, extent, gap)| {
+                let axis = if axis == exact_runner::ListAxis::Horizontal {
+                    "x"
+                } else {
+                    "y"
+                };
+                (
+                    id.to_string(),
+                    json!({"axis": axis, "extent": extent, "gap": gap}),
+                )
+            })
+            .collect();
+        let stickies: Map<_, _> = kernel
+            .sticky_nodes()
+            .into_iter()
+            .filter_map(|key| {
+                let id = kernel.node_by_key(key)?.id;
+                let c = kernel.sticky_constraint(key)?;
+                Some((
+                    id.to_string(),
+                    json!({
+                        "scroller": c.scroller, "natural": c.natural, "limit": c.limit,
+                        "port": c.port, "insets": c.insets,
+                    }),
+                ))
+            })
+            .collect();
+        json!({"anchors": anchors, "spacers": spacers, "stickies": stickies}).to_string()
+    }
+
     /// The agent's `sensorEvents` (LLP 1133.013 D6): what the substitute's
     /// canvas inputs owe their surfaces up to `to`, which the Swift agent
     /// hands each surface before it steps the worlds a frame; `inputs` is
@@ -138,5 +189,92 @@ impl<D: DataSource> Host<D> {
             Vec::new()
         };
         format!("{{\"inputs\":{inputs},\"events\":[{}]}}", events.join(","))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_kernel::MonospaceMeasurer;
+    use exact_plan::Value;
+    use exact_runner::DataError;
+
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+    }
+
+    #[test]
+    fn box_layout_reply_uses_the_runner_and_kernel_geometry() {
+        let source = r#"component App
+  view
+    column width=320 height=740
+      box testId="list" position="relative" width=320 height=740 display="flex" flex-direction="column"
+        box testId="static-footer" display="block" height=100
+          box testId="abs-top" position="absolute" top=10 left=10 width=20 height=20
+          box testId="abs-right" position="absolute" right=10 width=20 height=20
+        box testId="rel-footer" position="relative" height=80
+          box testId="abs-in-rel" position="absolute" top=10 width=20 height=20
+        box testId="fixed-vp" position="fixed" top=12 left=12 width=20 height=20
+      box testId="ignore-list" position="relative" display="block" -exact-safe-area-ignore="container" width=320 height=100
+        box testId="ignore-abs" position="absolute" width=20 height=20
+      scroll testId="port" height=100
+        view testId="sticky" position="sticky" top=20 height=30
+        view height=200
+      list testId="cards" virtualized=true display="flex" width=300 height=100 gap=8 overflow-x="scroll" overflow-y="hidden" estimated-item-width=56
+        for n in range(1000) key=n
+          view width=56 height=100
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        let measurer = Box::new(MonospaceMeasurer::default());
+        let (host, _) = Host::boot(&plan, NoData, measurer, 320.0, 740.0).unwrap();
+        let id = |name: &str| {
+            let k = host.runner.kernel();
+            k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+        };
+        let reply: serde_json::Value =
+            serde_json::from_str(&host.agent(r#"{"op":"boxLayout"}"#)).unwrap();
+        let anchors = reply["anchors"].as_object().unwrap();
+        let list = serde_json::json!(id("list"));
+        let rel_footer = serde_json::json!(id("rel-footer"));
+        let ignore_list = serde_json::json!(id("ignore-list"));
+        assert_eq!(
+            anchors[&id("abs-top").to_string()],
+            serde_json::json!([list, list])
+        );
+        assert_eq!(
+            anchors[&id("abs-right").to_string()],
+            serde_json::json!([list, "flow"])
+        );
+        assert_eq!(
+            anchors[&id("abs-in-rel").to_string()],
+            serde_json::json!([rel_footer, rel_footer])
+        );
+        assert_eq!(
+            anchors[&id("fixed-vp").to_string()],
+            serde_json::json!([null, null])
+        );
+        assert_eq!(
+            anchors[&id("ignore-abs").to_string()],
+            serde_json::json!([ignore_list, "flow"])
+        );
+        assert!(!anchors.contains_key(&id("static-footer").to_string()));
+        let sticky = &reply["stickies"][id("sticky").to_string()];
+        assert_eq!(sticky["scroller"], id("port"));
+        assert_eq!(
+            sticky["insets"],
+            serde_json::json!([20.0, null, null, null])
+        );
+        let list = host.runner.collection(id("cards")).unwrap();
+        let omitted = list.count - list.rows.len();
+        assert!(omitted > 0);
+        let spacers = reply["spacers"].as_object().unwrap();
+        assert_eq!(spacers.len(), 1);
+        let (_, spacer) = spacers.iter().next().unwrap();
+        assert_eq!(spacer["axis"], "x");
+        assert_eq!(spacer["gap"], 8.0);
+        assert_eq!(spacer["extent"], (64 * omitted - 8) as f64);
     }
 }

@@ -87,11 +87,12 @@ pub(crate) fn emit(
     // Every Apple TypeScript binary carries its module pair in its embedded
     // roster (LLP 1156.008.000 D2.3) so `apply_release` and `Check::Current`
     // match published seq-N heads without special-casing non-widget apps.
+    let stale_typescript = out.join("typescript");
     if typescript
         && (!entries.is_empty()
             || (out.join("app.hbc").is_file() && out.join("app.module.json").is_file()))
     {
-        std::fs::create_dir_all(out.join("typescript")).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&stale_typescript).map_err(|e| e.to_string())?;
         for file in ["app.hbc", "app.module.json"] {
             let bytes = std::fs::read(out.join(file)).map_err(|e| e.to_string())?;
             let name = format!("typescript/{file}");
@@ -100,6 +101,8 @@ pub(crate) fn emit(
                 json!({"name":name,"sha256":exact_update::sha256_hex(&bytes),"bytes":bytes.len()}),
             );
         }
+    } else if stale_typescript.exists() {
+        std::fs::remove_dir_all(stale_typescript).map_err(|e| e.to_string())?;
     }
     Ok((assets, Value::Object(plans)))
 }
@@ -221,12 +224,13 @@ mod tests {
                 activate: "next-launch".into(),
                 check_interval: None,
                 target: target.into(),
-                embedded: Value::Null,
+                embedded: json!({"typescript": true}),
                 reach: Value::Null,
                 painter: None,
                 window_controls_overlay: false,
                 game: false,
                 host_work: false,
+                data_crate_replay: Default::default(),
             };
             crate::receipt::emit(
                 &mut compat,
@@ -301,6 +305,7 @@ mod tests {
                 window_controls_overlay: false,
                 game: false,
                 host_work: false,
+                data_crate_replay: Default::default(),
             };
             crate::receipt::emit(
                 &mut compat,
@@ -398,12 +403,13 @@ mod tests {
                 activate: "next-launch".into(),
                 check_interval: None,
                 target: target.into(),
-                embedded: Value::Null,
+                embedded: json!({"typescript": true}),
                 reach: Value::Null,
                 painter: None,
                 window_controls_overlay: false,
                 game: false,
                 host_work: false,
+                data_crate_replay: Default::default(),
             };
             crate::receipt::emit(
                 &mut compat,
@@ -562,12 +568,13 @@ mod tests {
                 activate: "next-launch".into(),
                 check_interval: None,
                 target: target.into(),
-                embedded: Value::Null,
+                embedded: json!({"typescript": true}),
                 reach: Value::Null,
                 painter: None,
                 window_controls_overlay: false,
                 game: false,
                 host_work: false,
+                data_crate_replay: Default::default(),
             };
             crate::receipt::emit(
                 &mut compat,
@@ -598,5 +605,44 @@ mod tests {
                 br#"{"grants":""}"#
             );
         }
+
+        // A Rust bake (`embedded.typescript` absent) ignores app.ts and stale OUT_DIR/app.hbc +
+        // app.module.json, emitting no typescript/ assets and removing any stale OUT_DIR/typescript.
+        let mut rust_compat = crate::Compat {
+            id: "c".repeat(64),
+            inputs: json!({"trust":"development","store":{"L":"A"}}),
+            channel: "prod".into(),
+            origin: None,
+            activate: "next-launch".into(),
+            check_interval: None,
+            target: "aarch64-apple-ios".into(),
+            embedded: Value::Null,
+            reach: Value::Null,
+            painter: None,
+            window_controls_overlay: false,
+            game: false,
+            host_work: false,
+            data_crate_replay: Default::default(),
+        };
+        assert!(out.join("typescript/app.hbc").is_file());
+        crate::receipt::emit(
+            &mut rust_compat,
+            "development",
+            &dir.0,
+            ("ios", "aarch64-apple-ios"),
+            &manifest,
+            &out,
+            &entries,
+            None,
+        )
+        .unwrap();
+        let rust_assets = rust_compat.embedded["assets"].as_array().unwrap();
+        assert!(
+            !rust_assets.iter().any(|c| c["name"]
+                .as_str()
+                .is_some_and(|n| n.starts_with("typescript/"))),
+            "Rust bake must not carry stale typescript/ assets: {rust_assets:?}"
+        );
+        assert!(!out.join("typescript").exists());
     }
 }

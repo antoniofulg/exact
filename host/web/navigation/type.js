@@ -3,11 +3,64 @@ import { root } from "./routes.js";
 // @ref LLP 1069.000 D3, LLP 1121 D6 — the app's `setRootFontSize(px)`: `:root { font-size: <px> !important }`, an author rule over the root element's own size (the browser's setting, or the agent's
 // `prefer root-font-size`), which can change beneath it; a percentage is a share of that size which follows it (CSS's `125%` of `medium`, or of the agent's substitute); `"medium"` removes the rule. The wasm runner checked the value; the JS target checks it here, by the runner's grammar (exact_num's `css_percent`) and its share, `host * ratio` as an f32 above 0.
 const APP_ROOT = "exact-root-font-size", PERCENT = /^[+-]?(\d+|\d*\.\d+)(e[+-]?\d+)?%$/i;
+const appRootListeners = new WeakMap();
+/** Read `:root`'s computed `font-size` in px, preferring CSS Typed OM's numeric
+ * value so sub-pixel changes `getComputedStyle` rounds to text are preserved. */
+export function readRootFontSize(platform = globalThis) {
+  const root = platform.document?.documentElement;
+  if (typeof root?.computedStyleMap === "function") {
+    try {
+      const value = root.computedStyleMap().get("font-size");
+      if (value && value.unit === "px" && Number.isFinite(value.value) && value.value > 0) {
+        return value.value;
+      }
+    } catch {}
+  }
+  if (typeof platform.getComputedStyle === "function" && root) {
+    const px = parseFloat(platform.getComputedStyle(root).fontSize);
+    if (Number.isFinite(px) && px > 0) {
+      return px;
+    }
+  }
+  return 16;
+}
+export function onAppRootFontSize(doc, fn) {
+  if (!doc || typeof doc !== "object") {
+    return () => {};
+  }
+  let set = appRootListeners.get(doc);
+  if (!set) {
+    appRootListeners.set(doc, set = new Set());
+  }
+  set.add(fn);
+  return () => {
+    set.delete(fn);
+    if (set.size === 0) {
+      appRootListeners.delete(doc);
+    }
+  };
+}
+function notifyAppRootFontSize(doc) {
+  const set = appRootListeners.get(doc);
+  if (!set) {
+    return;
+  }
+  for (const fn of [...set]) {
+    fn();
+  }
+}
 export function appRootFontSize(value, say, platform = globalThis) {
-  const doc = platform.document, host = platform.getComputedStyle ? beneathApp(platform, () => parseFloat(platform.getComputedStyle(doc.documentElement).fontSize) || 16) : 16;
+  const doc = platform.document, root = doc?.documentElement;
+  const host = root && (typeof root.computedStyleMap === "function" || typeof platform.getComputedStyle === "function")
+    ? beneathApp(platform, () => readRootFontSize(platform))
+    : 16;
   let rule = doc.getElementById(APP_ROOT);
   if (value === "medium") {
-    return void rule?.remove();
+    rule?.remove();
+    refitTexts();
+    notifyAppRootFontSize(doc);
+    platform.exact?.onRootFontSize?.();
+    return;
   }
   const ratio = typeof value === "string" && PERCENT.test(value) ? parseFloat(value) / 100 : NaN, share = Math.fround(host * ratio), px = typeof value === "number" && Math.fround(value) > 0 && Number.isFinite(Math.fround(value));
   if (!px && !(share > 0 && Number.isFinite(share))) {
@@ -20,6 +73,8 @@ export function appRootFontSize(value, say, platform = globalThis) {
   }
   rule.textContent = px ? `:root{font-size:${value}px!important}` : `:root{font-size:calc(var(--exact-host-font-size, 100%) * ${ratio})!important}`;
   refitTexts();
+  notifyAppRootFontSize(doc);
+  platform.exact?.onRootFontSize?.();
 }
 // LLP 1116.001 D1.4: fit a text's min-content width to its room, down to half size (or the root size for text above twice the root), as kernel/src/layout/fit.rs does.
 // CSS zoom scales text, runs, leading and tracking together; authored rows stay. Restyling clears the scale, then the next pass refits.

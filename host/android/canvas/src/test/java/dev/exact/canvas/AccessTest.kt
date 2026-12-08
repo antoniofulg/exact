@@ -14,8 +14,9 @@ import org.robolectric.annotation.Implements
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31], manifest = Config.NONE)
 class AccessTest {
-    /** One node of a statement, in the words `presenter::access::Presenter::reader_access` writes. */
-    private class Said(
+    /** One node of a statement, in the words `presenter::access::Presenter::reader_access` writes: each the view's
+     * top 100 by 20 pixels. */
+    class Said(
         val id: Int, val parent: Int, val role: Int, val name: String = "",
         val set: Pair<Int, Int> = 0 to 0, val grid: List<Int> = listOf(0, 0, 0, 0),
         val actions: List<Pair<Int, String>> = emptyList(),
@@ -23,28 +24,30 @@ class AccessTest {
         val value: String = "", val hint: String = "", val testId: String = "",
     )
 
-    /** A statement of the page telling [nodes], whole or with [changes] (four words a change), as the reader is given it. */
-    private fun statement(nodes: List<Said>, changes: List<Int>? = null, surface: Int = 0): IntArray {
-        val w = mutableListOf(1, surface, if (changes == null) 1 else 0, 0)
-        fun string(s: String) {
-            val bytes = s.toByteArray(Charsets.UTF_8)
-            w.add(bytes.size)
-            for (part in bytes.toList().chunked(4)) w.add(part.foldIndexed(0) { i, word, b -> word or ((b.toInt() and 255) shl (i * 8)) })
+    companion object {
+        /** A statement of the page telling [nodes], whole or with [changes] (four words a change), as the reader is given it. */
+        fun statement(nodes: List<Said>, changes: List<Int>? = null, surface: Int = 0): IntArray {
+            val w = mutableListOf(1, surface, if (changes == null) 1 else 0, 0)
+            fun string(s: String) {
+                val bytes = s.toByteArray(Charsets.UTF_8)
+                w.add(bytes.size)
+                for (part in bytes.toList().chunked(4)) w.add(part.foldIndexed(0) { i, word, b -> word or ((b.toInt() and 255) shl (i * 8)) })
+            }
+            string("")
+            w.add((changes?.size ?: 0) / 4)
+            changes?.let(w::addAll)
+            w.add(nodes.size)
+            for (n in nodes) {
+                w.addAll(listOf(n.id, n.parent, n.id, n.role, n.flags, 0, 0, 100, 20))
+                w.addAll(n.range.map { java.lang.Float.floatToIntBits(it) })
+                w.addAll(listOf(n.set.first, n.set.second))
+                w.addAll(n.grid)
+                for (s in listOf(n.name, n.value, n.hint, n.testId)) string(s)
+                w.add(n.actions.size)
+                for ((id, name) in n.actions) { w.add(id); string(name) }
+            }
+            return w.toIntArray()
         }
-        string("")
-        w.add((changes?.size ?: 0) / 4)
-        changes?.let(w::addAll)
-        w.add(nodes.size)
-        for (n in nodes) {
-            w.addAll(listOf(n.id, n.parent, n.id, n.role, n.flags, 0, 0, 100, 20))
-            w.addAll(n.range.map { java.lang.Float.floatToIntBits(it) })
-            w.addAll(listOf(n.set.first, n.set.second))
-            w.addAll(n.grid)
-            for (s in listOf(n.name, n.value, n.hint, n.testId)) string(s)
-            w.add(n.actions.size)
-            for ((id, name) in n.actions) { w.add(id); string(name) }
-        }
-        return w.toIntArray()
     }
 
     private fun told(nodes: List<Said>): Access {
@@ -636,7 +639,7 @@ class AccessTest {
         assertNull(queryNode(decorativeHatch, Access.HOST, reportIds = true, includeNotImportant = true)!!.viewIdResourceName)
 
         // A PopupWindow surface (no android.R.id.content in its rootView) still gates viewIdResourceName on FLAG_REPORT_VIEW_IDS.
-        val pane = Pane(activity, HashMap(), { _, _, _ -> }, null)
+        val pane = Pane(activity, HashMap(), { _, _, _, _ -> }, null)
         pane.access = Access(pane).also {
             it.told(Access.Told(statement(listOf(Said(1, 0, Access.OPTION, "Soup", flags = Access.CLICK, testId = "opt-soup")))))
         }

@@ -439,8 +439,18 @@ pub(crate) fn chain_changed(arena: &NodeArena, layout: &mut dyn LayoutMirror, sl
     if layout.tree_ref().is_none() {
         return;
     }
-    if let Some((above, node)) = covering(arena, slot).and_then(|a| Some((a, arena.taffy(a)?))) {
-        layout.restyle(arena, above, node);
+    if let Some(above) = covering(arena, slot) {
+        restyle_bottom_cover(arena, layout, above);
+    }
+}
+
+/// Restyles `slot` only when a bottom edge cover actually applies there (non-owner root with positive bottom edge).
+fn restyle_bottom_cover(arena: &NodeArena, layout: &mut dyn LayoutMirror, slot: u32) {
+    if owner_root(arena, slot) || added_padding(arena, slot)[2] <= 0.0 {
+        return;
+    }
+    if let Some(node) = arena.taffy(slot) {
+        layout.restyle(arena, slot, node);
         layout.mark_dirty(node);
     }
 }
@@ -576,9 +586,8 @@ pub(crate) fn children_changed(
     slot: u32,
     touched: &mut Vec<crate::NodeKey>,
 ) {
-    if let (Some(HostCover::Edges(_)), Some(node)) = (arena.cover(slot), arena.taffy(slot)) {
-        layout.restyle(arena, slot, node);
-        layout.mark_dirty(node);
+    if matches!(arena.cover(slot), Some(HostCover::Edges(_))) {
+        restyle_bottom_cover(arena, layout, slot);
     }
     if layout.tree_ref().is_some() {
         // And the scroller at the covered box's bottom edge may be another

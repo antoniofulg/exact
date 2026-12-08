@@ -354,14 +354,15 @@ if (process.env.EXACT_GLUE_FAST !== '1') describe('wasm target', () => {
               expect(loaded).toEqual({ answer: '200:wasm fixture data', width: 11, module: pageModule ? 11 : null });
               const hasLaunchQueue = await page.evaluate(() => Boolean(globalThis.launchQueue));
               if (hasLaunchQueue) await page.waitForFunction(() => globalThis.exact?.documents != null);
-              const modules = pageModule ? ['native-glue.js', 'load-once.js', 'modules/index.js', 'modules/later.js'] : [];
+              const modules = pageModule ? ['native-glue.js', 'modules/index.js', 'modules/later.js'] : [];
+              const shared = pageModule || hasLaunchQueue ? ['load-once.js'] : [];
               // WebKit requests the preload and the runtime fetch separately.
               const core = engine === 'webkit' ? [wasm, wasm] : [wasm];
               if (name === 'root') {
                 await waitAtMost(timerRequested.promise, fileTimeoutMs, () => { throw new Error('timer-glue.js was not requested'); });
                 expect(requests.map(request => request.url())).not.toContain(origin + '/timer-waits-glue.js');
               }
-              const expected = [...core, ...wasmRequests, ...modules, ...(hasLaunchQueue ? wasmLaunchFiles : [])];
+              const expected = [...core, ...wasmRequests, ...modules, ...shared, ...(hasLaunchQueue ? wasmLaunchFiles : [])];
               releaseTimer.resolve();
               await page.waitForFunction(() => typeof globalThis.exact?.createTimerScheduler === 'function');
               await expectRequests(load, origin + prefix, expected, name);

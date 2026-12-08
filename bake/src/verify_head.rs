@@ -61,28 +61,63 @@ fn publisher_head(envelope: &Envelope) -> Value {
     })
 }
 
+fn baked_for(id: &str, channel: &str, inputs: &Value) -> Result<Baked, String> {
+    let empty_sha = exact_update::sha256_hex(&[]);
+    let compat = json!({
+        "id": id, "inputs": inputs, "delivery": { "channel": channel },
+        "embedded": { "seq": 0, "genesis": true, "assets": [], "plan": { "sha256": empty_sha, "bytes": 0 } },
+    });
+    Baked::from_compat_value(&compat, &[])
+}
+
+fn baked_from_inputs(id: &str, app: &str, channel: &str, inputs: &Value) -> Result<Baked, String> {
+    if !inputs.is_object() {
+        return Err("compat.inputs must be a JSON object".into());
+    }
+    let digest = exact_bake::compatibility_digest(inputs);
+    if digest != id {
+        return Err(format!("compat.inputs hashes to {digest}, not {id}"));
+    }
+    if inputs.get("app").and_then(Value::as_str) != Some(app) {
+        return Err(format!("compat.inputs is not for app {app}"));
+    }
+    baked_for(id, channel, inputs)
+}
+
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct HeadRequest {
     app: String,
     channel: String,
     compatibility_id: String,
-    keys: BTreeMap<String, String>,
+    /// The trust roots of a request without cohort `inputs`; a request with them takes the inputs' `keys`, as the
+    /// binary they describe does, so a large table crosses the frame once.
+    keys: Option<BTreeMap<String, String>>,
     trust: String,
 }
 
 impl HeadRequest {
-    fn baked(&self) -> Result<Baked, String> {
-        let compat = json!({
-            "id": self.compatibility_id,
-            "inputs": { "app": self.app, "trust": self.trust, "keys": self.keys },
-            "delivery": { "channel": self.channel },
-            "embedded": {
-                "seq": 0, "genesis": true, "assets": [],
-                "plan": { "sha256": exact_update::sha256_hex(&[]), "bytes": 0 }
-            },
-        });
-        Baked::from_compat_value(&compat, &[])
+    fn baked(&self, inputs: Option<&Value>) -> Result<Baked, String> {
+        let Some(inputs) = inputs else {
+            debug_assert!(
+                self.keys.is_some(),
+                "run() admits a request without inputs only with keys"
+            );
+            let synthetic = json!({ "app": self.app, "trust": self.trust, "keys": self.keys });
+            return baked_for(&self.compatibility_id, &self.channel, &synthetic);
+        };
+        debug_assert!(
+            self.keys.is_none(),
+            "run() admits a request with inputs only without keys"
+        );
+        let baked = baked_from_inputs(&self.compatibility_id, &self.app, &self.channel, inputs)?;
+        if inputs.get("trust").and_then(Value::as_str) != Some(self.trust.as_str()) {
+            return Err(format!("compat.inputs trust is not {}", self.trust));
+        }
+        if !baked.store_linked {
+            return Err("compat.inputs links no update store".into());
+        }
+        Ok(baked)
     }
 
     fn inspect(&self, baked: &Baked, bytes: &[u8]) -> Result<Value, String> {
@@ -135,13 +170,34 @@ impl HeadRequest {
     }
 }
 
-pub(super) fn run(config: &str) -> Result<(), String> {
-    let request = document::read(config.as_bytes())
-        .and_then(HeadRequest::deserialize)
-        .map_err(|error| format!("invalid request: {error}"))?;
+pub(super) fn run() -> Result<(), String> {
     let mut input = io::stdin().lock();
+    let req_bytes = read_frame(&mut input, "request", MAX_FILE_BYTES)?;
+    let mut raw_req =
+        document::read(&req_bytes).map_err(|error| format!("invalid request: {error}"))?;
+    let Some(members) = raw_req.as_object_mut() else {
+        return Err("invalid request: expected a JSON object".into());
+    };
+    let inputs = members.remove("inputs");
+    if inputs.as_ref().is_some_and(|value| !value.is_object()) {
+        return Err("invalid request: compat.inputs must be a JSON object".into());
+    }
+    // A member is named by being present: `"keys": null` beside `inputs` names the trust roots twice.
+    let keys = members.get("keys");
+    if keys.is_some_and(|value| !value.is_object()) {
+        return Err("invalid request: keys must be a JSON object".into());
+    }
+    if keys.is_some() == inputs.is_some() {
+        return Err(
+            "invalid request: name the trust roots once, as keys or as compat.inputs.keys".into(),
+        );
+    }
+    let request =
+        HeadRequest::deserialize(raw_req).map_err(|error| format!("invalid request: {error}"))?;
+    debug_assert_eq!(request.keys.is_some(), inputs.is_none());
     let mut output = io::stdout().lock();
-    let baked = request.baked();
+    let baked = request.baked(inputs.as_ref());
+    let mut seen = false;
     for _ in 0..MAX_BATCH {
         let mut length = [0; 4];
         if input
@@ -149,8 +205,13 @@ pub(super) fn run(config: &str) -> Result<(), String> {
             .map_err(|error| error.to_string())?
             == 0
         {
-            return Ok(());
+            return if !seen && inputs.is_some() {
+                baked.map(|_| ())
+            } else {
+                Ok(())
+            };
         }
+        seen = true;
         input
             .read_exact(&mut length[1..])
             .map_err(|error| format!("reading frame length: {error}"))?;
@@ -257,19 +318,7 @@ fn check_retired(req: &RetiredRequest, head: &[u8], receipt: &[u8]) -> Result<Va
     let Some(inputs) = receipt.pointer("/compat/inputs").filter(|v| v.is_object()) else {
         return Err("the cohort receipt holds no compat.inputs object".into());
     };
-    let digest = exact_bake::compatibility_digest(inputs);
-    if digest != *id {
-        return Err(format!("compat.inputs hashes to {digest}, not {id}"));
-    }
-    if inputs.get("app").and_then(Value::as_str) != Some(req.app.as_str()) {
-        return Err(format!("compat.inputs is not for app {}", req.app));
-    }
-    let empty_sha = exact_update::sha256_hex(&[]);
-    let compat = json!({
-        "id": id, "inputs": inputs, "delivery": { "channel": req.channel },
-        "embedded": { "seq": 0, "genesis": true, "assets": [], "plan": { "sha256": empty_sha, "bytes": 0 } },
-    });
-    let baked = Baked::from_compat_value(&compat, &[])?;
+    let baked = baked_from_inputs(id, &req.app, &req.channel, inputs)?;
     if baked.embedded.trust != Trust::Production {
         return Err("compat.inputs is not production trust".into());
     }

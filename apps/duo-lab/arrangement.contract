@@ -95,7 +95,7 @@ component ArrangementScreen
       // it (`NavigationHostingIOS.topScroller`), so neither pane takes the bar's edge, the route pads below the bar, and
       // a hairline closes it off from the panes
       column id=`${prefix}-container` border-top=(nativeArrangement and not native and not anchored and direction == "row" ? "-exact-hairline solid -exact-separator" : none) arrangement=(native ? mode : "none") testId=`${prefix}-container` flex=1 min-height=0 position=(flowed and down ? "static" : "relative") display="flex" flex-direction=(anchored ? "column" : direction) justify-content=(flowed and across ? "space-between" : "flex-start") gap=(native ? 12 : 0)
-        Pane(name="Workspace", prefix=`${prefix}-workspace`, anchored=anchored, flowed=flowed, leading=true, across=across, down=down, sidesOff=sidesOff, native=native, segment=foldWidth(viewport), lowerTop=foldBottom(viewport), foldPadding=(across ? foldPaddingX(viewport) : foldPaddingY(viewport)), spring=spring)
+        Pane(name="Workspace", prefix=`${prefix}-workspace`, routeKey=routeKey, anchored=anchored, flowed=flowed, leading=true, across=across, down=down, sidesOff=sidesOff, native=native, segment=foldWidth(viewport), lowerTop=foldBottom(viewport), foldPadding=(across ? foldPaddingX(viewport) : foldPaddingY(viewport)), spring=spring)
           if anchored
             ArrangementChrome(title=title, nextTitle=nextTitle, pushed=pushed, prefix=prefix, mode=mode, controls=nativeArrangement, bar=false, openNext=openNext, showSplit=layout("split"), showOverlay=layout("overlay"), showAuthored=layout("css"))
           // Under iOS's bar, which has no room for a subtitle beside the buttons on a narrow display, the first pane says
@@ -107,7 +107,7 @@ component ArrangementScreen
         // first in either reading direction; UIKit spaces its own Split and Overlay
         if not folded and not native
           Seam(vertical=(direction == "row"), testId=`${prefix}-divider`)
-        Pane(name="Activity", prefix=`${prefix}-activity`, anchored=anchored, flowed=flowed, leading=false, across=across, down=down, sidesOff=sidesOff, native=native, segment=foldWidth(viewport), lowerTop=foldBottom(viewport), foldPadding=(across ? foldPaddingX(viewport) : foldPaddingY(viewport)), spring=spring)
+        Pane(name="Activity", prefix=`${prefix}-activity`, routeKey=routeKey, anchored=anchored, flowed=flowed, leading=false, across=across, down=down, sidesOff=sidesOff, native=native, segment=foldWidth(viewport), lowerTop=foldBottom(viewport), foldPadding=(across ? foldPaddingX(viewport) : foldPaddingY(viewport)), spring=spring)
         // Folded, each pane keeps to its segment and the line stands in the middle of the band. The band's middle is the
         // viewport's, so the line is placed as the panes are, in a box that starts at the viewport's edge across the fold:
         // the container, or, down a fold on the web, the route
@@ -189,6 +189,7 @@ component Pane
   props
     name: string
     prefix: string
+    routeKey: string
     anchored: bool
     flowed: bool
     leading: bool
@@ -230,7 +231,7 @@ component Pane
   action increment
     count = count + 1
   action confirm
-    showModal(`${prefix}-confirmation`)
+    showModal(`${prefix}-${routeKey}-confirmation`)
   action clear
     draft = ""
   view
@@ -249,11 +250,11 @@ component Pane
           text `${count}` font-variant-numeric="tabular-nums" testId=`${prefix}-count`
           button press=confirm testId=`${prefix}-clear`
             text "Clear draft"
-        dialog role="alertdialog" aria-label="Clear draft?" id=`${prefix}-confirmation` testId=`${prefix}-confirmation`
+        dialog role="alertdialog" aria-label="Clear draft?" id=`${prefix}-${routeKey}-confirmation` testId=`${prefix}-confirmation`
           text "Clear this draft?"
-          button command="close" commandfor=`${prefix}-confirmation` testId=`${prefix}-cancel`
+          button command="close" commandfor=`${prefix}-${routeKey}-confirmation` testId=`${prefix}-cancel`
             text "Keep draft"
-          button press=clear command="close" commandfor=`${prefix}-confirmation` destructive=true testId=`${prefix}-confirm`
+          button press=clear command="close" commandfor=`${prefix}-${routeKey}-confirmation` destructive=true testId=`${prefix}-confirm`
             text "Clear"
         for row in rows key=row
           column padding-top=12 padding-bottom=12 gap=4 testId=`${prefix}-row-${row}`

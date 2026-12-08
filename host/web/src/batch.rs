@@ -80,6 +80,7 @@ pub(crate) fn request_refusal(request: &exact_runner::Request) -> Option<&'stati
         .or(request.preload_refusal())
         .or(request.ceiling_refusal())
         .or(request.timeout_refusal())
+        .or(request.keepalive_refusal())
         .or(request.protocols_refusal())
         .or(request.body_from_refusal())
         .or(request.body_to_refusal())
@@ -883,6 +884,9 @@ impl Batch {
         // `exactHeld` (LLP 1016.000 D9): the page lists it, and no clock waits on it.
         if r.request.is_held() {
             s.push_str(",\"held\":true");
+        }
+        if r.request.keepalive {
+            s.push_str(",\"keepalive\":true");
         }
         s.push_str(",\"method\":");
         quote(&r.request.method, &mut s);

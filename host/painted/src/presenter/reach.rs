@@ -104,7 +104,11 @@ impl<D: DataSource> Presenter<D> {
                     ];
                     let insets = std::array::from_fn(|e| {
                         let container = match t.container[e] {
-                            true => t.reserved[e].unwrap_or(band[e]),
+                            true => t.band_extra[e]
+                                .map(|extra| band[e] + extra)
+                                .or(t.reserved[e])
+                                .or(t.carried[e])
+                                .unwrap_or(band[e]),
                             false => 0.0,
                         };
                         authored[e] + container.max(t.keyboard[e])
@@ -212,11 +216,16 @@ impl<D: DataSource> Presenter<D> {
         claims: Vec<ScrollClaimUpdate>,
         prune_each: bool,
     ) -> bool {
-        // A follower at its end keeps it as the claim moves its range, as UIKit's writer keeps one (`ScrollInsetsIOS`)
+        // A follower at its end keeps it as the claim moves its range, unless the reader is dragging or flinging it
         let claims: Vec<_> = (claims.into_iter())
             .filter_map(|(view, claim)| {
                 let key = self.host.kernel().node(view)?.key;
-                Some((view, key, claim, self.rests_at_end(view)))
+                Some((
+                    view,
+                    key,
+                    claim,
+                    !self.scroll_held(view) && self.rests_at_end(view),
+                ))
             })
             .collect();
         let mut area = std::mem::take(&mut self.host.safe_area);
@@ -230,6 +239,8 @@ impl<D: DataSource> Presenter<D> {
         if changed.is_empty() {
             return false;
         }
+        // The reader follows no claimed scroller's timelines.
+        self.host.relower(std::iter::empty());
         for &(_, key, _, _) in &changed {
             self.repaint_reach(key, true);
         }
@@ -254,6 +265,7 @@ impl<D: DataSource> Presenter<D> {
                 .scrolled(Some(view), f64::from(x), f64::from(y));
         }
         // A list's port, padding and range reach the runner at once, before any input reports them
+        self.sync_scroll_state();
         self.queue_collections();
         true
     }
@@ -353,6 +365,7 @@ impl<D: DataSource> Presenter<D> {
         let mut area = std::mem::take(&mut self.host.safe_area);
         area.renewed(self.host.kernel(), renewed);
         self.host.safe_area = area;
+        self.sync_scroll_state();
     }
 }
 

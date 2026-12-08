@@ -498,6 +498,7 @@ pub(crate) fn tab_panels<'a>(
                 .filter_map(&node)
                 .filter(|(_, p, _)| p.str(PropId::AccessibilityRole) == Some("tab"))
                 .filter_map(|(_, p, _)| p.str(PropId::AccessibilityControls))
+                .filter(|name| !name.is_empty())
                 .filter_map(|name| {
                     panels
                         .iter()

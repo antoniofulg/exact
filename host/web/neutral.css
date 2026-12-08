@@ -280,7 +280,7 @@
   #exact-root input[data-exact-field] { height: 2.25em; }
   :where(#exact-root :is(input, textarea)) { --exact-placeholder-color: initial; }
   #exact-root :is(input, textarea)::placeholder { color: var(--exact-placeholder-color, var(--exact-placeholder)); opacity: 1; }
-  @media (any-pointer: coarse) { #exact-root input[data-native] { padding-block: .6875em; } #exact-root input[data-exact-field] { height: 44px; } #exact-root select:not([multiple]) { line-height: var(--exact-control-line-height); --exact-control-line-height: 2.625; --exact-shell-line-height: var(--exact-said-line-height) var(--exact-control-line-height); } }
+  @media (any-pointer: coarse) { #exact-root input[data-native] { --exact-field-padding-block: max(.6875em, calc((44px - 2 * 1px - 1lh + 0 * var(--exact-control-font-size)) / 2)); padding-block: var(--exact-field-padding-block, .6875em); } #exact-root input[data-exact-field] { height: 44px; } #exact-root select:not([multiple]) { line-height: var(--exact-control-line-height); --exact-control-line-height: 2.625; --exact-shell-line-height: var(--exact-said-line-height) var(--exact-control-line-height); } #exact-root select:not([multiple], [data-exact-said~="appearance"]) { --exact-select-height: max(calc(44px + 0 * var(--exact-control-font-size)), calc(2.625 * 1em + 2 * 1px)); --exact-select-line-height: calc(var(--exact-select-height) - 2 * 1px); --exact-control-line-height: var(--exact-select-line-height, 2.625); } }
   #exact-root input[data-native]:disabled, #exact-root textarea[data-native]:disabled, #exact-root select:not([multiple]):disabled, #exact-root input[data-exact-field]:disabled { color: var(--exact-gray-text); background-color: var(--exact-field, var(--exact-secondary-background)); border-color: var(--exact-separator); }
   /* The select's caret, in the secondary label's ink, at the inline end. */
   #exact-root select:not([multiple]) { background-image: linear-gradient(45deg, #0000 50%, var(--exact-secondary-label) 50%), linear-gradient(135deg, var(--exact-secondary-label) 50%, #0000 50%); }
@@ -297,7 +297,7 @@
   #exact-root input[data-exact-control][type="radio"]:checked::before { background: radial-gradient(circle closest-side, currentColor 38%, #0000 42%); }
   @media (any-hover: hover) { :where(html:not([data-exact-input="touch"])) { #exact-root input[data-exact-control]:is([type="checkbox"], [type="radio"]):enabled:not(:checked):hover { border-color: var(--exact-label); } } }
   #exact-root input[data-exact-control]:disabled, #exact-root input[data-exact-switch]:disabled { opacity: .5; }
-  @media (any-pointer: coarse) { #exact-root input[data-exact-control]:is([type="checkbox"], [type="radio"]) { width: 1.5em; height: 1.5em; } }
+  @media (any-pointer: coarse) { #exact-root input[data-exact-control]:is([type="checkbox"], [type="radio"]) { --exact-mark-size: max(calc(24px + 0 * var(--exact-control-font-size)), 1.5em); width: var(--exact-mark-size, 1.5em); height: var(--exact-mark-size, 1.5em); } }
   /* A range: a 4 px track in the control's line, the thumb in the accent. No engine but Firefox marks the part
      before the thumb, so none is drawn. */
   #exact-root input[data-exact-control][type="range"] { appearance: none; height: 1.25em; background: none; }
@@ -305,11 +305,16 @@
   #exact-root input[data-exact-control][type="range"]::-moz-range-track { height: 4px; border-radius: 2px; background-color: var(--exact-line); }
   #exact-root input[data-exact-control][type="range"]::-webkit-slider-thumb { appearance: none; box-sizing: border-box; width: 1.25em; height: 1.25em; margin-top: calc(2px - .625em); border: 2px solid var(--exact-secondary-grouped-background); border-radius: 50%; background-color: var(--exact-accent, AccentColor); }
   #exact-root input[data-exact-control][type="range"]::-moz-range-thumb { box-sizing: border-box; width: 1.25em; height: 1.25em; border: 2px solid var(--exact-secondary-grouped-background); border-radius: 50%; background-color: var(--exact-accent, AccentColor); }
+  @media (any-pointer: coarse) { #exact-root input[data-exact-control][type="range"] { --exact-range-height: max(calc(20px + 0 * var(--exact-control-font-size)), 1.25em); height: var(--exact-range-height, 1.25em); } }
   /* A file field keeps the browser's words; its button is the outline button. */
   #exact-root input[data-exact-control][type="file"] { color: var(--exact-secondary-label); }
   #exact-root input[data-exact-control][type="file"]::file-selector-button { box-sizing: border-box; min-height: 2.25em; margin-inline-end: .75em; padding: .375em 1em; border: 1px solid var(--exact-line); border-radius: calc(8px * var(--exact-curve-reach)); corner-shape: var(--exact-curve); background-color: transparent; color: var(--exact-label); font: inherit; font-weight: 500; --exact-said-font-weight: ; }
   @media (any-hover: hover) { :where(html:not([data-exact-input="touch"])) { #exact-root input[data-exact-control][type="file"]:enabled::file-selector-button:hover { background-image: linear-gradient(var(--exact-quaternary-fill) 0 0); } } }
   @media (any-pointer: coarse) { #exact-root input[data-exact-control][type="file"]::file-selector-button { min-height: 44px; } }
+  /* LLP 1069.011.001 D8, LLP 1104 D3: a sized colour well takes the control's `2.25em` box
+     (at least 44 px under a coarse pointer) and stays `auto` when unsaid. */
+  #exact-root input[type="color"]:not([data-exact-said~="appearance"]) { --exact-color-size: calc(2.25em + 0 * var(--exact-control-font-size)); width: var(--exact-color-size, auto); height: var(--exact-color-size, auto); }
+  @media (any-pointer: coarse) { #exact-root input[type="color"]:not([data-exact-said~="appearance"]) { --exact-color-size: max(44px, calc(2.25em + 0 * var(--exact-control-font-size))); } }
 
   /* The switch, drawn in every browser (one that styles its own would not match the rest): a 36 by 20 track, the
      control's line off and the accent on, and a white thumb on either, as Apple's is, at the inline start until on. */
@@ -320,14 +325,15 @@
   #exact-root input[data-exact-switch]:checked::before { background-color: var(--exact-accent, AccentColor); background-position: 1em 0; }
   #exact-root input[data-exact-switch]:checked:dir(rtl)::before { background-position: 0 0; }
   @media (prefers-reduced-motion: reduce) { #exact-root input[data-exact-switch]::before { transition: none; } }
+  @media (any-pointer: coarse) { #exact-root input[data-exact-switch] { --exact-switch-height: max(calc(20px + 0 * var(--exact-control-font-size)), 1.25em); --exact-switch-width: max(calc(20px + 0 * var(--exact-control-font-size)), 2.25em); width: var(--exact-switch-width, auto); height: var(--exact-switch-height, auto); } #exact-root input[data-exact-switch]::before { --exact-switch-offset: calc((var(--exact-switch-height) - 1.25em) / 2); --exact-switch-inline: calc((var(--exact-switch-width) - 2.25em) / 2); margin: var(--exact-switch-offset, 0) var(--exact-switch-inline, 0); } }
   /* A switch in a sheet is a checkbox (D4.16), drawn as the checkbox above and standing before its label: a web
      form's choice is checked and kept with the form's Save, where a switch on the web applies at once. */
   #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch] { order: -1; box-sizing: border-box; width: 1.25em; height: 1.25em; border: 1px solid var(--exact-line); border-radius: calc(4px * var(--exact-curve-reach)); corner-shape: var(--exact-curve); background-color: var(--exact-secondary-grouped-background); }
-  #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch]::before { width: 100%; height: 100%; border-radius: 0; background: none; transition: none; }
+  #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch]::before { width: 100%; height: 100%; margin: 0; border-radius: 0; background: none; transition: none; }
   #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch]:checked { border-color: transparent; background-color: var(--exact-accent, AccentColor); }
   @supports (color: lab(from red l a b)) { #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch]:checked { color: lab(from var(--exact-accent, AccentColor) calc((49 - l) * 1e6 + 100) 0 0 / 1); } }
   #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch]:checked::before { background: currentColor; mask: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M3.5 8.5l3 3 6-7' fill='none' stroke='%23000' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E") center / 100% 100% no-repeat; }
-  @media (any-pointer: coarse) { #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch] { width: 1.5em; height: 1.5em; } }
+  @media (any-pointer: coarse) { #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) input[data-exact-switch] { --exact-mark-size: max(calc(24px + 0 * var(--exact-control-font-size)), 1.5em); width: var(--exact-mark-size, 1.5em); height: var(--exact-mark-size, 1.5em); } }
 
   /* The spinner is not the text's ink around it (LLP 1115 D4): its node's own `color`, written, is the author's
      (`data-exact-said`, D2's bit); else an authored accent (--exact-accent-said, LLP 1121 D9): written beside an
@@ -428,6 +434,8 @@
   /* A dialog or popover in the top layer is laid over the window wherever it sits in the tree, so it reads the
      window's insets on every edge (CSS Position 4, "Top layer"), unless it is a sheet, whose own rule follows. */
   :where(#exact-root :is(:modal, :popover-open)) { --exact-safe-area-inset-top: env(safe-area-inset-top, 0px); --exact-safe-area-inset-right: env(safe-area-inset-right, 0px); --exact-safe-area-inset-bottom: env(safe-area-inset-bottom, 0px); --exact-safe-area-inset-left: env(safe-area-inset-left, 0px); }
+  /* A fixed overlay inside the box above the bottom tab bar still reaches the window's bottom (LLP 1123 D17). */
+  :where(#exact-root :is([data-exact-fixed], [style*="position:fixed"], [style*="position: fixed"])) { --exact-safe-area-inset-bottom: var(--exact-fixed-bottom, env(safe-area-inset-bottom, 0px)); }
   #exact-root :is([role="tablist"], [role="tablist"] > :where([data-exact-list-item])) > button[role="tab"][aria-controls]:is([data-button-style="bordered"], [data-button-style="gray"]) > img { width: 1.375rem; height: 1.375rem; }
   #exact-root :is([role="tablist"], [role="tablist"] > :where([data-exact-list-item])) > button[role="tab"][aria-controls]:is([data-button-style="bordered"], [data-button-style="gray"]):enabled { color: var(--exact-secondary-label); }
   #exact-root :is([role="tablist"], [role="tablist"] > :where([data-exact-list-item])) > button[role="tab"][aria-controls]:is([data-button-style="bordered"], [data-button-style="gray"]):enabled[aria-selected="true"] { color: var(--exact-accent, AccentColor); }
@@ -537,7 +545,7 @@
   /* Keep the modal/popover frame subject and its `:has()` chain in separate `:is()` clauses and collapse the negative
      checks into one `:not(:has(…))` without `:where()` inside `:has()`: combining multiple `:has()` clauses directly
      on a `:first-child` compound makes WebKit re-run `:has()` invalidation across unrelated DOM mutations. */
-  :is(#exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]), #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :first-child:where(:not([data-exact-list-item])), #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]) > :where([data-exact-list-item]:first-child) > :first-child):is(:has(> header:first-child > :is(h1, h2, h3, h4, h5, h6, [role="heading"]), > [data-exact-list-item]:first-child > header > :is(h1, h2, h3, h4, h5, h6, [role="heading"])):has(> header:first-child > button, > [data-exact-list-item]:first-child > header > button):not(:has(> header:first-child > :not(h1, h2, h3, h4, h5, h6, [role="heading"], button), > [data-exact-list-item]:first-child > header > :not(h1, h2, h3, h4, h5, h6, [role="heading"], button), > header:first-child:is([data-exact-site], [data-exact-said~="appearance"]), > [data-exact-list-item]:first-child > header:is([data-exact-site], [data-exact-said~="appearance"]), > :first-child ~ :not(dialog, [popover], [data-exact-list-item="layer"]) ~ :not(dialog, [popover], [data-exact-list-item="layer"])))) {
+  :is(#exact-root :is([navigationPresentation="modal"]:not([data-exact-split="inspector"]), [navigationPresentation="popover"]), #exact-root :is([navigationPresentation="modal"]:not([data-exact-split="inspector"]), [navigationPresentation="popover"]) > :first-child:where(:not([data-exact-list-item])), #exact-root :is([navigationPresentation="modal"]:not([data-exact-split="inspector"]), [navigationPresentation="popover"]) > :where([data-exact-list-item]:first-child) > :first-child):is(:has(> header:first-child > :is(h1, h2, h3, h4, h5, h6, [role="heading"]), > [data-exact-list-item]:first-child > header > :is(h1, h2, h3, h4, h5, h6, [role="heading"])):has(> header:first-child > button, > [data-exact-list-item]:first-child > header > button):not(:has(> header:first-child > :not(h1, h2, h3, h4, h5, h6, [role="heading"], button), > [data-exact-list-item]:first-child > header > :not(h1, h2, h3, h4, h5, h6, [role="heading"], button), > header:first-child:is([data-exact-site], [data-exact-said~="appearance"]), > [data-exact-list-item]:first-child > header:is([data-exact-site], [data-exact-said~="appearance"]), > :first-child ~ :not(dialog, [popover], [data-exact-list-item="layer"]) ~ :not(dialog, [popover], [data-exact-list-item="layer"])))) {
     display: grid !important; grid-template: auto minmax(0, 1fr) auto / minmax(0, 1fr) repeat(6, auto); reading-flow: source-order;
     :is(& > header, & > :where([data-exact-list-item]) > header) { grid-area: 1 / 1 / -1 / -1; display: grid !important; grid-template: subgrid / subgrid !important; reading-order: 1; position: static !important; min-height: 0 !important; padding: 0 !important; gap: 0 !important; border: none; background: none; box-shadow: none; }
     :is(& > header, & > :where([data-exact-list-item]) > header)::before { content: ""; grid-area: -2 / 1; }
@@ -737,8 +745,8 @@
   /* Its content reads the sheet's own insets (LLP 1123 D9): none at its top, below the status bar, and the window's
      at its bottom, as a sheet is fixed to the window whatever the bar beneath it clears (a full-screen route stays in
      its stack's box and keeps that box's); a wide window's card, clear of every edge, has none at all. */
-  #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]:not(:where(:popover-open)), [data-exact-in-sheet]:not(:where(:popover-open))) { --exact-safe-area-inset-top: 0px; --exact-safe-area-inset-bottom: env(safe-area-inset-bottom, 0px); }
-  @media (min-width: 840px) { #exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"]:not(:where(:popover-open)), [data-exact-in-sheet]:not(:where(:popover-open))) { --exact-safe-area-inset-right: 0px; --exact-safe-area-inset-bottom: 0px; --exact-safe-area-inset-left: 0px; } }
+  #exact-root :is([navigationPresentation="modal"]:not([data-exact-split="inspector"]), [navigationPresentation="popover"]:not(:where(:popover-open)), [data-exact-in-sheet]:not(:where(:popover-open))) { --exact-safe-area-inset-top: 0px; --exact-safe-area-inset-bottom: env(safe-area-inset-bottom, 0px); }
+  @media (min-width: 840px) { #exact-root :is([navigationPresentation="modal"]:not([data-exact-split="inspector"]), [navigationPresentation="popover"]:not(:where(:popover-open)), [data-exact-in-sheet]:not(:where(:popover-open))) { --exact-safe-area-inset-right: 0px; --exact-safe-area-inset-bottom: 0px; --exact-safe-area-inset-left: 0px; --exact-fixed-bottom: 0px; } }
   @starting-style { #exact-root :is([navigationPresentation="modal"]:not([data-exact-split="inspector"]), [navigationPresentation="popover"]:not(:where(:popover-open))) { translate: 0 100vh; } }
   /* The scrim is one box under the stack's top sheet, fixed to the window: the routes' parent's, which navigation.js
      `project` marks `data-exact-scrim` while a sheet is presented (a sheet's own would slide with it, inside its
@@ -884,6 +892,10 @@
   /* Forced colours: the drawn marks would lose their fills, so each is the browser's own again. */
   @media (forced-colors: active) {
     #exact-root input[data-exact-control]:is([type="checkbox"], [type="radio"], [type="range"]), #exact-root input[data-exact-switch] { appearance: auto; width: auto; height: auto; border: revert; border-radius: 0; background: revert; }
+    #exact-root input[data-exact-control]:is([type="checkbox"], [type="radio"]) { width: var(--exact-mark-size, auto); height: var(--exact-mark-size, auto); }
+    #exact-root input[data-exact-control][type="range"] { height: var(--exact-range-height, auto); }
+    #exact-root input[data-exact-switch] { width: var(--exact-switch-height, auto); height: var(--exact-switch-height, auto); }
+    #exact-root select:not([multiple], [data-exact-said~="appearance"]) { height: var(--exact-select-height, auto); }
     #exact-root input[data-exact-control]:is([type="checkbox"], [type="radio"])::before, #exact-root input[data-exact-switch]::before { content: none; }
     :where(#exact-root [popover]), :where(#exact-root dialog), :where(#exact-root :is([navigationPresentation="modal"], [navigationPresentation="popover"])) { border: 1px solid; }
   }

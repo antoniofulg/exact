@@ -4,8 +4,8 @@
 use super::{assets::ImageInput, png_decode, remote, svg_picture, Assets, Bitmap};
 use crate::wake::Stream as UnixStream;
 use exact_raster::{
-    DecodePermit, Gate, RasterSession, Refusal, ResidentBytes, COLD_ENTRIES, PENDING_JOBS,
-    REVEAL_PENDING_JOBS, SUBSCRIPTIONS,
+    DecodePermit, Demand, Gate, RasterKey, RasterSession, Refusal, RequestId, ResidentBytes,
+    COLD_ENTRIES, PENDING_JOBS, REVEAL_PENDING_JOBS, SUBSCRIPTIONS,
 };
 use std::collections::BTreeMap;
 use std::io::{Cursor, Read, Seek, Write};
@@ -49,6 +49,8 @@ pub(super) struct SourceOwner {
     reveal_count: AtomicUsize,
     /// Whether this source's unread header occupies a reveal reserve slot.
     reveal_admitted: AtomicBool,
+    /// Set after any successful decode of this source.
+    pub(super) decoded: AtomicBool,
 }
 impl SourceOwner {
     pub(super) fn order(&self) -> u64 {
@@ -67,6 +69,10 @@ impl SourceOwner {
         if let Some(load) = &self.remote {
             load.min_order(order);
         }
+    }
+    /// Whether its header, once read, is an animation's (GIF or animated WebP).
+    pub(super) fn animated(&self) -> bool {
+        matches!(*self.prepared.lock().unwrap(), Prepared::Ready(h) if h.animated)
     }
     pub(super) fn in_flight_remote(&self) -> bool {
         self.remote.as_ref().is_some_and(|load| !load.settled())
@@ -128,6 +134,35 @@ impl SourceOwner {
 type DemandForHeader =
     dyn Fn(&Backend, png_decode::Header) -> Result<(exact_raster::Demand, bool), Refusal> + Send;
 
+/// Subscription slots reserved for an unread reveal handed to a worker.
+/// Released atomically when the worker subscribes or when the [`Want`] drops.
+pub(super) struct SlotReservation {
+    lock: Arc<Mutex<usize>>,
+    slots: usize,
+}
+impl SlotReservation {
+    pub(super) fn reserve(lock: &Arc<Mutex<usize>>, slots: usize) -> Option<Self> {
+        if slots == 0 {
+            return None;
+        }
+        let mut pending = lock.lock().unwrap();
+        *pending = pending.saturating_add(slots);
+        Some(Self {
+            lock: lock.clone(),
+            slots,
+        })
+    }
+}
+impl Drop for SlotReservation {
+    fn drop(&mut self) {
+        if self.slots > 0 {
+            let mut pending = self.lock.lock().unwrap();
+            *pending = pending.saturating_sub(self.slots);
+            self.slots = 0;
+        }
+    }
+}
+
 /// A reader's ask, made by a worker once the header is read.
 pub(super) struct Want {
     /// The reader is still there; cleared as it goes.
@@ -144,6 +179,8 @@ pub(super) struct Want {
                 + Send,
         >,
     >,
+    /// Reserved subscription slots held until the worker subscribes or drops this `Want`.
+    pub slot: Option<SlotReservation>,
 }
 struct State {
     sources: BTreeMap<u64, Weak<SourceOwner>>,
@@ -163,7 +200,7 @@ pub(super) struct Backend {
     state: Mutex<State>,
     pub changed: Condvar,
     pub revision: Mutex<u64>,
-    requests: Mutex<std::collections::BTreeSet<exact_raster::RequestId>>,
+    requests: Mutex<BTreeMap<exact_raster::RequestId, (exact_raster::RasterKey, bool)>>,
     /// What the presenter last heard while decodes wait for budget.
     budget_notice: Mutex<Option<BudgetNotice>>,
     wake_read: Mutex<UnixStream>,
@@ -381,6 +418,7 @@ impl Backend {
                     order: AtomicU64::new(order),
                     reveal_count: AtomicUsize::new(usize::from(reveal)),
                     reveal_admitted: AtomicBool::new(reveal),
+                    decoded: AtomicBool::new(false),
                 });
                 state.next_source = next;
                 state.sources.insert(source.id, Arc::downgrade(&source));
@@ -438,6 +476,21 @@ impl Backend {
         let prepared = *source.prepared.lock().unwrap();
         Some(prepared)
     }
+    #[cfg(test)]
+    pub(super) fn force_snap_header(&self, id: u64) {
+        if let Some(source) = self
+            .state
+            .lock()
+            .unwrap()
+            .sources
+            .get(&id)
+            .and_then(Weak::upgrade)
+        {
+            if let Prepared::Ready(ref mut header) = *source.prepared.lock().unwrap() {
+                header.force_snap = true;
+            }
+        }
+    }
     /// Whether source `id`'s download failed in a way asking again may mend:
     /// the earliest it may be asked again, if so.
     pub fn transient(&self, id: u64) -> Option<std::time::Instant> {
@@ -480,28 +533,40 @@ impl Backend {
     /// canvas shrinks its ask only to fit a decode in the budget, and the
     /// picture is the canvas's alone (`RasterSession::request_held`): the
     /// canvas keeps what its draws name, and Apple's canvas frees the rest.
-    pub fn request(
-        &self,
-        demand: exact_raster::Demand,
-        canvas: bool,
-    ) -> Result<exact_raster::RequestId, Refusal> {
-        self.request_with_reveal(demand, canvas, false)
+    pub fn request(&self, demand: Demand, canvas: bool) -> Result<RequestId, Refusal> {
+        self.request_with_reveal(demand, canvas, false, false)
+    }
+    /// A part of a picture (`parts`), which no ordinary picture waits for.
+    pub(super) fn request_part(&self, demand: Demand) -> Result<RequestId, Refusal> {
+        self.request_with_reveal(demand, false, false, true)
+    }
+    /// Attach to an already-ready cached optional part without queueing a new
+    /// decode or clearing its `optional` status.
+    pub(super) fn request_cached_part(&self, demand: Demand) -> Result<RequestId, Refusal> {
+        let mut requests = self.requests.lock().unwrap();
+        let id = self.session.request_cached_optional(demand)?;
+        requests.insert(id, (demand.key, true));
+        Ok(id)
     }
     pub(super) fn request_with_reveal(
         &self,
-        demand: exact_raster::Demand,
+        demand: Demand,
         canvas: bool,
         reveal: bool,
-    ) -> Result<exact_raster::RequestId, Refusal> {
+        optional: bool,
+    ) -> Result<RequestId, Refusal> {
         Workers::process().start();
         let source =
             (self.state.lock().unwrap().sources.get(&demand.key.source)).and_then(Weak::upgrade);
+        // A published capture is whole, and a part a decode of its own.
+        let source = source.filter(|_| !optional && demand.key.crop.whole());
         let area = |p: exact_raster::PixelSize| u64::from(p.width) * u64::from(p.height);
         let published = source
             .as_ref()
             .and_then(|s| super::published::current(&self.published, s.generation, &s.name))
             .filter(|p| canvas || area(p.key.pixels) <= area(demand.key.pixels) * 5 / 2);
         drop(source);
+        let mut requests = self.requests.lock().unwrap();
         let cached = published.and_then(|p| {
             self.session
                 .request_cached(exact_raster::Demand {
@@ -515,9 +580,10 @@ impl Backend {
         let id = match cached {
             Some(request) => request,
             None if canvas => self.session.request_held(demand)?,
+            None if optional => self.session.request_optional(demand)?,
             None => self.session.request_with_reveal(demand, reveal)?,
         };
-        self.requests.lock().unwrap().insert(id);
+        requests.insert(id, (demand.key, optional));
         Ok(id)
     }
     pub(super) fn promote_reveal(&self, source: &SourceOwner, want: Option<Want>) -> bool {
@@ -611,8 +677,9 @@ impl Backend {
         self.requests.lock().unwrap().remove(&id);
     }
     pub fn cancel(&self, id: exact_raster::RequestId) {
-        self.forget(id);
+        let mut requests = self.requests.lock().unwrap();
         self.session.cancel(id);
+        requests.remove(&id);
     }
     #[cfg(unix)]
     pub fn wake_fd(&self) -> RawFd {
@@ -636,10 +703,10 @@ impl Backend {
     }
     fn notify_budget_wait(&self) {
         let mut requests = self.requests.lock().unwrap();
-        requests.retain(|id| self.session.status(*id).is_some());
+        requests.retain(|id, _| self.session.status(*id).is_some());
         let (s, w) = (&self.session, exact_raster::RequestStatus::WaitingBudget);
         let f = |id: &exact_raster::RequestId| (s.status(*id) == Some(w)).then_some(id.get());
-        let ids: Vec<_> = requests.iter().filter_map(f).collect();
+        let ids: Vec<_> = requests.keys().filter_map(f).collect();
         let stats = self.session.stats();
         let held = stats.pinned_bytes + stats.retiring_bytes;
         let signature = (!ids.is_empty()).then_some((ids, held, stats.reserved_bytes, s.budget()));
@@ -730,7 +797,7 @@ impl Backend {
     /// Ask for what readers registered (`want`), as each would on its next
     /// turn. A reader that left meanwhile cancels what was asked.
     fn ask_wants(&self, wants: Vec<Want>, header: png_decode::Header) {
-        for want in wants {
+        for mut want in wants {
             if !want.alive.load(Ordering::Acquire) {
                 continue;
             }
@@ -774,7 +841,16 @@ impl Backend {
                 }
                 continue;
             }
-            let id = match self.request_with_reveal(demand, canvas, want.reveal) {
+            let asked = if let Some(mut slot) = want.slot.take() {
+                let mut pending = slot.lock.lock().unwrap();
+                let res = self.request_with_reveal(demand, canvas, want.reveal, false);
+                *pending = pending.saturating_sub(slot.slots);
+                slot.slots = 0;
+                res
+            } else {
+                self.request_with_reveal(demand, canvas, want.reveal, false)
+            };
+            let id = match asked {
                 Ok(id) => id,
                 Err(_) => {
                     if let Some(cb) = want.on_outcome {
@@ -811,6 +887,24 @@ impl Backend {
     pub(super) fn published(&self, generation: u64, name: &str) -> Option<exact_raster::Demand> {
         super::published::current(&self.published, generation, name)
     }
+    pub(super) fn keep_failed_source(
+        &self,
+        key: RasterKey,
+        cancelled: impl FnOnce() -> bool,
+        src: &SourceOwner,
+    ) -> bool {
+        if !src.decoded.load(Ordering::Acquire) {
+            return false;
+        }
+        let requests = self.requests.lock().unwrap();
+        let (mut opt, mut req) = (false, false);
+        for (&id, &(k, o)) in requests.iter() {
+            if k == key && self.session.status(id).is_some() {
+                (opt, req) = (opt | o, req | !o);
+            }
+        }
+        !req && (opt || cancelled())
+    }
     fn decode(&self, permit: DecodePermit) {
         let key = permit.key();
         #[cfg(target_os = "macos")]
@@ -824,6 +918,7 @@ impl Backend {
             .get(&key.source)
             .and_then(Weak::upgrade);
         let mut later = None;
+        let mut opened = false;
         let decoded_source = source.clone();
         let result = source.ok_or(Refusal::Stale).and_then(|source| {
             if source.generation != key.generation || permit.is_cancelled() {
@@ -840,6 +935,7 @@ impl Backend {
             if bytes != header.metadata.encoded_bytes {
                 return Err(Refusal::ConflictingMetadata);
             }
+            opened = true;
             if header.is_svg() {
                 // The parse and the scene precede the charge: the picture is
                 // allocated by the painter, after it (as `charge` precedes
@@ -893,6 +989,9 @@ impl Backend {
         });
         match result {
             Ok(bitmap) => {
+                if let Some(source) = &decoded_source {
+                    source.decoded.store(true, Ordering::Release);
+                }
                 let bytes = bitmap.bytes();
                 let _ = permit.complete(
                     bitmap,
@@ -922,8 +1021,11 @@ impl Backend {
             }
             Err(e) => {
                 if e == Refusal::DecodeFailed {
-                    if let Some(source) = &decoded_source {
-                        source.release(e, self.downloads.as_deref());
+                    if let Some(src) = decoded_source {
+                        if !(opened && self.keep_failed_source(key, || permit.is_cancelled(), &src))
+                        {
+                            src.release(e, self.downloads.as_deref());
+                        }
                     }
                 }
                 permit.fail()

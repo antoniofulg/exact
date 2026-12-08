@@ -206,7 +206,7 @@ function tree(request) {
   return reply;
 }
 export async function waitForInflight(deadline, includeRequests = false) {
-  while (waiting().length || includeRequests && host.wasm.exact_requests_pending()) {
+  while (waiting().length || includeRequests && host.wasm.exact_requests_pending() === 1) {
     const remaining = deadline - performance.now();
     if (remaining <= 0) {
       return false;
@@ -579,7 +579,15 @@ function agentReply(request) {
           if ("hold" in faults || "release" in faults) {
             return { error: "hold fetch / release fetch is not supported on the wasm web host; use the JS web host or a native host" };
           }
-          if ("failSource" in faults || "passSource" in faults || "answerSource" in faults) return tagged(ask(request));
+          if ("failSource" in faults || "passSource" in faults || "answerSource" in faults) {
+            const reply = ask(request);
+            if ("answerSource" in faults && reply?.error == null) {
+              const due = typeof reply.clock === "number" ? reply.clock : host.agentClock;
+              host.flowDue = host.flowDue == null ? due : Math.min(host.flowDue, due);
+              host.ticker?.update(host.flowDue, host.flowFrames, host.flowWaits, host.flowTolerance);
+            }
+            return tagged(reply);
+          }
           return loadAfterPaint("./faults.js", "faults").then((m) => tagged(m.faultOp(faults)));
         }
         /* LLP 1103 D3: a fetch fault, a form of `prefer` */
@@ -848,21 +856,36 @@ async function clock(request) {
       settled: false,
       reason: "requests"
     };
+    const landDue = () => {
+      for (let yields = 0; yields <= 64; yields++) {
+        const { batch } = applyBatch(JSON.parse(readOut(host.wasm.exact_advance(host.agentClock, 2))));
+        if (batch.error) {
+          return {
+            error: `clock: ${batch.error}`,
+            clock: host.agentClock
+          };
+        }
+        if (!batch.needsApply) {
+          return null;
+        }
+      }
+      return {
+        error: "clock: clock land exceeded 64 apply yields",
+        clock: host.agentClock
+      };
+    };
+    if (!request.data) {
+      return landDue() ?? { clock: host.agentClock };
+    }
     for (let round = 0; round < 16; round++) {
-      if (request.data && !(await waitForInflight(deadline, true) && await mediaAttached(deadline))) {
+      if (!(await waitForInflight(deadline, true) && await mediaAttached(deadline))) {
         return unsettled;
       }
-      const { batch } = applyBatch(JSON.parse(readOut(host.wasm.exact_advance(host.agentClock, 2))));
-      if (batch.error) {
-        return {
-          error: `clock: ${batch.error}`,
-          clock: host.agentClock
-        };
+      const err = landDue();
+      if (err) {
+        return err;
       }
-      if (!request.data) {
-        return { clock: host.agentClock };
-      }
-      if (!waiting().length && !host.wasm.exact_requests_pending() && !host.mediaAttaching.size) {
+      if (!waiting().length && host.wasm.exact_requests_pending() !== 1 && !host.mediaAttaching.size) {
         return {
           clock: host.agentClock,
           settled: true
@@ -918,7 +941,7 @@ async function clock(request) {
       return { error: `the clock cannot go backwards (${host.agentClock} → ${to})` };
     }
     let batch;
-    for (let steps = 0, stops = 0;;) {
+    for (let steps = 0, stops = 0, yields = 0;;) {
       // Deliver each world's record before later timers (LLP 1012, LLP 1046.003).
       const worlds = globalThis.exact.gpu?.clock?.(false), nextTick = worlds?.nextTickAt;
       let worldAt = worlds?.reply?.world?.length || nextTick > host.agentClock ? Math.min(to, nextTick > host.agentClock ? nextTick : to, host.flowDue > host.agentClock ? host.flowDue : to) : to;
@@ -934,7 +957,17 @@ async function clock(request) {
         globalThis.exact.gpu?.schedule?.();
         globalThis.exact.gpu?.clock?.(false);
       }
-      if (batch.error || !held && at >= to) {
+      if (batch.error) {
+        break;
+      }
+      if (batch.needsApply) {
+        if (++yields > 4096) {
+          batch = { error: "clock advance exceeded 4096 apply yields" };
+          break;
+        }
+        continue;
+      }
+      if (!held && at >= to) {
         break;
       }
       if (layout && !(host.flowDue != null && host.flowDue <= at)) {
@@ -985,7 +1018,7 @@ async function clock(request) {
       continue;
     }
     // every list built and measured where it shows (LLP 1070 G3); a list's moved offset owes a `scroll` event, fired at a rendering step with its handler: waited for (collection-glue `owedScrolls`)
-    if (waiting().length || host.wasm.exact_requests_pending() || host.mediaAttaching.size) {
+    if (waiting().length || host.wasm.exact_requests_pending() === 1 || host.mediaAttaching.size) {
       if (rounds >= 15) {
         return reply(false, true);
       }
@@ -999,8 +1032,9 @@ async function clock(request) {
       };
     }
     const moved = settle && next <= host.agentClock && !world.pending && host.scrollsSeen?.() !== scrolled;
+    const dueNow = host.flowDue != null && host.flowDue <= host.agentClock;
     /* two frames: a scroll this round's work began has its first event at the next frame's step; then another round */
-    if (next <= host.agentClock && !world.pending && !moved) {
+    if (next <= host.agentClock && !world.pending && !moved && !dueNow) {
       if (host.imageHold) {
         await (await host.imageHold).ready();
       }

@@ -1397,5 +1397,78 @@ final class HeaderMacTests: XCTestCase {
         XCTAssertEqual(page.frame.minY, header.frame.maxY)
         XCTAssertEqual(window.title, "Shelf")
     }
+
+    /// LLP 1069.011.001 D8 (#3641): a route header's lent toolbar search field
+    /// honours `-exact-control-size` on lending, on subsequent style updates,
+    /// and restores its pristine size and font when cleared.
+    func testToolbarSearchFieldHonoursControlSizeOnLendUpdateAndClear() throws {
+        // Baseline: an unsized toolbar search field keeps AppKit's toolbar controlSize.
+        let baseline = fixture(extra: view(16, "input", ["type": "search", "placeholder": "Find"]) + [children(10, [11, 12, 16, 13, 14])])
+        XCTAssertTrue(baseline.toolbar.attach(to: window))
+        let stockItem = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? NSSearchToolbarItem }.first)
+        let stockSize = stockItem.searchField.controlSize
+        let stockFontSize = stockItem.searchField.font?.pointSize
+        baseline.toolbar.detach()
+        window.close()
+
+        var extra = view(16, "input", ["type": "search", "placeholder": "Find", "testId": "search"])
+        extra.append(["op": "style", "id": 16, "style": ["control_size": "mini", "written": ["control_size"]]])
+        extra.append(children(10, [11, 12, 16, 13, 14]))
+        let p = fixture(extra: extra)
+        XCTAssertTrue(p.toolbar.attach(to: window))
+        let item = try XCTUnwrap(window.toolbar?.items.compactMap { $0 as? NSSearchToolbarItem }.first)
+        let barField = item.searchField
+        XCTAssertEqual(barField.controlSize, .mini)
+        XCTAssertEqual(barField.font?.pointSize, NSFont.systemFontSize(for: .mini))
+        XCTAssertEqual(p.views[16]?.fieldControlSizeObservation, "mini")
+
+        // A toolbar update that touches another item leaves the search field's authored controlSize intact.
+        p.apply(wireBatch([["op": "style", "id": 13, "style": ["visibility": "hidden"]], ["op": "style", "id": 130, "style": ["visibility": "hidden"]]]))
+        XCTAssertEqual(barField.controlSize, .mini)
+
+        p.apply(wireBatch([["op": "style", "id": 16, "style": ["control_size": "large", "written": ["control_size"]]]]))
+        XCTAssertEqual(barField.controlSize, .large)
+        XCTAssertEqual(barField.font?.pointSize, NSFont.systemFontSize(for: .large))
+        XCTAssertEqual(p.views[16]?.fieldControlSizeObservation, "large")
+
+        p.apply(wireBatch([["op": "style", "id": 16, "style": [:]]]))
+        XCTAssertEqual(barField.controlSize, stockSize)
+        XCTAssertEqual(barField.font?.pointSize, stockFontSize)
+        XCTAssertEqual(p.views[16]?.fieldControlSizeObservation, stockSize.exactName)
+    }
+
+    /// Releasing `HeaderSearch` removes its NotificationCenter observers even
+    /// when `item` holds the last strong reference to the lent `NSSearchField`,
+    /// and `SearchFieldWatch.watch(nil)` still cleans up if the watched field
+    /// was already deallocated.
+    func testReleasingHeaderSearchRemovesObserversWhenTheLentFieldDeallocates() throws {
+        let p = fixture(extra: [
+            ["op": "create", "id": 18, "kind": "input", "props": ["type": "search", "placeholder": "Search"]],
+            ["op": "frame", "id": 18, "x": 0, "y": 0, "w": 120, "h": 28],
+            children(10, [11, 12, 13, 14, 18]),
+        ])
+        let route = try node(p, 2)
+        guard case .shown(let header) = WindowHeader.read(route: route, back: "back", pushed: false, shown: { _ in true }) else {
+            return XCTFail("expected a projected header with search")
+        }
+        let search = HeaderSearch()
+        autoreleasepool {
+            XCTAssertNotNil(search.update(header, enabled: true))
+            XCTAssertEqual(search.fieldWatch.watching.count, 2)
+        }
+        // Not in any toolbar: after `reclaimLentField()`, `search.item` holds the last strong reference to the lent field.
+        autoreleasepool { search.release() }
+        XCTAssertTrue(search.fieldWatch.watching.isEmpty, "observers are removed before the lent field deallocates")
+
+        // Clearing after the watched field has already deallocated still removes observers.
+        let watch = SearchFieldWatch {}
+        autoreleasepool {
+            let field = NSSearchField()
+            watch.watch(field) { nil }
+            XCTAssertEqual(watch.watching.count, 2)
+        }
+        watch.watch(nil) { nil }
+        XCTAssertTrue(watch.watching.isEmpty)
+    }
 }
 #endif

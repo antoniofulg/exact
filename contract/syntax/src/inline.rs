@@ -76,6 +76,10 @@ pub fn inline(file: &File) -> Result<Vec<Node>, SyntaxError> {
     Ok(expand(file)?.root.view)
 }
 
+/// Curried action-prop capture bindings `(capture_name, arg_expr, owner)` for
+/// pruned instances, keyed by instance index (LLP 1089 D7).
+pub type PrunedCaptures = BTreeMap<u32, Vec<(String, Expr, Owner)>>;
+
 /// The expanded root (LLP 1017 P4c): its view inlined, plus the
 /// `state`s and `action`s of every stateful child use, renamed apart with
 /// the use's place, each owned by its instance ([`Owner`]);
@@ -108,6 +112,11 @@ pub struct Expanded {
     /// a prop's or a `derive`'s expression replaced, and an outer binding's
     /// argument, are at other spans and are not here.
     pub curried_args: BTreeMap<String, (Expr, Owner)>,
+    /// Curried action-prop capture bindings `(capture_name, arg_expr, owner)`
+    /// for instances whose lifted actions pruned unread captures, keyed by
+    /// instance index so sibling capture sharing (LLP 1089 D7) still types an
+    /// unbound sibling when any action of the instance is bound or called.
+    pub pruned_captures: PrunedCaptures,
     /// For each of `root.resources`, what owns it (LLP 1035.005.004 D1):
     /// `Root` for the root's own and the device facts hoisted to it; a
     /// child's lifted `name#N`, the instance of its use, as a state's.
@@ -141,6 +150,9 @@ pub struct Expanded {
     pub steps: Vec<SourceStep>,
     /// The source step of each keyed region, indexed by its expansion tag.
     pub each_steps: BTreeMap<u32, u32>,
+    /// Each `children` mount: the mount around it, the instance of the slot component
+    /// whose view holds the `children`, and its span. Refusal diagnostics read it.
+    pub slots: Vec<(Option<u32>, u32, crate::Span)>,
 }
 
 /// One instance expression. Source expansion keeps substitution; lowering
@@ -297,50 +309,54 @@ pub fn hygiene(expanded: &mut Expanded, file: &File) {
     calls::hygiene(&mut expanded.root.actions, &record_constructors(file));
 }
 
+/// Every expression inside `body`, recursively across branches and calls.
+pub(super) fn stmt_exprs<'a>(body: &'a [Stmt], out: &mut Vec<&'a Expr>) {
+    for s in body {
+        match s {
+            Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => out.push(expr),
+            Stmt::Command { args, .. } | Stmt::Send { args, .. } => out.extend(args),
+            Stmt::If {
+                cond,
+                then,
+                otherwise,
+                ..
+            } => {
+                out.push(cond);
+                stmt_exprs(then, out);
+                stmt_exprs(otherwise, out);
+            }
+            Stmt::Match {
+                subject,
+                some,
+                none,
+                ..
+            } => {
+                out.push(subject);
+                stmt_exprs(&some.1, out);
+                stmt_exprs(none, out);
+            }
+            Stmt::Call { args, body, .. } => {
+                out.extend(args);
+                stmt_exprs(body, out);
+            }
+            Stmt::Forget { .. } | Stmt::Refresh { .. } => {}
+        }
+    }
+}
+
 /// The spans of the calls a child writes of a name it declares no action,
 /// `action` prop or injected action of. An action is in its own component's
 /// scope only (LLP 1089 D1), so such a call is a `fn`'s, a standard
 /// function's or the strings' `t`. Inlining lifts it into the root
 /// unchanged, where the root's action of that name would otherwise capture it.
-/// `visit` also sees calls in task intervals and options, where lowering
-/// requires literals and inlining leaves the expressions untouched.
+/// Calls in gated or keyed `after` delays undergo substitution and function
+/// resolution, so they are included in the returned spans; `visit` also sees
+/// calls in literal-only task schedules (`every`, `mount`) and options, where
+/// lowering requires literals.
 pub fn free_calls(
     file: &File,
     mut visit: impl FnMut(&str, &[Expr], crate::Span),
 ) -> BTreeSet<crate::Span> {
-    fn statements<'a>(body: &'a [Stmt], out: &mut Vec<&'a Expr>) {
-        for s in body {
-            match s {
-                Stmt::Let { expr, .. } | Stmt::Assign { expr, .. } => out.push(expr),
-                Stmt::Command { args, .. } | Stmt::Send { args, .. } => out.extend(args),
-                Stmt::If {
-                    cond,
-                    then,
-                    otherwise,
-                    ..
-                } => {
-                    out.push(cond);
-                    statements(then, out);
-                    statements(otherwise, out);
-                }
-                Stmt::Match {
-                    subject,
-                    some,
-                    none,
-                    ..
-                } => {
-                    out.push(subject);
-                    statements(&some.1, out);
-                    statements(none, out);
-                }
-                Stmt::Call { args, body, .. } => {
-                    out.extend(args);
-                    statements(body, out);
-                }
-                Stmt::Forget { .. } | Stmt::Refresh { .. } => {}
-            }
-        }
-    }
     let mut out = BTreeSet::new();
     // A child declares no `sequence`, which the type pass refuses.
     for c in file.components.iter().skip(1) {
@@ -363,10 +379,15 @@ pub fn free_calls(
             );
         }
         for t in &c.tasks {
-            exprs.extend(t.gate.iter().chain(&t.key));
+            exprs.extend(
+                t.gate
+                    .iter()
+                    .chain(&t.key)
+                    .chain(t.allows_computed_delay().then_some(&t.timer.0)),
+            );
         }
         for a in &c.actions {
-            statements(&a.body, &mut exprs);
+            stmt_exprs(&a.body, &mut exprs);
         }
         exprs.extend(Node::walk(&c.view).flat_map(Node::exprs));
         let own = |name: &str| {
@@ -376,10 +397,12 @@ pub fn free_calls(
                     .chain(&c.injects)
                     .any(|p| p.name == name && p.ty.as_ref().is_some_and(is_action))
         };
-        let constants = c
-            .tasks
-            .iter()
-            .flat_map(|t| std::iter::once(&t.timer.0).chain(t.options.iter().map(|(_, e, _)| e)));
+        let constants = c.tasks.iter().flat_map(|t| {
+            (!t.allows_computed_delay())
+                .then_some(&t.timer.0)
+                .into_iter()
+                .chain(t.options.iter().map(|(_, e, _)| e))
+        });
         let roots = exprs
             .into_iter()
             .map(|e| (e, true))
@@ -499,7 +522,9 @@ fn expand_with_sites(
     }
     let mut counter = 0u32;
     let records = record_constructors(file);
-    let discarded_slots = use_node::discarded_slots(file);
+    let rendered_slots = use_node::rendered_slots(file);
+    let discarded_slots = use_node::discarded_slots_from(file, &rendered_slots);
+    let self_computed_delay = use_node::self_computed_delay_components(file, &rendered_slots);
     let mut steps = Steps::default();
     let entry = steps.intern(SourceStep {
         outer: None,
@@ -510,6 +535,7 @@ fn expand_with_sites(
     let mut ctx = Ctx {
         file,
         records: &records,
+        rendered_slots: &rendered_slots,
         discarded_slots: &discarded_slots,
         counter: &mut counter,
         depth: 0,
@@ -521,6 +547,7 @@ fn expand_with_sites(
             .collect(),
         place: place::root(&source.name),
         curried_args: BTreeMap::new(),
+        pruned_captures: BTreeMap::new(),
         outer_step: Some(entry),
         steps,
         source_keys: BTreeMap::new(),
@@ -529,6 +556,8 @@ fn expand_with_sites(
         first: true,
         provides: Vec::new(),
         fill: None,
+        slot: None,
+        slots: Vec::new(),
         arms: Vec::new(),
         tabs: false,
         next_tag: 1,
@@ -546,6 +575,7 @@ fn expand_with_sites(
         instance: 0,
         capture_sites: true,
         typed_props,
+        self_computed_delay,
         refused_bindings,
         errors: Vec::new(),
         instances: vec![Instance {
@@ -640,10 +670,12 @@ fn expand_with_sites(
         lazy_panels: ctx.lazy_panels,
         steps: ctx.steps.into_rows(),
         each_steps: ctx.each_steps,
+        slots: ctx.slots,
         state_instances,
         action_owners,
         action_instances,
         curried_args: ctx.curried_args,
+        pruned_captures: ctx.pruned_captures,
         resource_owners,
         resource_instances,
         mutation_owners,
@@ -662,6 +694,9 @@ struct Ctx<'a> {
     file: &'a File,
     /// The file's record constructors (`record_constructors`).
     records: &'a BTreeSet<String>,
+    /// `slot` components whose own view renders `children` (directly or through
+    /// another rendered slot).
+    rendered_slots: &'a BTreeSet<String>,
     /// Slot components whose views cannot reach their supplied fill.
     discarded_slots: &'a BTreeSet<String>,
     counter: &'a mut u32,
@@ -672,6 +707,7 @@ struct Ctx<'a> {
     /// The structural name of the rendering site (LLP 1029.000.002 D1).
     place: String,
     curried_args: BTreeMap<String, (Expr, Owner)>,
+    pruned_captures: PrunedCaptures,
     outer_step: Option<u32>,
     steps: Steps,
     source_keys: BTreeMap<crate::Span, String>,
@@ -687,6 +723,9 @@ struct Ctx<'a> {
     /// What fills `children` here: `Some` inside a slot view that can render
     /// the supplied nodes, `None` elsewhere.
     fill: Option<Rc<Fill>>,
+    /// The innermost `children` mount being expanded, an index into `slots`.
+    slot: Option<u32>,
+    slots: Vec<(Option<u32>, u32, crate::Span)>,
     /// The region arms enclosing the current site, outermost first.
     arms: Vec<Owner>,
     /// Whether the nearest keyed ancestor is a navigation root. A root
@@ -720,6 +759,10 @@ struct Ctx<'a> {
     capture_sites: bool,
     /// Ascribe every typed prop's and inject's argument (`expand_typed`).
     typed_props: bool,
+    /// Non-root components whose own view (ignoring any `children` fill)
+    /// instantiates a computed-delay `after` task; an instance prunes unread
+    /// action captures iff its component is here or its rendered fill is.
+    self_computed_delay: BTreeSet<String>,
     refused_bindings: &'a BTreeSet<crate::Span>,
     /// Every instantiation so far, the root first (LLP 1035.005 D3).
     instances: Vec<Instance>,
@@ -745,6 +788,8 @@ struct Fill {
     group: Option<u32>,
     /// The use site's component path: a use in the fill is that site's.
     path: Vec<String>,
+    /// Whether inlining this fill reaches a non-root computed-delay `after` task.
+    has_computed_delay: bool,
 }
 
 fn substitute_providers(bindings: &[Binding], subst: &mut Subst<'_, Expr>) -> Vec<Binding> {
@@ -835,6 +880,8 @@ fn inline_nodes(
                 Some(fill) => {
                     // The use site's scope, providers, fill and instance;
                     // the region arms (and depth) are this node's.
+                    let outer_slot = ctx.slot.replace(ctx.slots.len() as u32);
+                    ctx.slots.push((outer_slot, ctx.instance, *span));
                     let provides = std::mem::replace(&mut ctx.provides, fill.provides.clone());
                     let outer_fill = std::mem::replace(&mut ctx.fill, fill.outer.clone());
                     let outer_instance = std::mem::replace(&mut ctx.instance, fill.instance);
@@ -843,6 +890,7 @@ fn inline_nodes(
                     let mut site =
                         Subst::new(&fill.subst, ctx.records).with_value_only(&fill.value_only);
                     let nodes = inline_nodes(&fill.nodes, &mut site, ctx, None);
+                    ctx.slot = outer_slot;
                     ctx.provides = provides;
                     ctx.fill = outer_fill;
                     ctx.instance = outer_instance;
@@ -941,7 +989,7 @@ fn inline_nodes(
                     children: children?,
                     span: *span,
                     instance: ctx.instance,
-                    place,
+                    place: place.map(|step| (step, ctx.slot)),
                     panel: None,
                 })
             }
@@ -1240,12 +1288,17 @@ fn commands(body: &[Stmt], name: &str) -> bool {
     })
 }
 
-/// A lifted body whose same-component calls pass the instance's captures
-/// first, as every lifted action of it takes them (LLP 1089 D9: a call's
-/// arguments are the callee's whole parameter list). Each is bound again
-/// in the call, to the same value.
-fn with_captures(body: Vec<Stmt>, captures: &[(String, crate::Span)]) -> Vec<Stmt> {
-    if captures.is_empty() {
+/// A lifted body whose same-component calls pass each callee's needed captures
+/// first (LLP 1089 D9: a call's arguments are the callee's whole parameter
+/// list). Marked prop/inject calls (`@call:…`) are absent from `captures` and
+/// stay untouched; unexpanded invalid calls whose callee needs captures this
+/// caller does not hold also stay untouched so no unbound `@capture:` is added.
+fn with_captures(
+    body: Vec<Stmt>,
+    captures: &BTreeMap<&str, Vec<(&str, crate::Span)>>,
+    held: &BTreeSet<&str>,
+) -> Vec<Stmt> {
+    if captures.values().all(Vec::is_empty) {
         return body;
     }
     body.into_iter()
@@ -1257,8 +1310,8 @@ fn with_captures(body: Vec<Stmt>, captures: &[(String, crate::Span)]) -> Vec<Stm
                 span,
             } => Stmt::If {
                 cond,
-                then: with_captures(then, captures),
-                otherwise: with_captures(otherwise, captures),
+                then: with_captures(then, captures, held),
+                otherwise: with_captures(otherwise, captures, held),
                 span,
             },
             Stmt::Match {
@@ -1268,34 +1321,42 @@ fn with_captures(body: Vec<Stmt>, captures: &[(String, crate::Span)]) -> Vec<Stm
                 span,
             } => Stmt::Match {
                 subject,
-                some: (some.0, with_captures(some.1, captures)),
-                none: with_captures(none, captures),
+                some: (some.0, with_captures(some.1, captures, held)),
+                none: with_captures(none, captures, held),
                 span,
             },
             Stmt::Call {
                 action,
-                args,
+                mut args,
                 body,
                 authored,
                 curried,
                 binding,
                 span,
             } => {
-                let ident = |(name, at): &(String, crate::Span)| Expr::Ident(name.clone(), *at);
-                let mut all: Vec<Expr> = captures.iter().map(ident).collect();
-                all.extend(args);
-                let mut inner: Vec<Stmt> = captures
-                    .iter()
-                    .map(|c| Stmt::Let {
-                        name: c.0.clone(),
-                        expr: ident(c),
-                        span,
-                    })
-                    .collect();
-                inner.extend(with_captures(body, captures));
+                let mut inner = with_captures(body, captures, held);
+                if let Some(callee) = captures
+                    .get(action.as_str())
+                    .filter(|c| !c.is_empty() && c.iter().all(|(n, _)| held.contains(n)))
+                {
+                    let id = |&(n, at): &(&str, crate::Span)| Expr::Ident(n.to_owned(), at);
+                    let mut all: Vec<Expr> = callee.iter().map(id).collect();
+                    all.append(&mut args);
+                    args = all;
+                    let mut lets: Vec<Stmt> = callee
+                        .iter()
+                        .map(|c| Stmt::Let {
+                            name: c.0.to_owned(),
+                            expr: id(c),
+                            span,
+                        })
+                        .collect();
+                    lets.append(&mut inner);
+                    inner = lets;
+                }
                 Stmt::Call {
                     action,
-                    args: all,
+                    args,
                     body: inner,
                     authored,
                     curried,

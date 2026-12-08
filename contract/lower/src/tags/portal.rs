@@ -5,14 +5,15 @@
 //! or none, hides it.
 
 use crate::LowerError;
-use contract_checking::{Checking, Site, Visit};
+use contract_checking::{Checking, Site, View, Visit};
 use contract_syntax::{Attr, Expr};
 use contract_types::Checked;
+use exact_kernel::{NodeType, PropId};
 use std::rc::Rc;
 
 /// Where a node lies, as the walk passes into it.
 #[derive(Clone, Default)]
-struct Within<'a> {
+pub(crate) struct Within<'a> {
     /// The nearest enclosing element's tag; none for an app root.
     parent: Option<&'a str>,
     /// Its parent is a route (it carries a `navigationKey`).
@@ -26,14 +27,20 @@ struct Within<'a> {
     bar: bool,
     /// Under a `for`: each row is another instance with its own descendants.
     repeated: bool,
-    /// The arm taken at each enclosing `if`/`match`.
+    /// The arm taken at each enclosing `if`/`match` outside every `for`: one
+    /// inside a `for` takes each arm in some row.
     arms: Rc<Vec<(Site, usize)>>,
 }
 
 impl Within<'_> {
     /// Whether no instance of one can exist beside an instance of the other.
-    fn excludes(&self, other: &Within<'_>) -> bool {
+    pub(crate) fn excludes(&self, other: &Within<'_>) -> bool {
         (self.arms.iter()).any(|(site, arm)| other.arms.iter().any(|(s, a)| s == site && a != arm))
+    }
+
+    /// The arm taken at each enclosing `if` or `match` outside every `for`.
+    pub(crate) fn arms(&self) -> &[(Site, usize)] {
+        &self.arms
     }
 }
 
@@ -48,6 +55,33 @@ fn said(attrs: &[Attr], name: &str) -> Option<bool> {
         None => Some(false),
         Some(Expr::Str(s, _)) => Some(!s.is_empty()),
         Some(_) => None,
+    }
+}
+
+/// Whether `popover` is present on this element: `Some(true)` when every
+/// branch gives a value (including `""`, HTML's `auto`), `Some(false)` when
+/// absent or always `none`, and `None` when a branch or computed option may be
+/// `none`.
+pub(crate) fn popover(attrs: &[Attr]) -> Option<bool> {
+    let Some(a) = attr(attrs, "popover") else {
+        return Some(false);
+    };
+    let (mut present, mut absent) = (false, false);
+    for leaf in contract_checking::value_leaves(&a.value) {
+        match leaf {
+            Expr::None(_) => absent = true,
+            Expr::Str(..) | Expr::Template(..) | Expr::Some(..) => present = true,
+            _ => {
+                present = true;
+                absent = true;
+            }
+        }
+    }
+    debug_assert!(present || absent, "value_leaves yields at least one leaf");
+    match (present, absent) {
+        (true, false) => Some(true),
+        (false, true) => Some(false),
+        _ => None,
     }
 }
 
@@ -88,7 +122,7 @@ fn unmovable(tag: &str, attrs: &[Attr], within: &Within<'_>) -> Option<&'static 
     if within.cells || structural_parent(parent) || table_part(tag) {
         return Some("its parent consumes it as a slot (a list's cell, a scroller's or a canvas's content, a control's face, a paragraph's run, a table's or a list's part), not as a layout child");
     }
-    if matches!(tag, "dialog" | "option") || attr(attrs, "popover").is_some() {
+    if matches!(tag, "dialog" | "option") || popover(attrs) == Some(true) {
         return Some("a dialog, a popover or an option is presented by the platform, not laid out in a parent");
     }
     if said(attrs, "navigationKey") != Some(false) {
@@ -110,27 +144,29 @@ fn unmovable(tag: &str, attrs: &[Attr], within: &Within<'_>) -> Option<&'static 
 
 /// Whether an element can receive moved content, as far as the source shows:
 /// `Some(false)` when it provably cannot (D3).
-fn receives(tag: &str, attrs: &[Attr], within: &Within<'_>) -> Option<bool> {
-    let plain = matches!(
-        tag,
-        "box"
-            | "view"
-            | "column"
-            | "row"
-            | "main"
-            | "section"
-            | "article"
-            | "aside"
-            | "nav"
-            | "footer"
-    );
+pub(crate) fn receives(tag: &str, attrs: &[Attr], within: &Within<'_>) -> Option<bool> {
+    // A tag that lowers to a plain box with no role, as the runner reads
+    // its facts (runner/src/instance/portal.rs).
+    let plain = crate::tags::tag(tag).is_some_and(|t| {
+        let fixed = |p| {
+            t.fixed_props
+                .iter()
+                .find(|(id, _)| *id == p)
+                .map(|(_, v)| *v)
+        };
+        t.node_type == NodeType::View
+            && exact_kernel::props::plain_box(fixed(PropId::SemanticTag))
+            && fixed(PropId::AccessibilityRole).is_none()
+    });
     if !plain || within.svg || within.cells || within.parent.is_some_and(structural_parent) {
         return Some(false);
     }
-    if attr(attrs, "popover").is_some() {
-        return Some(false);
-    }
     let mut computed = false;
+    match popover(attrs) {
+        Some(true) => return Some(false),
+        Some(false) => {}
+        None => computed = true,
+    }
     for name in ["role", "navigationKey"] {
         match said(attrs, name) {
             Some(true) => return Some(false),
@@ -141,14 +177,11 @@ fn receives(tag: &str, attrs: &[Attr], within: &Within<'_>) -> Option<bool> {
     (!computed).then_some(true)
 }
 
-/// Every refusal the source proves, for each element that says `portal`.
-pub(crate) fn check(checked: &Checked<'_>) -> Vec<LowerError> {
-    let checking = Checking::new(checked);
-    let view = checking.expanded();
-    let nodes: Vec<(Visit<'_>, Within<'_>)> = view
-        .structure()
+/// Each node of `view` with where it lies.
+pub(crate) fn places<'a>(view: &View<'a>) -> Vec<(Visit<'a>, Within<'a>)> {
+    view.structure()
         .walk_regions_with(Within::default(), |visit, within| {
-            if visit.is_choice() {
+            if visit.is_choice() && !within.repeated {
                 return [0, 1].map(|arm| {
                     let mut arms = (*within.arms).clone();
                     arms.push((visit.site(), arm));
@@ -174,7 +207,13 @@ pub(crate) fn check(checked: &Checked<'_>) -> Vec<LowerError> {
             };
             [Some(inner.clone()), Some(inner)]
         })
-        .collect();
+        .collect()
+}
+
+/// Every refusal the source proves, for each element that says `portal`.
+pub(crate) fn check(checked: &Checked<'_>) -> Vec<LowerError> {
+    let checking = Checking::new(checked);
+    let nodes = places(&checking.expanded());
     // Each `id` the expansion carries, where it is, and whether that element
     // can receive content.
     let ids: Vec<(&Expr, Site, &Within<'_>, Option<bool>)> = (nodes.iter())
@@ -237,7 +276,7 @@ pub(crate) fn check(checked: &Checked<'_>) -> Vec<LowerError> {
         let why = if cycle {
             "is this element or inside it, so moving it there would make a cycle"
         } else if refused {
-            "cannot receive content: a destination is a plain `box`, `view`, `column`, `row`, `main`, `section`, `article`, `aside`, `nav` or `footer` with no `role`, `navigationKey` or `popover`, and not itself a slot of its parent"
+            "cannot receive content: a destination is a plain `box`, `view`, `column`, `row`, `spacer`, `main`, `section`, `article`, `aside`, `nav` or `footer` with no `role`, `navigationKey` or `popover`, and not itself a slot of its parent"
         } else {
             continue;
         };

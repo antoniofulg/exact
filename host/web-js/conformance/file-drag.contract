@@ -1,7 +1,8 @@
-// Files dragged in and pasted (LLP 1069.010, "Files dropped or pasted"): a
-// drag over the column, then into its textarea, is one enter; a drop on the
-// textarea is the column's, with no dragleave after it; a paste's files and
-// an image's data are `doc:` handles; a paste of text alone is the field's.
+// Files dragged in and pasted (LLP 1094.001 D1, LLP 1069.010): a drag over
+// the column, then into its textarea, is one enter; a drop on the textarea is
+// the column's, with no dragleave after it; each dropped or pasted file is a
+// `Picked` record whose `path` is a `doc:` handle and whose media fields are
+// `none`; a paste of text alone is the field's.
 component FileDrag
   state over = false
   state enters = 0
@@ -15,10 +16,10 @@ component FileDrag
     over = false
     leaves = leaves + 1
   action dropped(e: DragEvent)
-    got = e.files.join(" ")
+    got = e.files.map(f => `${f.path}|${f.name}|${f.type}|${f.size}|${match f.width { case some(n) => `${n}`, case none => "-" }}|${match f.height { case some(n) => `${n}`, case none => "-" }}|${match f.duration { case some(n) => `${n}`, case none => "-" }}`).join(" ")
   action pastedIn(e: ClipboardEvent)
     if e.files.length > 0
-      pasted = e.files.join(" ")
+      pasted = e.files.map(f => `${f.path}|${f.name}|${f.type}|${f.size}|${match f.width { case some(n) => `${n}`, case none => "-" }}|${match f.height { case some(n) => `${n}`, case none => "-" }}|${match f.duration { case some(n) => `${n}`, case none => "-" }}`).join(" ")
       preventDefault()
   view
     column testId="column" width=400 height=300 padding=16 gap=8 dragenter=entered dragleave=left drop=dropped

@@ -3,10 +3,10 @@
 import { Refusal, effect, After, Before, journal, clock, commit, W, fact, Hosts, Resources, Assigned, refused, useRouterValidation, launchVisits, Origin, Answering, Delivered } from "./rt.js";
 import { Counting } from "./held.js";
 import { navigationRoots, History, Navigate, dispatchNavigation, useExternalNavigation } from "./document.js";
-import { sampleBefore, putBack, waitFor, projected, fragmentPlaced } from "./document-scroll.js";
+import { sampleBefore, putBack, waitFor, projected, fragmentPlaced, moveDone } from "./document-scroll.js";
 import { canonical, fragmentOf, cleanURL, dec, matchPattern, segmentOf } from "./route-pattern.js";
 import { loadOnce } from '../web/load-once.js';
-import { linkDestination } from "./navigation.js";
+import { linkDestination, launchLocation as browserLocation } from "./navigation.js";
 
 const loads = {};
 export { canonical };
@@ -17,15 +17,39 @@ const say = line => journal.push(`t=${clock.now} ${line}`);
 export let Routes = [], Names = []; // read by marks.js for a navigation's route pattern
 let ExtDefault = false, ExtFallback = -1;
 const names = p => p.split("/").filter(s => s[0] === ":").map(s => s.slice(1));
+const parseRoutes = table => table.map(([name, pattern, parent, tab, notfound, external = 0, fb = -1]) => ({ name, pattern, parent, tab, notfound, ext: !!external, fb }));
 /** The plan's route table: [name, pattern, parent, tab, notfound, ext?, fb?] rows. */
 export function routes(table, ext = null) {
-  Routes = table.map(([name, pattern, parent, tab, notfound, external = 0, fb = -1]) => ({ name, pattern, parent, tab, notfound, ext: !!external, fb }));
+  Routes = parseRoutes(table);
   Valid = null;
   ExtDefault = !!ext?.[0];
   ExtFallback = ext?.[1] ?? -1;
   Names = [];
   for (const r of Routes) if (!r.notfound) for (const n of names(r.pattern)) if (!Names.includes(n)) Names.push(n);
   useExternalNavigation(navigateExternal);
+}
+/** Whether this launch resolves (with no prior stack visits and no fragment) to one of `baked` static routes.
+ * Mirrors `launch` without mutating `Routes`, journaling, or caching `checkpoint()`. */
+export function bakedLaunch(baked, table, ext = null) {
+  if (typeof location !== "object" || typeof location.pathname !== "string" || launchVisits().length) return false;
+  let at = browserLocation();
+  const rows = parseRoutes(table), extDefault = !!ext?.[0], extFallback = ext?.[1] ?? -1;
+  const match = url => {
+    const i = url.startsWith("/") ? matchPattern(rows, url) : -1;
+    return i >= 0 ? i : rows.findIndex(r => r.notfound);
+  };
+  const external = at && at !== "/";
+  at = stripShareIdParam(at);
+  if (external) {
+    const i = match(canonical(at));
+    if (i < 0) {
+      if (extDefault) at = extFallback >= 0 ? canonical(rows[extFallback].pattern) : "/";
+    } else if (rows[i].ext) {
+      at = rows[i].fb >= 0 ? canonical(rows[rows[i].fb].pattern) : "/";
+    }
+  }
+  if (match(canonical(at)) < 0) at = "/";
+  return fragmentOf(at) === "" && baked.includes(canonical(at));
 }
 /** Mirror of `exact_route::Table::check_external` (LLP 1038 D8). */
 function checkExternal(location) {
@@ -338,6 +362,7 @@ function project(r) {
  * published already, scrolls again (a Back or Forward to it restores its place, fragment.js). The check waits a
  * microtask, for the commit's requests to go out and its commands to run. */
 function afterCommit() {
+  moveDone();
   project(RouterSlot?.n?.v);
   const op = Again ?? again(); Again = null;
   if (op) wantScroll(op);
@@ -384,7 +409,7 @@ export function router(slot, history) {
   // The page's place as it shows another visit, taken before the tree changes (document-scroll.js `sampleBefore`), read only
   // when the router has a new value, which its commit has checked (rt.js `routerValid`)
   let seen;
-  Before.push(() => { const r = RouterSlot.n?.v; if (r === seen) return; seen = r; if (r) sampleBefore(top_(r)[0]); });
+  Before.push(() => { const r = RouterSlot.n?.v; if (r === seen) return; seen = r; if (r) sampleBefore(top_(r)[0], top_(r)[2]); });
   // An author's own `scrollIntoView` wins over a fragment's scroll not yet made, or held while pictures load; its
   // `scrollBy` over one held.
   const own = Hosts.scrollIntoView; Hosts.scrollIntoView = (...a) => { const d = Due ?? Scheduled; if (d) { say(`fragment #${d.fragment}: the app's own scrollIntoView took its place`); Due = Scheduled = null; } globalThis.exact?.fragment?.cancel(); return own(...a); };

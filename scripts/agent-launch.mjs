@@ -19,11 +19,12 @@ import { types as utilTypes } from 'node:util';
 import { cacheLockRoot, filesystemLock } from './filesystem.mjs';
 import { RustMissing } from './tools.mjs';
 import { webPackageBindingChanged } from '../js/bake/src/package-config.mjs';
-import { boundSettings, isSettingInput, settingInputs, sourceInputChanges } from '../js/bake/src/__exact_env.mjs';
+import { boundSettings, buildHasTypescript, isSettingInput, settingInputs, sourceInputChanges, scanEmbeddedCompat, singleEmbeddedCompat } from '../js/bake/src/__exact_env.mjs';
 export { bakedSettingChanges, builtSettingLines } from '../js/bake/src/__exact_env.mjs';
 import { backendOriginSelection, literalBackendOrigin, selectBackendOrigin } from '../js/bake/src/typescript.mjs';
 import { besidePattern } from '../host/web/beside.mjs';
 import { chooseSimulator, phone, simulatorLaunch, simulatorTempDirectory } from '../host/apple/devices.mjs';
+import { selectedAppleBuild } from '../host/apple/link.mjs';
 import { androidDevice } from './agent-android.mjs';
 import { findLinuxBin } from './app-shells.mjs';
 import { bakeOutput, gpuModules, linuxBinary, moduleDirectory, pendingBuildInputs, readBuilds, resolveApp, windowsFile, shaderWatchRoots, webDist } from './app.mjs';
@@ -1031,6 +1032,7 @@ const fileDigest = path => { try { return createHash('sha256').update(readFileSy
 /** A native bake must name the backend this drive selected before any app process starts. `command` is the rebuild
  * the refusal names. */
 export function refuseBackendOrigin(build, app, command = null) {
+  if (buildHasTypescript(build) === false) return;
   const source = resolve(app.dir, 'app.ts');
   if (!existsSync(source)) return;
   const literal = literalBackendOrigin(readFileSync(source, 'utf8'), createRequire(import.meta.url)('rolldown/utils').parseSync);
@@ -1047,7 +1049,7 @@ export function refuseBackendOrigin(build, app, command = null) {
  * to its bytes; an interrupted bake cannot authorize the executable left from the preceding build. A packaged
  * Windows directory carries its own receipt (host/windows/build.mjs `writePackagedReceipt`), since the bake cache
  * keeps only a target's latest build and a directory packaged before it would lose its record. */
-export function refuseBinaryBackend(bin, app, { receipt, packaged = false, command = packaged ? `bun host/windows/build.mjs ${app.crate('windows')}` : null } = {}) {
+export function refuseBinaryBackend(bin, app, { receipt, ordinary, packaged = false, command = packaged ? `bun host/windows/build.mjs ${app.crate('windows')}` : null } = {}) {
   let build = null;
   if (packaged) {
     let record = null;
@@ -1058,8 +1060,16 @@ export function refuseBinaryBackend(bin, app, { receipt, packaged = false, comma
       refuseStale('windows', bin, packagedProductChanges(build, dirname(bin), app), command);
     }
   } else if (receipt) {
-    if (existsSync(receipt)) build = JSON.parse(readFileSync(receipt, 'utf8')).build;
-  } else build = boundSettings(bin);
+    build = selectedAppleBuild(bin, [receipt], app.id);
+  } else {
+    build = boundSettings(bin, null, ordinary);
+    if (!build && existsSync(resolve(app.dir, 'app.ts')) && existsSync(bin)) {
+      try {
+        const { compat } = singleEmbeddedCompat(scanEmbeddedCompat(readFileSync(bin)), app.id);
+        if (compat && buildHasTypescript({ compat }) === false) build = { compat };
+      } catch { /* unreadable */ }
+    }
+  }
   refuseBackendOrigin(build, app, command);
   return build?.backendOrigin;
 }

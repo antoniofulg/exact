@@ -517,5 +517,213 @@ final class GroupedCustomRowsIOSTests: GroupedListFixture {
         XCTAssertTrue(cell.isUserInteractionEnabled, "a tap reaches it")
         XCTAssertFalse(cell.accessibilityElementsHidden, "VoiceOver reads it")
     }
+
+    /// An offscreen custom row configured before a margin update and whole layout invalidation
+    /// keeps UIKit's post-margin separator inset and does not trigger a whole-layout invalidation
+    /// or projection-sync remount when scrolled back on screen.
+    func testOffscreenRowConfiguredBeforeMarginUpdateDoesNotInvalidateWhenDisplayed() throws {
+        let ids: [UInt32] = Array(100..<116)
+        let model = GroupedListModel(style: "inset-grouped", sections: [
+            .init(view: 2, header: nil, footer: nil, rows: ids.map { Row(view: $0, custom: true) }),
+        ])
+        ExactGroupedLists.install()
+        let p = Presenter()
+        let h = host(p); h.model = { $0 == 1 ? model : nil }
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 320))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        var ops: [[String: Any]] = [
+            ["op": "create", "id": 1, "kind": "list", "props": ["listStyle": "inset-grouped", "testId": "list"], "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["semanticTag": "section", "testId": "sec"], "style": [:]],
+        ]
+        for id in ids {
+            ops.append(["op": "create", "id": Int(id), "kind": "view", "props": ["testId": "row\(id)"], "style": [:]])
+        }
+        ops += [
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 2, "ids": ids.map(Int.init)],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 402.0, "h": 320.0],
+        ]
+        for (idx, id) in ids.enumerated() {
+            ops.append(["op": "frame", "id": Int(id), "x": 0.0, "y": Double(idx * 64), "w": 362.0, "h": 64.0])
+        }
+        p.apply(wireBatch(ops))
+        for id in ids { p.views[id]?.kernelContentBox = CGRect(x: 0, y: 0, width: 362, height: 64) }
+        let l = try list(p)
+        let layout = try XCTUnwrap(l.collection.collectionViewLayout as? GroupedLayout)
+        l.collection.layoutIfNeeded()
+
+        // Scroll down so row 108 is configured and displayed at pre-margin x=0, then scroll back to top.
+        l.collection.contentOffset.y = 480
+        l.collection.layoutIfNeeded()
+        XCTAssertNotNil(l.cell(108), "row 108 should be displayed after scrolling down")
+        l.collection.contentOffset.y = 0
+        l.collection.layoutIfNeeded()
+        XCTAssertNil(l.cell(108), "row 108 should leave the screen when scrolled back to top")
+
+        // Deliver post-margin content boxes and invalidate the whole layout once while row 108 is offscreen.
+        for id in ids { p.views[id]?.kernelContentBox = CGRect(x: 20, y: 0, width: 342, height: 64) }
+        l.collection.collectionViewLayout.invalidateLayout()
+        l.collection.layoutIfNeeded()
+        waitForMainQueue()
+        waitForMainQueue()
+
+        let beforeWhole = layout.testWholeInvalidations
+        let beforeMounts = h.testMountCalls
+        l.collection.contentOffset.y = 480
+        l.collection.layoutIfNeeded()
+        waitForMainQueue()
+        waitForMainQueue()
+
+        let cell108 = try XCTUnwrap(l.cell(108), "row 108 should display again on scroll")
+        XCTAssertEqual(cell108.frame.height, 64, accuracy: 0.5)
+        XCTAssertFalse(l.resized, "displaying an offscreen row after whole invalidation must not mark resized")
+        XCTAssertEqual(layout.testWholeInvalidations, beforeWhole, "scroll must not trigger a whole layout invalidation")
+        XCTAssertEqual(h.testMountCalls, beforeMounts, "scroll must not trigger a projection-sync remount")
+        let sep = l.separator(UIListSeparatorConfiguration(listAppearance: .insetGrouped), at: IndexPath(item: 8, section: 0))
+        XCTAssertEqual(sep.bottomSeparatorInsets.leading, 20, accuracy: 0.5, "UIKit separator reads post-margin inset")
+    }
+
+    /// When a custom row's UIKit separator disappears (it becomes the last row or gains an authored
+    /// bottom edge), a subsequent line-start change on that row causes zero whole invalidations.
+    func testVanishedSeparatorOnCustomRowDoesNotSpuriouslyInvalidate() throws {
+        var rows = [Row(view: 21, custom: true), Row(view: 22, custom: true)]
+        ExactGroupedLists.install()
+        let p = Presenter()
+        let h = host(p); h.model = { $0 == 1 ?
+            GroupedListModel(style: "inset-grouped", sections: [.init(view: 2, header: nil, footer: nil, rows: rows)]) : nil
+        }
+        window = UIWindow(frame: CGRect(x: 0, y: 0, width: 402, height: 400))
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "list", "props": ["listStyle": "inset-grouped", "testId": "list"], "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "props": ["semanticTag": "section", "testId": "sec"], "style": [:]],
+            ["op": "create", "id": 21, "kind": "view", "props": ["testId": "row21"], "style": [:]],
+            ["op": "create", "id": 22, "kind": "view", "props": ["testId": "row22"], "style": [:]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 2, "ids": [21, 22]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 402.0, "h": 400.0],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 362.0, "h": 60.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 60.0, "w": 362.0, "h": 60.0],
+        ]))
+        let row21 = try XCTUnwrap(p.views[21])
+        row21.kernelContentBox = CGRect(x: 16, y: 0, width: 346, height: 60)
+        let l = try list(p)
+        let layout = try XCTUnwrap(l.collection.collectionViewLayout as? GroupedLayout)
+        l.collection.collectionViewLayout.invalidateLayout()
+        l.collection.layoutIfNeeded()
+
+        // Make row 21 the last row in its section so its bottom separator goes away.
+        rows = [Row(view: 21, custom: true)]
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": [21]]]))
+        l.collection.layoutIfNeeded()
+        waitForMainQueue()
+        waitForMainQueue()
+
+        // Move row 21's content box; because it no longer has a UIKit separator, look() must not invalidate.
+        let beforeWhole = layout.testWholeInvalidations
+        row21.kernelContentBox = CGRect(x: 32, y: 0, width: 330, height: 60)
+        l.look(21, row: row21)
+        XCTAssertFalse(l.needsLayoutInvalidation, "row without a separator must not request whole invalidation")
+        XCTAssertEqual(layout.testWholeInvalidations, beforeWhole)
+
+        // Restore a live UIKit separator on row 21 first so the authoredEdge step genuinely tests clearing it.
+        rows = [Row(view: 21, custom: true), Row(view: 22, custom: true)]
+        row21.kernelContentBox = CGRect(x: 16, y: 0, width: 346, height: 60)
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": [21, 22]]]))
+        l.collection.collectionViewLayout.invalidateLayout()
+        l.collection.layoutIfNeeded()
+        waitForMainQueue()
+        let restoredSep = l.separator(UIListSeparatorConfiguration(listAppearance: .insetGrouped), at: IndexPath(item: 0, section: 0))
+        XCTAssertEqual(restoredSep.bottomSeparatorInsets.leading, 16, accuracy: 0.5, "row 21 must have a live separator before authoredEdge test")
+
+        // Switch row 21 to authoredEdge WITHOUT whole invalidation: separator(_:at:) must clear
+        // the live separator entry so moving kernelContentBox afterward does not invalidate.
+        rows = [Row(view: 21, custom: true, authoredEdge: true), Row(view: 22, custom: true)]
+        p.apply(wireBatch([["op": "children", "id": 2, "ids": [21, 22]]]))
+        _ = l.separator(UIListSeparatorConfiguration(listAppearance: .insetGrouped), at: IndexPath(item: 0, section: 0))
+        l.collection.layoutIfNeeded()
+        waitForMainQueue()
+        let beforeAuthored = layout.testWholeInvalidations
+        row21.kernelContentBox = CGRect(x: 44, y: 0, width: 318, height: 60)
+        l.look(21, row: row21)
+        XCTAssertFalse(l.needsLayoutInvalidation, "row with authoredEdge hiding UIKit separator must not request whole invalidation")
+        XCTAssertEqual(layout.testWholeInvalidations, beforeAuthored)
+    }
+
+    /// A deferred mount whose width differs from `owner.scrollFrame` falls back to whole invalidation
+    /// instead of running targeted preferred-attributes invalidation against the stale width.
+    func testDeferredWidthCustomRowResizeUsesWholeInvalidationInsteadOfStaleWidth() throws {
+        let p = presenter {
+            GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 2, header: nil, footer: nil, rows: [
+                    Row(view: 21, custom: true),
+                    Row(view: 22, custom: true),
+                ]),
+            ])
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 22, "kind": "view", "props": ["testId": "row22"], "style": [:]],
+            ["op": "children", "id": 2, "ids": [21, 22]],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 61.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 61.0, "w": 370.0, "h": 61.0],
+        ]))
+        let l = try list(p)
+        l.collection.layoutIfNeeded()
+        let layout = try XCTUnwrap(l.collection.collectionViewLayout as? GroupedLayout)
+        XCTAssertEqual(try XCTUnwrap(l.cell(21)).frame.height, 61, accuracy: 0.5)
+
+        let beforeWhole = layout.testWholeInvalidations
+        let beforeTargeted = layout.testTargetedInvalidations
+        // Mark the list owner cover-dirty so `scrollFrameDeferred` stays true during the mount
+        // while both the list width (402 -> 320) and row 21 height (61 -> 96) change together.
+        p.owners.noteCoverDirty(1)
+        p.apply(wireBatch([
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 320.0, "h": 400.0],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 288.0, "h": 96.0],
+        ]))
+        l.collection.layoutIfNeeded()
+        XCTAssertGreaterThan(layout.testWholeInvalidations, beforeWhole, "deferred width mismatch with resized row must run whole invalidation")
+        XCTAssertEqual(layout.testTargetedInvalidations, beforeTargeted, "deferred width mismatch must not run targeted invalidation at stale width")
+        XCTAssertEqual(try XCTUnwrap(l.cell(21)).frame.height, 96, accuracy: 0.5, "row adopts resized height after settling at new width")
+    }
+
+    /// Changing one custom row's height uses targeted preferred-attributes invalidation
+    /// instead of invalidating the entire grouped-list layout.
+    func testCustomRowHeightChangeUsesTargetedInvalidationWithoutWholeLayoutReset() throws {
+        let p = presenter {
+            GroupedListModel(style: "inset-grouped", sections: [
+                .init(view: 2, header: nil, footer: nil, rows: [
+                    Row(view: 21, custom: true),
+                    Row(view: 22, custom: true),
+                ]),
+            ])
+        }
+        p.apply(wireBatch([
+            ["op": "create", "id": 22, "kind": "view", "props": ["testId": "row22"], "style": [:]],
+            ["op": "children", "id": 2, "ids": [21, 22]],
+            ["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 61.0],
+            ["op": "frame", "id": 22, "x": 0.0, "y": 61.0, "w": 370.0, "h": 61.0],
+        ]))
+        let l = try list(p)
+        l.collection.layoutIfNeeded()
+        let layout = try XCTUnwrap(l.collection.collectionViewLayout as? GroupedLayout)
+        XCTAssertEqual(try XCTUnwrap(l.cell(21)).frame.height, 61, accuracy: 0.5)
+
+        let beforeWhole = layout.testWholeInvalidations
+        let beforeTargeted = layout.testTargetedInvalidations
+        p.apply(wireBatch([["op": "frame", "id": 21, "x": 0.0, "y": 0.0, "w": 370.0, "h": 96.0]]))
+        l.collection.layoutIfNeeded()
+
+        XCTAssertEqual(try XCTUnwrap(l.cell(21)).frame.height, 96, accuracy: 0.5, "resized custom row cell adopts new height")
+        XCTAssertEqual(try XCTUnwrap(l.cell(22)).frame.height, 61, accuracy: 0.5, "neighbor row keeps its height")
+        XCTAssertGreaterThan(layout.testTargetedInvalidations, beforeTargeted, "height change uses targeted preferred-attributes invalidation")
+        XCTAssertEqual(layout.testWholeInvalidations, beforeWhole, "single-row height change must not invalidate the whole layout")
+    }
 }
 #endif

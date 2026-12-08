@@ -179,12 +179,10 @@ impl<D: DataSource> Runner<D> {
     pub(super) fn carried_uploads(&self) -> Vec<UploadMark> {
         (self.uploads.marks.iter())
             .map(|m| match m.end {
-                UploadEnd::Sent(t) if self.pending.iter().any(|p| p.ticket == t && p.sent) => {
-                    UploadMark {
-                        end: UploadEnd::Failed(interrupted()),
-                        ..m.clone()
-                    }
-                }
+                UploadEnd::Sent(t) if self.pending.get(t).is_some_and(|p| p.sent) => UploadMark {
+                    end: UploadEnd::Failed(interrupted()),
+                    ..m.clone()
+                },
                 _ => m.clone(),
             })
             .collect()
@@ -205,7 +203,9 @@ impl<D: DataSource> Runner<D> {
 
     /// Whether an upload is in flight for resource `i` (LLP 1016.000 D10).
     pub(super) fn uploading(&self, i: usize) -> bool {
-        (self.pending.iter()).any(|p| p.target == Target::Resource(i) && p.upload)
+        self.pending
+            .for_target(Target::Resource(i))
+            .any(|p| p.upload)
     }
 
     /// Whether resource `i`'s failure is an upload's, at the arguments it holds.
@@ -217,7 +217,7 @@ impl<D: DataSource> Runner<D> {
     /// Whether resource `i`'s current ask is an upload's, in flight, ended or
     /// failed: nothing asks it again at its arguments (D10).
     pub(super) fn upload_stands(&self, i: usize) -> bool {
-        if self.pending.iter().any(|p| p.target == Target::Resource(i)) {
+        if self.pending.has_target(Target::Resource(i)) {
             return self.uploading(i);
         }
         if let Some(failed) = self.resources[i].failed_args.as_ref() {

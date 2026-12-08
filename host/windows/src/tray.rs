@@ -111,7 +111,7 @@ pub(crate) fn callback(message: u32, wparam: usize, lparam: isize) -> Option<Cal
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) enum Does {
-    Press,
+    Press { keyboard: bool },
     Menu { keyboard: bool },
     Nothing,
 }
@@ -123,7 +123,7 @@ pub(crate) enum Does {
 pub(crate) fn does(event: Event, press: bool, menu: bool, disabled: bool) -> Does {
     match event {
         _ if disabled => Does::Nothing,
-        Event::Select { .. } if press => Does::Press,
+        Event::Select { keyboard } if press => Does::Press { keyboard },
         Event::Select { keyboard } if menu => Does::Menu { keyboard },
         Event::Menu if menu => Does::Menu { keyboard: false },
         _ => Does::Nothing,

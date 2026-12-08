@@ -128,6 +128,8 @@ check('the root bar along the bottom clears the home indicator for the box above
     await call('Emulation.setSafeAreaInsetsOverride', { insets: { top: 0, left: 0, right: 0, bottom: 34 } });
     await evaluate(`window.bottoms = ids => ids.map(id => getComputedStyle(document.getElementById(id))).map((style, i) => i ? style.getPropertyValue('--exact-safe-area-inset-bottom').trim() : style.paddingTop + ' ' + style.paddingBottom); select(document.getElementById('nav').getAttribute('navigationKey'))`);
     expect(await evaluate(`bottoms(['bar', 'panels', 'overlay'])`)).toEqual(['7px 27px', '0px', '34px']);
+    // A fixed overlay inside the box above the tab bar still reaches the window bottom and reads 34px
+    expect(await evaluate(`{ const f = Object.assign(document.createElement('div'), { id: 'fixed-in-panel', style: 'position:fixed;bottom:0' }); const d = Object.assign(document.createElement('div'), { id: 'fixed-attr' }); d.setAttribute('data-exact-fixed', ''); document.getElementById('panels').append(f, d); const seen = bottoms(['bar', 'panels', 'fixed-in-panel', 'fixed-attr']); f.remove(); d.remove(); seen }`)).toEqual(['7px 27px', '0px', '34px', '34px']);
     // The bar is 85 tall, its line, 7 above its 50-point tabs and 27 below, and the panels end at its top
     expect(await evaluate(`{ const bar = document.getElementById('bar').getBoundingClientRect(); [Math.round(bar.height), Math.round(bar.bottom), box('panels')[1] + box('panels')[3] === Math.round(bar.top)] }`)).toEqual([85, 800, true]);
     // A sheet, fixed to the window, reaches its bottom; a full-screen route stays in the panels' box
@@ -1377,24 +1379,27 @@ check('navigationInspector projects as a trailing non-modal column when wide eno
       <div role="tabpanel" id="p1" style="${abs}">${list('r1', 1)}${detail('r2', 2)}${insp}</div>
       <div role="tabpanel" id="p2" style="${abs}">${list('t1', 10, false)}</div>
     </div>${BAR}</main>`;
-  await inChrome(page(tabbed), async (evaluate, size) => {
+  await inChrome('<meta name="viewport" content="width=device-width, viewport-fit=cover">' + page(tabbed), async (evaluate, size, _click, call) => {
+    await call('Emulation.setSafeAreaInsetsOverride', { insets: { top: 47, right: 0, bottom: 0, left: 0 } });
     // 1280px wide with 240px sidebar -> 1040px container >= 320 + 320 + 320 (960px): 3 columns, all live, no scrim.
     expect(await evaluate(`[document.getElementById('r3').getAttribute('data-exact-split'), box('r1'), box('r2'), box('r3'), shown('r1'), shown('r2'), shown('r3'), document.getElementById('p1').getAttribute('data-exact-scrim'), document.getElementById('bar').inert, off()]`))
       .toEqual(['inspector', [240, 0, 320, 800], [560, 0, 400, 800], [960, 0, 320, 800], true, true, true, null, false, ['p2']]);
+    // Wide inspector column keeps the window's top safe area in its bar, unlike a narrow sheet
+    expect(await evaluate(`getComputedStyle(document.querySelector('#r3 > header')).paddingTop`)).toBe('53px');
     // Escape while focus is outside the inspector leaves it open; inside the inspector closes it via its Back control.
     await evaluate(`document.getElementById('r1-ada').focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     expect(await evaluate(`document.getElementById('nav').getAttribute('navigationKey')`)).toBe('3');
     await evaluate(`document.getElementById('insp-btn').focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))`);
     expect(await evaluate(`document.getElementById('nav').getAttribute('navigationKey')`)).toBe('2');
     await evaluate(`select('3')`);
-    // Narrow to 1100px -> 860px container < 960px: falls back to modal sheet with scrim and inert list/detail/tab bar.
+    // Narrow to 1100px -> 860px container < 960px: falls back to modal sheet with scrim, inert list/detail/tab bar, and zero top inset
     await size(1100);
-    expect(await evaluate(`[document.getElementById('r3').hasAttribute('data-exact-split'), shown('r1'), shown('r2'), shown('r3'), document.getElementById('p1').getAttribute('data-exact-scrim'), document.getElementById('bar').inert]`))
-      .toEqual([false, false, false, true, 'on', true]);
-    // Widen back to 1280px: returns to 3rd column cleanly.
+    expect(await evaluate(`[document.getElementById('r3').hasAttribute('data-exact-split'), shown('r1'), shown('r2'), shown('r3'), document.getElementById('p1').getAttribute('data-exact-scrim'), document.getElementById('bar').inert, getComputedStyle(document.getElementById('r3')).getPropertyValue('--exact-safe-area-inset-top').trim()]`))
+      .toEqual([false, false, false, true, 'on', true, '0px']);
+    // Widen back to 1280px: returns to 3rd column cleanly and restores the window's top safe area in its bar
     await size(1280);
-    expect(await evaluate(`[document.getElementById('r3').getAttribute('data-exact-split'), box('r2'), box('r3'), shown('r1'), shown('r2'), document.getElementById('p1').getAttribute('data-exact-scrim'), document.getElementById('bar').inert]`))
-      .toEqual(['inspector', [560, 0, 400, 800], [960, 0, 320, 800], true, true, 'off', false]);
+    expect(await evaluate(`[document.getElementById('r3').getAttribute('data-exact-split'), box('r2'), box('r3'), shown('r1'), shown('r2'), document.getElementById('p1').getAttribute('data-exact-scrim'), document.getElementById('bar').inert, getComputedStyle(document.querySelector('#r3 > header')).paddingTop]`))
+      .toEqual(['inspector', [560, 0, 400, 800], [960, 0, 320, 800], true, true, 'off', false, '53px']);
   }, 1280);
   // Explicit width `navigationSplit="440"` -> fits 3 columns at 1080px (440 + 320 + 320), sheet at 1079px.
   const custom = `<main id="nav" navigationKey="3" navigationBack="back" style="width:100%;height:100%;position:relative">${list('r1', 1, true, 'navigationSplit="440"')}${detail('r2', 2)}${insp}</main>`;

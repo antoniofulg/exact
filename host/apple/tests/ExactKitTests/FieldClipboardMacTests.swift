@@ -229,9 +229,78 @@ final class FieldClipboardMacTests: XCTestCase {
         XCTAssertEqual(received.count, 1, "read-only input listening for paste must receive ABI 57: \(received)")
         XCTAssertEqual(received.first?.0, 9202)
         XCTAssertEqual(received.first?.1, 57)
-        XCTAssertEqual(received.first?.2, "1\ndoc:/1/tint.png\n")
+        XCTAssertEqual(received.first?.2, #"[["doc:/1/tint.png"],""]"#)
         XCTAssertEqual(p.views[9202]?.field?.stringValue, "hello")
         XCTAssertFalse(touchedGeneral, "driver private-board test must not touch NSPasteboard.general")
+    }
+
+    /// Pasting a file URL whose parent directory was removed journals the failed mint and skips
+    /// dispatch when no files or text survive, while preserving surviving text or sibling files.
+    func testPastingFileURLWithRemovedParentLogsAndSkipsEmptyDispatch() throws {
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "removed-parent-paste")
+        defer { session.destroy() }
+        XCTAssertNil(session.boot(size: CGSize(width: 400, height: 300)).error)
+        let p = session.presenter
+        var received: [(UInt32, UInt32, String)] = []
+        p.onClipboard = { id, kind, payload in received.append((id, kind, payload)) }
+        session.apply(wireBatch([
+            ["op": "create", "id": 9211, "kind": "view", "handlers": ["paste"]],
+            ["op": "roots", "ids": [9211]],
+            ["op": "frame", "id": 9211, "x": 0.0, "y": 0.0, "w": 400.0, "h": 300.0],
+        ]))
+        let node = try XCTUnwrap(p.views[9211])
+        let base = FileManager.default.temporaryDirectory.appendingPathComponent("exact-mac-gone-paste-\(UUID().uuidString)", isDirectory: true)
+        let removedDir = base.appendingPathComponent("gone", isDirectory: true)
+        let keepDir = base.appendingPathComponent("keep", isDirectory: true)
+        try FileManager.default.createDirectory(at: removedDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: keepDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: base) }
+        let goneFile = removedDir.appendingPathComponent("gone.txt")
+        let goodFile = keepDir.appendingPathComponent("good.txt")
+        try Data("x".utf8).write(to: goneFile)
+        try Data("ok".utf8).write(to: goodFile)
+        try FileManager.default.removeItem(at: removedDir)
+
+        let board = NSPasteboard(name: .init("exact-test-gone-paste-\(UUID().uuidString)"))
+        defer { board.releaseGlobally() }
+
+        // Removed parent with no text: journals failed mint and refusal, dispatches nothing.
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([goneFile as NSURL]))
+        node.sendPaste(text: nil, board: board)
+        XCTAssertTrue(received.isEmpty, "failed file-only paste must not fall back to kind 34: \(received)")
+        let journal = session.agent(#"{"op":"logs","since":0}"#)
+        XCTAssertTrue(journal.contains("gone.txt could not be read"), journal)
+        XCTAssertTrue(journal.contains("paste: no file could be opened"), journal)
+
+        // Removed parent with surviving plain text: delivers kind 34 with that text.
+        node.sendPaste(text: "caption", board: board)
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first?.0, 9211)
+        XCTAssertEqual(received.first?.1, 34)
+        XCTAssertEqual(received.first?.2, "caption")
+
+        // Removed parent alongside a valid file: delivers kind 57 with only the surviving file.
+        received = []
+        board.clearContents()
+        XCTAssertTrue(board.writeObjects([goneFile as NSURL, goodFile as NSURL]))
+        node.sendPaste(text: nil, board: board)
+        XCTAssertEqual(received.count, 1)
+        XCTAssertEqual(received.first?.0, 9211)
+        XCTAssertEqual(received.first?.1, 57)
+        let payload = try XCTUnwrap(received.first?.2)
+        XCTAssertTrue(payload.hasPrefix(#"[["doc:/"#) && payload.hasSuffix(#"/good.txt"],""]"#), payload)
+        XCTAssertFalse(payload.contains("gone.txt"), payload)
+
+        // Image data that does not decode, with no text: journaled, dispatches nothing.
+        received = []
+        board.clearContents()
+        board.setData(Data("not a tiff".utf8), forType: .tiff)
+        node.sendPaste(text: nil, board: board)
+        XCTAssertTrue(received.isEmpty, "an undecodable image is not an empty text paste: \(received)")
+        XCTAssertTrue(session.agent(#"{"op":"logs","since":0}"#).contains("paste: image.png could not be read"))
+        XCTAssertFalse(touchedGeneral, "private-board test must not touch NSPasteboard.general")
     }
 
     func testASheetWithNothingFocusedHearsTheRootsEditActions() throws {

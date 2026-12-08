@@ -1288,8 +1288,11 @@ pub(crate) fn style_changed(
     if mask.has(crate::StyleId::FontSize) {
         arena.relative.invalidate(slot);
     }
-    if (mask.has(crate::StyleId::Appearance) && arena.node_type(slot) == NodeType::TextInput)
-        || (mask.has(crate::StyleId::ControlSize) && arena.is_native_button(slot))
+    if (mask.has(crate::StyleId::Appearance) || mask.has(crate::StyleId::ControlSize))
+        && matches!(
+            arena.node_type(slot),
+            NodeType::TextInput | NodeType::Control
+        )
     {
         control_env_changed(arena, layout, slot, touched, receipt);
         receipt.layout_invalidated = true;

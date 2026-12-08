@@ -101,12 +101,12 @@ component App
   The optional key is text; the offset is signed CSS pixels into the row on the list's axis.
 - `scrollBy(x, y)` scrolls the document viewport by CSS pixels (`Window.scrollBy`) and
   `scrollBy(id, x, y)` scrolls a named container (`Element.scrollBy`), both clamped to
-  the scroller's travel (zero travel moves zero). Web JS and painted hosts run both.
-  Terminal and watchOS refuse `scrollBy(x, y)` at compile time; iOS, macOS, tvOS and
-  watchOS refuse it in `exact-bake` and at boot; terminal and the wasm web host refuse
-  it at boot (the wasm web build accepts it). In a dev loop an Apple or wasm client
-  refuses a plan that adds it by name at boot, and `scrollBy(x, y)` neither follows nor
-  releases a `scroll document` with `scrollFollowEnd`.
+  the scroller's travel (zero travel moves zero). Both web targets (JS and wasm) and
+  painted hosts run both. Terminal and watchOS refuse `scrollBy(x, y)` at compile time.
+  iOS, macOS, tvOS and watchOS refuse it in `exact-bake` and at boot. The terminal
+  also refuses it at boot. In a dev loop an Apple client refuses a plan that adds it
+  by name at boot. `scrollBy(x, y)` neither follows nor releases a `scroll document`
+  with `scrollFollowEnd`.
 - `scrollTop=y` on a scroller moves it only when `y` changes, so a second "top" does
   nothing; `scroll=moved` reports the offset (`action moved(x: number, y: number)`).
 
@@ -658,9 +658,11 @@ More: docs/recipes/list-rows.md (search, filter, the long-press menu)
 names: every, after, timer, interval, setInterval, setTimeout, debounce
 
 A `task` has one schedule: `every(ms, action)` repeats, `after(ms, action)` fires once,
-`every(frame, action)` ticks once a display frame per armed instance. `task t mount` runs from mount; `task t
-when cond` only while `cond` holds, and `key=x` restarts it when `x` changes. The interval is
-a literal number of milliseconds, and the action takes no parameters.
+`every(frame, action)` ticks each frame per armed instance. `task t mount` runs from mount;
+`task t when cond` only while `cond` holds, and `key=x` restarts it when `x` changes. The
+action takes no parameters. `every` and `mount` take literal milliseconds; `after(expr, action)`
+under `when` or `key=` also takes a computed delay, read on arm or `key=` change (`key=` reads
+it again).
 
 ```contract
 component App
@@ -687,7 +689,7 @@ names: send, mutate, post, put, patch, request
 `send name = source(args)` asks the data module. `pending(name)` reports a
 request in flight. `refreshes res` asks `res` again when the reply lands.
 `then act` can pass the last admitted reply of type `T` before the action runs,
-even if the slot changed. Web JS uses a parameterless action that can read the slot.
+even if the slot changed. A parameterless action can read the slot.
 A send replaces the one in flight. `queue` sends in order. `parallel` allows
 overlap and takes no `then`.
 
@@ -1145,8 +1147,10 @@ component App
 - A viewport-fixed popover's literal `top` or `bottom` can use `anchor(top)`, `anchor(bottom)`, or
   `anchor(center)` with `position-area` unset. Open it with `showPopover(id, source=…)`, use
   `position-try-fallbacks="flip-block"` to flip to the opposite edge, and use `margin-top` or
-  `margin-bottom` for a gap. Both web targets place it; native builds emit `style-undrawn`
-  (LLP 1159.000) and terminal entries refuse it (LLP 1021 D2).
+  `margin-bottom` for a gap. Both web targets place it natively, and painted hosts (Linux,
+  Windows, and author-painted cards on Android) place a non-menu card against a box or inline-run
+  source; Apple builds emit `style-undrawn` (LLP 1159.000) and terminal entries refuse it (LLP
+  1021 D2).
 
 A test opens one with `tap "sort"`, a long-press one with `tap "row-1" contextmenu`, then
 taps the item. A row whose `popovertarget` names another menu is its submenu.
@@ -2261,12 +2265,13 @@ changes with ordinary app commits. `none` clears the offset. The node remains
 the containing block of its absolute descendants in either press state and
 when a computed target is `none` (LLP 1074).
 
-On the web, press-in uses the `:active` list, falling back to the node's list
-and then to platform timing. The node's list times the release, so a press with
-a `transition` only in `:active` releases on platform timing. A property left
-out of the selected list lands at once. Write `transition="none"` on the node
-for an immediate release. The `active-transition-host` build warning names
-shipped targets that still use their earlier press timing.
+On the web, Linux, Windows and Android, press-in uses the `:active` list,
+falling back to the node's list and then to platform timing. The node's list
+times the release, so a press with a `transition` only in `:active` releases on
+platform timing. A property left out of the selected list lands at once. Write
+`transition="none"` on the node for an immediate release. The
+`active-transition-host` build warning names shipped targets that still use
+their earlier press timing.
 
 Layout stays unchanged. On the web, the hit area moves with the paint, as
 CSS does, and the browser's click rules apply. Native hosts keep the unpressed

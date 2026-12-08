@@ -60,9 +60,7 @@ extension NodeView {
     }
 
     /// Whether a gesture or its motion holds the zoom: a write waits for rest (D2).
-    func zoomHeld(_ sv: UIScrollView) -> Bool {
-        sv.isZooming || sv.isZoomBouncing || sv.isTracking || sv.isDragging || sv.isDecelerating
-    }
+    func zoomHeld(_ sv: UIScrollView) -> Bool { sv.scrollsItself }
 
     /// After a batch (`restoreScrollPositions`), before its offsets: the
     /// range, the child, and a `scrollZoom` written, about the port's centre.
@@ -87,11 +85,13 @@ extension NodeView {
             zoom.child = child
         }
         let before = (z: sv.zoomScale, offset: sv.contentOffset)
+        let held = zoomHeld(sv)
+        guard !held else { return placeZoom() }
+        // Update zoom bounds only at rest so an active pinch or zoom bounce is never clamped mid-gesture
         if sv.minimumZoomScale != range.lowerBound { sv.minimumZoomScale = range.lowerBound }
         if sv.maximumZoomScale != range.upperBound { sv.maximumZoomScale = range.upperBound }
         var target = min(max(before.z, range.lowerBound), range.upperBound), animated = false
-        let held = zoomHeld(sv)
-        if !held, let asked = extras?.pendingZoom {
+        if let asked = extras?.pendingZoom {
             extras?.pendingZoom = nil
             if !zoom.reported.contains(asked) {
                 zoom.reported.removeAll()
@@ -99,7 +99,7 @@ extension NodeView {
                 animated = style["scroll_behavior"]?.string == "smooth" && !ExactEnv.agentFreezes && window != nil
             }
         }
-        guard !held, target != before.z || target != sv.zoomScale else { return placeZoom() }
+        guard target != before.z || target != sv.zoomScale else { return placeZoom() }
         let port = scrollPort(sv)
         moveZoom(sv, child: child, from: before, to: target, focal: CGPoint(x: port.midX - sv.bounds.minX, y: port.midY - sv.bounds.minY), animated: animated)
     }
@@ -118,9 +118,10 @@ extension NodeView {
             sv.contentOffset = CGPoint(x: PixelGrid.clamp(x, -i.left, max(-i.left, sv.contentSize.width + i.right - sv.bounds.width), scale: s),
                                        y: PixelGrid.clamp(y, -i.top, max(-i.top, sv.contentSize.height + i.bottom - sv.bounds.height), scale: s))
         }
+        afterScrollAnimation = nil
         guard animated else { return apply() }
         authoredScrollAnimating = true
-        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState], animations: apply) { [weak self, token = incarnation] _ in
+        UIView.animate(withDuration: 0.3, delay: 0, options: [.curveEaseInOut, .beginFromCurrentState, .allowUserInteraction], animations: apply) { [weak self, token = incarnation] _ in
             guard let self, self.incarnation == token else { return }
             self.authoredScrollAnimating = false
             self.scrollMayHaveEnded(sv)
@@ -181,6 +182,9 @@ extension NodeView {
     }
     package func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
         extras?.zoom?.reported.removeAll()
+        authoredScrollAnimating = false
+        followingEndAnimated = false
+        afterScrollAnimation = nil
     }
     package func scrollViewDidZoom(_ scrollView: UIScrollView) {
         guard scrollView === scroll, extras?.zoom != nil else { return }

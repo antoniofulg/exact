@@ -1,0 +1,265 @@
+use super::*;
+
+#[test]
+fn a_js_pages_checkpoint_names_its_document_path() {
+    let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+    let js = Js::of(shell).unwrap();
+    for (location, path) in [
+        ("/", "/"),
+        ("/site/docs", "/site/docs"),
+        ("/site//docs/?q=guide", "/site/docs"),
+        ("/books/a&b|c", "/books/a&amp;b%7Cc"),
+    ] {
+        let checkpoint = serde_json::json!({ "location": location }).to_string();
+        let html = body_close_js(
+            shell,
+            &js,
+            "0",
+            exact_plan::ActivatePolicy::Interaction,
+            "",
+            (location, &checkpoint),
+            None,
+        );
+        assert!(html.contains(&format!(" data-path=\"{path}\" ")), "{html}");
+    }
+}
+
+/// A streamed page's head went before its render found the page's
+/// scroller: the rest marks `<html>` with the one script the CSP admits.
+#[test]
+fn launch_image_preloads_are_stripped_from_rendered_js_pages() {
+    let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>App</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"preload\" as=\"image\" href=\"./launch-abc123.png\" media=\"(prefers-color-scheme: light)\" data-exact-launch>\n<link rel=\"preload\" as=\"image\" href=\"./launch-def456.png\" media=\"(prefers-color-scheme: dark)\" data-exact-launch>\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}html:has(#exact-root:empty)::before{content:\"\"}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+    let js = Js::of(shell).unwrap();
+    for preload in [true, false] {
+        let head = head_js(shell, &js, "en", "ltr", preload, false, false);
+        assert!(
+            !head.contains("data-exact-launch"),
+            "preload={preload}: {head}"
+        );
+        assert!(
+            !head.contains("launch-abc123.png"),
+            "preload={preload}: {head}"
+        );
+        assert!(
+            !head.contains("launch-def456.png"),
+            "preload={preload}: {head}"
+        );
+        assert_eq!(
+            head.contains("modulepreload"),
+            preload,
+            "preload={preload}: {head}"
+        );
+    }
+}
+
+#[test]
+fn a_streamed_page_marks_its_scroller_after_the_head() {
+    let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{margin:0}</style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+    let mut rendered = Rendered {
+        document: exact_web::document::Document {
+            lang: "en".into(),
+            dir: "ltr".into(),
+            root: "<div></div>".into(),
+            viewport_fit: None,
+            interactive_widget: None,
+            head: Default::default(),
+            route_title: None,
+            keyframes: String::new(),
+            scroll_document: true,
+            hero_image: None,
+            controls: Vec::new(),
+        },
+        head: String::new(),
+        checkpoint: "{}".into(),
+        digest: "0".into(),
+        state: Default::default(),
+        settled: crate::Settled::Complete,
+        activate: exact_plan::ActivatePolicy::Inferred,
+        wake: String::new(),
+        runtime_form: false,
+        chooses_scheme: false,
+        drew: false,
+    };
+    let js = Js::of(shell).unwrap();
+    let head = head_js(shell, &js, "en", "ltr", true, false, false);
+    assert!(head.contains("<html lang=\"en\" dir=\"ltr\">"), "{head}");
+    let mark = format!("<script>{}</script>", scroll_document_js());
+    let rest = body_js(shell, &js, &rendered, false, false, None);
+    assert!(rest.find(&mark).unwrap() < rest.find("<div id=\"exact-root\">").unwrap());
+    assert!(!body_js(shell, &js, &rendered, false, true, None).contains(&mark));
+    rendered.document.scroll_document = false;
+    assert!(!body_js(shell, &js, &rendered, false, false, None).contains(&mark));
+}
+
+/// LLP 1048.000 D3: the app's `host.web.head`, which the build writes
+/// after the shell's sheet, is in every page's head once, whether the
+/// page carries the whole sheet or only its own rules, and whatever
+/// its entries' text says: a script's text that spells the root, the
+/// entry or a preload line is not taken for the shell's own.
+#[test]
+fn a_page_keeps_the_apps_head_entries_after_the_sheet() {
+    let entries = concat!(
+        "<script async src=\"https://a.example/t.js\"></script>\n<script>x('<style>p{}</style>')</script>\n",
+        "<script>const r = '<div id=\"exact-root\"></div>', p = `<link rel=\"modulepreload\" href=\"./x.js\">\n`;</script>\n",
+    );
+    let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{{margin:0}}</style>\n{entries}<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n");
+    for rules in [None, Some("[]")] {
+        let js = Js::of(&shell).unwrap();
+        let js = match rules {
+            Some(rules) => js.with_rules(rules).unwrap(),
+            None => js,
+        };
+        for preload in [true, false] {
+            let head = head_js(&shell, &js, "en", "ltr", preload, false, false);
+            assert_eq!(head.matches(entries).count(), 1, "{head}");
+            assert_eq!(head.contains("p{margin:0}"), rules.is_none(), "{head}");
+        }
+    }
+}
+
+/// The shell's root, entry and preloads are the ones outside every
+/// script element: a script before the root (a `host.web.head` entry),
+/// one after it, an `--inline` shell's bundle in the entry's place, or
+/// all of them may spell the root, whole or only its opening tag, and
+/// the page's document and checkpoint still go in the shell's own.
+#[test]
+fn the_shells_places_are_outside_its_scripts() {
+    let head = "<script>const r = '<div id=\"exact-root\"></div>';</script>\n";
+    let svg =
+        "<svg><script><![CDATA[const r = '<div id=\"exact-root\"></div>';]]></script></svg>\n";
+    let after = "<script>const a = '<div id=\"exact-root\"';</script>\n";
+    let external = "<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+    let inline = "<script type=\"module\" data-entry=\"./app.js\">const b = '<div id=\"exact-root\"></div>', c = '<div id=\"exact-root\"';</script>\n";
+    for (head, after, entry) in [
+        (head, "", external),
+        (svg, "", external),
+        ("", after, external),
+        (head, after, external),
+        ("", "", inline),
+        (head, after, inline),
+    ] {
+        let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Blog</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p{{margin:0}}</style>\n{head}<div id=\"exact-root\"></div>\n{after}{entry}");
+        assert!(is_js(&shell), "{shell}");
+        let js = Js::of(&shell).unwrap();
+        let rendered = Rendered {
+            document: exact_web::document::Document {
+                lang: "en".into(),
+                dir: "ltr".into(),
+                root: "<p>PAGE</p>".into(),
+                viewport_fit: None,
+                interactive_widget: None,
+                head: Default::default(),
+                route_title: None,
+                keyframes: String::new(),
+                scroll_document: false,
+                hero_image: None,
+                controls: Vec::new(),
+            },
+            head: String::new(),
+            checkpoint: "{}".into(),
+            digest: "0".into(),
+            state: Default::default(),
+            settled: crate::Settled::Complete,
+            activate: exact_plan::ActivatePolicy::Inferred,
+            wake: String::new(),
+            runtime_form: false,
+            chooses_scheme: false,
+            drew: false,
+        };
+        let page = head_js(&shell, &js, "en", "ltr", false, false, false)
+            + &body_js(&shell, &js, &rendered, false, false, None);
+        for script in [head, after].into_iter().filter(|s| !s.is_empty()) {
+            assert_eq!(page.matches(script).count(), 1, "{page}");
+        }
+        // The entry's place holds the checkpoint, which names the entry
+        // for the capture script to load.
+        assert!(!page.contains(entry), "{page}");
+        assert!(page.contains(" data-entry=\"./app.js\""), "{page}");
+        let root = page
+            .find("<div id=\"exact-root\"><p>PAGE</p></div>")
+            .expect(&page);
+        let checkpoint = "<script type=\"application/vnd.exact.checkpoint\"";
+        assert_eq!(page.matches(checkpoint).count(), 1, "{page}");
+        assert!(root < page.find(checkpoint).unwrap(), "{page}");
+        assert!(head.is_empty() || page.find(head).unwrap() < root, "{page}");
+    }
+}
+
+/// What only spells a script tag is not one: a title, a sheet, a
+/// comment or an attribute value holding `<script` (an app named
+/// "Learn <script> tags", a head entry's `meta`) leaves the shell's
+/// root and entry where they are, and the shell a JavaScript one.
+#[test]
+fn a_script_tag_in_a_title_sheet_comment_or_attribute_is_not_one() {
+    for title in ["Learn <script> tags", "Learn &lt;script> tags"] {
+        let shell = format!("<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>{title}</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<!-- <script> -->\n<link rel=\"modulepreload\" href=\"./app.js\">\n<style>p::after{{content:\"<script>\"}}</style>\n<meta name=\"x\" content=\"<script>\" data-y='<script>'>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n");
+        assert!(is_js(&shell), "{shell}");
+        let js = Js::of(&shell).unwrap();
+        assert_eq!(
+            &shell[js.at.root..js.at.root_end],
+            "<div id=\"exact-root\"></div>"
+        );
+        assert_eq!(
+            &shell[js.at.entry.clone()],
+            "<script type=\"module\" data-entry src=\"./app.js\"></script>"
+        );
+        assert_eq!(preloads(&shell, &js.at).len(), 1, "{shell}");
+    }
+}
+
+/// An element keeps inline only what its class does not carry: nothing for a static node, its bound rows
+/// otherwise. A style with no class, or with a class the sheet lacks, stays whole: no class is guessed from it.
+#[test]
+fn a_classed_elements_style_is_what_its_class_lacks() {
+    let shell =
+        "<style>#exact-root#exact-root{.c1{overflow:hidden;}.c4{color:red;padding:8px;}}</style>";
+    let root = concat!(
+        "<div class=\"c1\" style=\"overflow:hidden;\"></div>",
+        "<div style=\"color:blue;padding:8px;\" class=\"c4\"></div>",
+        "<div style=\"overflow:hidden;\"></div>",
+        "<div class=\"mine\" style=\"overflow:hidden;\"></div>",
+    );
+    let mut out = String::new();
+    for_runtime(&mut out, root, &classes(shell));
+    assert_eq!(
+        out,
+        concat!(
+            "<div class=\"c1\"></div>",
+            "<div style=\"color:blue;\" class=\"c4\"></div>",
+            "<div style=\"overflow:hidden;\"></div>",
+            "<div class=\"mine\" style=\"overflow:hidden;\"></div>",
+        )
+    );
+}
+
+/// LLP 1047.003 D6: the shell's preload of the TypeScript seam is the
+/// shell's alone; a page's head keeps the entry's, at low priority.
+#[test]
+fn a_page_head_leaves_out_the_seams_preload() {
+    let shell = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Site</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<link rel=\"modulepreload\" href=\"./app.js\">\n<link rel=\"modulepreload\" href=\"./ts-data.js\" data-exact-asks>\n<style></style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+    let js = Js::of(shell).unwrap();
+    let head = head_js(shell, &js, "en", "ltr", true, false, false);
+    assert!(
+        head.contains("<link rel=\"modulepreload\" href=\"./app.js\" fetchpriority=\"low\">\n"),
+        "{head}"
+    );
+    assert!(!head.contains("ts-data.js"), "{head}");
+}
+
+/// LLP 1069.000 D2, LLP 1115.000 D4.6: a rendered page's `<html lang>`
+/// comes from the plan (resolved table, else `Plan::manifest_lang()`,
+/// defaulting to `"en"`), never from the shell's `<html lang>`.
+#[test]
+fn a_rendered_page_uses_the_plans_lang_over_the_shells() {
+    let shell = "<!doctype html>\n<html lang=\"pt-BR\">\n<meta charset=\"utf-8\">\n<base href=\"/\">\n<title>Olá</title>\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<style></style>\n<div id=\"exact-root\"></div>\n<script type=\"module\" data-entry src=\"./app.js\"></script>\n";
+    let js = Js::of(shell).unwrap();
+    let head = head_js(shell, &js, "en", "ltr", true, false, false);
+    assert!(head.contains("<html lang=\"en\" dir=\"ltr\">"), "{head}");
+    let head = head_js(shell, &js, "", "ltr", true, false, false);
+    assert!(head.contains("<html lang=\"en\" dir=\"ltr\">"), "{head}");
+    let head = head_js(shell, &js, "fr", "ltr", true, false, false);
+    assert!(head.contains("<html lang=\"fr\" dir=\"ltr\">"), "{head}");
+    assert_eq!(lang_attr(""), "en");
+    assert_eq!(lang_attr("pt-BR"), "pt-BR");
+    assert_eq!(lang_attr("a\"b"), "a&quot;b");
+}

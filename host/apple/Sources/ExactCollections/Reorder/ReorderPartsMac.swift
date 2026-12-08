@@ -86,8 +86,9 @@ struct ReorderPort {
     let scrollTop: Double
     init?(list node: NodeView, presenter: Presenter) {
         guard let scroll = node.scroll, scroll.window != nil,
-              let top = presenter.collections.mainOffset(node.id) ?? (node.props["listStyle"] != nil ? Double(scroll.contentView.bounds.minY) : nil) else { return nil }
-        rect = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
+              let top = presenter.collections.mainOffset(node.id)
+                  ?? (node.props["listStyle"] != nil ? Double(scroll.contentView.bounds.minY - scroll.scrollRange.minY) : nil) else { return nil }
+        rect = scroll.contentView.convert(scroll.visibleScrollport, to: nil)
         scrollTop = top
     }
     /// The centre's viewport y, less the port's viewport top, plus its scrollTop.
@@ -105,15 +106,16 @@ struct ReorderScroller {
     static func chain(from list: NodeView, holding centre: CGPoint, contact: CGPoint? = nil) -> [ReorderScroller] {
         var out: [ReorderScroller] = []
         if let scroll = list.scroll, scroll.window != nil {
-            let rect = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
+            let rect = scroll.contentView.convert(scroll.visibleScrollport, to: nil)
             if centre.x >= rect.minX, centre.x <= rect.maxX { out.append(ReorderScroller(scroll: scroll, vertical: true, rect: rect)) }
         }
         var view = list.superview
         while let current = view {
             if let node = current as? NodeView, let scroll = node.scroll, scroll.window != nil {
-                let rect = scroll.contentView.convert(scroll.contentView.bounds, to: nil)
+                let rect = scroll.contentView.convert(scroll.visibleScrollport, to: nil)
                 if rect.contains(centre) || contact.map({ rect.contains($0) }) == true {
-                    let wide = (scroll.documentView?.frame.width ?? 0) > scroll.contentView.bounds.width + 0.5
+                    let r = scroll.scrollRange
+                    let wide = r.maxX - r.minX > 0.5
                     out.append(ReorderScroller(scroll: scroll, vertical: !wide, rect: rect))
                 }
             }
@@ -125,25 +127,24 @@ struct ReorderScroller {
         vertical ? ReorderEdge.direction(offset: Double(rect.maxY - centre.y), height: Double(rect.height))
             : ReorderEdge.direction(offset: Double(centre.x - rect.minX), height: Double(rect.width))
     }
-    /// The clip's offset from its document's start along the axis, and its end.
-    private var range: (now: CGFloat, high: CGFloat) {
-        let clip = scroll.contentView, document = scroll.documentView?.frame.size ?? .zero
+    /// The clip's offset from its document's start along the axis, and its range.
+    private var range: (now: CGFloat, low: CGFloat, high: CGFloat) {
+        let clip = scroll.contentView, r = scroll.scrollRange
         if vertical {
-            let high = max(0, document.height - clip.bounds.height)
-            return (clip.isFlipped ? clip.bounds.minY : high - clip.bounds.minY, high)
+            return (clip.isFlipped ? clip.bounds.minY : r.maxY - (clip.bounds.minY - r.minY), r.minY, r.maxY)
         }
-        return (clip.bounds.minX, max(0, document.width - clip.bounds.width))
+        return (clip.bounds.minX, r.minX, r.maxX)
     }
     func canScroll(toward direction: Double) -> Bool {
         let r = range
-        return direction < 0 ? r.now > 0 : direction > 0 ? r.now < r.high : false
+        return direction < 0 ? r.now > r.low : direction > 0 ? r.now < r.high : false
     }
     func scroll(by delta: Double) -> Bool {
         let r = range, clip = scroll.contentView
-        let next = min(r.high, max(0, r.now + CGFloat(delta)))
+        let next = min(r.high, max(r.low, r.now + CGFloat(delta)))
         guard next != r.now, delta.isFinite else { return false }
         var origin = clip.bounds.origin
-        if vertical { origin.y = clip.isFlipped ? next : r.high - next } else { origin.x = next }
+        if vertical { origin.y = clip.isFlipped ? next : r.low + (r.high - next) } else { origin.x = next }
         clip.scroll(to: origin)
         scroll.reflectScrolledClipView(clip)
         return true

@@ -52,7 +52,9 @@ mod space;
 pub use space::BlockSpace;
 #[path = "reservation.rs"]
 pub(crate) mod reservation;
-pub use measure::{BlockMeasure, FitCandidate, FitCarry, FitLimits, FitResult, FitState, FitStep};
+pub use measure::{
+    BlockMeasure, FitCandidate, FitCarry, FitLimits, FitResult, FitState, FitStep, TrialState,
+};
 pub(crate) use placement::{
     bar_slots_at, cleared_at, cleared_taking, cleared_taking_at, own_placement, region_slots_at,
     root_offset, transparent_bar,
@@ -86,6 +88,12 @@ pub enum BlockAxis {
     /// that holds one, and a minimum's percentage terms resolved against
     /// zero; the size the host then gives is their basis.
     Content(f32),
+    /// Viewport `basis` (percentage basis) with both block insets resolved to
+    /// leave `room` points between them (CSS Anchor Positioning §5): an
+    /// automatic height stretches to `room` minus margins (beating
+    /// `aspect-ratio` under `align-self: stretch`), while definite heights and
+    /// `min-height`/`max-height` resolve percentages against `basis`.
+    Inset(f32, f32),
 }
 
 impl BlockAxis {
@@ -98,7 +106,17 @@ impl BlockAxis {
             | Self::AtMost(v)
             | Self::Fit(v)
             | Self::Region(v)
-            | Self::Content(v) => v,
+            | Self::Content(v)
+            | Self::Inset(v, _) => v,
+        }
+    }
+
+    /// Whether every length carried by this axis is finite and nonnegative.
+    pub(crate) fn valid(self) -> bool {
+        let ok = |v: f32| v.is_finite() && v >= 0.0;
+        match self {
+            Self::Inset(basis, room) => ok(basis) && ok(room),
+            _ => ok(self.length()),
         }
     }
 
@@ -121,6 +139,7 @@ impl BlockAxis {
             BlockAxis::Fit(_) => BlockAxis::Fit(v),
             BlockAxis::Region(_) => BlockAxis::Region(v),
             BlockAxis::Content(_) => BlockAxis::Content(v),
+            BlockAxis::Inset(_, room) => BlockAxis::Inset(v, (room - by).max(0.0)),
         }
     }
 }
@@ -699,20 +718,35 @@ pub(crate) fn apply(
         | BlockAxis::Fill(_)
         | BlockAxis::Stretch(_)
         | BlockAxis::Region(_)
-        | BlockAxis::Content(_) => false,
+        | BlockAxis::Content(_)
+        | BlockAxis::Inset(..) => false,
     };
+    // An auto-width top-layer popover with no `position-area` preserves both
+    // inline insets to stretch between them, and an `anchor()` card keeps its
+    // inline insets and omits the viewport width ceiling so shrink-to-fit and
+    // `fit-content` resolve against the inset-modified containing block
+    // (CSS 2.1 §10.3.7).
+    let eff = arena.effective_style(slot);
+    let both_inline = s.size.width.is_auto() && !s.inset.left.is_auto() && !s.inset.right.is_auto();
+    let keep_inline = matches!(block.width, BlockAxis::Fit(_))
+        && !in_flow
+        && arena.top_layer_slots.contains(slot)
+        && eff.position_area == crate::PositionArea::None
+        && (both_inline || crate::position_try::anchor::uses_anchor(&eff));
     if let BlockAxis::AtMost(most)
     | BlockAxis::Fit(most)
     | BlockAxis::Region(most)
     | BlockAxis::Content(most) = block.width
     {
-        unplaced(&mut s.inset.left, &mut s.margin.left);
-        unplaced(&mut s.inset.right, &mut s.margin.right);
+        if !keep_inline {
+            unplaced(&mut s.inset.left, &mut s.margin.left);
+            unplaced(&mut s.inset.right, &mut s.margin.right);
+        }
         if in_flow {
             s.position = Position::Absolute;
             (s.inset.top, s.inset.bottom) = (Lpa::auto(), Lpa::auto());
         }
-        if capped(block.width, s.size.width.is_auto()) {
+        if !keep_inline && capped(block.width, s.size.width.is_auto()) {
             s.max_size.width = ceiling(most, edges.horizontal_axis_sum(), s.max_size.width, most);
         }
     }
@@ -729,6 +763,44 @@ pub(crate) fn apply(
                 _ => most,
             };
             s.max_size.height = ceiling(most, edges.vertical_axis_sum(), s.max_size.height, basis);
+        }
+    }
+    if let BlockAxis::Inset(length, room) = block.height {
+        let align = arena.effective_style(slot).align_self;
+        if align == crate::AlignSelf::Auto {
+            // The engine sizes the box between the two insets as any absolutely positioned
+            // box (CSS 2 §10.6.4, CSS Sizing 4 §5): they leave `room` from the block's top,
+            // where its host places it, and their `auto` margins are the host's. The bottom
+            // inset is negative when `room` passes the viewport, as for a source scrolled
+            // above it.
+            if !s.position.is_out_of_flow() {
+                s.position = Position::Absolute;
+            }
+            s.inset.top = Lpa::length(0.0);
+            s.inset.bottom = Lpa::length(length - room);
+            for margin in [&mut s.margin.top, &mut s.margin.bottom] {
+                if margin.is_auto() {
+                    *margin = Lpa::length(0.0);
+                }
+            }
+        } else {
+            unplaced(&mut s.inset.top, &mut s.margin.top);
+            unplaced(&mut s.inset.bottom, &mut s.margin.bottom);
+            // An authored `stretch` beats a ratio and a replaced box's natural size; any
+            // other alignment leaves an automatic height its content's (CSS Position 3,
+            // "Automatic Sizes of Absolutely-Positioned Boxes").
+            if align == crate::AlignSelf::Stretch && s.size.height.is_auto() {
+                let margins = s
+                    .margin
+                    .resolve_or_zero(basis, resolve_calc)
+                    .vertical_axis_sum();
+                let edge = if content_box {
+                    edges.vertical_axis_sum()
+                } else {
+                    0.0
+                };
+                s.size.height = taffy::Dimension::length((room - margins - edge).max(0.0));
+            }
         }
     }
     if matches!(block.width, BlockAxis::Stretch(_)) || matches!(block.height, BlockAxis::Stretch(_))
@@ -784,8 +856,7 @@ impl Kernel {
     /// negative lengths, a root, an inline run, or an ordinary box while a content region is
     /// registered.
     pub(super) fn check_host_block(&self, slot: u32, block: HostBlock) -> Result<(), KernelError> {
-        let lengths = [block.width.length(), block.height.length()];
-        if !lengths.iter().all(|l| l.is_finite() && *l >= 0.0) {
+        if !block.width.valid() || !block.height.valid() {
             return Err(LayoutError::InvalidOffer.into());
         }
         let refused = if self.arena.is_root(slot) {
@@ -1115,110 +1186,6 @@ impl Kernel {
         }
     }
 
-    /// Where a top-layer box laid out in the viewport's block sits in a
-    /// viewport `width` by `height`, as a fixed box does by its authored
-    /// insets (the block unset them, so its frame is at its margins): a
-    /// side's inset from that side, its margin past it; with both insets an
-    /// `auto` margin takes the room left, two sharing it; no inset on an
-    /// axis, at its margin. Its border box's origin; `None` when the kernel implies
-    /// no block for `view`. What a host that draws the top layer itself
-    /// places it by (the terminal), and where the runner reads one no host
-    /// has said it shows.
-    pub fn top_layer_origin(
-        &self,
-        view: ViewId,
-        (width, height): (f32, f32),
-    ) -> Option<(f32, f32)> {
-        if !self.host_block_implied(view) {
-            return None;
-        }
-        let node = self.node(view)?;
-        let env = self.arena.env_of(node.key.index);
-        let (s, f, env) = (node.style, node.frame, &*env);
-        let used = self.host_block_size(view)?;
-        // The end margins as laid out: the used size clamps a negative one.
-        let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref);
-        let laid = self.arena.taffy(node.key.index).zip(tree);
-        let ends = laid.map_or(
-            (used.0 - f.x - f.width, used.1 - f.y - f.height),
-            |(n, t)| {
-                let margin = t.layout(n).margin;
-                (margin.right, margin.bottom)
-            },
-        );
-        let length = |d: crate::Dimension, basis: f32| {
-            (d.resolve(env) != crate::Dimension::Auto).then(|| d.at_basis(env, basis))
-        };
-        let auto = |m: crate::Dimension| m == crate::Dimension::Auto;
-        // The containing block's direction, the root's: which inset wins
-        // when both are written and neither margin is `auto`, and which
-        // margin is zero when two `auto` ones would be negative.
-        let mut root = node.key.index;
-        while let Some(up) = self.arena.parent(root) {
-            root = up;
-        }
-        let rtl = self
-            .arena
-            .computed_source(root, crate::StyleId::Direction)
-            .direction
-            == crate::generated::Direction::Rtl;
-        // CSS 2 §10.3.7 and §10.6.4: with both insets, an `auto` margin
-        // takes the room left and two share it; across, a negative share
-        // leaves the start margin zero (the end one in RTL), down it stays.
-        let axis = |inset: [crate::Dimension; 2],
-                    margin: [crate::Dimension; 2],
-                    at: f32,
-                    size: f32,
-                    end_margin: f32,
-                    room: f32,
-                    across: bool| {
-            let from_end = |end: f32| room - end - end_margin - size;
-            match (
-                length(inset[0].clone(), room),
-                length(inset[1].clone(), room),
-            ) {
-                (Some(start), Some(end)) => {
-                    match (auto(margin[0].clone()), auto(margin[1].clone())) {
-                        (true, true) => {
-                            let share = (room - start - end - size) / 2.0;
-                            match (across && share < 0.0, rtl) {
-                                (true, false) => start,
-                                (true, true) => room - end - size,
-                                (false, _) => start + share,
-                            }
-                        }
-                        (true, false) => from_end(end),
-                        (false, true) => start + at,
-                        (false, false) if across && rtl => from_end(end),
-                        (false, false) => start + at,
-                    }
-                }
-                (Some(start), None) => start + at,
-                (None, Some(end)) => from_end(end),
-                (None, None) => at,
-            }
-        };
-        let x = axis(
-            [s.left.clone(), s.right.clone()],
-            node.physical_sides(crate::style::sides::Pair::Margin),
-            f.x,
-            f.width,
-            ends.0,
-            width,
-            true,
-        );
-        let y = axis(
-            [s.top.clone(), s.bottom.clone()],
-            [s.margin_top.clone(), s.margin_bottom.clone()],
-            f.y,
-            f.height,
-            ends.1,
-            height,
-            false,
-        );
-        Some((x, y))
-    }
-
     /// `view`'s node, unless it is laid out in a block of its own (a
     /// host's, or a popover's viewport): its frame is in that block's space,
     /// not its parent's.
@@ -1426,7 +1393,9 @@ fn used_in(block: HostBlock, clear: [f32; 4], l: &taffy::tree::Layout) -> (f32, 
     let axis = |axis: BlockAxis, end: f32| match axis {
         BlockAxis::Is(length) | BlockAxis::Fill(length) | BlockAxis::Stretch(length) => length,
         BlockAxis::AtMost(most) => end.clamp(0.0, most),
-        BlockAxis::Fit(_) | BlockAxis::Region(_) | BlockAxis::Content(_) => end.max(0.0),
+        BlockAxis::Fit(_) | BlockAxis::Region(_) | BlockAxis::Content(_) | BlockAxis::Inset(..) => {
+            end.max(0.0)
+        }
     };
     (
         axis(

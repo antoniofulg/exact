@@ -55,7 +55,7 @@ const STATED = {
 };
 
 let seq = 0;
-async function makeWorld() {
+async function makeWorld({ grants = GRANTS, callback } = {}) {
   const dir = resolve(root, `run-${++seq}`);
   mkdirSync(dir);
   stageRuntime(dir, REAL, STATED, ['ts-data.js']);
@@ -137,7 +137,7 @@ async function makeWorld() {
     .replace("'__APP_TS__'", "'./app.mjs'")
     .replace("'__FETCH_MODULE__'", "'./ts-fetch.js'")
     .replace('__AUTH_IMPORT__', "import { install as signIn } from './auth.js';")
-    .replace('__AUTH_INSTALL__', `signIn(${JSON.stringify(GRANTS)}, () => asking || authCall()?.name || '', authCall);`);
+    .replace('__AUTH_INSTALL__', `signIn(${JSON.stringify(grants)}, () => asking || authCall()?.name || '', authCall${callback ? `, ${JSON.stringify(callback)}` : ''});`);
   writeFileSync(resolve(dir, 'ts-data.js'), tsData);
   writeFileSync(resolve(dir, 'held-hooks.js'), "import { answering } from './ts-fetch.js'; import { heldReply, looseFetch } from './held.js'; Object.assign(answering, { loose: looseFetch, heldReply });\n");
 
@@ -207,6 +207,23 @@ test('replacing a sign-in mutation with a synchronous cancellation retires the a
     await flush();
     expect(w.rt.Store.get('session')).toBe('s2');
     expect(w.rt.inflight.n).toBe(0);
+  } finally {
+    w.cleanup();
+  }
+});
+
+test("a source's authCallback() is the configured path the build installs, and a return there resumes it", async () => {
+  const w = await makeWorld({ grants: 'auth.session https://login.example.com\nauth.callback https://app.example/oauth/callback', callback: '/oauth/callback' });
+  try {
+    const slot = w.rt.sig(null, ['?', 's']);
+    const signed = w.rt.mut('signed', slot, [], 's');
+    w.rt.commit(() => w.rt.M(signed, 'signIn', ['s-path']), 'sign-in');
+    const [hold] = w.auth.holds();
+    expect(hold.device.args.callback).toBe('https://app.example/oauth/callback');
+    expect(w.auth.answer({ ticket: hold.ticket, op: 'type', text: 'https://app.example/.exact/auth/callback?code=c&state=s-path' }).error).toContain("path is not the request's");
+    expect(w.auth.answer({ ticket: hold.ticket, op: 'type', text: 'https://app.example/oauth/callback?code=c&state=s-path' }).error).toBeUndefined();
+    await flush();
+    expect(w.rt.Store.get('session')).toBe('s-path');
   } finally {
     w.cleanup();
   }

@@ -7,17 +7,19 @@ import AppKit
 package final class PageScrollView: NSScrollView {
     var visibleSizeChanged: (() -> Void)?
     var personScrolled: (() -> Void)?
+    var liveScrolling = false
     private var visibleSize = NSSize.zero
     private var styleObserver: NSObjectProtocol?
 
     package override init(frame: NSRect) {
         super.init(frame: frame)
         contentView = DropClipView()
-        for name in [NSScrollView.willStartLiveScrollNotification, NSScrollView.didLiveScrollNotification] {
-            NotificationCenter.default.addObserver(self, selector: #selector(liveScrolled), name: name, object: self)
-        }
+        let center = NotificationCenter.default
+        center.addObserver(self, selector: #selector(liveScrollStarted), name: NSScrollView.willStartLiveScrollNotification, object: self)
+        center.addObserver(self, selector: #selector(liveScrolled), name: NSScrollView.didLiveScrollNotification, object: self)
+        center.addObserver(self, selector: #selector(liveScrollEnded), name: NSScrollView.didEndLiveScrollNotification, object: self)
         followScrollerStyle()
-        styleObserver = NotificationCenter.default.addObserver(forName: NSScroller.preferredScrollerStyleDidChangeNotification,
+        styleObserver = center.addObserver(forName: NSScroller.preferredScrollerStyleDidChangeNotification,
             object: nil, queue: .main) { [weak self] _ in self?.followScrollerStyle() }
     }
     required init?(coder: NSCoder) { nil }
@@ -93,9 +95,11 @@ package final class PageScrollView: NSScrollView {
     package override func mouseMoved(with event: NSEvent) { pointerTracking?(event) }
     package override func mouseExited(with event: NSEvent) { pointerTracking?(event) }
 
-    /// A live scroll's start and each of its moves, which AppKit posts on the
+    /// A live scroll's start, moves, and end, which AppKit posts on the
     /// main thread though it runs the scroll on its own.
+    @objc private func liveScrollStarted() { liveScrolling = true; personScrolled?() }
     @objc private func liveScrolled() { personScrolled?() }
+    @objc private func liveScrollEnded() { liveScrolling = false; ScrollInsetsMac.flushDeferred(self) }
     /// Compatible: the page, and each scroller inside it, moves on AppKit's
     /// scrolling thread. AppKit withdraws responsive scrolling from every
     /// scroll view inside one that is not. The override reads nothing past a
@@ -267,11 +271,10 @@ package final class PageScrollView: NSScrollView {
     /// match: an axis is elastic only while it has somewhere to go. Chaining
     /// itself is unchanged; a page that really does scroll still bounces.
     func syncElasticity() {
-        let document = documentView?.frame.size ?? .zero
-        let visible = contentView.bounds.size
+        let r = scrollRange
         // Half a point of slack: a fractional layout must not read as scrollable.
-        let x: NSScrollView.Elasticity = document.width - visible.width > 0.5 ? .automatic : .none
-        let y: NSScrollView.Elasticity = document.height - visible.height > 0.5 ? .automatic : .none
+        let x: NSScrollView.Elasticity = r.maxX - r.minX > 0.5 ? .automatic : .none
+        let y: NSScrollView.Elasticity = r.maxY - r.minY > 0.5 ? .automatic : .none
         if horizontalScrollElasticity != x { horizontalScrollElasticity = x }
         if verticalScrollElasticity != y { verticalScrollElasticity = y }
     }

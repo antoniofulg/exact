@@ -99,17 +99,17 @@ export function offerItemsOf(dataTransfer, lift = currentLift(), probe = null) {
   const stringEntries = hasItems ? rawItems.filter((it) => it.kind === 'string') : [];
 
   if (fileEntries.length) {
-    const dtFiles = dataTransfer.files ? [...dataTransfer.files] : [];
     for (let i = 0; i < fileEntries.length; i++) {
       const entry = fileEntries[i];
       const probeMeta = probeFiles ? probeFiles[i] : null;
       const isDir = probeMeta ? Boolean(probeMeta.isDirectory) : isDirectoryItem(entry);
-      // During hover protected mode `dtFiles` is empty, and during the driver's synthetic probe
-      // `dtFiles` must not be read (the real browser hides file names until drop), so a regular
-      // file carries `unknown_file_name: true` until release (D2, D4).
+      // An item's File is its own `getAsFile()`, not `files[i]` (see `receive`). During hover
+      // protected mode it has none, and during the driver's synthetic probe it must not be read
+      // (the real browser hides file names until drop), so a regular file carries
+      // `unknown_file_name: true` until release (D2, D4).
       // A directory (e.g. `data.csv` or `Pictures.png`) carries neither MIME nor filename: it
       // matches `files`/omitted only and never claims a MIME- or ending-filtered drop (D2, D4).
-      const file = !isProbe && !isDir ? dtFiles[i] : null;
+      const file = !isProbe && !isDir ? entry.getAsFile?.() ?? null : null;
       const rawType = isDir
         ? ''
         : probeMeta
@@ -464,6 +464,9 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
     const fileItems = rawItems.filter((item) => item.kind === 'file');
     const stringEntries = hasItems ? rawItems.filter((item) => item.kind === 'string') : [];
     const allDtFiles = [...(dataTransfer?.files ?? [])];
+    // Each file item's own File: `files` lists only the items that have one (some browsers give a
+    // folder none), so `files[i]` need not be item i's
+    const itemFiles = fileItems.map((item) => item.getAsFile?.() ?? null);
     const allowFiles = ruleAllowsAnyFile(rule);
     const allowText = ruleAllowsText(rule);
     const allowUrl = ruleAllowsUrl(rule);
@@ -531,7 +534,7 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
     if (fileItems.length) {
       for (let i = 0; i < fileItems.length; i++) {
         const isDir = isDirectoryItem(fileItems[i]);
-        const f = allDtFiles[i];
+        const f = itemFiles[i];
         const mime = isDir ? '' : (f ? mimeOfFile(f) : normalizeMime(fileItems[i].type || ''));
         dropOfferItems.push({
           has_text: false, has_url: false, has_file: true,
@@ -587,7 +590,7 @@ export function receive(event, glue, deliver, say, target = null, track = null) 
       if (fileItems.length) {
         for (let i = 0; i < fileItems.length; i++) {
           const item = fileItems[i];
-          const file = allDtFiles[i];
+          const file = itemFiles[i];
           const entry = item.webkitGetAsEntry?.() ?? null;
           if (entry?.isDirectory) {
             if (!allowDirs) continue;

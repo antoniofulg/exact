@@ -94,13 +94,32 @@ test('a store reader shows its declared placeholder until its Rust source is rea
 
 test('a built store reader replaces its placeholder when the delayed Rust module loads', async () => {
   const { patchLines } = await import('../../scripts/app.mjs');
-  const dir = mkdtempSync(resolve(ROOT, 'target/rust-reader-startup-')), dist = resolve(dir, 'dist');
+  const dir = mkdtempSync(resolve(ROOT, 'target/rust-reader-startup-')), dist = resolve(dir, 'dist'), distLive = resolve(dir, 'dist-live');
   const write = (path, content) => writeFileSync(resolve(dir, path), content);
-  let browser, server, release;
+  let browser, server, release, releaseSlow;
   try {
     for (const path of ['data/src', 'bake/src']) mkdirSync(resolve(dir, path), { recursive: true });
     write('app.json', JSON.stringify({ name: 'Reader', app: { id: 'test.reader', name: 'Reader' }, host: { web: {} }, rust: { data: { crate: 'startup-data', type: 'startup_data::Reader', source: 'startup_data::Reader' } } }));
-    write('app.contract', 'component App\n  resource session = session() as shape string else preview()\n  action export\n    saveFile("export", "app:/data/note.txt", "note.txt")\n  view\n    column\n      text session testId="session"\n      button "Export" id="export" testId="export" press=export\n');
+    write('app.contract', `component App
+  resource session = session() as shape string else preview()
+  action export
+    saveFile("export", "app:/data/note.txt", "note.txt")
+  view
+    column
+      text session testId="session"
+      button "Export" id="export" testId="export" press=export
+`);
+    write('app-live.contract', `source slow() as shape string
+  url "https://fixture.exact.test/value"
+
+component App
+  resource session = session() as shape string else preview()
+  resource live = slow() as shape string else livePreview()
+  view
+    column
+      text session testId="session"
+      text live testId="live"
+`);
     write('Cargo.toml', `[workspace]\nmembers = ["data", "bake"]\nresolver = "2"\n[patch.crates-io]\n${patchLines(dir).join('\n')}\n`);
     cpSync(resolve(ROOT, 'Cargo.lock'), resolve(dir, 'Cargo.lock'));
     write('data/Cargo.toml', `[package]\nname = "startup-data"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\nexact-runner = { path = "${ROOT}/runner" }\n`);
@@ -116,6 +135,10 @@ impl DataSource for Reader {
         Ok(Answer::Now(Value::str(match source {
             "session" => store.get("token").unwrap_or("signed out"),
             "preview" => "waiting",
+            "livePreview" => {
+                store.observe_fact();
+                "live fallback"
+            }
             _ => return Err(DataError::UnknownSource(source.into())),
         })))
     }
@@ -127,6 +150,10 @@ impl DataSource for Reader {
     let plan = contract::bake(plan, startup_data::Reader).unwrap();
     assert!(plan.resources.iter().any(|r| r.reader));
     std::fs::write("app.plan", plan.encode()).unwrap();
+    let live = contract::compile(&std::fs::read_to_string("app-live.contract").unwrap()).unwrap();
+    let live = contract::bake(live, startup_data::Reader).unwrap();
+    assert!(live.resources.iter().any(|r| live.str(r.name) == "live#else" && r.initial.len == 0));
+    std::fs::write("app-live.plan", live.encode()).unwrap();
 }
 `);
     const baked = spawnSync('cargo', ['run', '--offline', '--manifest-path', resolve(dir, 'Cargo.toml'), '-p', 'startup-bake'], {
@@ -137,12 +164,19 @@ impl DataSource for Reader {
       cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8', timeout: 180_000,
     });
     expect(built.status, built.stdout + built.stderr).toBe(0);
+    const builtLive = spawnSync(process.execPath, ['host/web-js/build.mjs', 'rust-reader-startup', '--plan', resolve(dir, 'app-live.plan'), '--out', distLive, '--render', 'none'], {
+      cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8', timeout: 180_000,
+    });
+    expect(builtLive.status, builtLive.stdout + builtLive.stderr).toBe(0);
+    expect(readFileSync(resolve(distLive, '.gen/app.js'), 'utf8')).toContain('export const wait=true;');
+    let serveRoot = dist;
     const gate = Promise.withResolvers();
     release = gate.resolve;
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
       const path = new URL(request.url).pathname;
-      if (path === '/rust/wasm/app.module.wasm') await gate.promise;
-      const file = Bun.file(resolve(dist, path === '/' ? 'index.html' : path.slice(1)));
+      if (path.endsWith('/data.json')) return new Response(path);
+      if (serveRoot === dist && path === '/rust/wasm/app.module.wasm') await gate.promise;
+      const file = Bun.file(resolve(serveRoot, path === '/guides/one' ? 'index.html' : path.slice(1)));
       return await file.exists() ? new Response(file) : new Response(null, { status: 404 });
     } });
     browser = await suiteBrowser();
@@ -150,9 +184,10 @@ impl DataSource for Reader {
     page.on('pageerror', error => errors.push(error.message));
     await page.addInitScript(key => localStorage.setItem(key, 'signed in'), `exact.secret.@${developmentStoreName('test.reader')}/token`);
     const requested = page.waitForRequest(request => new URL(request.url()).pathname === '/rust/wasm/app.module.wasm');
-    await page.goto(server.url.href + '?agent');
+    await page.goto(new URL('/guides/one?agent', server.url).href);
     await requested;
     expect(await page.getByTestId('session').textContent()).toBe('waiting');
+    expect(await page.evaluate(async () => (await fetch('data.json')).text())).toBe('/data.json');
     expect(await page.evaluate(() => exact.resources.find(r => r.name === 'session').pending())).toBe(true);
     expect(await page.evaluate(() => exact.data.appId)).toBe('test.reader');
     await page.getByTestId('export').click();
@@ -161,7 +196,21 @@ impl DataSource for Reader {
     await page.waitForFunction(() => document.querySelector('[data-testid="session"]')?.textContent === 'signed in');
     expect(await page.evaluate(() => exact.resources.find(r => r.name === 'session').pending())).toBe(false);
     expect(errors).toEqual([]);
-  } finally { release?.(); await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+    // An unbaked device-fact `else` waits for the module (`wait=true`, LLP 1071 §7), then shows its fallback until `slow()` lands.
+    serveRoot = distLive;
+    const slow = Promise.withResolvers();
+    releaseSlow = slow.resolve;
+    await page.route('https://fixture.exact.test/value', async route => {
+      await slow.promise;
+      await route.fulfill({ body: '"loaded"', contentType: 'application/json', headers: { 'access-control-allow-origin': '*' } });
+    });
+    await page.goto(new URL('/guides/one?agent', server.url).href);
+    await page.waitForFunction(() => document.querySelector('[data-testid="session"]')?.textContent === 'signed in');
+    await page.waitForFunction(() => document.querySelector('[data-testid="live"]')?.textContent === 'live fallback');
+    releaseSlow();
+    await page.waitForFunction(() => document.querySelector('[data-testid="live"]')?.textContent === 'loaded');
+    expect(errors).toEqual([]);
+  } finally { release?.(); releaseSlow?.(); await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 360_000);
 
 // `spec` as the web's grant set, by the grammar's own normalizer (`exact-web-js normalize-grants`), the compiler the
@@ -208,13 +257,13 @@ test("a Rust source's store read reaches rt.js whether its call answers or fails
   writeFileSync(resolve(dir, 'storage-request.js'), "export const createStorageRequests = () => ({ run: async () => { throw new Error('storage failed'); } });\n");
   const memory = new WebAssembly.Memory({ initial: 1 }), out = 32768;
   let capture = false, surfaceTag = null, surfaceScopeTag = 0;
-  let output = new Uint8Array(), read = false, draws = 0, fails = false, coded = null, unknown = false, socket = false, writes = false, cache, preload, prefetch = false, method = 'GET', abi = 15;
-  let held = false, heldTag, deadline, idleDeadline, rawTag;
+  let output = new Uint8Array(), read = false, draws = 0, facts = 0, fails = false, coded = null, unknown = false, socket = false, writes = false, cache, preload, prefetch = false, method = 'GET', abi = 19;
+  let held = false, heldTag, deadline, idleDeadline, keepalive = false, rawTag;
   const scopes = [], targets = [];
   const response = fill => {
     const bytes = [], u8 = value => bytes.push(value), u32 = value => bytes.push(value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24 & 255);
     const string = value => { const encoded = new TextEncoder().encode(value); u32(encoded.length); bytes.push(...encoded); };
-    u32(15); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
+    u32(19); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
   };
   const exports = {
     memory, exact_logic_abi: () => abi, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
@@ -234,16 +283,19 @@ test("a Rust source's store read reaches rt.js whether its call answers or fails
         const sent = kind === 3 ? view.getBigUint64(at, true) : null;
         if (kind === 3) at += 8;
         if (view.getUint8(at++)) at += 8;
+        if (view.getUint8(at++)) string(); // the app's web callback, which the page never sends
         targets.push([code, kind, row, sent]);
         const names = Array.from({ length: u32() }, string), pairs = Array.from({ length: u32() }, () => [string(), string()]);
         scopes.push({ names, pairs });
         response(w => {
-          w.u8(2); w.u8(read ? 1 : 0); w.u32(0); w.u32(draws); w.u32(writes ? 1 : 0);
+          w.u8(2); w.u8(read ? 1 : 0); w.u32(0); w.u32(draws); w.u32(facts); w.u32(writes ? 1 : 0);
           if (writes) { w.string('k'); w.u8(1); w.string('private'); }
+          w.u8(0); w.u32(0); w.u8(0); w.u32(0);
           w.u32(0); w.u8(0); w.string('');
-          if (rawTag !== undefined) { w.u8(rawTag); return; }
+          if (rawTag !== undefined) { [rawTag].flat().forEach(w.u8); return; }
           if (deadline !== undefined) { w.u8(19); w.u32(deadline); }
           if (idleDeadline !== undefined) { w.u8(20); w.u32(idleDeadline); }
+          if (keepalive) w.u8(21);
           if (held) w.u8(15);
           if (heldTag !== undefined) { w.u8(heldTag); return; }
           if (prefetch) w.u8(14);
@@ -264,10 +316,14 @@ test("a Rust source's store read reaches rt.js whether its call answers or fails
   try {
     const module = await import(`${pathToFileURL(resolve(dir, 'rust-data.js')).href}?readers=${Date.now()}`);
     const kept = [], data = { q: [] }, store = { map: new Map(), set(...write) { kept.push(write); } }, failed = { failed: 3, message: 'refused' };
-    abi = 14;
-    await expect(module.install(data, { reader: '' }, loadEmpty)).rejects.toThrow('Rust module ABI 14 is not 15');
-    abi = 15;
+    abi = 18;
+    await expect(module.install(data, { reader: '' }, loadEmpty)).rejects.toThrow('Rust module ABI 18 is not 19');
+    abi = 19;
     await module.install(data, { reader: '' }, loadEmpty);
+    facts = 2;
+    const factOnly = data.answer('reader', [], store);
+    expect([factOnly.fact, factOnly.store]).toEqual([true, undefined]);
+    facts = 0;
     for (const mode of ['default', 'no-store', 'reload', 'no-cache', 'force-cache', 'only-if-cached']) {
       cache = mode;
       expect(data.answer('reader', [], store).req.cache).toBe(mode);
@@ -347,9 +403,9 @@ test("a Rust source's store read reaches rt.js whether its call answers or fails
     heldTag = undefined; writes = false; held = false;
     // Request deadlines (tag 19) and stream idle timeouts (tag 20) cross the seam; bad terms cross to host
     // admission (`data.fetch` -> FailureKind::Refused), while malformed tags and unknown tags fail before writes.
-    deadline = 5000; cache = 'no-store'; held = true;
-    expect(data.answer('reader', [], store).req).toMatchObject({ timeoutMs: 5000, held: true, cache: 'no-store', http: 'ordered held' });
-    held = false; cache = undefined; deadline = undefined;
+    deadline = 5000; keepalive = true; cache = 'no-store'; held = true;
+    expect(data.answer('reader', [], store).req).toMatchObject({ timeoutMs: 5000, keepalive: true, held: true, cache: 'no-store', http: 'ordered held' });
+    held = false; keepalive = false; cache = undefined; deadline = undefined;
     idleDeadline = 2500; socket = true;
     expect(data.answer('reader', [], store).req).toMatchObject({ idleTimeoutMs: 2500, stream: true, socket: true, http: 'independent:1048576' });
     idleDeadline = undefined; socket = false;
@@ -366,13 +422,14 @@ test("a Rust source's store read reaches rt.js whether its call answers or fails
       [() => { idleDeadline = 3600001; socket = true; }, 'an idle timeout must be 1 to 3600000 ms'],
       [() => { idleDeadline = 5000; }, 'only a WebSocket, event or byte stream takes an idle timeout'],
       [() => { deadline = 5000; idleDeadline = 5000; socket = true; }, 'a stream has no timeout'],
+      [() => { keepalive = true; socket = true; }, 'keepalive: a stream cannot use keepalive'],
     ]) {
-      deadline = idleDeadline = rawTag = surfaceTag = undefined; held = socket = capture = false; surfaceScopeTag = 0;
+      deadline = idleDeadline = rawTag = surfaceTag = undefined; held = keepalive = socket = capture = false; surfaceScopeTag = 0;
       setup();
       const { req } = data.answer('reader', [], store);
       expect(await data.fetch(req, () => {}, new AbortController())).toMatchObject({ failed: 2, message: why });
     }
-    deadline = idleDeadline = rawTag = surfaceTag = undefined; held = socket = capture = false; surfaceScopeTag = 0;
+    deadline = idleDeadline = rawTag = surfaceTag = undefined; held = keepalive = socket = capture = false; surfaceScopeTag = 0;
     // Untimed GPU surface capture/restore still throws at the JS target seam as on main.
     for (const tag of [7, 8]) {
       surfaceTag = tag;
@@ -384,18 +441,31 @@ test("a Rust source's store read reaches rt.js whether its call answers or fails
       () => { deadline = 5000; fails = true; },
       () => { deadline = 5000; unknown = true; },
       () => { idleDeadline = 5000; fails = true; },
+      () => { keepalive = true; fails = true; },
+      () => { keepalive = true; unknown = true; },
+      () => { keepalive = true; held = true; heldTag = 5; },
       () => { deadline = 5000; held = true; heldTag = 5; },
       () => { idleDeadline = 5000; held = true; heldTag = 5; },
       () => { deadline = 5000; surfaceTag = 7; surfaceScopeTag = 2; },
       () => { deadline = 5000; surfaceTag = 8; surfaceScopeTag = 2; },
-      () => { rawTag = 21; },
+      // Keepalive wraps HTTP alone: a keepalive surface crosses as its stand-in (tag 22).
+      () => { keepalive = true; capture = true; },
+      () => { keepalive = true; surfaceTag = 7; },
+      () => { keepalive = true; surfaceTag = 8; },
+      () => { rawTag = 22; },
+      // A stand-in's index with no lane after it (the reader yields `undefined` past the end), or a lane past 1.
+      () => { rawTag = [21, 22, 5]; },
+      () => { rawTag = [21, 22, 5, 2]; },
     ]) {
-      deadline = idleDeadline = rawTag = heldTag = surfaceTag = undefined; held = fails = unknown = false; surfaceScopeTag = 0;
+      deadline = idleDeadline = rawTag = heldTag = surfaceTag = undefined; held = keepalive = fails = unknown = capture = false; surfaceScopeTag = 0;
       bad();
       expect(() => data.answer('reader', [], store)).toThrow();
       expect(kept).toEqual([]);
     }
-    deadline = idleDeadline = rawTag = heldTag = surfaceTag = undefined; held = fails = unknown = writes = false; surfaceScopeTag = 0;
+    deadline = idleDeadline = rawTag = heldTag = surfaceTag = undefined; held = keepalive = fails = unknown = writes = capture = false; surfaceScopeTag = 0;
+    rawTag = [21, 22, 5, 1];
+    expect(data.answer('reader', [], store).req).toEqual({ url: 'exact-native:', keepalive: true });
+    rawTag = undefined;
     // On the page each request carries a call whose `held` held.js counts, and `http` tells a held request from the
     // same one unheld (resources.js `sameReq`); a render makes no call. A held request's reply (a refusal here: no
     // grant covers its origin) is a held reply, and a request its parse asks for takes the same call.
@@ -547,12 +617,12 @@ export function streamed(req, _grants, message) {
   const memory = new WebAssembly.Memory({ initial: 1 }), out = 32768;
   let output = new Uint8Array();
   const exports = {
-    memory, exact_logic_abi: () => 15, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
+    memory, exact_logic_abi: () => 19, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
     exact_logic_output: () => out, exact_logic_output_len: () => output.length,
     exact_logic_call(_session, pointer) {
       const code = new Uint8Array(memory.buffer)[pointer + 4], bytes = [];
       const u32 = v => bytes.push(v & 255, v >>> 8 & 255, v >>> 16 & 255, v >>> 24 & 255), string = v => { const e = new TextEncoder().encode(v); u32(e.length); bytes.push(...e); };
-      u32(15);
+      u32(19);
       if (code === 0) { bytes.push(0); string('test.rust'); string(''); } else bytes.push(0, 0, 3);
       output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
       return 0;
@@ -694,10 +764,10 @@ test('a Rust call after a refused or trapped one runs in a fresh instance', asyn
     const response = fill => {
       const bytes = [], u8 = value => bytes.push(value), u32 = value => bytes.push(value & 255, value >>> 8 & 255, value >>> 16 & 255, value >>> 24 & 255);
       const string = value => { const encoded = new TextEncoder().encode(value); u32(encoded.length); bytes.push(...encoded); };
-      u32(15); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
+      u32(19); fill({ u8, u32, string }); output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
     };
     return { exports: {
-      memory, exact_logic_abi: () => 15, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
+      memory, exact_logic_abi: () => 19, exact_logic_create: () => 1, exact_logic_alloc: () => 16, exact_logic_dealloc() {},
       exact_logic_output: () => out, exact_logic_output_len: () => output.length,
       exact_logic_call(_session, pointer) {
         const code = new Uint8Array(memory.buffer)[pointer + 4];
@@ -708,7 +778,7 @@ test('a Rust call after a refused or trapped one runs in a fresh instance', asyn
           const source = new TextDecoder().decode(new Uint8Array(memory.buffer, pointer + 9, n));
           if (source === 'refused') { bumps++; return 1; }
           if (source === 'trapped') { bumps++; throw new WebAssembly.RuntimeError('unreachable'); }
-          response(w => { w.u8(2); w.u8(0); w.u32(0); w.u32(0); w.u32(0); w.u32(0); w.u8(0); w.string(''); w.u8(0); w.u8(2); w.string(String(bumps)); });
+          response(w => { w.u8(2); w.u8(0); w.u32(0); w.u32(0); w.u32(0); w.u32(0); w.u8(0); w.u32(0); w.u8(0); w.u32(0); w.u32(0); w.u8(0); w.string(''); w.u8(0); w.u8(2); w.string(String(bumps)); });
         }
         return 0;
       },
@@ -732,7 +802,7 @@ test('a Rust call after a refused or trapped one runs in a fresh instance', asyn
     expect(instances).toBe(3);
     expect(compiled).toBeInstanceOf(WebAssembly.Module);
     expect(later.map(module => module === compiled)).toEqual([true, true]);
-    expect(data.logic.exports.exact_logic_abi()).toBe(15);
+    expect(data.logic.exports.exact_logic_abi()).toBe(19);
   } finally {
     [WebAssembly.instantiate, WebAssembly.Instance] = [instantiate, Instance];
     rmSync(dir, { recursive: true, force: true });
@@ -752,14 +822,14 @@ test('a refused wasm allocation reports the byte count and operation before crea
   const memory = new WebAssembly.Memory({ initial: 1 }), out = 32768;
   let output = new Uint8Array();
   const exports = {
-    memory, exact_logic_abi: () => 15, exact_logic_create: () => 1,
+    memory, exact_logic_abi: () => 19, exact_logic_create: () => 1,
     exact_logic_alloc: len => len > 32 ? 0 : 16,
     exact_logic_dealloc() {},
     exact_logic_output: () => out, exact_logic_output_len: () => output.length,
     exact_logic_call(_session, pointer) {
       const code = new Uint8Array(memory.buffer)[pointer + 4], bytes = [];
       const u32 = v => bytes.push(v & 255, v >>> 8 & 255, v >>> 16 & 255, v >>> 24 & 255), string = v => { const e = new TextEncoder().encode(v); u32(e.length); bytes.push(...e); };
-      u32(15);
+      u32(19);
       if (code === 0) { bytes.push(0); string('test.rust'); string(''); } else bytes.push(0, 0, 3);
       output = Uint8Array.from(bytes); new Uint8Array(memory.buffer, out, output.length).set(output);
       return 0;
@@ -772,6 +842,68 @@ test('a refused wasm allocation reports the byte count and operation before crea
     const oversizedPlan = new ArrayBuffer(64);
     await expect(module.install({ q: [] }, {}, async path => path.endsWith('.plan') ? oversizedPlan : EMPTY_WASM))
       .rejects.toThrow('Rust module refused to allocate 73 bytes for operation 1');
+  } finally {
+    WebAssembly.instantiate = instantiate;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ABI 19 call replies with more than 4096 read or written keys are rejected before decoding', async () => {
+  const dir = scratch('exact-rust-key-bound-');
+  for (const name of ['rust-data.js', 'admission.js', 'held.js']) {
+    const source = readFileSync(resolve(ROOT, 'host/web-js', name), 'utf8').replace(/'\.\.\/web\/([a-z-]+\.js)'/g, "'./$1'");
+    writeFileSync(resolve(dir, name), source);
+  }
+  for (const name of ['grant-admission.js', 'faults.js', 'navigation.js', 'address-space.js', 'load-once.js']) writeFileSync(resolve(dir, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
+  writeFileSync(resolve(dir, 'http-body.js'), 'export const boundedHttpBody = r => r.arrayBuffer(), longPollRefusal = () => null, streamed = () => Promise.resolve({ kind: 2, body: new Uint8Array() });\n');
+  writeFileSync(resolve(dir, 'admission-data.js'), `import {createGrantSet} from './admission.js';export const rustGrantSet=createGrantSet(${JSON.stringify(normalized('secret.keep shared'))}),tsGrantSet=rustGrantSet;\n`);
+  writeFileSync(resolve(dir, 'rt-link.js'), 'export const rt = {};\n');
+  const memory = new WebAssembly.Memory({ initial: 2 }), out = 32768;
+  let output = new Uint8Array();
+  const buildCallReply = (readCount, writeCount) => {
+    const bytes = [];
+    const u32 = v => bytes.push(v & 255, v >>> 8 & 255, v >>> 16 & 255, v >>> 24 & 255);
+    const string = v => { const e = new TextEncoder().encode(v); u32(e.length); bytes.push(...e); };
+    u32(19); bytes.push(2, 1); u32(0); u32(0); u32(0); u32(0);
+    bytes.push(0); u32(readCount);
+    for (let i = 0; i < readCount; i++) string('shared');
+    bytes.push(0); u32(writeCount);
+    for (let i = 0; i < writeCount; i++) string('shared');
+    u32(0); bytes.push(0); string('');
+    bytes.push(0, 3); // Answer::Now(Unit)
+    return Uint8Array.from(bytes);
+  };
+  const exports = {
+    memory, exact_logic_abi: () => 19, exact_logic_create: () => 1,
+    exact_logic_alloc: () => 16, exact_logic_dealloc() {},
+    exact_logic_output: () => out, exact_logic_output_len: () => output.length,
+    exact_logic_call(_session, pointer) {
+      const mem = new Uint8Array(memory.buffer), code = mem[pointer + 4];
+      if (code === 0) {
+        const bytes = [], u32 = v => bytes.push(v & 255, v >>> 8 & 255, v >>> 16 & 255, v >>> 24 & 255);
+        const string = v => { const e = new TextEncoder().encode(v); u32(e.length); bytes.push(...e); };
+        u32(19); bytes.push(0); string('test.rust'); string('secret.keep shared');
+        output = Uint8Array.from(bytes);
+      } else if (code === 1 || code === 2) {
+        output = Uint8Array.from([19, 0, 0, 0, 1, 0, 3]);
+      } else {
+        const view = new DataView(memory.buffer, pointer + 5);
+        const nameLen = view.getUint32(0, true);
+        const name = new TextDecoder().decode(mem.subarray(pointer + 9, pointer + 9 + nameLen));
+        output = name === 'tooManyReads' ? buildCallReply(4097, 0) : buildCallReply(0, 4097);
+      }
+      new Uint8Array(memory.buffer, out, output.length).set(output);
+      return 0;
+    },
+  };
+  const instantiate = WebAssembly.instantiate;
+  WebAssembly.instantiate = async () => ({ instance: { exports } });
+  try {
+    const module = await import(`${pathToFileURL(resolve(dir, 'rust-data.js')).href}?bound=${Date.now()}`);
+    const data = { q: [] }, store = { map: new Map(), set() {} };
+    await module.install(data, { tooManyReads: '', tooManyWrites: '' }, async () => EMPTY_WASM);
+    expect(() => data.answer('tooManyReads', [], store)).toThrow(/4096/);
+    expect(() => data.answer('tooManyWrites', [], store)).toThrow(/4096/);
   } finally {
     WebAssembly.instantiate = instantiate;
     rmSync(dir, { recursive: true, force: true });

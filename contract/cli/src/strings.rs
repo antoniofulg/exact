@@ -8,7 +8,7 @@ use super::{CompileError, Manifest};
 use contract_syntax::Span;
 use contract_types::strings::Strings;
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// The refusal of a base locale with no table names both repairs: the
@@ -36,6 +36,17 @@ fn base_missing<'a>(
             tables.iter().map(|t| format!("`{t}`")).collect::<Vec<_>>().join(", ")
         ),
     }
+}
+
+/// The tables in the `strings` directory `dir`, as every compile lists
+/// them: its `.json` files, sorted.
+pub(crate) fn listed(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .collect();
+    paths.sort();
+    Ok(paths)
 }
 
 /// The tables, `None` for an app without a `strings` directory.
@@ -79,18 +90,13 @@ pub(super) fn load(
     };
     let dir = app_root.join("strings");
     let base = declared.clone().unwrap_or_else(|| "en".into());
-    let entries = match std::fs::read_dir(&dir) {
-        Ok(entries) => entries,
+    let paths = match listed(&dir) {
+        Ok(paths) => paths,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && declared.is_none() => {
             return Ok(None)
         }
         Err(e) => return Err(vec![refusal("strings-unreadable", &dir, e.to_string())]),
     };
-    let mut paths: Vec<_> = entries
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.extension().is_some_and(|e| e == "json"))
-        .collect();
-    paths.sort();
     let mut errors = Vec::new();
     let mut tables = BTreeMap::new();
     for path in &paths {

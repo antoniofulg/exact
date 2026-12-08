@@ -11,6 +11,7 @@ import { homedir, tmpdir } from 'node:os';
 import nodePath, { dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { HOST_DEV, cargoReproducibilityFlags, developmentBuildEnv, readBuilds, resolveApp, rustPolicy, rustRemapFlags } from './app.mjs';
+import { stringifyExactJson } from './deploy-signing.mjs';
 import { retainBinarySources } from './source-compat.mjs';
 import { channelOrigin } from './origin.mjs';
 import { within } from './paths.mjs';
@@ -425,7 +426,7 @@ export async function buildRust(app, { compat, env = developmentBuildEnv(), nati
   let map = null;
   try {
     {
-      const compatPath = resolve(scratch, 'compat.json'); writeFileSync(compatPath, JSON.stringify(compat));
+      const compatPath = resolve(scratch, 'compat.json'); writeFileSync(compatPath, stringifyExactJson(compat));
       const baked = resolve(scratch, 'app.plan'), candidateModule=resolve(scratch,'app.module.wasm');
       // Cargo's shared output can change while another producer builds. Bake
       // exactly the immutable bytes used by this receipt, never that live path.

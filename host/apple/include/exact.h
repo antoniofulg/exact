@@ -32,7 +32,7 @@
 #include <stdint.h>
 
 /* The ABI's version: part of the compatibility id (LLP 1030 D3a). */
-#define EXACT_ABI_VERSION 25
+#define EXACT_ABI_VERSION 27
 
 #ifdef __cplusplus
 extern "C" {
@@ -350,6 +350,7 @@ typedef struct ExactMeasureRequest {
                               exact_text_paragraph_bases's, `direction` its fallback and alignment's */
     uint8_t has_markup_line_height_ratio; /* 1 if display pieces resolve the source's unitless line height */
     double markup_line_height_ratio;
+    uint8_t renewed; /* 1: this view was just rebound to another list item (LLP 1078) */
 } ExactMeasureRequest;
 
 /* LLP 1045 D3/D4. Markdown source into display pieces, the same for measure and paint. */
@@ -440,14 +441,17 @@ typedef struct {
     float size; uint16_t weight; uint8_t italic;
 } ExactControlFont;
 /* kind: 0 field/textarea, 1 mini, 2 small, 3 medium/default, 4 large button,
- * 5 a plain bar item's title (LLP 1141.004 D3; size 0 where the host has none).
+ * 5 a plain bar item's title (LLP 1141.004 D3; size 0 where the host has none),
+ * 6 mini, 7 small, 8 medium, 9 large single-line field (size 0 where the host
+ * keeps kind 0 for every size, e.g. iOS UITextField).
  * family_id: the font id kernel text carries for the control font; the host
  * binds it to its kind 0 font. */
 typedef ExactControlFont (*ExactControlTextFn)(void *ctx, uint8_t kind, uint16_t family_id);
 /* kind: 0 field, 1 secure, 2 search, 3 textarea; plus 4 for a field in a
- * grouped list's row (LLP 1116.005 D2), borderless in its cell on iOS. */
+ * grouped list's row (LLP 1116.005 D2), borderless in its cell on iOS.
+ * control_size: 0 mini, 1 small, 2 medium, 3 large (2 for textarea). */
 typedef struct {
-    uint8_t kind; uint16_t family_id; float size; uint16_t weight; uint8_t italic;
+    uint8_t kind; uint8_t control_size; uint16_t family_id; float size; uint16_t weight; uint8_t italic;
 } ExactFieldChromeRequest;
 typedef struct {
     float top, right, bottom, left, minimum_height; uint8_t provisional;
@@ -938,8 +942,7 @@ uint32_t exact_activities(ExactRuntime rt, size_t len);
  * arm's {"ports":…} or {"messages":…}, or the agent's `prefer midi` and
  * `tap midi`. Returns the batch length. */
 uint32_t exact_midi(ExactRuntime rt, size_t len);
-/* @ref LLP 1124 D7: the agent's `prefer extension`, JSON in the input buffer:
- * a native module source's preferred value. Returns the batch length. */
+/* @ref LLP 1124 D7, LLP 1103 D5a: `prefer extension` or `release source`. */
 uint32_t exact_extension(ExactRuntime rt, size_t len);
 /* A module event the platform reported (LLP 1133.004 D6): {"extension",
  * "event", "args", "activation"} in the input buffer; the batch's length. */

@@ -95,3 +95,25 @@ fn a_web_mount_is_a_native_delivery_input() {
         );
     }
 }
+
+// The runner keeps a native carrier off the web popup's moved return, which it learns only from here.
+#[test]
+fn a_moved_web_callback_is_a_native_input() {
+    let dir = app(
+        "web-callback",
+        r#"{"name":"App","icons":[{"src":"assets/a.png"}],"app":{"id":"com.example.app","name":"App","origin":"https://site.invalid/"},"host":{"ios":{"minimumOS":"17.0","backgroundModes":["fetch"]},"web":{"authCallback":"/oauth/callback"}},"deploy":{"origin":"continuous","bundles":"continuous","store":{"windows":"0"}}}"#,
+    );
+    let manifest = Manifest::read(&dir).unwrap();
+    for (platform, target) in [
+        ("ios", "aarch64-apple-ios"),
+        ("linux", "aarch64-linux-android"),
+    ] {
+        let compat =
+            compatibility_with_trust(&dir, platform, target, &manifest, Some(""), "development")
+                .unwrap();
+        assert_eq!(
+            compat.inputs["webAuthCallback"], "https://site.invalid/oauth/callback",
+            "{platform}"
+        );
+    }
+}

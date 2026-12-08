@@ -342,7 +342,7 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
           text "Delete"
         button commandfor="confirm" command="close"
           text "Cancel"
-      column id="pop-alert" popover="manual" role="alertdialog" toggle=onPopAlertToggle aria-label="Notice"
+      column id="pop-alert" popover="auto" role="alertdialog" toggle=onPopAlertToggle aria-label="Notice"
         text "Check this first."
         button popovertarget="pop-alert" popovertargetaction="hide"
           text "OK"
@@ -407,17 +407,16 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
     assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(0.)));
     assert!(p.alert_root().is_none());
 
+    // A `popover="manual"` opens as an in-page manual overlay without closing
+    // the open confirmation, and stays inert behind it (#3617).
     show_popover(&mut p, "manual-note");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"manual-note\" refused: an alert or a modal dialog is open"
-        ),
-        1
-    );
     assert_eq!(p.surface().map(|s| s.node), Some(named(&p, "confirm")));
-    assert_eq!(slot(&p, "manualEvents"), Some(Value::Number(0.)));
-    assert!(p.alert_root().is_none());
+    assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(0.)));
+    assert_eq!(slot(&p, "manualEvents"), Some(Value::Number(1.)));
+    assert_eq!(p.alert_roots(), vec![named(&p, "manual-note")]);
+    assert!(p.top_inert(named(&p, "manual-note")));
+    hide_popover(&mut p, "manual-note");
+    assert!(p.alert_roots().is_empty());
 
     assert!(p.system_back(1.0));
     p.run_commands(|| ());
@@ -425,7 +424,7 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
     assert!(p.surface().is_none());
     assert_eq!(slot(&p, "modalClosed"), Some(Value::Number(1.)));
 
-    // 2. Native `popover="manual" role="alertdialog"` open in the window slot
+    // 2. Native `popover="auto" role="alertdialog"` open in the window slot
     // (`kind == Alert`, `modal == false`).
     tap(&mut p, "ask-pop-alert");
     assert_eq!(
@@ -497,15 +496,12 @@ fn painted_popover_refused_while_alert_or_modal_is_open() {
     assert_eq!(slot(&p, "paintedClosed"), Some(Value::Number(0.)));
 
     show_popover(&mut p, "manual-note");
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"manual-note\" refused: an alert or a modal dialog is open"
-        ),
-        2
-    );
     assert!(p.alert_inert());
-    assert_eq!(slot(&p, "manualEvents"), Some(Value::Number(0.)));
+    assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
+    assert!(p.alert_roots().contains(&named(&p, "manual-note")));
+    assert!(p.top_inert(named(&p, "manual-note")));
+    assert_eq!(slot(&p, "paintedClosed"), Some(Value::Number(0.)));
+    hide_popover(&mut p, "manual-note");
 
     tap(&mut p, "modal-close");
     assert!(!p.alert_inert());
@@ -678,8 +674,8 @@ component App
     assert_eq!(slot(&p, "autoState"), Some(Value::str("closed")));
     assert_eq!(slot(&p, "autoCloses"), Some(Value::Number(1.)));
 
-    // 2. Native confirmation open, then `manual` popover paints itself in `toggle`:
-    // confirmation stays open and manual popover is refused and closed.
+    // 2. Native confirmation open, then `manual` popover opens in the page
+    // without closing the confirmation and stays inert behind it (#3617).
     let mut p = boot_plan(&plan);
     tap(&mut p, "ask-confirm");
     assert_eq!(
@@ -692,7 +688,7 @@ component App
             &p,
             "popover \"lazy-manual\" refused: an alert or a modal dialog is open"
         ),
-        1,
+        0,
         "journal: {:?}",
         journal_lines(&p)
     );
@@ -701,9 +697,10 @@ component App
         Some(named(&p, "confirm")),
         "confirmation stayed open for manual popover"
     );
-    assert!(!p.alert_roots().contains(&named(&p, "lazy-manual")));
-    assert_eq!(slot(&p, "manualState"), Some(Value::str("closed")));
-    assert_eq!(slot(&p, "manualCloses"), Some(Value::Number(1.)));
+    assert_eq!(p.alert_roots(), vec![named(&p, "lazy-manual")]);
+    assert!(p.top_inert(named(&p, "lazy-manual")));
+    assert_eq!(slot(&p, "manualState"), Some(Value::str("open")));
+    assert_eq!(slot(&p, "manualCloses"), Some(Value::Number(0.)));
 
     // 3. In-page painted modal dialog open, then `auto` popover paints itself in `toggle`.
     let mut p = boot_plan(&plan);
@@ -856,15 +853,16 @@ fn painted_lazy_menu_from_modal_preserves_native_menu_path() {
     assert_eq!(titles, vec!["Apple", "Pear"]);
     assert_eq!(count_journal(&p, "refused"), 0);
 
-    // 3. Painted `popover="manual" role="menu"` mounting a button row on `toggle` from inside a painted modal.
+    // 3. Painted `popover="manual" role="menu"` never opens as a dismissible shell menu (#3617):
+    // it opens as an in-page manual overlay while keeping the painted modal open and inert.
     let mut p = boot_plan(&plan);
     tap(&mut p, "ask-painted-modal");
     tap(&mut p, "open-lazy-manual-menu");
-    let shown = p
-        .surface()
-        .expect("painted lazy manual role=\"menu\" must open as a native menu");
-    assert_eq!(shown.kind, top::SurfaceKind::Menu);
-    assert_eq!(shown.node, named(&p, "lazy-manual-menu"));
+    assert!(p.surface().is_none());
+    assert!(p.alert_inert());
+    assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
+    assert!(p.alert_roots().contains(&named(&p, "lazy-manual-menu")));
+    assert!(p.top_inert(named(&p, "lazy-manual-menu")));
     assert_eq!(count_journal(&p, "refused"), 0);
 
     // 4. Painted `role="menu"` that mounts no rows is still refused and never opens in the page.
@@ -884,21 +882,18 @@ fn painted_lazy_menu_from_modal_preserves_native_menu_path() {
         journal_lines(&p)
     );
 
-    // 5. Painted `popover="manual" role="menu"` that mounts no rows is refused and keeps the modal open.
+    // 5. Painted `popover="manual" role="menu"` that mounts no rows opens as a manual overlay
+    // while keeping the painted modal open and inert (#3617).
     let mut p = boot_plan(&plan);
     tap(&mut p, "ask-painted-modal");
     tap(&mut p, "open-empty-manual-menu");
+    assert!(p.surface().is_none());
     assert!(p.alert_inert());
     assert_eq!(p.alert_root(), Some(named(&p, "painted-modal")));
-    assert!(!p.alert_roots().contains(&named(&p, "empty-manual-menu")));
-    assert_eq!(slot(&p, "emptyManualOpen"), Some(Value::Bool(false)));
-    assert_eq!(
-        count_journal(
-            &p,
-            "popover \"empty-manual-menu\" refused: an alert or a modal dialog is open"
-        ),
-        1
-    );
+    assert!(p.alert_roots().contains(&named(&p, "empty-manual-menu")));
+    assert!(p.top_inert(named(&p, "empty-manual-menu")));
+    assert_eq!(slot(&p, "emptyManualOpen"), Some(Value::Bool(true)));
+    assert_eq!(count_journal(&p, "refused"), 0);
 
     // 6. Painted `role="menu"` with no `toggle` listener and no rows keeps an open confirmation intact.
     let mut p = boot_plan(&plan);

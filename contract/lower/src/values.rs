@@ -1069,6 +1069,11 @@ pub(crate) fn check_prop_value(
     {
         return Ok(());
     }
+    if prop.admits_option_bool()
+        && matches!(ty, Ty::Option(inner) if matches!(**inner, Ty::Bool | Ty::Unknown))
+    {
+        return Ok(());
+    }
     // @ref LLP 1030.004 D1 — HTML's keywords, in any case, or a window's
     // name. `window-<n>` is the agent's label for an unnamed window.
     if let (PropId::Target, Expr::Str(s, _)) = (prop, value) {
@@ -1201,7 +1206,7 @@ pub(crate) fn check_prop_value(
         PropId::NavigationFullSizeContent => Some((&["true", "false"], "`navigationFullSizeContent` takes \"true\" (content runs under platform chrome: macOS popover arrow, macOS window title bar/toolbar, or Android full-height modal sheet status bar) or \"false\"")),
         PropId::NavigationPopoverOverlapsSource => Some((&["true", "false"], "`navigationPopoverOverlapsSource` takes \"true\" (the popover may cover its anchor where it cannot fit beside it) or \"false\" (the default: it keeps beside its anchor)")),
         PropId::NavigationPopoverAdaptation => Some((&["sheet", "none"], "`navigationPopoverAdaptation` takes \"sheet\" (the default: in a compact-width window, as an iPhone's in portrait, the popover is a sheet, as the platform adapts it) or \"none\" (a popover there too)")),
-        PropId::NavigationSizing => Some((&["page", "form", "automatic"], "`navigationSizing` takes \"automatic\" (the default: the platform's sheet, a form sheet on iPadOS 18 and later and a page sheet before), \"page\" (a page sheet, the window's full width on an iPad) or \"form\" (a form sheet, centred at a standard size in a regular-width window)")),
+        PropId::NavigationSizing => Some((&["page", "form", "automatic", "fitted"], "`navigationSizing` takes \"automatic\" (the default: the platform's sheet, a form sheet on iPadOS 18 and later and a page sheet before), \"page\" (a page sheet, the window's full width on an iPad), \"form\" (a form sheet, centred at a standard size in a regular-width window) or \"fitted\" (fits the sheet's height to its content and refuses explicit detents)")),
         // @ref LLP 1115.000 D5.5 — the ways the navigation root offers now.
         PropId::NavigationHistory => Some((&["back forward", "back", "forward", "none"], "`navigationHistory` takes \"back forward\" (the default: Back and Forward, wherever the router has somewhere to go), \"back\", \"forward\" or \"none\", the ways through history the navigation root offers now")),
         // @ref LLP 1115.000 D7.3 — Return presses a focused pressable under the node, as Chromium's Enter does.
@@ -1247,7 +1252,7 @@ pub(crate) fn check_prop_value(
     if prop == PropId::ImageSource {
         symbols::check(value, span)?;
     }
-    if want == tags::PropTy::Int && prop.aria_set_number().is_none() {
+    if want == tags::PropTy::Int && prop.aria_number().is_none() {
         if let Some(number) = numeric_literal(value) {
             if !whole_i64(number) {
                 return err(
@@ -1265,12 +1270,9 @@ pub(crate) fn check_prop_value(
         let takes_bool = aria_takes_bool(words);
         let omitted = |s: &str| s.is_empty() && prop != PropId::AccessibilityInvalid;
         if matches!(value, Expr::Str(s, _) if !omitted(s) && !words.contains(&s.as_str())) {
-            let (last, rest) = words.split_last().unwrap();
-            let rest: Vec<String> = rest.iter().map(|w| format!("\"{w}\"")).collect();
-            let bool = if takes_bool { "a bool or " } else { "" };
             return err(
                 "lower-attr-value",
-                format!("`{attr}` takes {bool}{} or \"{last}\"", rest.join(", ")),
+                vocab::aria_word_refusal(attr, prop, words, takes_bool),
                 span,
             );
         }
@@ -1301,15 +1303,13 @@ pub(crate) fn check_prop_value(
             format!(
                 "`{}` takes {}; this expression is `{}`{}",
                 name,
-                match want {
-                    tags::PropTy::Str => "a string",
-                    tags::PropTy::Bool => "a bool",
-                    tags::PropTy::Int => "a whole number",
-                    tags::PropTy::Float => "a number",
-                },
+                vocab::prop_expected_type(prop),
                 ty,
                 // A number or bool shown as text is interpolated.
-                if want == tags::PropTy::Str && matches!(ty, Ty::Number | Ty::Bool) {
+                if want == tags::PropTy::Str
+                    && !prop.admits_option_bool()
+                    && matches!(ty, Ty::Number | Ty::Bool)
+                {
                     ": interpolate it in a template, `${…}`, or write `x.toString()`"
                 } else {
                     ""
@@ -1419,7 +1419,7 @@ pub(crate) fn flex_component(value: &Expr, index: usize) -> Result<Expr, LowerEr
                     if factors.len() == 3 && factors[2] == 0.0 && basis.is_none() {
                         factors.pop();
                         factor_positions.pop();
-                        basis = Some("0px");
+                        basis = Some("0");
                     }
                     if factors.len() > 2
                         || (factors.is_empty() && basis.is_none())

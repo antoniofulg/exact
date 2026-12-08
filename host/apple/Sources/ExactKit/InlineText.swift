@@ -129,11 +129,19 @@ extension Presenter {
         textSelection.remove(node) // its text interaction and selection go with it
         #endif
     }
+    /// Whether `new` hides an inline run that was previously visible in `old`,
+    /// so a kept raster holding its previous glyphs or box paint must retire at once.
+    private static func hidesPreviouslyVisibleInlineRun(old: [InlineText], new: [InlineText]) -> Bool {
+        guard !old.isEmpty, new.contains(where: { $0.hidden && $0.lightRun.box == nil }) else { return false }
+        let wasVisible = Set(old.lazy.filter { !$0.hidden && $0.lightRun.box == nil }.map(\.id))
+        return new.contains { $0.hidden && $0.lightRun.box == nil && wasVisible.contains($0.id) }
+    }
     func applyParagraph(_ id: UInt32, _ runs: [InlineText]) {
         guard let node = views[id] else { return }
         #if os(macOS)
         let hadLinks = node.inlineText.contains(where: \.isLink)
         #endif
+        let newlyHidden = Self.hidesPreviouslyVisibleInlineRun(old: node.inlineText, new: runs)
         forgetParagraph(node)
         var offset = 0
         if runs.contains(where: { $0.props["accessibilityActions"] != nil }) { chrome.inlineActionOwners.insert(id) }
@@ -153,6 +161,7 @@ extension Presenter {
         }
         node.inlineText = rows
         node.invalidateText()
+        if node.cssVisibilityHidden || node.hidesAllParagraphText || newlyHidden { node.retireHiddenText() }
         node.updateInlineInteraction()
         node.updateTextAccessibility()
         #if os(iOS)

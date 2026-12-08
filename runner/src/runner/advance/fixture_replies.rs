@@ -107,6 +107,10 @@ impl<D: DataSource> Runner<D> {
         let Some(i) = self.clock.fixtures.iter().position(|f| f.ticket == ticket) else {
             return Some((outcome, timing));
         };
+        if !self.holds(ticket) {
+            self.clock.fixtures.remove(i);
+            return Some((outcome, timing));
+        }
         // An explicit abort, grant refusal or failed body read wins immediately;
         // a delayed `exactBodyTo` fixture whose timeout beat `after_ms` returns
         // Timeout early to avoid writing the file and still waits until `f.due`.
@@ -153,7 +157,7 @@ impl<D: DataSource> Runner<D> {
         None
     }
 
-    pub(super) fn prune_fixture_replies(&mut self) {
+    pub(in crate::runner) fn prune_fixture_replies(&mut self) {
         if !self.clock.fixtures.is_empty() {
             let mut fixtures = std::mem::take(&mut self.clock.fixtures);
             fixtures.retain(|f| self.holds(f.ticket));
@@ -166,7 +170,10 @@ impl<D: DataSource> Runner<D> {
             .fixtures
             .iter()
             .filter(|f| {
-                f.reply.is_some() && ticket.is_none_or(|t| t == f.ticket) && self.holds(f.ticket)
+                f.reply.is_some()
+                    && ticket.is_none_or(|t| t == f.ticket)
+                    && self.holds(f.ticket)
+                    && !self.is_superseded(f.ticket)
             })
             .map(|f| f.due)
             .reduce(f64::min)
@@ -182,7 +189,7 @@ impl<D: DataSource> Runner<D> {
             .fixtures
             .iter()
             .enumerate()
-            .filter(|(_, f)| f.reply.is_some() && f.due <= at)
+            .filter(|(_, f)| f.reply.is_some() && f.due <= at && !self.is_superseded(f.ticket))
             .min_by(|(_, a), (_, b)| a.due.total_cmp(&b.due))
         {
             let f = self.clock.fixtures.remove(i);

@@ -71,21 +71,29 @@ enum RegionReaderTiming {
     }
 }
 
-/// UI receipt for one paragraph allocation/revision. CoreText and the ink index
+/// UI receipt for one paragraph allocation, across its revisions. CoreText and the ink index
 /// remain in RegionService; this owner receives compact geometry and viewport pixels.
 final class RegionReaderParagraph {
     let view: UInt32
     let index: UInt32
     let generation: UInt32
-    let revision: UInt64
-    private let estimatedBytes: Int
-    private let lineHeight: CGFloat
-    private let fontSize: CGFloat
+    private(set) var revision: UInt64
+    private var estimatedBytes: Int
+    private var lineHeight: CGFloat
+    private var fontSize: CGFloat
     private weak var node: NodeView?
     private var source: RegionTextSource?
     private var candidate: RegionArtifact?
+    /// The geometry of the pixels shown (`raster`).
     private(set) var accepted: RegionArtifact?
     private(set) var raster: RegionRaster?
+    /// `accepted` and `raster` were made from a source this paragraph no
+    /// longer has (another revision, line scale or font catalog). They stay
+    /// up, as at a width change, until the replacement's pixels publish
+    /// with its geometry; until then the paragraph's geometry is pending.
+    private var superseded = false
+    /// The accepted geometry, when it was shaped from the present source.
+    var settled: RegionArtifact? { superseded ? nil : accepted }
     private var image: CGImage?
     private var imageFrame = CGRect.zero
     private let ink = CALayer()
@@ -102,7 +110,16 @@ final class RegionReaderParagraph {
     private let profileAccount = NativeProfileAccount()
     private var publishing = false
     private var maxDemand = 0.0, maxPublish = 0.0, maxDraw = 0.0
-    private var candidateTop: CGFloat?
+    private struct ViewportScroll: Equatable {
+        let scrollY: CGFloat
+        let visibleTop: CGFloat
+    }
+    private struct CandidateAnchor {
+        let top: CGFloat
+        let rasterTop: CGFloat
+        let viewport: ViewportScroll
+    }
+    private var candidateAnchor: CandidateAnchor?
     private var pointRequest: RegionPointRequest?
     private var pointReply: ((Int?, String?) -> Void)?
     private(set) var waitingForPixels = false
@@ -113,37 +130,125 @@ final class RegionReaderParagraph {
         view = request.view; index = request.node_index; generation = request.node_generation
         revision = request.revision; estimatedBytes = bytes
         fontSize = CGFloat(request.strut.font_size)
-        lineHeight = request.strut.has_line_height != 0 ? CGFloat(request.strut.line_height) : fontSize * 1.2
+        lineHeight = Self.lineHeight(request)
+    }
+    private static func lineHeight(_ r: ExactMeasureRequest) -> CGFloat {
+        r.strut.has_line_height != 0 ? CGFloat(r.strut.line_height) : CGFloat(r.strut.font_size) * 1.2
     }
     deinit { service.close(); ink.removeFromSuperlayer() }
     func matches(_ r: ExactMeasureRequest) -> Bool {
         index == r.node_index && generation == r.node_generation && revision == r.revision
     }
+    /// Another revision of this paragraph (its text, its style, a line
+    /// scale: `TextEngine.setLineScale`) is shaped again by this receipt,
+    /// which keeps what it shows until the replacement publishes.
+    func revise(_ request: ExactMeasureRequest, bytes: Int) {
+        precondition(index == request.node_index && generation == request.node_generation, "another node's paragraph")
+        assert(revision != request.revision, "a known revision is measured, not revised")
+        revision = request.revision; estimatedBytes = bytes
+        fontSize = CGFloat(request.strut.font_size)
+        lineHeight = Self.lineHeight(request)
+        // The kernel is measuring, and a callback main serves for the owner
+        // can tell the owner nothing (LLP 1072 T5): a pending point's answer
+        // (a selection, its events) waits for main's next turn.
+        if let reply = pointReply {
+            pointReply = nil; pointRequest = nil
+            DispatchQueue.main.async { reply(nil, nil) }
+        }
+        invalidatePaint()
+    }
     func metrics(width: CGFloat) -> ExactMetrics {
-        if let p = accepted?.metadata, p.offeredWidth == width {
+        if let p = settled?.metadata, p.offeredWidth == width {
             return ExactMetrics(width: Float(p.width), height: Float(p.height), baseline: Float(p.firstBaseline))
         }
         // Pending geometry is never painted as text. Preserve the accepted
-        // logical extent while successive intermediate widths replace demand.
+        // logical extent while intermediate widths or a new source replace demand.
         let height = accepted?.metadata.height
             ?? max(lineHeight, ceil(CGFloat(estimatedBytes) * fontSize * 0.5 / max(1, width)) * lineHeight)
         return ExactMetrics(width: Float(width), height: Float(height), baseline: -2)
     }
 
+    /// The source is captured again at the next update. What shows stays up
+    /// until the replacement publishes (`superseded`).
     func invalidatePaint() {
         guard source != nil else { return }
         service.reset()
-        source = nil; candidate = nil; accepted = nil; raster = nil; image = nil
-        ink.contents = nil; ink.removeFromSuperlayer()
-        shapeWidth = nil; wantedRaster = nil; candidateTop = nil; failed = nil
+        source = nil; candidate = nil
+        superseded = accepted != nil
+        shapeWidth = nil; wantedRaster = nil; candidateAnchor = nil; failed = nil
         wantedSelection = nil; selectionGeometry = []
         waitingForPixels = false
         travel = RegionReaderTravel()
         let reply = pointReply; pointReply = nil; pointRequest = nil
         reply?(nil, nil)
     }
+
+    /// Drop displayed pixels immediately when CSS `visibility` hides this
+    /// paragraph or an inline run inside it, without waiting for a replacement
+    /// worker to publish.
+    func retireHiddenPixels() {
+        precondition(Thread.isMainThread)
+        invalidatePaint()
+        assert(source == nil && (accepted == nil || superseded), "retired reader must stay superseded while keeping accepted metrics")
+        raster = nil; image = nil; imageFrame = .zero
+        if ink.superlayer != nil || ink.contents != nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ink.contents = nil
+            ink.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+    }
+
+    /// The list rebound this view to another item (`RenewMac.swift`): drop
+    /// every pixel and geometry kept from the previous item so nothing of it
+    /// shows while the new item shapes.
+    func renew() {
+        precondition(Thread.isMainThread)
+        if source != nil || accepted != nil || candidate != nil || raster != nil
+            || shapeWidth != nil || wantedRaster != nil || wantedSelection != nil
+            || pointRequest != nil || failed != nil {
+            service.reset()
+        }
+        source = nil; candidate = nil; accepted = nil; raster = nil; superseded = false
+        image = nil; imageFrame = .zero
+        if ink.superlayer != nil || ink.contents != nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ink.contents = nil
+            ink.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+        wantedWidth = 0; shapeWidth = nil; wantedRaster = nil; candidateAnchor = nil; failed = nil
+        wantedSelection = nil; selectionGeometry = []
+        waitingForPixels = false
+        travel = RegionReaderTravel()
+        profile = nil; profileSpace = nil
+        let reply = pointReply; pointReply = nil; pointRequest = nil
+        reply?(nil, nil)
+    }
+
+    /// Called during kernel measurement (inside `Owner.shared.callMain`,
+    /// LLP 1072 T5) right before this paragraph leaves `readerParagraphs`:
+    /// drop its layer without CA cross-fade and defer any pending hit-test
+    /// reply to main's next turn.
+    func discardForMeasure() {
+        precondition(Thread.isMainThread)
+        if let reply = pointReply {
+            pointReply = nil; pointRequest = nil
+            DispatchQueue.main.async { reply(nil, nil) }
+        }
+        if ink.superlayer != nil || ink.contents != nil {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            ink.contents = nil
+            ink.removeFromSuperlayer()
+            CATransaction.commit()
+        }
+        service.close()
+    }
     var diagnostics: [String: Any] {
-        ["id": view, "pending": waitingForPixels || failed != nil || accepted == nil || accepted?.metadata.offeredWidth != wantedWidth,
+        ["id": view, "pending": waitingForPixels || failed != nil || settled?.metadata.offeredWidth != wantedWidth,
          "width": accepted?.metadata.offeredWidth ?? 0, "wantedWidth": wantedWidth,
          "height": accepted?.metadata.height ?? 0, "lines": accepted?.metadata.lines.count ?? 0,
          "utf16": accepted?.metadata.source.utf16Count ?? 0, "sha256": accepted?.metadata.sourceSHA256 ?? "",
@@ -193,13 +298,13 @@ final class RegionReaderParagraph {
         guard width > 0 else { return }
         wantedWidth = width
         if let candidate, candidate.metadata.offeredWidth != width {
-            self.candidate = nil; candidateTop = nil; wantedRaster = nil
+            self.candidate = nil; candidateAnchor = nil; wantedRaster = nil
         }
-        if candidate?.metadata.offeredWidth != width && accepted?.metadata.offeredWidth != width {
+        if candidate?.metadata.offeredWidth != width && settled?.metadata.offeredWidth != width {
             if shapeWidth != width {
                 serial += 1
                 shapeWidth = width
-                candidate = nil; candidateTop = nil; wantedRaster = nil
+                candidate = nil; candidateAnchor = nil; wantedRaster = nil
                 service.updateShapeRequest(serial, generation: 0)
                 service.submit(.shape(RegionShapeRequest(id: serial, sourceID: revision, source: source,
                     width: width, height: -1, generation: 0, compact: true)))
@@ -207,13 +312,17 @@ final class RegionReaderParagraph {
             return
         }
         // Returning to the accepted width supersedes an unstarted width job too.
-        if accepted?.metadata.offeredWidth == width { shapeWidth = nil }
+        if settled?.metadata.offeredWidth == width { shapeWidth = nil }
         requestViewport()
     }
 
     private func requestViewport() {
-        guard let node, let artifact = pointRequest == nil ? candidate ?? accepted : accepted,
+        guard let node, let artifact = pointRequest == nil ? candidate ?? settled : settled,
               failed == nil, let profile else { return }
+        if let anchor = candidateAnchor, Self.viewportScroll(of: node) != anchor.viewport {
+            candidateAnchor = nil
+            if pointRequest == nil { wantedRaster = nil }
+        }
         let ranges = node.presenter?.selection.rectangleRanges(node) ?? []
         if !ranges.isEmpty, !ranges.allSatisfy({ range in selectionGeometry.contains { $0.artifact == artifact.id && $0.range == range } }) {
             let request = RegionSelectionRequest(artifact: artifact.id, ranges: ranges)
@@ -227,17 +336,41 @@ final class RegionReaderParagraph {
         let p = artifact.metadata
         let content = node.contentBox()
         let port = node.presenter?.textScrollportRect(node) ?? node.visibleRect
-        guard !port.isEmpty else { return }
+        guard !port.isEmpty, port.minY.isFinite else { return }
         let scale = Int((node.pixelScale ?? 2).rounded(.up))
         // Overscan within the existing pixel budget, always horizontally bounded
         // even when CSS normal lets a million-character word overflow.
-        let top = (pointRequest == nil ? candidateTop : nil) ?? max(0, port.minY - content.minY)
+        let currentTop = max(0, port.minY - content.minY)
+        let top: CGFloat
+        var visibleHeight = port.height
+        if pointRequest == nil, let anchor = candidateAnchor {
+            top = anchor.rasterTop
+        } else if pointRequest == nil, let candidate, artifact.id == candidate.id,
+                  let scroll = node.enclosingScrollView,
+                  let document = scroll.documentView,
+                  let viewportState = Self.viewportScroll(of: node) {
+            let currentHeight = accepted?.metadata.height ?? CGFloat(metrics(width: p.offeredWidth).height)
+            let predictedDocMaxY = Self.predictedDocumentMaxY(for: node, in: document, oldHeight: currentHeight, nextHeight: p.height)
+            let clampedScrollY = Self.constrainScrollY(viewportState.scrollY, in: scroll,
+                                                       documentMinY: document.frame.minY, documentMaxY: predictedDocMaxY)
+            // Downward scroll clamping from a shrinking document shifts the band up;
+            // elastic top overscroll (`clampedScrollY > scrollY`) snaps back on layout
+            // refit and exposes more of the paragraph's top below the current clip.
+            top = max(0, currentTop + min(0, clampedScrollY - viewportState.scrollY))
+            if clampedScrollY > viewportState.scrollY {
+                let postClamp = port.height + (clampedScrollY - viewportState.scrollY)
+                visibleHeight = min(max(0, p.height - top), min(scroll.contentView.bounds.height, postClamp))
+            }
+        } else {
+            top = currentTop
+        }
+        assert(top.isFinite && top >= 0, "reader viewport top must be finite and non-negative")
         let width = ceil(min(p.offeredWidth + 64, port.width + 64) * CGFloat(scale)) / CGFloat(scale)
         let format = source?.rasterFormat.deep == true ? RegionRasterRequest.extendedFormat : RegionRasterRequest.compositedFormat
         let rowBytes = CGFloat(RegionRasterRequest.stride(width: Int(width * CGFloat(scale)), format: format) * scale)
         let overscan = floor(CGFloat(8 * 1024 * 1024) / rowBytes * CGFloat(scale)) / CGFloat(scale)
         let capacity = floor(CGFloat(RegionRasterRequest.maximumPixelLimit) / rowBytes * CGFloat(scale)) / CGFloat(scale)
-        let visible = ceil(port.height * CGFloat(scale)) / CGFloat(scale)
+        let visible = ceil(visibleHeight * CGFloat(scale)) / CGFloat(scale)
         guard capacity >= visible else { failed = "Text viewport exceeds region pixel budget"; return }
         let velocity = candidate == nil && pointRequest == nil
             ? travel.sample(top, at: CACurrentMediaTime()) : 0
@@ -304,10 +437,10 @@ final class RegionReaderParagraph {
         case .shape(let artifact):
             guard artifact.metadata.offeredWidth == wantedWidth else { update(node); return }
             shapeWidth = nil; candidate = artifact
-            candidateTop = anchoredTop(artifact.metadata)
+            candidateAnchor = anchoredTop(artifact.metadata)
             requestViewport()
         case .selection(let request, let snapshots):
-            guard wantedSelection == request, (candidate ?? accepted)?.id == request.artifact else { return }
+            guard wantedSelection == request, (candidate ?? settled)?.id == request.artifact else { return }
             wantedSelection = nil; selectionGeometry = snapshots
             node.presenter?.selection.readerGeometryReady()
             requestViewport()
@@ -322,12 +455,18 @@ final class RegionReaderParagraph {
                 return
             }
             guard wantedRaster?.serial == value.request.serial,
-                  let artifact = candidate ?? accepted, value.request.publication == artifact.id,
-                  artifact.metadata.offeredWidth == wantedWidth,
-                  let image = MainActor.assumeIsolated({ value.image() }) else { return }
+                  let artifact = candidate ?? settled, value.request.publication == artifact.id,
+                  artifact.metadata.offeredWidth == wantedWidth else { return }
+            if let anchor = candidateAnchor, Self.viewportScroll(of: node) != anchor.viewport {
+                candidateAnchor = nil
+                wantedRaster = nil
+                requestViewport()
+                return
+            }
+            guard let image = MainActor.assumeIsolated({ value.image() }) else { return }
             let changed = accepted?.id != artifact.id
-            let top = candidateTop
-            accepted = artifact; candidate = nil; candidateTop = nil
+            let anchor = candidateAnchor
+            accepted = artifact; candidate = nil; candidateAnchor = nil; superseded = false
             if changed { travel = RegionReaderTravel() }
             raster = value; self.image = image
             imageFrame = CGRect(origin: value.request.scroll, size: value.request.size)
@@ -336,10 +475,20 @@ final class RegionReaderParagraph {
             publishing = true
             if changed, let session = node.presenter?.session {
                 session.apply(session.runtime.textReady(index: index, generation: generation, revision: revision))
-                if let top, let scroll = node.enclosingScrollView, let document = scroll.documentView {
-                    let y = node.convert(CGPoint(x: 0, y: node.contentBox().minY + top), to: document).y
-                    scroll.contentView.scroll(to: CGPoint(x: scroll.contentView.bounds.minX, y: max(0, y)))
-                    scroll.reflectScrolledClipView(scroll.contentView)
+                if let anchor, let scroll = node.enclosingScrollView, let document = scroll.documentView {
+                    let clip = scroll.contentView
+                    let anchorY = node.convert(CGPoint(x: 0, y: node.contentBox().minY + anchor.top), to: document).y
+                    // Apply the anchor's shift in document coordinates to the inner scroll
+                    // origin so an outer scroller's clip inset is preserved rather than added.
+                    let wantedY = anchor.viewport.scrollY + (anchorY - anchor.viewport.visibleTop)
+                    if anchorY.isFinite, wantedY.isFinite {
+                        let r = scroll.scrollRange
+                        let target = CGPoint(x: clip.bounds.minX, y: min(r.maxY, max(r.minY, wantedY)))
+                        if abs(clip.bounds.minY - target.y) > 1e-6 {
+                            clip.scroll(to: target)
+                            scroll.reflectScrolledClipView(clip)
+                        }
+                    }
                 }
             }
             publishing = false
@@ -350,9 +499,11 @@ final class RegionReaderParagraph {
             // Pixel-capacity retries retain their own display wake above.
             if changed || !composited { node.presenter?.requestTextPublication() }
             // Width publication just refit and anchored the native viewport.
-            // Its existing display wake observes the settled geometry; only a
-            // moving band needs an immediate successor in this receipt turn.
-            if !changed { requestViewport() }
+            // Its existing display wake observes the settled geometry; a moving
+            // band, or a viewport shifted past the published band, asks at once.
+            if !changed || !coversVisibleViewport(value, node: node, height: artifact.metadata.height) {
+                requestViewport()
+            }
         case .abandoned:
             shapeWidth = nil; update(node)
         case .nativeFlow(let request):
@@ -377,11 +528,16 @@ final class RegionReaderParagraph {
     var hasPixels: Bool { image != nil && failed == nil }
     @discardableResult
     func present(in node: NodeView) -> Bool {
-        guard hasPixels, !Capture.capturing, node.canvasAbove == nil,
+        guard hasPixels, !node.hidesAllParagraphText, !Capture.capturing, node.canvasAbove == nil,
               let layer = node.layer, let surface = raster?.pixels.surface else {
-            if ink.superlayer != nil {
+            let wasAttached = ink.superlayer != nil
+            if wasAttached || ink.contents != nil {
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                ink.contents = nil
                 ink.removeFromSuperlayer()
-                if Capture.capturing { node.presenter?.requestTextPublication() }
+                CATransaction.commit()
+                if wasAttached && Capture.capturing { node.presenter?.requestTextPublication() }
             }
             return false
         }
@@ -399,22 +555,86 @@ final class RegionReaderParagraph {
         return true
     }
 
-    /// A width change follows the source offset on the top visible line, with
-    /// its fractional distance from that line. It never follows a height ratio.
-    private func anchoredTop(_ next: RegionParagraph) -> CGFloat? {
-        guard let old = accepted?.metadata, let node else { return nil }
+    private static func viewportScroll(of node: NodeView) -> ViewportScroll? {
+        guard let scroll = node.enclosingScrollView,
+              let document = scroll.documentView else { return nil }
+        let scrollY = scroll.contentView.bounds.minY
+        let visible = document.visibleRect
+        guard scrollY.isFinite, !visible.isEmpty, visible.minY.isFinite else { return nil }
+        return ViewportScroll(scrollY: scrollY, visibleTop: visible.minY)
+    }
+
+    private static func predictedDocumentMaxY(for node: NodeView, in document: NSView,
+                                              oldHeight: CGFloat, nextHeight: CGFloat) -> CGFloat {
+        let current = document.frame.maxY
+        guard abs(node.contentBox().height - oldHeight) <= 1 else { return current }
+        let nodeBottom = node.convert(CGPoint(x: 0, y: node.bounds.maxY), to: document).y
+        guard nodeBottom.isFinite, nodeBottom <= current + 1 else { return current }
+        return max(document.frame.minY, current + (nextHeight - oldHeight))
+    }
+
+    /// Constrain a scroll origin vertically against a document span, matching
+    /// `NSClipView.constrainBoundsRect` so band selection and publication agree.
+    /// `NSClipView.contentInsets` is already stored in magnified document coordinates.
+    private static func constrainScrollY(_ wantedY: CGFloat, in scroll: NSScrollView,
+                                         documentMinY: CGFloat, documentMaxY: CGFloat) -> CGFloat {
+        let clip = scroll.contentView
+        let inset = clip.contentInsets
+        let minY = documentMinY - inset.top
+        let maxY = max(minY, documentMaxY + inset.bottom - clip.bounds.height)
+        let clamped = min(max(wantedY, minY), maxY)
+        assert(clamped.isFinite && clamped >= minY && clamped <= maxY, "constrained reader scroll origin out of bounds")
+        return clamped
+    }
+
+    private func coversVisibleViewport(_ raster: RegionRaster, node: NodeView, height: CGFloat) -> Bool {
         let port = node.presenter?.textScrollportRect(node) ?? node.visibleRect
+        guard !port.isEmpty, port.minY.isFinite else { return true }
         let top = max(0, port.minY - node.contentBox().minY)
-        guard let line = old.lineIndex(at: top) else { return nil }
-        let offset = old.lines[line].range.location
+        let bottom = min(height, top + port.height)
+        guard bottom > top else { return true }
+        return raster.request.scroll.y <= top && raster.request.scroll.y + raster.request.size.height >= bottom
+    }
+
+    /// A width or source change follows the source offset on the top visible
+    /// line, with its fractional distance from that line, when this paragraph
+    /// contains the viewport's top edge. It never follows a height ratio.
+    private func anchoredTop(_ next: RegionParagraph) -> CandidateAnchor? {
+        guard let old = accepted?.metadata, let node,
+              let scroll = node.enclosingScrollView,
+              let document = scroll.documentView,
+              let viewportState = Self.viewportScroll(of: node) else { return nil }
+        let viewport = node.convert(document.visibleRect, from: document)
+        let port = viewport.intersection(node.bounds)
+        guard !port.isEmpty, port.minY.isFinite else { return nil }
+        let content = node.contentBox()
+        // Anchor only when the viewport's top edge lies inside this paragraph's
+        // text; an offscreen paragraph or one starting below that edge keeps the
+        // current scroll and requests pixels at its visible position.
+        guard viewport.minY > content.minY, viewport.minY < content.maxY else { return nil }
+        let top = viewport.minY - content.minY
+        guard top < old.height, let line = old.lineIndex(at: top) else { return nil }
+        let sourceOffset = old.sourceIndex(old.lines[line].range.location)
+        guard !next.lines.isEmpty, sourceOffset < next.source.utf16Count else { return nil }
+        let offset = next.shapedRange(NSRange(location: sourceOffset, length: 0)).location
         var lo = 0, hi = next.lines.count
         while lo < hi {
             let mid = (lo + hi) / 2
             if NSMaxRange(next.lines[mid].range) <= offset { lo = mid + 1 } else { hi = mid }
         }
+        guard lo < next.lines.count, next.lines[lo].range.location <= offset else { return nil }
+        assert(old.lines.count == old.lineBottoms.count && next.lines.count == next.lineBottoms.count)
         let before = line == 0 ? 0 : old.lineBottoms[line - 1]
-        let after = lo == 0 ? 0 : next.lineBottoms[min(lo, next.lineBottoms.count) - 1]
-        return max(0, after + top - before)
+        let after = lo == 0 ? 0 : next.lineBottoms[lo - 1]
+        let anchored = max(0, top + (after - before))
+        assert(anchored.isFinite, "anchored reader scroll offset must be finite")
+        let predictedDocMaxY = Self.predictedDocumentMaxY(for: node, in: document, oldHeight: old.height, nextHeight: next.height)
+        let wantedScrollY = viewportState.scrollY + (anchored - top)
+        let targetScrollY = Self.constrainScrollY(wantedScrollY, in: scroll,
+                                                  documentMinY: document.frame.minY, documentMaxY: predictedDocMaxY)
+        let rasterTop = max(0, top + (targetScrollY - viewportState.scrollY))
+        assert(rasterTop.isFinite, "anchored reader raster offset must be finite")
+        return CandidateAnchor(top: anchored, rasterTop: rasterTop, viewport: viewportState)
     }
 
     func draw(_ node: NodeView, in context: CGContext, dirty: CGRect) {
@@ -428,6 +648,7 @@ final class RegionReaderParagraph {
             maxDraw = max(maxDraw, CACurrentMediaTime() - started)
         }
         update(node)
+        guard !node.hidesAllParagraphText else { return }
         let box = node.contentBox()
         if let image, failed == nil {
             let frame = imageFrame.offsetBy(dx: box.minX, dy: box.minY)
@@ -444,12 +665,12 @@ final class RegionReaderParagraph {
     }
 
     func selectionRects(_ range: NSRange) -> [CGRect]? {
-        guard let artifact = candidate ?? accepted else { return nil }
+        guard let artifact = candidate ?? settled else { return nil }
         return selectionGeometry.first { $0.artifact == artifact.id && $0.range == range }?.rects
     }
 
     func offset(at point: CGPoint, node: NodeView) -> Int? {
-        guard let accepted, let raster else { return nil }
+        guard let accepted = settled, let raster else { return nil }
         let p = accepted.metadata
         let box = CGRect(origin: node.contentBox().origin, size: CGSize(width: p.offeredWidth, height: p.height))
         return p.cachedIndex(at: point, in: box, artifact: accepted.id, hits: raster.hits)
@@ -459,7 +680,7 @@ final class RegionReaderParagraph {
     /// existing raster worker for this exact point rather than guessing a caret
     /// or bringing its CTLine onto the UI executor. New motion replaces old.
     func resolveOffset(at point: CGPoint, node: NodeView, reply: @escaping (Int?, String?) -> Void) {
-        guard let accepted else { reply(nil, nil); return }
+        guard let accepted = settled else { reply(nil, nil); return }
         let p = accepted.metadata
         let box = CGRect(origin: node.contentBox().origin, size: CGSize(width: p.offeredWidth, height: p.height))
         if let index = offset(at: point, node: node) {
@@ -486,7 +707,7 @@ extension TextEngine {
         if Thread.isMainThread { return ui.readerMeasure(request) }
         let held = ui.readerHolds(request.view)
         if !held {
-            guard request.view != 0, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0 else { return nil }
+            guard request.view != 0, request.markup != 2, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0 else { return nil }
             let bytes = UnsafeBufferPointer(start: request.runs, count: request.count).reduce(0) { $0 + $1.len }
             guard bytes >= 64 * 1024 || (bytes >= 16 * 1024 && request.count >= 256) else { return nil }
         }
@@ -495,25 +716,32 @@ extension TextEngine {
     /// Size and run count bound the ordinary synchronous unit. Known revisions
     /// use only the request header; no source decode/hash on intermediate widths.
     func readerMeasure(_ request: ExactMeasureRequest) -> ExactMetrics? {
-        guard request.view != 0, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0,
+        guard request.view != 0, request.markup != 2, request.width >= 0, request.exclusion_count == 0, request.line_clamp == 0,
               request.text_box_trim == 0, request.text_wrap_style == 0 else {
             // Intrinsic offers retain the ordinary exact contract. Reader block
             // widths are definite; estimates never become min/max-content facts.
             // A `text-box` trim and balancing are the ordinary layout's (TextBox.swift, TextBreaks.swift).
-            readerParagraphs.removeValue(forKey: request.view)
+            readerParagraphs.removeValue(forKey: request.view)?.discardForMeasure()
             return nil
         }
-        if let old = readerParagraphs[request.view], old.matches(request) {
+        if request.renewed == 0, let old = readerParagraphs[request.view], old.matches(request) {
             RegionReaderTiming.begin()
             defer { RegionReaderTiming.end() }
             return old.metrics(width: CGFloat(request.width))
         }
         let bytes = UnsafeBufferPointer(start: request.runs, count: request.count).reduce(0) { $0 + $1.len }
         guard bytes >= 64 * 1024 || (bytes >= 16 * 1024 && request.count >= 256) else {
-            readerParagraphs[request.view] = nil; return nil
+            readerParagraphs.removeValue(forKey: request.view)?.discardForMeasure()
+            return nil
         }
         RegionReaderTiming.begin()
         defer { RegionReaderTiming.end() }
+        if request.renewed == 0, let old = readerParagraphs[request.view],
+           old.index == request.node_index, old.generation == request.node_generation {
+            old.revise(request, bytes: bytes)
+            return old.metrics(width: CGFloat(request.width))
+        }
+        readerParagraphs.removeValue(forKey: request.view)?.discardForMeasure()
         let value = RegionReaderParagraph(request, bytes: bytes)
         readerParagraphs[request.view] = value
         return value.metrics(width: CGFloat(request.width))
@@ -522,7 +750,8 @@ extension TextEngine {
 
 extension NodeView {
     var readerParagraph: RegionReaderParagraph? {
-        guard PresentedText.readersHeld > 0, flowShapes.isEmpty, columnRecord == nil else { return nil }
+        guard PresentedText.readersHeld > 0, flowShapes.isEmpty, columnRecord == nil,
+              presenter?.views[id] == nil || presenter?.views[id] === self else { return nil }
         return text?.readerParagraphs[id]
     }
 }

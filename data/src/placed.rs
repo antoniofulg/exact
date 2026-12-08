@@ -14,8 +14,8 @@ mod worker;
 use crate::envelope;
 use exact_plan::{Plan, Value};
 use exact_runner::{
-    Answer, DataError, DataSource, Dispatch, InFlight, Interrupt, Outcome, Placement, Reply,
-    Request, Store, Target, Work,
+    Answer, CallFacts, DataError, DataSource, Dispatch, InFlight, Interrupt, Outcome, Placement,
+    Reply, Request, Store, Target, Work,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,12 +41,8 @@ enum Job {
         source: String,
         args: Vec<Vec<u8>>,
         snapshot: Vec<(String, Vec<u8>)>,
-        /// The runner's clock at dispatch (`Store::clock_ms`).
-        clock: f64,
-        /// The launch wall-clock epoch at `clock == 0` (`Store::epoch_at_zero`).
-        epoch: f64,
-        /// The host's id for the call (`Store::call`).
-        call: Option<u64>,
+        /// The store's facts at dispatch, with the host's id for the call.
+        facts: CallFacts,
         guard: TurnGuard,
         reply: Reply,
     },
@@ -59,9 +55,7 @@ enum Job {
         args: Vec<Vec<u8>>,
         outcome: Outcome,
         snapshot: Vec<(String, Vec<u8>)>,
-        clock: f64,
-        epoch: f64,
-        call: Option<u64>,
+        facts: CallFacts,
         guard: TurnGuard,
         reply: Reply,
     },
@@ -77,8 +71,7 @@ enum Job {
         token: u64,
         outcome: Outcome,
         snapshot: Vec<(String, Vec<u8>)>,
-        clock: f64,
-        epoch: f64,
+        facts: CallFacts,
         guard: TurnGuard,
         reply: Reply,
     },
@@ -540,9 +533,15 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
     }
 
     /// On the template, which an owner's instance is built from.
-    fn render_web(&mut self) {
+    fn rendering_document(&self) -> bool {
+        self.inner
+            .as_ref()
+            .is_some_and(DataSource::rendering_document)
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
         if let Some(inner) = &mut self.inner {
-            inner.render_web();
+            inner.render_web(render);
         }
     }
 
@@ -1073,8 +1072,10 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                 Some((fetch, continuation, outcome)),
             ),
         };
-        let clock = store.clock_ms();
-        let epoch = store.epoch_at_zero();
+        let facts = CallFacts {
+            call,
+            ..store.facts()
+        };
         let key = target.map(|target| (target, source.clone(), args.clone()));
         owner.lock().unwrap().unqueued.insert(token, key);
         // An abandoned closure (the host drops it unrun) leaves no entry.
@@ -1091,9 +1092,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                     source,
                     args,
                     snapshot,
-                    clock,
-                    epoch,
-                    call,
+                    facts,
                     guard: turn_guard,
                     reply,
                 },
@@ -1106,9 +1105,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
                     args,
                     outcome,
                     snapshot,
-                    clock,
-                    epoch,
-                    call,
+                    facts,
                     guard: turn_guard,
                     reply,
                 },
@@ -1343,7 +1340,7 @@ impl<D: DataSource + 'static> exact_runner::DataSourceWrapper for Placed<D> {
         drop(owner);
         // It reads and writes the Store too: it takes its turn (`order.rs`).
         self.deliver_in_turn((token, continuation, child), outcome, reply, store);
-        Ok(Some(Request::continuation::<crate::host_work::WorkerTurn>(
+        Ok(Some(Request::source_turn::<crate::host_work::WorkerTurn>(
             continuation,
         )))
     }
@@ -1412,3 +1409,7 @@ impl<D> Drop for Placed<D> {
 #[cfg(test)]
 #[path = "placed_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "placed/facts_tests.rs"]
+mod facts_tests;

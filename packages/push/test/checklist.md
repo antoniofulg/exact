@@ -54,9 +54,15 @@ means the token belongs to the other environment (the other `HOST`).
    27.0: the simulator answered a token (80 bytes).
 2. Send the push above to `api.sandbox.push.apple.com` with that token and the
    kept app's bundle id, the app in the background: the banner shows.
-3. Tap it: the app opens `/thread/42` (the `got` row reads `/thread/42`).
+3. Tap it: the app opens `/thread/42` (the `got` row reads `/thread/42`, and
+   the `route` row `thread /thread/42`).
 4. Send it again with the app in front: the banner shows over the app; tap it,
-   the same.
+   the same. Then rebuild with `"quiet_push_when_shown": true` in `app.json`,
+   tap a push to open `/thread/42`, and check that the `route` row reads
+   `thread /thread/42`. Send again while the app is in front: no banner, no
+   sound, and no Notification Centre entry appear. Send
+   `"navigate": "/thread/99"` (or go Back to `/` first, or background the app
+   and send `/thread/42`): the banner shows.
 
 ## iPhone
 
@@ -158,6 +164,13 @@ Confirm the live subscription has both `android.installationId` and
 5. Clear the app's Firebase registration through the project's test tooling,
    reopen, and check that a changed FCM token updates the live subscription,
    is exchanged with Expo again and receives the next send.
+6. With `"quiet_push_when_shown": true` in `app.json`, open `/urgencies` in
+   the foreground activity and send a notification message (top-level `title`
+   and `body`, `data: { "navigate": "/urgencies" }`): no notification posts or
+   sounds, also with a date picker of the app's open over it. Send one for
+   `/other` (or navigate away first, press Home, pull the notification shade
+   down over the app, or put another app beside it in split screen and use
+   that one): the notification posts and its tap opens `navigate`.
 
 Without this project's configuration, JVM tests cover routing, expiry and
 registration callbacks, and mocked fetch covers the exchange. They establish

@@ -166,6 +166,50 @@ test('declared routes disambiguate file extensions on both serving paths and fol
   } finally { rmSync(dist, {recursive: true, force: true}); }
 });
 
+test('a published page uses the visit address and its immutable HTML keeps the published bytes', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-published-link-'));
+  const web = resolve(dir, 'web'), published = resolve(dir, 'origin');
+  const origin = new DirectoryOrigin(published);
+  const server = httpServer((req, res) => serveStatic(published, req, res));
+  try {
+    mkdirSync(web);
+    writeFileSync(resolve(web, 'index.html'), '<base href="/"><a href="/#help" data-exact-href="#help">Help</a>');
+    await publishRoot({origin, row: {}, web});
+    const pointer = parseWebRoot(await origin.get(webRootPath));
+    const prefix = `/${webReleasePath(pointer.id)}/`;
+    await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+    const get = path => fetch(`http://127.0.0.1:${server.address().port}${path}`, {headers: {accept: 'text/html'}});
+    const page = await get('/?utm=x');
+    expect(await page.text()).toContain(`<base href="${prefix}"><a href="/?utm=x#help"`);
+    const file = await get(prefix + 'index.html?utm=x');
+    expect(file.headers.get('cache-control')).toContain('immutable');
+    expect(sha256(Buffer.from(await file.arrayBuffer()))).toBe(pointer.files.find(card => card.name === 'index.html').sha256);
+  } finally { server.close(); rmSync(dir, {recursive: true, force: true}); }
+});
+
+test('prebuilt HTML rewritten for a visit stays out of the static compression cache', async () => {
+  const dist = mkdtempSync(resolve(tmpdir(), 'exact-visit-compression-'));
+  const warmed = [];
+  const compression = { get: () => null, warm: (_, body) => warmed.push(body.toString()) };
+  let send = serveBuildTree;
+  const server = httpServer((req, res) => send === serveBuildTree
+    ? serveBuildTree(dist, req, res, { compression }) : serveStatic(dist, req, res, undefined, compression));
+  try {
+    writeFileSync(resolve(dist, 'index.html'), '<base href="/"><a href="/#help" data-exact-href="#help">Help</a>');
+    await new Promise(ok => server.listen(0, '127.0.0.1', ok));
+    const get = path => fetch(`http://127.0.0.1:${server.address().port}${path}`, {headers: {'accept-encoding': 'br'}});
+    for (send of [serveBuildTree, serveStatic]) {
+      warmed.length = 0;
+      const visit = await get('/?utm=x');
+      expect(await visit.text()).toContain('href="/?utm=x#help"');
+      expect(warmed).toEqual([]);
+      expect(visit.headers.get('content-encoding')).toBe('br');
+      await (await get('/')).text();
+      expect(warmed).toHaveLength(1);
+    }
+  } finally { server.close(); rmSync(dist, {recursive: true, force: true}); }
+});
+
 test('local and published roots serve the shell, the 404 page and exact files', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-static-pages-'));
   const dist = resolve(dir, 'dist'), published = resolve(dir, 'origin');

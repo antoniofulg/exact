@@ -4,7 +4,7 @@ Every function an expression may call; `bun exact.mjs contract vocab <name>` has
 replacements. Web methods are called on their value (`s.trim()`, `xs.length`), the rest as
 functions (`first(xs)`).
 
-- **Text:** `s.trim()` · `s.toLowerCase()` · `s.toUpperCase()` ·
+- **Text:** `s.trim()` · `s.toLowerCase()` · `s.toUpperCase()` · `foldAccents(s)` ·
   `s.includes(t)` · `s.startsWith(t)` · `s.endsWith(t)` · `s.indexOf(t)` ·
   `s.slice(start, end?)` · `s.split(sep)` · `s.replaceAll(find, with)` ·
   `x.toString()` · `parseNumber(s) -> option<number>` · `encodeURIComponent(s)`.

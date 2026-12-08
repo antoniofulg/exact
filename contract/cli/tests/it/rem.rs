@@ -227,3 +227,112 @@ fn a_page_zoom_is_one_factor_above_zero() {
         );
     }
 }
+
+#[test]
+fn translate_and_active_translate_resolve_rem_and_calc_against_root() {
+    use exact_kernel::Vec2;
+
+    let src = r#"component App
+  state on = false
+  action flip
+    on = not on
+  action pick(v: number)
+    setRootFontSize(v)
+  action reset
+    setRootFontSize("medium")
+  view
+    main
+      view press=flip role="switch" aria-checked=on width="2.5rem" height="1.5rem" testId="sw"
+        :active
+          translate = (on ? "calc(50% + 1rem - 4px) 0.5rem" : "0.25rem 0px")
+        view width="1.125rem" height="1.125rem" testId="thumb" translate=(on ? "calc(1rem - 4px) 0px" : "0px 0px")
+      view testId="static" width=40 height=40 translate="calc(50% + 1rem - 4px) -0.5rem calc(2rem - 6px)"
+"#;
+    let plan = contract::bake(contract::compile(src).unwrap(), boxed(NoData)).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+
+    // At 16px root: on == false.
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 0.0, y: 0.0 });
+    assert_eq!(
+        node(&r, "sw").style.press_translate,
+        Vec2 { x: 4.0, y: 0.0 }
+    );
+    assert_eq!(
+        node(&r, "sw").style.press_translate_percent,
+        Vec2 { x: 0.0, y: 0.0 }
+    );
+    assert_eq!(
+        node(&r, "static").style.translate,
+        Vec2 { x: 12.0, y: -8.0 }
+    );
+    assert_eq!(
+        node(&r, "static").style.translate_percent,
+        Vec2 { x: 50.0, y: 0.0 }
+    );
+    assert_eq!(node(&r, "static").style.translate_z, 26.0);
+
+    // Flip on: thumb moves to calc(1rem - 4px) = 12px; press offset has 50% + 12px, 8px.
+    r.act("flip", vec![]).unwrap();
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 12.0, y: 0.0 });
+    assert_eq!(
+        node(&r, "sw").style.press_translate,
+        Vec2 { x: 12.0, y: 8.0 }
+    );
+    assert_eq!(
+        node(&r, "sw").style.press_translate_percent,
+        Vec2 { x: 50.0, y: 0.0 }
+    );
+
+    // Host root font size changes to 24px -> 1rem - 4px = 20px, 2rem - 6px = 42px.
+    assert!(r.set_root_font_size(24.0).unwrap().is_some());
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 20.0, y: 0.0 });
+    assert_eq!(
+        node(&r, "sw").style.press_translate,
+        Vec2 { x: 20.0, y: 12.0 }
+    );
+    assert_eq!(
+        node(&r, "static").style.translate,
+        Vec2 { x: 20.0, y: -12.0 }
+    );
+    assert_eq!(node(&r, "static").style.translate_z, 42.0);
+
+    // App setRootFontSize(20) -> 1rem - 4px = 16px, toggling off and back on keeps 16px.
+    r.act("pick", vec![Value::Number(20.0)]).unwrap();
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 16.0, y: 0.0 });
+    r.act("flip", vec![]).unwrap();
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 0.0, y: 0.0 });
+    assert_eq!(
+        node(&r, "sw").style.press_translate,
+        Vec2 { x: 5.0, y: 0.0 }
+    );
+    r.act("flip", vec![]).unwrap();
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 16.0, y: 0.0 });
+
+    // Reset to host root (24px).
+    r.act("reset", vec![]).unwrap();
+    assert_eq!(node(&r, "thumb").style.translate, Vec2 { x: 20.0, y: 0.0 });
+
+    // Refused forms stay refused with clear diagnostics.
+    for (bad, needle) in [
+        ("translate=\"1em 0px\"", "lower-attr-value"),
+        ("translate=\"50vw 0px\"", "lower-attr-value"),
+        ("translate=\"0 0 calc(10% + 1rem)\"", "lower-attr-value"),
+    ] {
+        let src = format!("component App\n  view\n    view {bad}\n");
+        let errors = contract::compile(&src).unwrap_err();
+        assert!(format!("{errors:?}").contains(needle), "{bad}: {errors:?}");
+    }
+    let bad_press = "component App\n  action go\n    let x = 1\n  view\n    view press=go\n      :active\n        translate = \"1rem 0px 1rem\"\n";
+    let errors = contract::compile(bad_press).unwrap_err();
+    assert!(
+        format!("{errors:?}").contains("a press is a 2D offset"),
+        "{errors:?}"
+    );
+}

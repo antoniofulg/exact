@@ -367,4 +367,26 @@ extension Presenter {
         controls.faceChanged(v.id)
     }
 }
+
+extension NodeView {
+    /// Observation when `-exact-control-size` is authored on a native
+    /// `UITextField`: reports the displayed field's actual font separately
+    /// from the declared UIKit control-size stand-in (LLP 1069.011.001 D8).
+    var fieldControlSizeObservation: [String: Any]? {
+        guard let displayed = selectionField, style["appearance"]?.string != "none",
+              let authored = style["control_size"]?.string else { return nil }
+        var out: [String: Any] = [
+            "authored": authored,
+            "standIn": "UIKit UITextField has no controlSize API; keeps Dynamic Type body when font-size is unsaid",
+        ]
+        if let font = displayed.font {
+            out["font"] = [
+                "name": font.fontName,
+                "family": font.familyName,
+                "size": InspectionValue.r2(font.pointSize),
+            ]
+        }
+        return out
+    }
+}
 #endif

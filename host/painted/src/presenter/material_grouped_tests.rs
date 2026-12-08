@@ -289,3 +289,178 @@ fn materials_grouped_lists_take_the_device_surface_and_keep_authored_borders() {
     );
     assert_eq!(sample(row.0 + 8., row.1 + row.3 - 1.), [255, 0, 0, 255]);
 }
+
+/// LLP 1069.011.001 D8 (#3641): under Android's Material look,
+/// `-exact-control-size` scales `select`, single-line `input`, checkboxes,
+/// radios, switches, ranges and date fields while keeping `medium` at exact
+/// baseline and preserving Material's 48 dp touch target.
+#[test]
+fn materials_select_and_inputs_scale_with_control_size_and_keep_touch_target() {
+    if !material_process() {
+        return;
+    }
+    let mut p = boot(
+        r##"component App
+  view
+    column padding=10 align-items="flex-start" gap=6
+      input value="Ada" -exact-control-size="mini" testId="in-mini"
+      input value="Ada" -exact-control-size="small" testId="in-small"
+      input value="Ada" -exact-control-size="medium" testId="in-medium"
+      input value="Ada" testId="in-default"
+      input value="Ada" -exact-control-size="large" testId="in-large"
+      select -exact-control-size="mini" testId="sel-mini"
+        option "Alpha"
+      select -exact-control-size="small" testId="sel-small"
+        option "Alpha"
+      select -exact-control-size="medium" testId="sel-medium"
+        option "Alpha"
+      select testId="sel-default"
+        option "Alpha"
+      select -exact-control-size="large" testId="sel-large"
+        option "Alpha"
+      input type="checkbox" -exact-control-size="mini" testId="cb-mini"
+      input type="checkbox" -exact-control-size="medium" testId="cb-medium"
+      input type="checkbox" -exact-control-size="large" testId="cb-large"
+      input type="checkbox" switch -exact-control-size="mini" testId="sw-mini"
+      input type="checkbox" switch -exact-control-size="medium" testId="sw-medium"
+      input type="checkbox" switch -exact-control-size="large" testId="sw-large"
+      input type="radio" -exact-control-size="mini" testId="ra-mini"
+      input type="radio" -exact-control-size="large" testId="ra-large"
+      input type="range" value=50 -exact-control-size="mini" testId="rg-mini"
+      input type="range" value=50 -exact-control-size="large" testId="rg-large"
+      input type="date" -exact-control-size="mini" testId="dt-mini"
+      input type="date" -exact-control-size="large" testId="dt-large"
+"##,
+    );
+    let font = |p: &Presenter<()>, name: &str| {
+        p.host()
+            .kernel()
+            .node(id(p, name))
+            .unwrap()
+            .computed_row(exact_kernel::StyleId::FontSize, |s| s.font_size)
+    };
+    assert_eq!(font(&p, "in-mini"), 12.0);
+    assert_eq!(font(&p, "in-small"), 14.0);
+    assert_eq!(font(&p, "in-medium"), 16.0);
+    assert_eq!(font(&p, "in-large"), 18.0);
+    assert_eq!(font(&p, "sel-mini"), 12.0);
+    assert_eq!(font(&p, "sel-small"), 14.0);
+    assert_eq!(font(&p, "sel-medium"), 16.0);
+    assert_eq!(font(&p, "sel-large"), 18.0);
+
+    // Medium matches unsized baseline exactly; mini < small < medium < large.
+    assert_eq!(rect(&mut p, "in-medium").3, rect(&mut p, "in-default").3);
+    assert_eq!(rect(&mut p, "in-medium").3, 56.0);
+    assert_eq!(rect(&mut p, "in-mini").3, 42.0);
+    assert_eq!(rect(&mut p, "in-small").3, 49.0);
+    assert_eq!(rect(&mut p, "in-large").3, 63.0);
+
+    assert_eq!(rect(&mut p, "sel-medium").3, rect(&mut p, "sel-default").3);
+    assert_eq!(rect(&mut p, "sel-medium").3, 56.0);
+    assert_eq!(rect(&mut p, "sel-mini").3, 42.0);
+    assert_eq!(rect(&mut p, "sel-small").3, 49.0);
+    assert_eq!(rect(&mut p, "sel-large").3, 63.0);
+
+    assert_eq!(
+        (rect(&mut p, "cb-mini").2, rect(&mut p, "cb-mini").3),
+        (18.0, 18.0)
+    );
+    assert_eq!(
+        (rect(&mut p, "cb-medium").2, rect(&mut p, "cb-medium").3),
+        (24.0, 24.0)
+    );
+    assert_eq!(
+        (rect(&mut p, "cb-large").2, rect(&mut p, "cb-large").3),
+        (27.0, 27.0)
+    );
+    assert_eq!(
+        (rect(&mut p, "sw-mini").2, rect(&mut p, "sw-mini").3),
+        (39.0, 24.0)
+    );
+    assert_eq!(
+        (rect(&mut p, "sw-medium").2, rect(&mut p, "sw-medium").3),
+        (52.0, 32.0)
+    );
+    assert_eq!(
+        (rect(&mut p, "sw-large").2, rect(&mut p, "sw-large").3),
+        (58.5, 36.0)
+    );
+    assert!(rect(&mut p, "ra-mini").3 < rect(&mut p, "ra-large").3);
+    assert_eq!(rect(&mut p, "rg-mini").2, rect(&mut p, "rg-large").2);
+    assert!(rect(&mut p, "rg-mini").3 < rect(&mut p, "rg-large").3);
+    assert!(rect(&mut p, "dt-mini").3 < rect(&mut p, "dt-large").3);
+
+    // Material's 48 dp minimum touch target reaches outside each mini control's
+    // painted box and delivers real Touch pointer down/up (including focusing
+    // the 42 dp mini text input).
+    let mut t = boot(
+        r##"component App
+  state checked = false
+  state switched = false
+  action onCheck(v: bool)
+    checked = v
+  action onSwitch(v: bool)
+    switched = v
+  view
+    column width=400 height=600 padding=24 align-items="flex-start" gap=20
+      input value="Ada" -exact-control-size="mini" testId="in-mini"
+      input type="checkbox" checked=checked change=onCheck -exact-control-size="mini" testId="cb-mini"
+      input type="checkbox" switch checked=switched change=onSwitch -exact-control-size="mini" testId="sw-mini"
+      select -exact-control-size="mini" testId="sel-mini"
+        option "Alpha"
+      text `${checked}/${switched}` testId="state"
+"##,
+    );
+    t.set_pointer_kind(PointerKind::Touch);
+    t.frame();
+
+    let tap_outside = |p: &mut Presenter<()>, name: &str, dx: f32, dy: f32, ms: f64| {
+        let target = id(p, name);
+        let r = rect(p, name);
+        let (x, y) = (r.0 + dx, r.1 + dy);
+        let hit = p.hit(x, y);
+        assert_ne!(
+            hit,
+            Some(target),
+            "{name}: point must lie outside painted box"
+        );
+        assert_eq!(
+            p.touch_target(hit, x, y),
+            Some(target),
+            "{name}: 48 dp touch target must reach outside painted box"
+        );
+        p.pointer_down(x, y, ms).unwrap();
+        p.pointer_up(x, y, ms + 1.0).unwrap();
+        p.frame();
+        target
+    };
+
+    let in_mini = rect(&mut t, "in-mini");
+    let in_id = tap_outside(&mut t, "in-mini", in_mini.2 / 2.0, -2.0, 0.0);
+    assert_eq!(
+        t.focus(),
+        Some(in_id),
+        "tapping 2 dp above mini input focuses it"
+    );
+
+    let cb_mini = rect(&mut t, "cb-mini");
+    tap_outside(&mut t, "cb-mini", cb_mini.2 + 8.0, cb_mini.3 / 2.0, 10.0);
+    let sw_mini = rect(&mut t, "sw-mini");
+    tap_outside(&mut t, "sw-mini", sw_mini.2 / 2.0, -8.0, 20.0);
+    let state_text = t
+        .host()
+        .kernel()
+        .node(id(&t, "state"))
+        .unwrap()
+        .props
+        .str(exact_kernel::PropId::Text);
+    assert_eq!(state_text, Some("true/true"));
+
+    let sel_mini = rect(&mut t, "sel-mini");
+    let sel_id = tap_outside(&mut t, "sel-mini", sel_mini.2 / 2.0, -2.0, 30.0);
+    assert_eq!(
+        t.focus(),
+        Some(sel_id),
+        "tapping 2 dp above mini select activates it"
+    );
+}

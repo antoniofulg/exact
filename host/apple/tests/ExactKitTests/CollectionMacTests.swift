@@ -990,6 +990,36 @@ final class CollectionMacTests: XCTestCase {
         XCTAssertEqual(p.listHost.entries[1]?.gesture, true)
         XCTAssertEqual(p.listHost.entries[1]?.authored, false)
     }
+    /// A reached list with content insets preserves its rest origin, prepared cover, rubber-band minimum, and live scrolling.
+    func testReachedListRespectsContentInsetsAndLiveScrolling() throws {
+        let (p, list) = fixture()
+        defer { p.listHost.reset() }
+        var indexed = snapshot(revision: 2)
+        indexed["rows"] = [["view": 2, "root": 3, "epoch": 7, "index": 0]]
+        p.apply(batch([["op": "collections", "items": [indexed]]]))
+        let scroll = try XCTUnwrap(list.scroll)
+        let clip = scroll.contentView
+        p.setReach(1, NSEdgeInsets(top: 52, left: 0, bottom: 0, right: 0))
+        scroll.contentInsets = NSEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
+        clip.scroll(to: NSPoint(x: 0, y: -52))
+        scroll.reflectScrolledClipView(clip)
+
+        XCTAssertNotNil(p.listHost.preparedCover(1), "mounted rows cover port under negative top inset")
+        let facts = try XCTUnwrap(p.listHost.geometry(1))
+        XCTAssertEqual(facts.paddingStart, 72, accuracy: 0.5, "authored padding plus drawn-through reach")
+        XCTAssertEqual(facts.offset, -72, accuracy: 0.5, "at rest at start of reached list")
+        XCTAssertFalse(CollectionHost.leavesRubberBand(at: -52, wanted: -52, minimum: -52, maximum: scroll.scrollRange.maxY),
+                       "rest origin at -contentInsets.top is not overscroll")
+
+        p.listHost.correct(1, top: -72, extent: 2400)
+        XCTAssertEqual(clip.bounds.minY, -52, accuracy: 0.5, "non-authored correction keeps list below top inset")
+
+        scroll.liveScrolling = true
+        defer { scroll.liveScrolling = false }
+        clip.scroll(to: NSPoint(x: 0, y: 120))
+        p.listHost.correct(1, top: 400, extent: 2400)
+        XCTAssertEqual(clip.bounds.minY, 120, accuracy: 0.5, "non-authored correction skips active live scroll")
+    }
     /// A report's flags word (`CollectionFacts.encode`).
     private static func reportFlags(_ bytes: Data) -> UInt32 {
         (0..<4).reduce(UInt32(0)) { $0 | UInt32(bytes[92 + $1]) << ($1 * 8) }

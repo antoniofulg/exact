@@ -44,6 +44,7 @@ fn full() -> OwnerUpdate {
             minimum: Some([0.0, 16.0, 0.0, 16.0]),
             readable_width: Some(672.0),
             corners: Some(crate::kernel::WindowCorners {
+                origin: [0.0, 0.0],
                 size: [390.0, 844.0],
                 radii: [47.0, 47.0, 55.0, 55.0],
             }),
@@ -87,6 +88,7 @@ fn full() -> OwnerUpdate {
         }),
         holds_editor: true,
         bounds: Some((390.0, 844.0)),
+        ..OwnerUpdate::default()
     }
 }
 
@@ -94,7 +96,12 @@ fn full() -> OwnerUpdate {
 fn an_owner_update_round_trips_and_a_malformed_one_is_refused() {
     let update = full();
     let bytes = update.encode();
-    assert_eq!(OwnerUpdate::decode(&bytes), Ok(update));
+    assert_eq!(OwnerUpdate::decode(&bytes), Ok(update.clone()));
+    let mut shifted = update;
+    if let Some(corners) = shifted.margins.as_mut().and_then(|m| m.corners.as_mut()) {
+        corners.origin = [12.0, 280.0];
+    }
+    assert_eq!(OwnerUpdate::decode(&shifted.encode()), Ok(shifted));
     assert_eq!(
         OwnerUpdate::decode(&OwnerUpdate::default().encode()),
         Ok(OwnerUpdate::default())
@@ -456,6 +463,7 @@ fn session() -> crate::kernel::SessionUpdate {
         configuration: Some(3),
         regions: Some(Vec::new()),
         margins: [0.0, 84.0, 0.0, 0.0],
+        ..Default::default()
     }
 }
 
@@ -690,4 +698,172 @@ fn a_reserved_region_of_negative_size_refuses_the_update() {
     bad.regions.as_mut().unwrap()[0].frame[2] = -1.0;
     assert!(k.update_owner(2, bad).is_err());
     assert_eq!(k.reserved_regions(3), None);
+}
+
+#[test]
+fn track_band_skips_invalidation_when_max_unchanged_or_no_observed_max_readers() {
+    let mut ops = create(3..=3);
+    ops.push(style(
+        3,
+        vec![(StyleId::PaddingTop, observed(Edge::Top, None))],
+        &[(StyleId::Height, "10")],
+    ));
+    ops.extend([children(1, &[2]), children(2, &[3])]);
+    let mut k = owner(390.0, 844.0, ops);
+    let mut update = OwnerUpdate {
+        band: Some([47.0, 0.0, 34.0, 0.0]),
+        configuration: Some(1),
+        ..OwnerUpdate::default()
+    };
+    assert!(k.update_owner(2, update.clone()).unwrap());
+    lay_out(&mut k);
+
+    // Changing configuration without an ObservedMax reader owes no layout
+    update.configuration = Some(2);
+    assert!(!k.update_owner(2, update.clone()).unwrap());
+
+    // Add ObservedMax tracking on node 3: unchanged max band under new configuration owes no layout
+    let track = style(3, vec![], &[(StyleId::SafeAreaTrack, "observed-max")]);
+    k.apply(2, 2, &[track]).unwrap();
+    lay_out(&mut k);
+    update.configuration = Some(3);
+    assert!(!k.update_owner(2, update.clone()).unwrap());
+
+    // A larger band changes observed-max and owes layout
+    update.band = Some([59.0, 0.0, 34.0, 0.0]);
+    assert!(k.update_owner(2, update).unwrap());
+}
+
+#[test]
+fn window_map_update_skips_corner_invalidation_when_radii_are_zero_and_unoccluded() {
+    let mut ops = create(3..=3);
+    ops.push(style(
+        3,
+        vec![(StyleId::PaddingTop, observed(Edge::Top, None))],
+        &[(StyleId::Height, "10")],
+    ));
+    ops.extend([children(1, &[2]), children(2, &[3])]);
+    let mut k = owner(390.0, 844.0, ops);
+    let mut update = OwnerUpdate {
+        band: Some([47.0, 0.0, 34.0, 0.0]),
+        margins: Some(OwnerMargins {
+            root: [47.0, 16.0, 34.0, 16.0],
+            plain: [8.0; 4],
+            minimum: None,
+            readable_width: None,
+            corners: Some(crate::kernel::WindowCorners {
+                origin: [0.0, 0.0],
+                size: [390.0, 844.0],
+                radii: [0.0; 4],
+            }),
+        }),
+        window_map: Some(WindowMap([1.0, 0.0, 0.0, 1.0, 0.0, 0.0])),
+        ..OwnerUpdate::default()
+    };
+    assert!(k.update_owner(2, update.clone()).unwrap());
+    lay_out(&mut k);
+
+    // Moving window_map alone with zero corner radii and no occlusion regions owes no layout
+    update.window_map = Some(WindowMap([1.0, 0.0, 0.0, 1.0, 0.0, 24.0]));
+    assert!(!k.update_owner(2, update).unwrap());
+}
+
+#[test]
+fn owner_and_session_update_extensions_round_trip_and_expose_facts() {
+    use crate::kernel::{KeyboardTracking, ScrollGeometry, SessionUpdate};
+    let tracking = KeyboardTracking {
+        near: [false, false, true, false],
+        away: [true, false, false, false],
+    };
+    let scroll = ScrollGeometry {
+        adjusted_content_inset: [82.0, 84.0, 34.0, 0.0],
+        frame_layout_guide: [0.0, 0.0, 466.0, 678.0],
+        content_layout_guide: [0.0, 0.0, 382.0, 1400.0],
+    };
+    let mut update = full();
+    update.keyboard_tracking = Some(tracking);
+    update.scroll_facts = vec![(3, scroll)];
+    update.consumed_bands = vec![(3, [0.0, 84.0, 0.0, 0.0])];
+    let bytes = update.encode();
+    assert_eq!(OwnerUpdate::decode(&bytes), Ok(update.clone()));
+    assert!(OwnerUpdate::decode(&bytes[..bytes.len() - 1]).is_err());
+
+    let mut ops = create(3..=3);
+    ops.extend([children(1, &[2]), children(2, &[3])]);
+    let mut k = owner(390.0, 844.0, ops);
+    lay_out(&mut k);
+    k.update_owner(2, update).unwrap();
+    assert_eq!(k.keyboard_tracking(3), Some(tracking));
+    assert_eq!(k.scroll_geometry(3), Some(scroll));
+    assert_eq!(k.consumed_band(3), Some([0.0, 84.0, 0.0, 0.0]));
+
+    let mut bad_scroll = full();
+    bad_scroll.scroll_facts = vec![(
+        3,
+        ScrollGeometry {
+            frame_layout_guide: [0.0, 0.0, -1.0, 10.0],
+            ..scroll
+        },
+    )];
+    assert!(k.check_owner_update(2, &bad_scroll).is_err());
+
+    let mut bad_consumed = full();
+    bad_consumed.consumed_bands = vec![(3, [0.0, -1.0, 0.0, 0.0])];
+    assert!(k.check_owner_update(2, &bad_consumed).is_err());
+
+    let mut s = session();
+    s.chrome = full().chrome;
+    s.owner_margins = full().margins;
+    s.keyboard_tracking = Some(tracking);
+    s.scroll_facts = vec![(1, scroll)];
+    let sbytes = s.encode();
+    assert_eq!(SessionUpdate::decode(&sbytes), Ok(s.clone()));
+    assert!(SessionUpdate::decode(&sbytes[..sbytes.len() - 1]).is_err());
+    k.update_session(s.clone()).unwrap();
+    assert_eq!(k.owner_chrome(1), s.chrome);
+    assert_eq!(k.keyboard_tracking(1), Some(tracking));
+    assert_eq!(k.scroll_geometry(1), Some(scroll));
+}
+
+#[test]
+fn raw_provenance_holds_through_unavailable_captures_and_unused_fallbacks() {
+    // Mark raw provenance on both unavailable captures (`--raw-missing`) and unused raw fallbacks
+    // (`--wrapped`) so reservations reject them to 0 instead of taking the fallback or value
+    let mut ops = create(3..=5);
+    ops.push(style(
+        3,
+        vec![],
+        &[(StyleId::SafeAreaIgnore, "none"), (StyleId::Height, "100")],
+    ));
+    let props = "--ok: 10px; --raw-missing: var(--exact-owner-safe-area-inset-top); --wrapped: var(--ok, var(--raw-missing))";
+    ops.push(style(2, vec![], &[(StyleId::SafeAreaProperties, props)]));
+    ops.push(style(
+        4,
+        vec![],
+        &[
+            (StyleId::AdditionalSafeAreaTop, "var(--raw-missing, 20px)"),
+            (StyleId::Height, "50"),
+        ],
+    ));
+    ops.push(style(
+        5,
+        vec![],
+        &[
+            (StyleId::AdditionalSafeAreaTop, "var(--wrapped)"),
+            (StyleId::Height, "50"),
+        ],
+    ));
+    ops.extend([children(1, &[2]), children(2, &[3, 4, 5])]);
+    let mut k = owner(390.0, 844.0, ops);
+    k.set_owner_band(2, Some([0.0; 4]), &[]).unwrap();
+    lay_out(&mut k);
+    // Neither 4 nor 5 reserves any top inset because both reference a raw observation
+    assert_eq!(
+        crate::kernel::block::reservation::reserved(&k.arena, slot(&k, 4)).map(|r| r.added[0]),
+        Some(0.0)
+    );
+    assert_eq!(
+        crate::kernel::block::reservation::reserved(&k.arena, slot(&k, 5)).map(|r| r.added[0]),
+        Some(0.0)
+    );
 }

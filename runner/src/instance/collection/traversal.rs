@@ -161,6 +161,26 @@ impl Tree {
         }
         find_collection(&self.children, view).map(Collection::snapshot)
     }
+    pub(crate) fn collection_spacers(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(ViewId, super::ListAxis, f64, f64)>, &'static str> {
+        let mut out = Vec::new();
+        if self.has_collections {
+            self.visit_collections_bounded(&mut Vec::new(), limit, |c| {
+                if c.spacers.len() > limit - out.len() {
+                    return Err("collection spacer capacity");
+                }
+                out.extend(
+                    c.spacers
+                        .iter()
+                        .map(|&(id, extent)| (id, c.axis, extent, c.sizing.gap)),
+                );
+                Ok(())
+            })?;
+        }
+        Ok(out)
+    }
     /// Whether list `view` has shown its settled first rows ([`Collection::live`]).
     pub fn collection_live(&self, view: ViewId) -> bool {
         self.has_collections && find_collection(&self.children, view).is_some_and(|c| c.live())

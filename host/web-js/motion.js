@@ -6,7 +6,7 @@
 // and this file is the runner's half between them: the kernel's motion seam
 // (each registered node's targets and `transition` at every commit, rt.js
 // `mo`), the holds `motion-glue.js` asks for, and the actions they end in.
-import { carry, inertAncestor } from './navigation.js';
+import { carry, inertAncestor, readRootFontSize, watchRootFontSize } from './navigation.js';
 import { motionController } from './motion-glue.js';
 import { transformDrags } from './transform.js';
 import { arrangeDrags } from './arrange.js';
@@ -53,7 +53,7 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
   const held = view => [...holds.values()].includes(view);
   const ended = serial => { const view = holds.get(serial); holds.delete(serial); if (!held(view)) authored.delete(view); };
   // `[translate, scale, rotate, opacity, transition, velocity, height?, drag?]` as the plan binds them:
-  // translate is lengths in px and percentages of the box, `calc()` included
+  // translate is lengths in px, rem, and percentages of the box, CSS math included
   // (`exact_motion::length`), rotate angle and axis; a value the row refuses
   // is the row's initial one.
   const num = (v, d) => { const n = typeof v === 'number' ? v : parseFloat(v); return Number.isFinite(n) ? n : d; };
@@ -65,10 +65,48 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
     }
     return Number.isFinite(value) && value >= 0 && value <= 3.4028234663852886e38 ? Math.fround(value) : null;
   }
-  const observe = (id, [tr, scale, rotate, opacity, transition, velocity, height, drag]) => {
+  const rootPx = () => readRootFontSize();
+  let lastRootPx = rootPx(), stopRem = null;
+  const notifyAgentMotion = () => {
+    if (clock.agent) (globalThis.exact.onMotionUpdate ?? globalThis.exact.holdEarly)?.();
+  };
+  const syncRootFontSize = () => {
+    const next = rootPx();
+    let any = false;
+    for (const [id, n] of nodes) if (n.remArgs && n.remRoot !== next) { observe(id, n.remArgs, next); any = true; }
+    if (any) {
+      applyBatch(ops(lower()));
+      notifyAgentMotion();
+    }
+    if (next !== lastRootPx) {
+      lastRootPx = next;
+      api.followTimelines();
+    }
+  };
+  const watchRem = () => {
+    if (!stopRem) stopRem = watchRootFontSize(syncRootFontSize);
+  };
+  const stopRemWatch = () => {
+    for (const n of nodes.values()) if (n.remArgs) return;
+    stopRem?.();
+    stopRem = null;
+  };
+  const observe = (id, args, resolvedRoot = null) => {
+    const [tr, scale, rotate, opacity, transition, velocity, height, drag] = args;
     let n = nodes.get(id);
     if (!n) nodes.set(id, n = {});
-    const [x, y, px, py] = typeof tr === 'string' && w.m_translate(put(tr)) ? [0, 1, 2, 3].map(i => w.m_scratch(i)) : [0, 0, 0, 0];
+    const rPx = resolvedRoot ?? rootPx();
+    const trKind = typeof tr === 'string' ? w.m_translate(put(tr), rPx) : 0;
+    const [x, y, px, py] = trKind ? [0, 1, 2, 3].map(i => w.m_scratch(i)) : [0, 0, 0, 0];
+    if (trKind === 2) {
+      n.remArgs = args;
+      n.remRoot = rPx;
+      watchRem();
+    } else if (n.remArgs) {
+      n.remArgs = null;
+      n.remRoot = null;
+      stopRemWatch();
+    }
     const [sx, sy] = w.m_scale(put(String(scale ?? 1))) ? [w.m_scratch(0), w.m_scratch(1)] : [1, 1];
     if (n.transition !== transition) { n.transition = transition; if (!w.m_transitions(id, put(transition ?? '')) && transition) say(`motion: transition ${JSON.stringify(transition)} refused`); }
     if (height !== undefined || heights.has(id)) {
@@ -226,6 +264,11 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
   };
   globalThis.exact.settleAt = () => { const t = w.m_settle(); return t < 0 ? null : t * 1000; };
   globalThis.exact.synced = () => api.followTimelines();
+  const prevOnRoot = globalThis.exact.onRootFontSize;
+  globalThis.exact.onRootFontSize = () => {
+    prevOnRoot?.();
+    syncRootFontSize();
+  };
   // The tree this piece arrives after is followed now, not at the next
   // commit: a scroll or view timeline's name is handed to the browser
   // (LLP 1057.003 D5), a drag timeline's consumer held where its source is.
@@ -235,7 +278,7 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
     observe,
     // After each commit's tree: lower what it changed, then retire what no
     // longer qualifies (glue.js `applyBatch`'s tail).
-    flush() { A.before(); reconcileHeights(); applyBatch(ops([...T.reconcile(), ...lower()])); api.commit(); api.followTimelines(); A.reconcile(); },
+    flush() { A.before(); reconcileHeights(); applyBatch(ops([...T.reconcile(), ...lower()])); api.commit(); api.followTimelines(); A.reconcile(); notifyAgentMotion(); },
     reorderHandle(el) { A.handle(el); A.reconcile(); },
     transformDrag(el) { T.attach(el); T.reconcile(); },
     heightDrag(el) {
@@ -243,7 +286,7 @@ export async function engine({ clock, wall, views, viewId, hooks, say, inflight 
       handles.set(id, { el, target: null, published: undefined });
       api.attachHeightDrag(el, id, (t, g) => el.addEventListener(t, g));
     },
-    gone(id) { T.gone(id); A.gone(id); handles.delete(id); heights.delete(id); nodes.delete(id); authored.delete(id); for (const [k, v] of holds) if (v === id) holds.delete(k); w.m_remove(id); api.destroy(id); },
+    gone(id) { T.gone(id); A.gone(id); handles.delete(id); heights.delete(id); const hadRem = Boolean(nodes.get(id)?.remArgs); nodes.delete(id); if (hadRem) stopRemWatch(); authored.delete(id); for (const [k, v] of holds) if (v === id) holds.delete(k); w.m_remove(id); api.destroy(id); },
     swipe(el) { if (el.$swiping) return; el.$swiping = true; const id = viewId(el); api.attachSwipe(el, id, (t, g) => el.addEventListener(t, g)); }, // once for `swiperight` and `swipeleft` both
     pan: { sample: (id, x, y, t, first) => w.m_pan_sample(id, first ? 1 : 0, x, y, t), velocity: (id, t) => (w.m_pan_release(id, t), [w.m_scratch(0), w.m_scratch(1)]) },
   };

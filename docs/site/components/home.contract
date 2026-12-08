@@ -55,6 +55,25 @@ component AgentRow
 style Prompt
   font-family="var(--font-mono)" font-size="var(--text-sm)" line-height=1.4 letter-spacing="-0.42px" white-space="pre-wrap" color="var(--color-text-default)"
 
+style AgentPill
+  display="flex" align-items="center" justify-content="center" gap=8
+  min-height=48 max-width="100%" box-sizing="border-box" padding="8px 16px" text-align="left"
+  border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)"
+  background-color="var(--color-background-subtle)" color="var(--color-icon-default)" cursor="pointer"
+  @media (max-width: 600px)
+    border-radius="var(--radius-lg)" padding="10px 12px"
+  :hover
+    background-color="var(--color-background-element)"
+    border-color="var(--color-icon-tertiary)"
+    color="var(--color-text-default)"
+  :active
+    background-color="var(--color-background-selected)"
+    color="var(--color-text-default)"
+    -exact-press-scale=0.985
+
+style AgentPillBody
+  min-width=0 font-family="var(--font-mono)" font-size="var(--text-xs)" line-height=1.35 color="var(--color-text-secondary)"
+
 component Setup
   props
     id: string
@@ -101,15 +120,16 @@ component Home
         h1 font-size="var(--text-4xl)" font-weight=600 letter-spacing="-2px" line-height=1.1 color="var(--color-text-default)"
           text page.title
         text page.description margin-top=24 max-width=562 text-wrap="balance" font-size="var(--text-base)" font-weight=500 line-height=1.4 color="var(--color-text-secondary)"
-        row margin-top=24 flex-wrap="wrap" justify-content="center" align-items="center" column-gap=8 row-gap=2 min-height=48 box-sizing="border-box" padding="0 10px 0 16px" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-full)" background-color="var(--color-background-subtle)" max-width="100%" testId="agent-pill"
+        button press=copyBlock("start-prompt", nav.startPrompt) appearance="none" class=AgentPill margin-top=24 aria-label=(copiedId == "start-prompt" ? `Teach your agent how to use Exact: ${nav.startLabel}. Copied` : `Teach your agent how to use Exact: ${nav.startLabel}. Copy prompt`) title=(copiedId == "start-prompt" ? "Copied" : "Copy prompt") testId="agent-pill"
           row flex-shrink=0 aria-hidden=true
             Avatar(icon="symbol:icon.claude", fill="light-dark(#D77655, #D77655)", ink="light-dark(#FFFFFF, #FFFFFF)", first=true)
             Avatar(icon="symbol:icon.codex", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", first=false)
             Avatar(icon="symbol:icon.openai", fill="light-dark(#FFFFFF, #FFFFFF)", ink="light-dark(#000000, #000000)", first=false)
             Avatar(icon="symbol:icon.cursor", fill="light-dark(#000000, #000000)", ink="light-dark(#FFFFFF, #FFFFFF)", first=false)
-          text "Teach your agent how to use Exact:" font-family="var(--font-mono)" font-size="var(--text-xs)" line-height=1.25 color="var(--color-text-secondary)"
-          text nav.startLabel font-family="var(--font-mono)" font-size="var(--text-xs)" line-height=1.25 color="var(--color-text-default)" white-space="nowrap"
-          CopyButton(id="start-prompt", source=nav.startPrompt, copiedId=copiedId, copyBlock=copyBlock)
+          text class=AgentPillBody
+            text "Teach your agent how to use Exact: "
+            text nav.startLabel color="var(--color-text-default)" white-space="nowrap" testId="agent-pill-path"
+          image (copiedId == "start-prompt" ? "symbol:icon.check" : "symbol:icon.copy") flex-shrink=0 aria-hidden=true width="1.05rem" height="1.05rem"
       if nav.principles.length > 0
         column margin-top=72 data-home-section="principles" testId="principles"
           h2 class=SectionTitle

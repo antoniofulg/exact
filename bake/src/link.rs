@@ -17,12 +17,16 @@ impl Compat {
         } else {
             "exact_linux_update"
         };
-        format!("fn main() {{ std::process::exit({host}::run_composed::<AppData>(PLAN, COMPAT, {composed})); }}\n")
+        let fold = contract::fold_service(&self.inputs);
+        format!(
+            "fn main() {{ std::process::exit({host}::run_composed::<AppData>(PLAN, COMPAT, {composed}, {host}::Services::default(){fold})); }}\n"
+        )
     }
 
     /// The Rust a Windows shell includes for `exact_windows::run_baked`:
-    /// `ADMIT_AGENT`, `SERVICES` (the data executor and image loader this
-    /// bake selected, as constructor paths the linker sees) and `window()`.
+    /// `ADMIT_AGENT`, `SERVICES` (the data executor, image loader and linked
+    /// capabilities this bake selected, as constructor paths the linker sees)
+    /// and `window()`.
     pub fn windows_shell(
         &self,
         plan: &exact_plan::Plan,
@@ -37,9 +41,10 @@ impl Compat {
         );
         let executor =
             windows_data_executor(self.admits_agent(), self.inputs["grantCeiling"].as_str());
+        let fold = contract::fold_service(&self.inputs);
         Ok(format!(
             "pub const ADMIT_AGENT: bool = {};\n\
-             pub const SERVICES: exact_windows::Services = {images}({executor});\n\
+             pub const SERVICES: exact_windows::Services = {images}({executor}){fold};\n\
              /// The window the app opens in (`host.windows.window`).\n\
              pub fn window() -> exact_windows::Window {{ {} }}\n",
             self.admits_agent(),
@@ -109,7 +114,8 @@ pub(crate) fn name_into(
         })?;
         let plan = exact_plan::Plan::decode(&bytes)
             .map_err(|e| format!("the baked plan is invalid: {e}"))?;
-        let entries = entries.values().map(|entry| &entry.plan);
+        let platform = compat.inputs["platform"].as_str().unwrap_or("");
+        let entries = crate::compat::entry_plans(platform, entries);
         composed(
             app,
             &plan,
@@ -119,7 +125,7 @@ pub(crate) fn name_into(
             compat.host_work,
         )?
     } else {
-        Capability::ALL.into_iter().fold(Uses::NONE, Uses::with)
+        Uses::ALL
     };
     // The native roster is Apple's: another platform's set, and so its id,
     // never names it, whatever a manifest links ahead; a macOS set never
@@ -227,7 +233,15 @@ pub(crate) fn production_uses<'a>(
 ) -> Uses {
     let grants = Uses::NONE.with_grants(inputs["grantCeiling"].as_str().unwrap_or(""));
     if !apple(inputs) {
-        return plan_uses(plan, inputs).iter().fold(grants, Uses::with);
+        let mut uses = plan_uses(plan, inputs).iter().fold(grants, Uses::with);
+        if inputs["platform"] == "android"
+            && entries
+                .into_iter()
+                .any(|p| exact_runner::uses(p).has(Capability::FoldAccents))
+        {
+            uses = uses.with(Capability::FoldAccents);
+        }
+        return uses;
     }
     let plans: Vec<&exact_plan::Plan> = std::iter::once(plan).chain(entries).collect();
     let grants =
@@ -345,14 +359,7 @@ fn apple(inputs: &serde_json::Value) -> bool {
 /// The Apple entry's text for what `compat` says the archive links
 /// ([`contract::apple_linked`]); every capability where it says nothing.
 pub fn apple_link(compat: &Compat, host: &str) -> String {
-    let uses = match compat.inputs["linked"].as_array() {
-        Some(names) => names
-            .iter()
-            .filter_map(|n| n.as_str().and_then(Capability::from_name))
-            .fold(Uses::NONE, Uses::with),
-        None => Capability::ALL.into_iter().fold(Uses::NONE, Uses::with),
-    };
-    contract::apple_linked(uses, host)
+    contract::apple_linked(contract::linked_uses(&compat.inputs), host)
 }
 
 /// The manifest's `link`: capabilities by name, linked before any plan uses
@@ -409,6 +416,49 @@ fn bootstraps(baked: &std::path::Path, registration: &serde_json::Value, files: 
         || files.iter().any(|file| !baked.join(file).exists())
 }
 
+/// Whether a build-script variable is part of a linked bake's registration,
+/// so the bake run outside Cargo sees it. Every bake reads the target's `cfg`,
+/// features and rustflags (`CARGO_ENCODED_RUSTFLAGS`, which decide whether the
+/// compatibility id keeps the whole lock); Android's also runs its linker
+/// steps outside Cargo.
+fn registers(key: &str, android: bool) -> bool {
+    let loader_path = if cfg!(windows) {
+        "PATH"
+    } else if cfg!(target_os = "macos") {
+        "DYLD_FALLBACK_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+    key.starts_with("CARGO_CFG_")
+        || key.starts_with("CARGO_FEATURE_")
+        || (android
+            && (key == loader_path
+                || key.starts_with("CARGO_PKG_")
+                || key.starts_with("DEP_")
+                || matches!(
+                    key,
+                    "CARGO"
+                        | "CARGO_MANIFEST_PATH"
+                        | "CARGO_MANIFEST_LINKS"
+                        | "NUM_JOBS"
+                        | "RUSTC"
+                        | "RUSTDOC"
+                        | "RUSTC_WRAPPER"
+                        | "RUSTC_WORKSPACE_WRAPPER"
+                        | "RUSTC_LINKER"
+                )))
+        || matches!(
+            key,
+            "TARGET"
+                | "HOST"
+                | "PROFILE"
+                | "OPT_LEVEL"
+                | "DEBUG"
+                | "CARGO_MANIFEST_DIR"
+                | "CARGO_ENCODED_RUSTFLAGS"
+        )
+}
+
 /// Take the Rust sources of a linked Apple or Android bake. The build
 /// script calls this before baking and returns when it answers true.
 /// `files` names generated Rust inputs; a bake must preserve their times
@@ -438,39 +488,8 @@ pub fn take_linked(files: &[&str]) -> Result<bool, String> {
         let out_path = out.to_str().ok_or("Cargo OUT_DIR is not UTF-8")?;
         baked = baked.join(format!("{:x}", Sha256::digest(out_path.as_bytes())));
     }
-    let loader_path = if cfg!(windows) {
-        "PATH"
-    } else if cfg!(target_os = "macos") {
-        "DYLD_FALLBACK_LIBRARY_PATH"
-    } else {
-        "LD_LIBRARY_PATH"
-    };
     let variables: std::collections::BTreeMap<_, _> = env::vars()
-        .filter(|(key, _)| {
-            key.starts_with("CARGO_CFG_")
-                || key.starts_with("CARGO_FEATURE_")
-                || (android
-                    && (key == loader_path
-                        || key.starts_with("CARGO_PKG_")
-                        || key.starts_with("DEP_")
-                        || matches!(
-                            key.as_str(),
-                            "CARGO"
-                                | "CARGO_MANIFEST_PATH"
-                                | "CARGO_MANIFEST_LINKS"
-                                | "CARGO_ENCODED_RUSTFLAGS"
-                                | "NUM_JOBS"
-                                | "RUSTC"
-                                | "RUSTDOC"
-                                | "RUSTC_WRAPPER"
-                                | "RUSTC_WORKSPACE_WRAPPER"
-                                | "RUSTC_LINKER"
-                        )))
-                || matches!(
-                    key.as_str(),
-                    "TARGET" | "HOST" | "PROFILE" | "OPT_LEVEL" | "DEBUG" | "CARGO_MANIFEST_DIR"
-                )
-        })
+        .filter(|(key, _)| registers(key, android))
         .collect();
     let mut registration = serde_json::json!({
         "executable": executable, "cwd": env::current_dir().map_err(|e| e.to_string())?,
@@ -678,6 +697,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn desktop_shells_select_fold_accents_from_baked_linked_set() {
+        let plain = contract::compile("component A\n  view\n    text \"a\"\n").unwrap();
+        let m = manifest(serde_json::json!({}));
+        let compat = |linked: serde_json::Value| crate::Compat {
+            inputs: serde_json::json!({
+                "store": { "L": "0" },
+                "grantCeiling": "",
+                "linked": linked,
+            }),
+            embedded: serde_json::json!({ "trust": "production" }),
+            ..Default::default()
+        };
+        let without = compat(serde_json::json!(["format"]));
+        let with = compat(serde_json::json!(["format", "fold_accents"]));
+        assert!(!without
+            .linux_main("Default::default()")
+            .contains("with_fold_accents"));
+        assert!(with
+            .linux_main("Default::default()")
+            .contains(".with_fold_accents()"));
+        assert_eq!(
+            without.linux_main("runtime::compose()"),
+            "fn main() { std::process::exit(exact_linux::run_composed::<AppData>(PLAN, COMPAT, runtime::compose(), exact_linux::Services::default())); }\n"
+        );
+        assert_eq!(
+            with.linux_main("runtime::compose()"),
+            "fn main() { std::process::exit(exact_linux::run_composed::<AppData>(PLAN, COMPAT, runtime::compose(), exact_linux::Services::default().with_fold_accents())); }\n"
+        );
+        assert!(!without
+            .windows_shell(&plain, &m)
+            .unwrap()
+            .contains("with_fold_accents"));
+        assert!(with
+            .windows_shell(&plain, &m)
+            .unwrap()
+            .contains(".with_fold_accents()"));
+        // Headless Android entry follows `androidLinked.uses` when it disagrees with `linked`.
+        let android_dev_without = crate::Compat {
+            inputs: serde_json::json!({
+                "platform": "android",
+                "store": { "L": "0" },
+                "grantCeiling": "",
+                "linked": ["format", "fold_accents"],
+                "androidLinked": { "uses": ["format"], "permissions": [], "extensions": [] },
+            }),
+            embedded: serde_json::json!({ "trust": "development" }),
+            ..Default::default()
+        };
+        let android_with = crate::Compat {
+            inputs: serde_json::json!({
+                "platform": "android",
+                "store": { "L": "0" },
+                "grantCeiling": "",
+                "linked": ["format"],
+                "androidLinked": { "uses": ["format", "fold_accents"], "permissions": [], "extensions": [] },
+            }),
+            embedded: serde_json::json!({ "trust": "development" }),
+            ..Default::default()
+        };
+        assert_eq!(
+            android_dev_without.linux_main("Default::default()"),
+            "fn main() { std::process::exit(exact_linux::run_composed::<AppData>(PLAN, COMPAT, Default::default(), exact_linux::Services::default())); }\n"
+        );
+        assert_eq!(
+            android_with.linux_main("Default::default()"),
+            "fn main() { std::process::exit(exact_linux::run_composed::<AppData>(PLAN, COMPAT, Default::default(), exact_linux::Services::default().with_fold_accents())); }\n"
+        );
+    }
+
     /// A declared entity kind links the content index with no call to it:
     /// the launch after an update removes a kind kept out of search from
     /// Spotlight, and gives back a kind searched again, also when no call
@@ -744,6 +833,14 @@ mod tests {
             .unwrap()
         };
         assert_eq!(required("ios", false), Some(serde_json::json!(["grid"])));
+        let folded =
+            contract::compile("component F\n  view\n    text foldAccents(\"é\")\n").unwrap();
+        let ios = serde_json::json!({ "platform": "ios", "grantCeiling": "" });
+        assert_eq!(
+            super::apple_requirement(&hello, &folded, std::iter::empty(), &ios, &manifest, false)
+                .unwrap(),
+            Some(serde_json::json!(["fold_accents"]))
+        );
         assert_eq!(
             required("macos", true),
             Some(serde_json::json!(["grid", "io", "text_selection"]))
@@ -984,6 +1081,17 @@ mod tests {
         std::fs::remove_file(dir.join("compat.json")).unwrap();
         assert!(super::bootstraps(&dir, &registration, &[]));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An Apple bake run outside Cargo still sees the build's rustflags.
+    #[test]
+    fn every_registration_carries_the_rustflags() {
+        for android in [false, true] {
+            assert!(super::registers("CARGO_ENCODED_RUSTFLAGS", android));
+            assert!(super::registers("CARGO_CFG_TARGET_OS", android));
+        }
+        assert!(!super::registers("RUSTC", false));
+        assert!(super::registers("RUSTC", true));
     }
 
     /// The manifest schema's `link` names are the roster's, in its order.

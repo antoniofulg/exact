@@ -46,8 +46,12 @@ fn plan(app: &str) -> Vec<u8> {
 }
 
 fn boot() -> Presenter<()> {
+    boot_source(APP)
+}
+
+fn boot_source(source: &str) -> Presenter<()> {
     let (mut p, error) = Presenter::boot_with(
-        &plan(APP),
+        &plan(source),
         (),
         (400., 400.),
         1.,
@@ -126,7 +130,11 @@ const MAGENTA: [u8; 3] = [255, 0, 255];
 
 #[test]
 fn a_held_active_is_the_press_paint_until_real_input_lets_it_go() {
-    let mut p = boot();
+    let source = APP.replace(
+        "background-color = \"#0000ff\"",
+        "background-color = \"#0000ff\"\n            transition = \"background-color 60ms ease-out\"",
+    );
+    let mut p = boot_source(&source);
     // A finger's press: no focus ring (and its look) after it.
     p.set_pointer_kind(PointerKind::Touch);
     let at = ground(&mut p, "card");
@@ -145,10 +153,11 @@ fn a_held_active_is_the_press_paint_until_real_input_lets_it_go() {
     // `layout` says what is held and the rows it shows.
     let card = view(&p, "card");
     let layout: Value = serde_json::from_str(&p.layout_json(Some(card), false)).unwrap();
-    assert_eq!(
-        layout["node"]["held"]["rows"],
-        json!([{"name": "press_background_color", "value": "#0000ff"}])
-    );
+    let rows = json!([
+        {"name": "press_background_color", "value": "#0000ff"},
+        {"name": "press_transition", "value": "background-color 0.06s ease-out"}
+    ]);
+    assert_eq!(layout["node"]["held"]["rows"], rows);
     // It names the node it is held on, the card, by its site and instance (stage 9 E).
     assert_eq!(layout["node"]["held"]["node"], card);
     assert_eq!(layout["node"]["held"]["site"], layout["node"]["site"]);
@@ -160,8 +169,7 @@ fn a_held_active_is_the_press_paint_until_real_input_lets_it_go() {
     let layout: Value =
         serde_json::from_str(&p.layout_json(Some(view(&p, "child")), false)).unwrap();
     assert_eq!(
-        layout["node"]["held"]["rows"],
-        json!([{"name": "press_background_color", "value": "#0000ff"}]),
+        layout["node"]["held"]["rows"], rows,
         "named on the child, it answers for the child too, with the card's rows"
     );
     assert_eq!(

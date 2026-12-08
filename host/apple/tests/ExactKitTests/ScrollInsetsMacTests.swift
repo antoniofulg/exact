@@ -313,5 +313,25 @@ final class ScrollInsetsMacTests: XCTestCase {
         p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollTop": "40"]]]))
         XCTAssertEqual(scroll.contentView.bounds.minY, 40 - band, accuracy: 0.5, "authored scrollTop offsets from minY")
     }
+
+    /// Non-zoom inset writes wait for an active live scroll to finish so AppKit does not clamp overscroll mid-fling.
+    func testInsetWritesDeferDuringLiveScrollAndFlushOnEnd() throws {
+        let (owner, _, _, scroll) = try titled()
+        let band = owner.safeAreaInsets.top
+        XCTAssertGreaterThan(band, 0)
+        ScrollInsetsMac.write(scroll, in: owner, terms: .init(), rows: .init())
+        XCTAssertEqual(scroll.contentInsets.top, band, accuracy: 0.5)
+
+        NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+        XCTAssertTrue(scroll.scrollsItself)
+        var rows = ScrollInsetsMac.Rows()
+        rows.authored = [20, 0, 0, 0]
+        ScrollInsetsMac.write(scroll, in: owner, terms: .init(), rows: rows)
+        XCTAssertEqual(scroll.contentInsets.top, band, accuracy: 0.5, "deferred during live scroll")
+
+        NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+        XCTAssertFalse(scroll.scrollsItself)
+        XCTAssertEqual(scroll.contentInsets.top, band + 20, accuracy: 0.5, "flushed when live scroll ends")
+    }
 }
 #endif

@@ -429,9 +429,15 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Swappable<D> {
         }
     }
 
-    fn render_web(&mut self) {
+    fn rendering_document(&self) -> bool {
+        self.embedded
+            .as_ref()
+            .is_some_and(DataSource::rendering_document)
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
         if let Some(embedded) = &mut self.embedded {
-            embedded.render_web();
+            embedded.render_web(render);
         }
     }
 

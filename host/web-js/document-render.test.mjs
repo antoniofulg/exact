@@ -1179,7 +1179,7 @@ component Page
             image "https://example.com/hidden-by-state.png" alt="Hidden by state"
           column popover="auto" id="menu"
             image "https://example.com/menu.png" alt="Menu"
-          dialog id="modal"
+          dialog id=\`modal-\${page.id}\`
             image "https://example.com/modal.png" alt="Modal"
           image avatar alt="Avatar"
           column visibility="hidden"
@@ -1224,7 +1224,7 @@ component Pages
             canvas height=10
             list
               text "Row"
-              dialog id="sheet"
+              dialog id=\`sheet-\${e.id}\`
                 text "Sheet"
 `, (_, html) => {
     const page = html('detail');

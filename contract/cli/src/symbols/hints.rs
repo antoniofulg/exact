@@ -154,15 +154,15 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
         }
         None
     }
-    // A provided value is written in the component's `provide` section,
-    // where no view local shadows an action (LLP 1035.005.000 D9).
+    // A `provide` or `slot` line's value is written in its component's
+    // section, where no view local shadows an action (LLP 1035.005.000 D9).
     fn provided(
         file: &File,
         c: &Component,
         span: Span,
         context: HintContext<'_>,
     ) -> Option<(String, Option<String>)> {
-        let b = c.provides.iter().find(|b| b.expr.span() == span)?;
+        let b = (c.provides.iter().chain(&c.exposes)).find(|b| b.expr.span() == span)?;
         (context.provider && expression_name(&b.expr) == Some(context.refused)).then(|| {
             (
                 context.refused.to_owned(),
@@ -177,7 +177,8 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
         }
     }
     fn authored_expr(c: &Component, span: Span) -> Option<&Expr> {
-        if let Some(b) = c.provides.iter().find(|b| b.expr.span() == span) {
+        let line = (c.provides.iter().chain(&c.exposes)).find(|b| b.expr.span() == span);
+        if let Some(b) = line {
             return Some(&b.expr);
         }
         let mut found = None;
@@ -217,6 +218,26 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
             args.iter().find(|a| a.name == name).map(|a| &a.value)
         }
     }
+    /// The innermost group from `group` outward whose `slot` lists `name`:
+    /// its instance and that line's value. A group's use is expanded before
+    /// the uses in its fill, so each step outward is to an earlier instance.
+    fn listed<'a>(
+        file: &'a File,
+        instances: &[contract_syntax::Instance],
+        mut group: Option<u32>,
+        name: &str,
+    ) -> Option<(u32, &'a Expr)> {
+        while let Some(at) = group {
+            let site = &instances[at as usize];
+            let host = file.components.iter().find(|c| c.name == site.component)?;
+            if let Some(b) = host.exposes.iter().find(|b| b.name == name) {
+                return Some((at, &b.expr));
+            }
+            debug_assert!(site.group.is_none_or(|outer| outer < at));
+            group = site.group.filter(|&outer| outer < at);
+        }
+        None
+    }
     fn origin(
         file: &File,
         instances: &[contract_syntax::Instance],
@@ -239,6 +260,13 @@ pub(crate) fn authored_action_hint(file: &File, mut error: CompileError) -> Comp
             let mut child = instance;
             loop {
                 let site = &instances[child as usize];
+                // The innermost `slot` line around the use that lists an
+                // inject comes before its writer's `provide` (LLP 1006 §2).
+                let line = listed(file, instances, site.group, name).filter(|_| inject);
+                if let Some((group, expr)) = line {
+                    (instance, span) = (group, expr.span());
+                    break;
+                }
                 let parent = site.parent?;
                 let c = file
                     .components

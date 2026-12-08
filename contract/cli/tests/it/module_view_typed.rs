@@ -519,7 +519,7 @@ fn a_views_declared_event_runs_its_action_without_the_person_for_the_geometry_fe
 
 const MAP_STYLE: &str = r#" apple.mapType="satellite" apple.emphasisStyle="muted" android.mapType="terrain" android.mapId="8e0a97af9386fef""#;
 fn map_src(extra: &str) -> String {
-    format!("use MapMarker from \"@exact/maps\"\ncomponent App\n  derive pins = [MapMarker(id=\"ferry\", latitude=37.7955, longitude=-122.3937, title=some(\"Ferry\"), badge=none, zIndex=none)]\n  view\n    column\n      exact-map testId=\"board\" latitude=37.7946 longitude=-122.404 zoomLevel=15 markers=pins{extra} width=\"100%\" height=240\n")
+    format!("use MapMarker from \"@exact/maps\"\ncomponent App\n  derive pins = [MapMarker(id=\"ferry\", latitude=37.7955, longitude=-122.3937, title=some(\"Ferry\"), badge=none, image=none, zIndex=none)]\n  view\n    column\n      exact-map testId=\"board\" latitude=37.7946 longitude=-122.404 zoomLevel=15 markers=pins{extra} width=\"100%\" height=240\n")
 }
 fn put(path: PathBuf, body: &str) {
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -740,4 +740,70 @@ fn android_map_style_props_follow_the_interface_declaration() {
     r.dispatch(btn, Event::Press).unwrap();
     assert!(props(&r).get("android.mapType").is_none());
     assert!(props(&r).get("android.mapId").is_none());
+}
+
+#[test]
+fn map_marker_image_shape_compiles_and_serializes_into_native_props() {
+    let src = r#"use MapBadge, MapMarker, MapMarkerAnchor, MapMarkerImage from "@exact/maps"
+component App
+  derive pins = [
+    MapMarker(
+      id="cafe",
+      latitude=37.7955,
+      longitude=-122.3937,
+      title=some("Cafe"),
+      badge=none,
+      image=some(MapMarkerImage(src="assets/pin-cafe.png", width=32, height=40, anchor=none, selected=none)),
+      zIndex=some(10)
+    ),
+    MapMarker(
+      id="area",
+      latitude=37.8024,
+      longitude=-122.4058,
+      title=some("North Beach"),
+      badge=some(MapBadge(label="$24", backgroundColor=none, color=none, borderColor=none, selected=none)),
+      image=some(MapMarkerImage(src="assets/area.png", width=96, height=96, anchor=some(MapMarkerAnchor(x=0.5, y=0.5)), selected=some("assets/area-selected.png"))),
+      zIndex=none
+    )
+  ]
+  view
+    column
+      exact-map testId="board" latitude=37.7946 longitude=-122.404 zoomLevel=15 markers=pins width="100%" height=240
+"#;
+    let app = maps_app("maps-marker-image", src, false);
+    let r = boot(&app);
+    let p = props(&r);
+    let markers: serde_json::Value = serde_json::from_str(p["markers"].as_str().unwrap()).unwrap();
+    assert_eq!(markers[0]["id"], "cafe");
+    assert_eq!(
+        markers[0]["image"],
+        json!({"src": "assets/pin-cafe.png", "width": 32, "height": 40})
+    );
+    assert_eq!(markers[1]["id"], "area");
+    assert_eq!(
+        markers[1]["image"],
+        json!({
+            "src": "assets/area.png",
+            "width": 96,
+            "height": 96,
+            "anchor": {"x": 0.5, "y": 0.5},
+            "selected": "assets/area-selected.png"
+        })
+    );
+
+    // Missing required width/height or wrong field types are refused by the compiler.
+    for bad in [
+        r#"MapMarkerImage(src="assets/pin.png", anchor=none, selected=none)"#,
+        r#"MapMarkerImage(src="assets/pin.png", width="32", height=40, anchor=none, selected=none)"#,
+    ] {
+        let bad_src = format!(
+            "use MapMarker, MapMarkerImage from \"@exact/maps\"\ncomponent App\n  derive pins = [MapMarker(id=\"a\", latitude=1.0, longitude=2.0, title=none, badge=none, image=some({bad}), zIndex=none)]\n  view\n    exact-map testId=\"board\" latitude=1.0 longitude=2.0 markers=pins\n"
+        );
+        assert!(
+            maps_app("maps-marker-image-bad", &bad_src, false)
+                .compile()
+                .is_err(),
+            "{bad}"
+        );
+    }
 }

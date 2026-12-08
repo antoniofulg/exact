@@ -301,6 +301,14 @@ pub(crate) struct RunningSample {
     pub done: bool,
 }
 
+const fn running_sample(value: Value, velocity: Value, done: bool) -> RunningSample {
+    RunningSample {
+        value,
+        velocity,
+        done,
+    }
+}
+
 impl Running {
     /// Start a transition under `declaration` at `now`.
     pub fn start(
@@ -407,20 +415,20 @@ impl Running {
 
     /// The reversing-adjusted start and shortening factor of a transition
     /// to `target` that interrupts this one at `current` (CSS Transitions 1
-    /// §3.1). An easing back to this one's reversing-adjusted start is
-    /// measured from its end and shortened by [`Running::reversing_factor`].
+    /// §3.1). A return to this one's reversing-adjusted start is measured
+    /// from its end and shortened using the sampled `progress`.
     /// Any other interruption is measured from `current` at full duration.
     pub(crate) fn reversal(
         &self,
-        declaration: &Transition,
         current: Value,
         target: Value,
-        now: f64,
+        progress: impl FnOnce() -> f64,
     ) -> (Value, f64) {
-        if matches!(declaration.timing, TimingFunction::Easing(_))
-            && target.same(self.reversing_adjusted_start)
-        {
-            (self.to, self.reversing_factor(now))
+        if target.same(self.reversing_adjusted_start) {
+            (
+                self.to,
+                reversing_factor(progress(), self.reversing_shortening),
+            )
         } else {
             (current, 1.0)
         }
@@ -430,9 +438,7 @@ impl Running {
     /// §3.1). It accounts for this transition's progress and its own
     /// shortening factor.
     pub(crate) fn reversing_factor(&self, now: f64) -> f64 {
-        (self.easing_progress(now) * self.reversing_shortening + (1.0 - self.reversing_shortening))
-            .abs()
-            .clamp(0.0, 1.0)
+        reversing_factor(self.easing_progress(now), self.reversing_shortening)
     }
 
     /// The easing's output progress at `now` (CSS Transitions 1 §3.1). A
@@ -441,8 +447,8 @@ impl Running {
         let now = self.pending.unwrap_or(now);
         match &self.curve {
             Curve::Easing { easing, duration } => {
-                if now <= self.start {
-                    easing.progress(0.0)
+                if now < self.start {
+                    easing.progress_from(0.0, true)
                 } else if *duration <= 0.0 {
                     1.0
                 } else {
@@ -459,38 +465,14 @@ impl Running {
         let now = self.pending.unwrap_or(now);
         let mut out = match &self.curve {
             Curve::Easing { easing, duration } => {
-                if now < self.start {
-                    RunningSample {
-                        value: self.from,
-                        velocity: Value::ZERO,
-                        done: false,
-                    }
-                } else if *duration <= 0.0 || now - self.start >= *duration {
-                    RunningSample {
-                        value: self.to,
-                        velocity: Value::ZERO,
-                        done: true,
-                    }
+                let elapsed = now - self.start;
+                if elapsed < 0.0 {
+                    running_sample(self.from, Value::ZERO, false)
+                } else if elapsed >= *duration {
+                    running_sample(self.to, Value::ZERO, true)
                 } else {
-                    let input = (now - self.start) / duration;
-                    let progress = easing.progress(input);
-                    // Velocity by a central difference over one sample step; only
-                    // a spring started from this value reads it.
-                    let step = 1.0 / crate::spring::SAMPLE_RATE;
-                    let before = easing.progress(((now - self.start) - step).max(0.0) / duration);
-                    let after =
-                        easing.progress(((now - self.start) + step).min(*duration) / duration);
-                    let slope = (after - before) / (2.0 * step);
-                    let distance = if self.property == Property::Rotate {
-                        Value::scalar(crate::rotation::distance(self.from, self.to))
-                    } else {
-                        self.to - self.from
-                    };
-                    RunningSample {
-                        value: self.interpolate(progress),
-                        velocity: distance.map(|d| d * slope),
-                        done: false,
-                    }
+                    let progress = easing.progress(elapsed / duration);
+                    self.sample_active_easing(easing, progress, elapsed, *duration, 1.0)
                 }
             }
             Curve::Spring {
@@ -499,26 +481,14 @@ impl Running {
                 settle,
             } => {
                 if now < self.start {
-                    RunningSample {
-                        value: self.from,
-                        velocity: *velocity,
-                        done: false,
-                    }
+                    running_sample(self.from, *velocity, false)
                 } else {
                     let elapsed = now - self.start;
                     let (value, speed) = self.spring_sample(config, *velocity, elapsed);
                     if elapsed >= *settle {
-                        RunningSample {
-                            value: self.to,
-                            velocity: Value::ZERO,
-                            done: true,
-                        }
+                        running_sample(self.to, Value::ZERO, true)
                     } else {
-                        RunningSample {
-                            value,
-                            velocity: speed,
-                            done: false,
-                        }
+                        running_sample(value, speed, false)
                     }
                 }
             }
@@ -529,6 +499,29 @@ impl Running {
             out.velocity = velocity;
         }
         out
+    }
+
+    fn sample_active_easing(
+        &self,
+        easing: &Easing,
+        progress: f64,
+        elapsed: f64,
+        duration: f64,
+        units_per_second: f64,
+    ) -> RunningSample {
+        // Velocity by a central difference over one sample step; only
+        // a spring started from this value reads it.
+        let step = 1.0 / crate::spring::SAMPLE_RATE;
+        let scaled = step * units_per_second;
+        let before = easing.progress((elapsed - scaled).max(0.0) / duration);
+        let after = easing.progress((elapsed + scaled).min(duration) / duration);
+        let slope = (after - before) / (2.0 * step);
+        let distance = match self.property {
+            Property::Rotate => Value::scalar(crate::rotation::distance(self.from, self.to)),
+            _ => self.to - self.from,
+        };
+        let velocity = distance.map(|d| d * slope);
+        running_sample(self.interpolate(progress), velocity, false)
     }
 
     fn interpolate(&self, progress: f64) -> Value {
@@ -614,24 +607,27 @@ impl Running {
     }
 }
 
-/// A host-owned blend between live style values, sampled in seconds. The
+/// A host-owned blend between live style values, sampled in milliseconds. The
 /// endpoints are progress values so style commits can change the values being
 /// blended without restarting the transition.
 #[derive(Debug)]
-pub struct TransitionProgress(Running);
+pub struct TransitionProgress {
+    running: Running,
+    easing_clock: Option<EasingClock>,
+    origin_ms: f64,
+    start_ms: f64,
+    end_ms: f64,
+}
 
 impl TransitionProgress {
-    /// Start a blend from `from` to `to` at `now` (seconds) under a
-    /// governing declaration, or interrupt `previous` from where it is,
-    /// reversing it as CSS Transitions 1 §3.1 says. For a spring, `settle`
-    /// receives the displacement and the inherited speed in progress units
-    /// and returns the time to rest in seconds. Return `None` when the
-    /// declaration starts no transition ([`Transition::starts`]), the blend
-    /// is at `to` and at rest, or it ends by `now`. The caller then shows `to`.
+    /// Start a blend from `from` to `to` at `now_ms` under `declaration`, or interrupt
+    /// `previous` with CSS Transitions 1 §3.1 shortening (LLP 1061 D7).
+    /// `settle` maps spring `(displacement, speed)` in progress units to settle seconds.
+    /// Returns `None` if the blend has nothing to play or ends by `now_ms`.
     pub fn retarget(
         declaration: &Transition,
         (from, to): (f64, f64),
-        now: f64,
+        now_ms: f64,
         previous: Option<&Self>,
         settle: impl FnOnce(&SpringConfig, f64, f64) -> f64,
     ) -> Option<Self> {
@@ -640,12 +636,12 @@ impl TransitionProgress {
         }
         let (from, to) = (Value::scalar(from), Value::scalar(to));
         let (current, velocity, reversal) = match previous {
-            Some(Self(running)) => {
-                let sample = running.sample(now);
+            Some(prev) => {
+                let (sample, progress) = prev.sample_progress(now_ms);
                 let reversal = if sample.done {
                     (sample.value, 1.0)
                 } else {
-                    running.reversal(declaration, sample.value, to, now)
+                    prev.running.reversal(sample.value, to, || progress)
                 };
                 (sample.value, sample.velocity, reversal)
             }
@@ -656,33 +652,183 @@ impl TransitionProgress {
         {
             return None;
         }
-        // A progress interpolates linearly, as opacity does.
+        // A progress interpolates as opacity does. Springs run in local seconds;
+        // retain the host's clock for the boundaries it schedules.
         let running = Running::start_with(
             declaration,
             Property::Opacity,
             (current, to),
             velocity,
-            now,
+            0.0,
             reversal,
             |config, displacement, velocity| settle(config, displacement.x, velocity.x),
         );
-        (running.end_time() > now).then_some(Self(running))
+        let easing_clock = matches!(running.curve, Curve::Easing { .. })
+            .then(|| EasingClock::new(declaration, reversal.1));
+        let (start_offset_ms, end_offset_ms) = easing_clock.map_or_else(
+            || {
+                (
+                    running.start * MS_PER_SECOND,
+                    running.end_time() * MS_PER_SECOND,
+                )
+            },
+            |clock| (clock.offset_ms(0.0), clock.offset_ms(clock.duration)),
+        );
+        let end_ms = now_ms + end_offset_ms;
+        (end_ms > now_ms).then_some(Self {
+            easing_clock,
+            origin_ms: now_ms,
+            start_ms: now_ms + start_offset_ms,
+            end_ms,
+            running,
+        })
+    }
+
+    fn sample_progress(&self, now_ms: f64) -> (RunningSample, f64) {
+        debug_assert!(self.running.pending.is_none() && self.running.clamp.is_none());
+        if now_ms >= self.end_ms {
+            return (running_sample(self.running.to, Value::ZERO, true), 1.0);
+        }
+        let elapsed_ms = now_ms - self.origin_ms;
+        match &self.running.curve {
+            Curve::Easing { easing, .. } => {
+                let clock = self.easing_clock.expect("an eased blend has a clock");
+                let elapsed = clock.elapsed(elapsed_ms);
+                let duration = clock.duration * clock.shortening;
+                if duration == 0.0 || now_ms < self.start_ms {
+                    let p = easing.progress_from(0.0, true);
+                    return (
+                        running_sample(self.running.interpolate(p), Value::ZERO, false),
+                        p,
+                    );
+                }
+                let active_elapsed = (elapsed - clock.start()).clamp(0.0, duration);
+                let progress = easing.progress_before_end(active_elapsed / duration, |fraction| {
+                    fraction == 0.0 || clock.reached(elapsed, fraction)
+                });
+                let sample = self.running.sample_active_easing(
+                    easing,
+                    progress,
+                    active_elapsed,
+                    duration,
+                    clock.units_per_second,
+                );
+                (sample, progress)
+            }
+            Curve::Spring {
+                config, velocity, ..
+            } => {
+                if now_ms <= self.start_ms {
+                    return (running_sample(self.running.from, *velocity, false), 0.0);
+                }
+                let elapsed_s = (elapsed_ms / MS_PER_SECOND - self.running.start).max(0.0);
+                let (value, speed) = self.running.spring_sample(config, *velocity, elapsed_s);
+                let progress = scalar_progress(self.running.from.x, self.running.to.x, value.x);
+                (running_sample(value, speed, false), progress)
+            }
+        }
     }
 
     /// The blend's progress now.
-    pub fn value(&self, now: f64) -> f64 {
-        self.0.sample(now).value.x
+    pub fn value(&self, now_ms: f64) -> f64 {
+        self.sample_progress(now_ms).0.value.x
     }
 
-    /// The seconds on the clock at which the blend starts moving: its
-    /// change time plus its delay.
-    pub fn start_time(&self) -> f64 {
-        self.0.start
+    /// When the blend starts moving, in milliseconds on the host's clock.
+    pub fn start_ms(&self) -> f64 {
+        self.start_ms
     }
 
-    /// The seconds on the clock until which the blend is active.
-    pub fn end_time(&self) -> f64 {
-        self.0.end_time()
+    /// When the blend lands, in milliseconds on the host's clock.
+    pub fn end_ms(&self) -> f64 {
+        self.end_ms
+    }
+}
+
+const CLOCK_HZ: f64 = 1_000_000.0;
+const MS_PER_SECOND: f64 = 1_000.0;
+
+/// Paint samples use Blink's microsecond grid relative to the input event.
+/// The authored offsets are converted before shortening so the grid does
+/// not round a fractional delay or step deadline.
+#[derive(Debug, Clone, Copy)]
+struct EasingClock {
+    units_per_second: f64,
+    duration: f64,
+    delay: f64,
+    shortening: f64,
+}
+
+impl EasingClock {
+    fn new(declaration: &Transition, shortening: f64) -> Self {
+        let duration_us = declaration.duration * CLOCK_HZ;
+        let delay_us = declaration.delay * CLOCK_HZ;
+        let units_per_second = if (duration_us + delay_us.abs()).is_finite()
+            && (duration_us == 0.0 || duration_us * shortening >= 0.5)
+        {
+            CLOCK_HZ
+        } else {
+            1.0
+        };
+        Self {
+            units_per_second,
+            duration: declaration.duration * units_per_second,
+            delay: declaration.delay * units_per_second,
+            shortening,
+        }
+    }
+
+    fn elapsed(self, elapsed_ms: f64) -> f64 {
+        if self.units_per_second == CLOCK_HZ {
+            (elapsed_ms * (CLOCK_HZ / MS_PER_SECOND)).round()
+        } else {
+            elapsed_ms / MS_PER_SECOND
+        }
+    }
+
+    fn start(self) -> f64 {
+        self.deadline(0.0)
+    }
+
+    fn offset_ms(self, offset: f64) -> f64 {
+        self.deadline(offset) / (self.units_per_second / MS_PER_SECOND)
+    }
+
+    fn deadline(self, offset: f64) -> f64 {
+        if self.delay < 0.0 {
+            (self.delay + offset) * self.shortening
+        } else {
+            self.delay + offset * self.shortening
+        }
+    }
+
+    fn reached(self, elapsed: f64, fraction: f64) -> bool {
+        let offset = self.duration * fraction;
+        // Bound rounding in the fraction, conversion to clock units, scaling
+        // and addition. Use both terms before they can cancel.
+        let epsilon = 4.0 * f64::EPSILON;
+        let error = self.start().abs() * epsilon + offset * (self.shortening * epsilon);
+        self.deadline(offset) - elapsed <= error
+    }
+}
+
+fn reversing_factor(progress: f64, shortening: f64) -> f64 {
+    debug_assert!(shortening.is_finite() && (0.0..=1.0).contains(&shortening));
+    let f = (progress * shortening + (1.0 - shortening))
+        .abs()
+        .clamp(0.0, 1.0);
+    debug_assert!(f.is_finite());
+    f
+}
+
+/// Sampled scalar progress, scaled against overflow; `1.0` on a zero span or nonfinite input.
+fn scalar_progress(from: f64, to: f64, current: f64) -> f64 {
+    let s = from.abs().max(to.abs());
+    let p = (current / s - from / s) / (to / s - from / s);
+    if p.is_finite() {
+        p
+    } else {
+        1.0
     }
 }
 
@@ -713,126 +859,4 @@ fn spring(config: &SpringConfig, displacement: Value, velocity: Value, t: f64) -
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::easing::LinearStop;
-
-    fn linear(duration: f64) -> Transition {
-        Transition::new(
-            TransitionProperty::All,
-            duration,
-            TimingFunction::Easing(Easing::Linear),
-        )
-    }
-
-    fn eased(
-        declaration: &Transition,
-        ends: (f64, f64),
-        now: f64,
-        previous: Option<&TransitionProgress>,
-    ) -> Option<TransitionProgress> {
-        TransitionProgress::retarget(declaration, ends, now, previous, |_, _, _| {
-            unreachable!("an easing has no spring")
-        })
-    }
-
-    #[test]
-    fn an_interrupted_blend_reverses_with_css_shortening() {
-        let declaration = linear(0.2);
-        let pressing = eased(&declaration, (0., 1.), 0., None).unwrap();
-        assert_eq!(pressing.value(0.1), 0.5);
-        // Back halfway through: from where it is, over half the duration.
-        let releasing = eased(&declaration, (1., 0.), 0.1, Some(&pressing)).unwrap();
-        assert_eq!(releasing.value(0.1), 0.5);
-        assert!((releasing.end_time() - 0.2).abs() < 1e-12);
-        assert!((releasing.value(0.15) - 0.25).abs() < 1e-12);
-        // Reversing the reversal keeps its shortening: 0.5 · 0.5 + 0.5.
-        let again = eased(&declaration, (0., 1.), 0.15, Some(&releasing)).unwrap();
-        assert!((again.end_time() - 0.3).abs() < 1e-12);
-        assert!((again.value(0.3) - 1.).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_blend_after_a_finished_one_takes_its_whole_duration() {
-        // An easing whose output ends short of 1 would shorten a reversal.
-        let declaration = Transition::new(
-            TransitionProperty::All,
-            0.2,
-            TimingFunction::Easing(Easing::PiecewiseLinear(vec![
-                LinearStop {
-                    input: 0.,
-                    output: 0.,
-                },
-                LinearStop {
-                    input: 1.,
-                    output: 0.5,
-                },
-            ])),
-        );
-        let pressing = eased(&declaration, (0., 1.), 0., None).unwrap();
-        let releasing = eased(&declaration, (1., 0.), 0.5, Some(&pressing)).unwrap();
-        assert_eq!(releasing.value(0.5), 1.);
-        assert!((releasing.end_time() - 0.7).abs() < 1e-12);
-    }
-
-    #[test]
-    fn a_blend_with_nothing_to_play_is_none() {
-        let declaration = linear(0.2);
-        assert!(eased(&declaration, (1., 1.), 0., None).is_none());
-        let pressing = eased(&declaration, (0., 1.), 0., None).unwrap();
-        assert!(eased(&declaration, (0., 1.), 0.3, Some(&pressing)).is_none());
-        assert!(eased(&Transition::INITIAL, (0., 1.), 0., None).is_none());
-        let spring = Transition::new(
-            TransitionProperty::All,
-            0.,
-            TimingFunction::Spring(SpringConfig {
-                stiffness: 100.,
-                damping: 10.,
-                mass: 1.,
-            }),
-        );
-        let settled = TransitionProgress::retarget(&spring, (0., 1.), 0., None, |_, _, _| 0.);
-        assert!(
-            settled.is_none(),
-            "a spring that settles at once ends by now"
-        );
-    }
-
-    #[test]
-    fn an_interrupted_spring_keeps_its_velocity() {
-        let spring = Transition::new(
-            TransitionProperty::All,
-            0.,
-            TimingFunction::Spring(SpringConfig {
-                stiffness: 100.,
-                damping: 10.,
-                mass: 1.,
-            }),
-        );
-        let settle = |config: &SpringConfig, distance, speed| config.settle_time(distance, speed);
-        let pressing =
-            TransitionProgress::retarget(&spring, (0., 1.), 0., None, |config, distance, speed| {
-                assert_eq!((distance, speed), (-1., 0.));
-                settle(config, distance, speed)
-            })
-            .unwrap();
-        let at = pressing.value(0.05);
-        let mut launched = 0.;
-        let releasing = TransitionProgress::retarget(
-            &spring,
-            (1., 0.),
-            0.05,
-            Some(&pressing),
-            |config, distance, speed| {
-                assert_eq!(distance, at);
-                launched = speed;
-                settle(config, distance, speed)
-            },
-        )
-        .unwrap();
-        assert!(launched > 0., "it still moves toward the press");
-        assert_eq!(releasing.value(0.05), at);
-        assert!(releasing.value(0.06) > at);
-        assert!(releasing.value(releasing.end_time()).abs() < 1e-12);
-    }
-}
+mod tests;

@@ -977,13 +977,18 @@ fn translate_takes_percentages_of_the_box_everywhere_it_takes_lengths() {
         exact_motion::animation::value_css(Property::Translate, Value::four(-4.0, 0.0, -50.0, 0.0)),
         "calc(-4px + -50%) 0px"
     );
-    for refused in ["-50%%", "calc(1rem + 5%)", "calc(5% * 5%)", "50% 50% 10%"] {
+    for refused in ["-50%%", "calc(1em + 5%)", "calc(5% * 5%)", "50% 50% 10%"] {
         let error = contract::compile(&format!(
             "component App\n  view\n    box translate=\"{refused}\"\n"
         ))
         .unwrap_err();
         assert_eq!(error.id, "lower-attr-value", "{refused}: {error:?}");
     }
+    let kf_rem_err = contract::compile(
+        "keyframes slide\n  from translate=\"calc(1rem + 5%) 0\"\n  to translate=\"0 0\"\ncomponent App\n  view\n    box animation=\"slide 1s\"\n",
+    )
+    .unwrap_err();
+    assert_eq!(kf_rem_err.id, "lower-keyframes", "{kf_rem_err:?}");
 }
 
 /// A design token in a colour keyframe is the colour it stands for, a

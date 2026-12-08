@@ -9,6 +9,7 @@ use exact_raster::{
     Demand, PixelSize, Priority, RasterKey, RasterLease, Refusal, RequestId, RequestStatus,
     ViewKey, DELIVERY_CELLS, REVEAL_MAX_ENCODED_BYTES, REVEAL_MAX_OUTPUT_PIXELS,
     REVEAL_MAX_PICTURES, REVEAL_MAX_SOURCE_PIXELS, REVEAL_WAIT_LIMIT_MS, SESSION_BYTES,
+    SUBSCRIPTIONS,
 };
 use std::collections::{BTreeMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -40,6 +41,9 @@ pub(crate) struct RevealState {
     frame_deadline: Option<Instant>,
     frame_waited_pictures: usize,
     frame_output_pixels: u64,
+    /// A part was let go while drawn: the painter's last frame holds its
+    /// pixels, whose bytes return when the next frame is submitted.
+    pub(crate) parts_returning: bool,
     staged_ready: BTreeMap<RequestId, RasterLease>,
     pub(crate) waits: usize,
     pub(crate) last_wait_ms: f64,
@@ -56,6 +60,12 @@ pub(crate) struct RevealState {
     /// It stands still, and a wait that would block moves it to that wait's deadline.
     #[cfg(test)]
     pub(crate) clock: Option<Instant>,
+    /// Counts `let_go_parts` scans so tests verify reclamation runs at most once per poll.
+    #[cfg(test)]
+    pub(crate) part_reclaim_scans: usize,
+    /// Optional test hook run right after handing an unread reveal to a worker.
+    #[cfg(test)]
+    pub(super) after_header_handoff: Option<Box<dyn FnMut(ViewId, &super::Backend)>>,
 }
 
 impl RevealState {
@@ -85,6 +95,7 @@ impl RevealState {
         self.frame_deadline = None;
         self.frame_waited_pictures = 0;
         self.frame_output_pixels = 0;
+        self.parts_returning = false;
     }
 
     fn now(&self) -> Instant {
@@ -198,6 +209,7 @@ impl Images {
 
     pub(crate) fn frame_submitted(&mut self) {
         self.reveal.frame_submitted();
+        self.parts_submitted();
     }
 
     /// Before a non-geometry frame paints: take ready pixels for all visible
@@ -237,10 +249,16 @@ impl Images {
         // 2. Always drain ready delivery cells first (freeing DELIVERY_CELLS) and
         //    put ready pixels on accepting on-screen views.
         let mut ready_landed = 0usize;
+        let mut parts_released = false;
         self.drain_ready_deliveries(&accepting, &mut reports, &mut ready_landed);
         for pic in &walk.pictures {
             if pic.on_screen {
-                self.accept_ready_for_view(pic.id, &mut reports, &mut ready_landed);
+                self.accept_ready_for_view(
+                    pic.id,
+                    &mut parts_released,
+                    &mut reports,
+                    &mut ready_landed,
+                );
             }
         }
 
@@ -291,6 +309,7 @@ impl Images {
         let mut barrier: Vec<BarrierEntry> = Vec::new();
         let mut waited_count = 0usize;
         let mut landed_count = 0usize;
+        let header_slots = Arc::new(Mutex::new(0usize));
 
         for pic in &sync_pics {
             let Some(view) = self.views.get(&pic.id) else {
@@ -376,10 +395,12 @@ impl Images {
                         source_owner.id,
                         header,
                         view_scale,
+                        &header_slots,
                         &frame_output_pixels,
                         &mut barrier,
                         &mut waited_count,
                         &mut landed_count,
+                        &mut parts_released,
                         &mut reports,
                         &mut journal,
                     );
@@ -399,7 +420,31 @@ impl Images {
                         frame_output_pixels.clone(),
                         outcomes.clone(),
                     );
-                    if let Some(want) = want {
+                    if let Some(mut want) = want {
+                        // A decode worker asks for it once it reads the
+                        // header, where no part can let go of the
+                        // subscription it would be refused: count only
+                        // outstanding reservations not yet subscribed.
+                        let needs_slot = usize::from(
+                            self.views
+                                .get(&pic.id)
+                                .is_none_or(|v| v.request.is_none() || v.lease.is_some()),
+                        );
+                        let over = self.has_parts() && {
+                            let pending = header_slots.lock().unwrap();
+                            self.backend
+                                .session
+                                .stats()
+                                .subscriptions
+                                .saturating_add(*pending)
+                                .saturating_add(needs_slot)
+                                > SUBSCRIPTIONS
+                        };
+                        if over {
+                            parts_released |= self.let_go_parts(true);
+                        }
+                        want.slot =
+                            super::workers::SlotReservation::reserve(&header_slots, needs_slot);
                         if self.backend.promote_reveal(&source_owner, Some(want)) {
                             waited_count += 1;
                             barrier.push(BarrierEntry {
@@ -410,6 +455,11 @@ impl Images {
                                 header_wait: true,
                                 done: false,
                             });
+                            #[cfg(test)]
+                            if let Some(mut hook) = self.reveal.after_header_handoff.take() {
+                                hook(pic.id, &self.backend);
+                                self.reveal.after_header_handoff = Some(hook);
+                            }
                         } else if let Some(Prepared::Ready(header)) =
                             self.backend.prepared(source_owner.id)
                         {
@@ -418,10 +468,12 @@ impl Images {
                                 source_owner.id,
                                 header,
                                 view_scale,
+                                &header_slots,
                                 &frame_output_pixels,
                                 &mut barrier,
                                 &mut waited_count,
                                 &mut landed_count,
+                                &mut parts_released,
                                 &mut reports,
                                 &mut journal,
                             );
@@ -523,9 +575,23 @@ impl Images {
                                 );
                             }
                             Some(RequestStatus::WaitingBudget) => {
-                                entry.done = true;
-                                self.reveal
-                                    .record_miss(entry.view_id, "budget", &mut journal);
+                                if self.has_parts() {
+                                    parts_released |= self.let_go_parts(true);
+                                }
+                                let unheld = self.backend.session.unheld_bytes();
+                                let fits = self
+                                    .views
+                                    .get(&entry.view_id)
+                                    .and_then(|v| v.requested_demand)
+                                    .and_then(|d| d.cost.peak().ok())
+                                    .is_some_and(|peak| peak <= unheld);
+                                if parts_released && !self.reveal.parts_returning && fits {
+                                    remaining_entries += 1;
+                                } else {
+                                    entry.done = true;
+                                    self.reveal
+                                        .record_miss(entry.view_id, "budget", &mut journal);
+                                }
                             }
                             None => {
                                 entry.done = true;
@@ -708,6 +774,7 @@ impl Images {
             displayed: true,
             no_destination: false,
             cleared: false,
+            sharp: Default::default(),
         });
         let (left, top, right, bottom) = kernel.resolved_padding(node.key).unwrap_or_default();
         let border = node.style.border_widths();
@@ -802,7 +869,13 @@ impl Images {
         }
     }
 
-    fn accept_ready_for_view(&mut self, id: ViewId, reports: &mut Vec<Report>, landed: &mut usize) {
+    fn accept_ready_for_view(
+        &mut self,
+        id: ViewId,
+        parts_released: &mut bool,
+        reports: &mut Vec<Report>,
+        landed: &mut usize,
+    ) {
         if self.has_current_pixels(id) {
             return;
         }
@@ -852,8 +925,10 @@ impl Images {
                 rank: view.rank,
                 ..published
             };
-            if let Ok(req) = self.backend.session.request_cached(demand) {
-                let scale = view.scale;
+            let scale = view.scale;
+            let (asked, let_go) = self.request_cached_before_parts(demand);
+            *parts_released |= let_go;
+            if let Ok(req) = asked {
                 if let Some(v) = self.views.get_mut(&id) {
                     v.request = Some((req, published.key.pixels));
                     v.requested_demand = Some(demand);
@@ -875,6 +950,9 @@ impl Images {
             }
         }
         // If header is already ready, check for an exact cached entry in the core.
+        let Some(view) = self.views.get(&id) else {
+            return;
+        };
         let Some(source_id) = view.source_id.as_ref().map(|s| s.id) else {
             return;
         };
@@ -898,8 +976,10 @@ impl Images {
             priority: Priority::Visible,
             rank: view.rank,
         };
-        if let Ok(req) = self.backend.session.request_cached(demand) {
-            let scale = view.scale;
+        let scale = view.scale;
+        let (asked, let_go) = self.request_cached_before_parts(demand);
+        *parts_released |= let_go;
+        if let Ok(req) = asked {
             if let Some(v) = self.views.get_mut(&id) {
                 v.request = Some((req, decode.full()));
                 v.requested_demand = Some(demand);
@@ -920,7 +1000,7 @@ impl Images {
         }
     }
 
-    fn accept_lease(
+    pub(super) fn accept_lease(
         &mut self,
         id: ViewId,
         request: RequestId,
@@ -953,10 +1033,12 @@ impl Images {
         source_id: u64,
         header: png_decode::Header,
         scale: f32,
+        header_slots: &Mutex<usize>,
         frame_output_pixels: &Arc<AtomicU64>,
         barrier: &mut Vec<BarrierEntry>,
         waited_count: &mut usize,
         landed_count: &mut usize,
+        parts_released: &mut bool,
         reports: &mut Vec<Report>,
         journal: &mut Vec<String>,
     ) {
@@ -974,13 +1056,12 @@ impl Images {
                 return;
             }
         };
-        let wanted = u64::from(decode.pixels.width) * u64::from(decode.pixels.height);
-        let held = self.backend.session.covering(
+        let held = super::sizing::covering(
+            &self.backend.session,
             source_id,
             self.generation,
             decode.storage(),
             decode.pixels,
-            wanted * 5 / 2,
         );
         let decode = held
             .filter(|p| *p != decode.pixels)
@@ -1015,12 +1096,41 @@ impl Images {
             rank: view.rank,
         };
         // If this view had a different request in flight, cancel it first.
+        let same_key =
+            view.request.is_some() && view.requested_demand.map(|d| d.key) == Some(demand.key);
         if let Some((old_req, _)) = view.request {
-            if view.requested_demand.map(|d| d.key) != Some(demand.key) {
+            if !same_key {
                 self.backend.cancel(old_req);
             }
         }
-        match self.backend.request_with_reveal(demand, false, true) {
+        // Keep room for unread reveals already handed to workers before this
+        // request claims another subscription slot.
+        let over = self.has_parts() && {
+            let pending = header_slots.lock().unwrap();
+            *pending > 0
+                && self
+                    .backend
+                    .session
+                    .stats()
+                    .subscriptions
+                    .saturating_add(*pending)
+                    .saturating_add(usize::from(!same_key))
+                    > SUBSCRIPTIONS
+        };
+        if over {
+            *parts_released |= self.let_go_parts(true);
+        }
+        if self.has_parts()
+            && self
+                .backend
+                .session
+                .decode_needs_reclaim(demand.key, decode.peak_bytes())
+        {
+            *parts_released |= self.let_go_parts(true);
+        }
+        let (asked, let_go) = self.request_before_parts(demand, true);
+        *parts_released |= let_go;
+        match asked {
             Ok(request) => {
                 if let Some(v) = self.views.get_mut(&id) {
                     v.request = Some((request, decode.full()));
@@ -1044,7 +1154,25 @@ impl Images {
                         }
                     }
                     Some(RequestStatus::WaitingBudget) => {
-                        self.reveal.record_miss(id, "budget", journal);
+                        if self.has_parts() {
+                            *parts_released |= self.let_go_parts(true);
+                        }
+                        let unheld = self.backend.session.unheld_bytes();
+                        if *parts_released
+                            && !self.reveal.parts_returning
+                            && decode.peak_bytes() <= unheld
+                        {
+                            barrier.push(BarrierEntry {
+                                view_id: id,
+                                source_id,
+                                alive: Arc::new(AtomicBool::new(true)),
+                                request: Some(request),
+                                header_wait: false,
+                                done: false,
+                            });
+                        } else {
+                            self.reveal.record_miss(id, "budget", journal);
+                        }
                     }
                     Some(RequestStatus::Failed(_)) => {
                         self.reveal.record_miss(id, "decode failed", journal);
@@ -1131,13 +1259,12 @@ impl Images {
                         SESSION_BYTES,
                     )?
                 };
-                let wanted = u64::from(decode.pixels.width) * u64::from(decode.pixels.height);
-                let held = backend.session.covering(
+                let held = super::sizing::covering(
+                    &backend.session,
                     source_id,
                     generation,
                     decode.storage(),
                     decode.pixels,
-                    wanted * 5 / 2,
                 );
                 let decode = held
                     .filter(|p| *p != decode.pixels)
@@ -1192,6 +1319,7 @@ impl Images {
                     }),
                 }
             })),
+            slot: None,
         })
     }
 }

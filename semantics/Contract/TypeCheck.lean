@@ -330,89 +330,309 @@ def checkStmts (p : Program) (G : Scope) : Scope → List Stmt → Bool
       | .some ad, .some ts => Ty.leAll ts (ad.params.map (·.2))
       | _, _ => false) && checkStmts p G Γ rest
 
-/-- Innermost clock-taint status of a local binding (`some true` when its source
-reads `performanceNow()`, `some false` when it shadows without reading the clock). -/
-private def lookupClock (x : String) : List (String × Bool) → Option Bool
+/-- Clock dependency of a view binding: a whole-value boolean or per-field
+dependencies of a record value (`gates.rs` `ClockVal`). -/
+inductive ClockVal where
+  | all (tainted : Bool)
+  | record (fields : List (String × ClockVal)) (rest : ClockVal)
+  deriving Inhabited
+
+def ClockVal.isClean : ClockVal → Bool
+  | .all false => true
+  | _ => false
+
+def ClockVal.mkRecord (fields : List (String × ClockVal)) (rest : ClockVal) : ClockVal :=
+  if rest.isClean then
+    let dirty := fields.filter fun (_, v) => !v.isClean
+    if dirty.isEmpty then .all false else .record dirty rest
+  else if fields.isEmpty then rest
+  else .record fields rest
+
+def ClockVal.project (v : ClockVal) (field : String) : ClockVal :=
+  match v with
+  | .all _ => v
+  | .record fields rest =>
+    match fields.find? (·.1 == field) with
+    | .some (_, f) => f
+    | .none => rest.project field
+
+mutual
+def ClockVal.any : ClockVal → Bool
+  | .all b => b
+  | .record fields rest => ClockVal.anyFields fields || ClockVal.any rest
+def ClockVal.anyFields : List (String × ClockVal) → Bool
+  | [] => false
+  | (_, v) :: rest => ClockVal.any v || ClockVal.anyFields rest
+end
+
+def ClockVal.joinFuel : Nat → ClockVal → ClockVal → ClockVal
+  | 0, _, _ => .all true
+  | _, .all true, _ | _, _, .all true => .all true
+  | _, .all false, x | _, x, .all false => x
+  | fuel + 1, .record fa ra, .record fb rb =>
+    let keys := (fa.map (·.1) ++ fb.map (·.1)).eraseDups
+    let fields := keys.map fun k =>
+      (k, ClockVal.joinFuel fuel ((ClockVal.record fa ra).project k) ((ClockVal.record fb rb).project k))
+    ClockVal.mkRecord fields (ClockVal.joinFuel fuel ra rb)
+
+def ClockVal.join (a b : ClockVal) : ClockVal := ClockVal.joinFuel 64 a b
+
+/-- Innermost clock dependency of a local binding (`some (.all false)` when it
+shadows without reading the clock). -/
+private def lookupClock (x : String) : List (String × ClockVal) → Option ClockVal
   | [] => .none
-  | (y, tainted) :: rest => if x == y then .some tainted else lookupClock x rest
+  | (y, val) :: rest => if x == y then .some val else lookupClock x rest
+
+/-- Project a member chain rooted at a view binding in `bound`. -/
+private def memberInClock (bound : List (String × ClockVal)) : Expr → List String → Option ClockVal
+  | .typed inner _, fields => memberInClock bound inner fields
+  | .member obj f, fields => memberInClock bound obj (f :: fields)
+  | .var name, fields => (lookupClock name bound).map fun v => fields.foldl ClockVal.project v
+  | _, _ => .none
 
 mutual
 /-- Whether `e` reads `performanceNow()`, directly, through a `fn`, through a
 `derive`, or through a clock-reading view binding (`analyze-task-gate-clock`;
 LLP 1092 D8, D9). -/
-private def exprReadsClock (p : Program) : Nat → List (String × Bool) → List String → Expr → Bool × List String
-  | 0, _, seen, _ => (true, seen)
-  | depth + 1, bound, seen, e =>
+private def exprReadsClock (p : Program) : Nat → Bool → List (String × ClockVal) → List String → Expr → Bool × List String
+  | 0, _, _, seen, _ => (true, seen)
+  | depth + 1, allowDerives, bound, seen, e =>
     match e with
     | .num _ | .str _ | .bool _ | .none => (false, seen)
     | .var name =>
       match lookupClock name bound with
-      | .some tainted => (tainted, seen)
+      | .some val => (val.any, seen)
       | .none =>
-        match p.derives.find? (·.name == name) with
-        | .some d =>
-          let k := "d:" ++ d.name
-          if seen.contains k then (false, seen) else exprReadsClock p depth [] (k :: seen) d.body
-        | .none => (false, seen)
-    | .some x | .unary _ x | .member x _ | .named _ x | .typed x _ =>
-      exprReadsClock p (depth + 1) bound seen x
+        if !allowDerives then (false, seen)
+        else match p.derives.find? (·.name == name) with
+          | .some d =>
+            let k := "d:" ++ d.name
+            if seen.contains k then (false, seen) else exprReadsClock p depth true [] (k :: seen) d.body
+          | .none => (false, seen)
+    | .member obj f =>
+      match memberInClock bound (.member obj f) [] with
+      | .some val => (val.any, seen)
+      | .none => exprReadsClock p (depth + 1) allowDerives bound seen obj
+    | .some x | .unary _ x | .named _ x | .typed x _ =>
+      exprReadsClock p (depth + 1) allowDerives bound seen x
     | .binary _ a b =>
-      let (r, seen) := exprReadsClock p (depth + 1) bound seen a
-      if r then (true, seen) else exprReadsClock p (depth + 1) bound seen b
+      let (r, seen) := exprReadsClock p (depth + 1) allowDerives bound seen a
+      if r then (true, seen) else exprReadsClock p (depth + 1) allowDerives bound seen b
     | .ternary c a b =>
-      let (r, seen) := exprReadsClock p (depth + 1) bound seen c
+      let (r, seen) := exprReadsClock p (depth + 1) allowDerives bound seen c
       if r then (true, seen) else
-        let (r, seen) := exprReadsClock p (depth + 1) bound seen a
-        if r then (true, seen) else exprReadsClock p (depth + 1) bound seen b
+        let (r, seen) := exprReadsClock p (depth + 1) allowDerives bound seen a
+        if r then (true, seen) else exprReadsClock p (depth + 1) allowDerives bound seen b
     | .matchOpt s x a b =>
-      let (r, seen) := exprReadsClock p (depth + 1) bound seen s
+      let (r, seen) := exprReadsClock p (depth + 1) allowDerives bound seen s
       if r then (true, seen) else
-        let (r, seen) := exprReadsClock p (depth + 1) ((x, false) :: bound) seen a
-        if r then (true, seen) else exprReadsClock p (depth + 1) bound seen b
+        let (r, seen) := exprReadsClock p (depth + 1) allowDerives ((x, .all false) :: bound) seen a
+        if r then (true, seen) else exprReadsClock p (depth + 1) allowDerives bound seen b
     | .letE x v b =>
-      let (r, seen) := exprReadsClock p (depth + 1) bound seen v
-      if r then (true, seen) else exprReadsClock p (depth + 1) ((x, false) :: bound) seen b
-    | .arrow ps b => exprReadsClock p (depth + 1) (ps.map (·, false) ++ bound) seen b
-    | .list xs | .template xs => exprReadsClockList p (depth + 1) bound seen xs
+      let (r, seen) := exprReadsClock p (depth + 1) allowDerives bound seen v
+      if r then (true, seen) else exprReadsClock p (depth + 1) allowDerives ((x, .all false) :: bound) seen b
+    | .arrow ps b => exprReadsClock p (depth + 1) allowDerives (ps.map (·, .all false) ++ bound) seen b
+    | .list xs | .template xs => exprReadsClockList p (depth + 1) allowDerives bound seen xs
     | .record _ base fields =>
       let (r, seen) := match base with
-        | .some b => exprReadsClock p (depth + 1) bound seen b
+        | .some b => exprReadsClock p (depth + 1) allowDerives bound seen b
         | .none => (false, seen)
-      if r then (true, seen) else exprReadsClockFields p (depth + 1) bound seen fields
+      if r then (true, seen) else exprReadsClockFields p (depth + 1) allowDerives bound seen fields
     | .call name args =>
       let (r, seen) := match p.fns.find? (·.name == name) with
         | .some fd =>
           let k := "f:" ++ fd.name
           if seen.contains k then (false, seen)
-          else exprReadsClock p depth (fd.params.map fun (q : String × Ty) => (q.1, false)) (k :: seen) fd.body
+          else exprReadsClock p depth false (fd.params.map fun (q : String × Ty) => (q.1, .all false)) (k :: seen) fd.body
         | .none => (name == "performanceNow" && args.isEmpty, seen)
-      if r then (true, seen) else exprReadsClockList p (depth + 1) bound seen args
-  termination_by d _ _ e => (d, sizeOf e)
+      if r then (true, seen) else exprReadsClockList p (depth + 1) allowDerives bound seen args
+  termination_by d _ _ _ e => (d, sizeOf e)
 
-private def exprReadsClockList (p : Program) (depth : Nat) (bound : List (String × Bool)) (seen : List String) :
+private def exprReadsClockList (p : Program) (depth : Nat) (allowDerives : Bool)
+    (bound : List (String × ClockVal)) (seen : List String) :
     List Expr → Bool × List String
   | [] => (false, seen)
   | x :: xs =>
-    let (r, seen) := exprReadsClock p depth bound seen x
-    if r then (true, seen) else exprReadsClockList p depth bound seen xs
+    let (r, seen) := exprReadsClock p depth allowDerives bound seen x
+    if r then (true, seen) else exprReadsClockList p depth allowDerives bound seen xs
   termination_by xs => (depth, sizeOf xs)
 
-private def exprReadsClockFields (p : Program) (depth : Nat) (bound : List (String × Bool)) (seen : List String) :
+private def exprReadsClockFields (p : Program) (depth : Nat) (allowDerives : Bool)
+    (bound : List (String × ClockVal)) (seen : List String) :
     List (String × Expr) → Bool × List String
   | [] => (false, seen)
   | (_, x) :: xs =>
-    let (r, seen) := exprReadsClock p depth bound seen x
-    if r then (true, seen) else exprReadsClockFields p depth bound seen xs
+    let (r, seen) := exprReadsClock p depth allowDerives bound seen x
+    if r then (true, seen) else exprReadsClockFields p depth allowDerives bound seen xs
   termination_by xs => (depth, sizeOf xs)
 end
 
-def readsClock (p : Program) (bound : List (String × Bool)) (e : Expr) : Bool :=
-  (exprReadsClock p (p.fns.length + p.derives.length + 1) bound [] e).1
+private def readsClockIn (p : Program) (allowDerives : Bool) (bound : List (String × ClockVal)) (e : Expr) : Bool :=
+  (exprReadsClock p (p.fns.length + p.derives.length + 1) allowDerives bound [] e).1
 
-def checkArm (p : Program) (G Γ : Scope) (clockEnv : List (String × Bool)) (owner : Nat × Nat) : Bool :=
+def readsClock (p : Program) (bound : List (String × ClockVal)) (e : Expr) : Bool :=
+  readsClockIn p true bound e
+
+mutual
+private def optionPresenceClockFuel (p : Program) : Nat → Bool → List (String × ClockVal) → List String → Expr → Bool
+  | 0, _, _, _, _ => true
+  | depth + 1, allowDerives, bound, seen, e =>
+    match e with
+    | .typed inner _ => optionPresenceClockFuel p (depth + 1) allowDerives bound seen inner
+    | .some _ | .none => false
+    | .ternary c a b =>
+      readsClockIn p allowDerives bound c ||
+        optionPresenceClockFuel p (depth + 1) allowDerives bound seen a ||
+        optionPresenceClockFuel p (depth + 1) allowDerives bound seen b
+    | .call name args =>
+      match p.fns.find? (·.name == name) with
+      | .some fd =>
+        let k := "f:" ++ fd.name
+        if seen.contains k then false
+        else
+          let argVals := exprClockValList p (depth + 1) allowDerives bound seen args
+          let calleeBound := fd.params.zipIdx.map fun ((nm, _), i) => (nm, argVals.getD i (.all false))
+          optionPresenceClockFuel p depth false calleeBound (k :: seen) fd.body
+      | .none => readsClockIn p allowDerives bound (.call name args)
+    | _ => readsClockIn p allowDerives bound e
+  termination_by d _ _ _ e => (d, sizeOf e)
+
+private def exprClockVal (p : Program) : Nat → Bool → List (String × ClockVal) → List String → Expr → ClockVal
+  | 0, _, _, _, _ => .all true
+  | depth + 1, allowDerives, bound, seen, e =>
+    match e with
+    | .typed inner _ | .some inner => exprClockVal p (depth + 1) allowDerives bound seen inner
+    | .member obj f =>
+      (exprClockVal p (depth + 1) allowDerives bound seen obj).project f
+    | .var name =>
+      match lookupClock name bound with
+      | .some val => val
+      | .none =>
+        if !allowDerives then .all false
+        else match p.derives.find? (·.name == name) with
+          | .some d =>
+            let k := "d:" ++ d.name
+            if seen.contains k then .all false else exprClockVal p depth true [] (k :: seen) d.body
+          | .none => .all false
+    | .record _ base fields =>
+      let (baseFields, rest) := match base with
+        | .some b =>
+          match exprClockVal p (depth + 1) allowDerives bound seen b with
+          | .record bf br => (bf, br)
+          | other => ([], other)
+        | .none => ([], .all false)
+      let written := exprClockValFields p (depth + 1) allowDerives bound seen fields
+      let keepBase := baseFields.filter fun (f, _) => !written.any (·.1 == f)
+      ClockVal.mkRecord (written ++ keepBase) rest
+    | .call name args =>
+      match p.fns.find? (·.name == name) with
+      | .some fd =>
+        let k := "f:" ++ fd.name
+        if seen.contains k then .all false
+        else
+          let argVals := exprClockValList p (depth + 1) allowDerives bound seen args
+          let calleeBound := fd.params.zipIdx.map fun ((nm, _), i) => (nm, argVals.getD i (.all false))
+          exprClockVal p depth false calleeBound (k :: seen) fd.body
+      | .none => .all (readsClockIn p allowDerives bound (.call name args))
+    | .ternary c a b =>
+      if readsClockIn p allowDerives bound c then .all true
+      else ClockVal.join (exprClockVal p (depth + 1) allowDerives bound seen a)
+        (exprClockVal p (depth + 1) allowDerives bound seen b)
+    | .letE x v b =>
+      let val := exprClockVal p (depth + 1) allowDerives bound seen v
+      exprClockVal p (depth + 1) allowDerives ((x, val) :: bound) seen b
+    | .matchOpt s x a b =>
+      if optionPresenceClockFuel p (depth + 1) allowDerives bound seen s then .all true
+      else
+        let inner := exprClockVal p (depth + 1) allowDerives bound seen s
+        ClockVal.join (exprClockVal p (depth + 1) allowDerives ((x, inner) :: bound) seen a)
+          (exprClockVal p (depth + 1) allowDerives bound seen b)
+    | _ => .all (readsClockIn p allowDerives bound e)
+  termination_by d _ _ _ e => (d, sizeOf e)
+
+private def exprClockValList (p : Program) (depth : Nat) (allowDerives : Bool)
+    (bound : List (String × ClockVal)) (seen : List String) :
+    List Expr → List ClockVal
+  | [] => []
+  | x :: xs => exprClockVal p depth allowDerives bound seen x :: exprClockValList p depth allowDerives bound seen xs
+  termination_by xs => (depth, sizeOf xs)
+
+private def exprClockValFields (p : Program) (depth : Nat) (allowDerives : Bool)
+    (bound : List (String × ClockVal)) (seen : List String) :
+    List (String × Expr) → List (String × ClockVal)
+  | [] => []
+  | (f, x) :: xs => (f, exprClockVal p depth allowDerives bound seen x) :: exprClockValFields p depth allowDerives bound seen xs
+  termination_by xs => (depth, sizeOf xs)
+end
+
+private def bindingClockVal (p : Program) (bound : List (String × ClockVal)) (e : Expr) : ClockVal :=
+  exprClockVal p (p.fns.length + p.derives.length + 1) true bound [] e
+
+private def listLenClockFuel (p : Program) : Nat → Bool → List (String × ClockVal) → List String → Expr → Bool
+  | 0, _, _, _, _ => true
+  | depth + 1, allowDerives, bound, seen, e =>
+    match e with
+    | .typed inner _ => listLenClockFuel p (depth + 1) allowDerives bound seen inner
+    | .list _ => false
+    | .ternary c a b =>
+      readsClockIn p allowDerives bound c ||
+        listLenClockFuel p (depth + 1) allowDerives bound seen a ||
+        listLenClockFuel p (depth + 1) allowDerives bound seen b
+    | .call name args =>
+      match p.fns.find? (·.name == name) with
+      | .some fd =>
+        let k := "f:" ++ fd.name
+        if seen.contains k then false
+        else
+          let argVals := exprClockValList p (depth + 1) allowDerives bound seen args
+          let calleeBound := fd.params.zipIdx.map fun ((nm, _), i) => (nm, argVals.getD i (.all false))
+          listLenClockFuel p depth false calleeBound (k :: seen) fd.body
+      | .none => readsClockIn p allowDerives bound (.call name args)
+    | _ => readsClockIn p allowDerives bound e
+  termination_by d _ _ _ e => (d, sizeOf e)
+
+private def listLenClock (p : Program) (bound : List (String × ClockVal)) (e : Expr) : Bool :=
+  listLenClockFuel p (p.fns.length + p.derives.length + 1) true bound [] e
+
+private def listItemClockFuel (p : Program) : Nat → Bool → List (String × ClockVal) → List String → Expr → ClockVal
+  | 0, _, _, _, _ => .all true
+  | depth + 1, allowDerives, bound, seen, e =>
+    match e with
+    | .typed inner _ => listItemClockFuel p (depth + 1) allowDerives bound seen inner
+    | .list xs =>
+      xs.foldl (fun acc x => ClockVal.join acc (exprClockVal p (depth + 1) allowDerives bound seen x)) (.all false)
+    | .ternary c a b =>
+      if readsClockIn p allowDerives bound c then .all true
+      else ClockVal.join (listItemClockFuel p (depth + 1) allowDerives bound seen a)
+        (listItemClockFuel p (depth + 1) allowDerives bound seen b)
+    | .letE x v b =>
+      let val := exprClockVal p (depth + 1) allowDerives bound seen v
+      listItemClockFuel p (depth + 1) allowDerives ((x, val) :: bound) seen b
+    | .call name args =>
+      match p.fns.find? (·.name == name) with
+      | .some fd =>
+        let k := "f:" ++ fd.name
+        if seen.contains k then .all false
+        else
+          let argVals := exprClockValList p (depth + 1) allowDerives bound seen args
+          let calleeBound := fd.params.zipIdx.map fun ((nm, _), i) => (nm, argVals.getD i (.all false))
+          listItemClockFuel p depth false calleeBound (k :: seen) fd.body
+      | .none => .all (readsClockIn p allowDerives bound (.call name args))
+    | _ => .all (readsClockIn p allowDerives bound e)
+  termination_by d _ _ _ e => (d, sizeOf e)
+
+private def listItemClock (p : Program) (bound : List (String × ClockVal)) (e : Expr) : ClockVal :=
+  listItemClockFuel p (p.fns.length + p.derives.length + 1) true bound [] e
+
+def taskNoClock (p : Program) (clockEnv : List (String × ClockVal)) (t : TaskDecl) : Bool :=
+  !readsClock p clockEnv t.ms &&
+  (match t.gate with | .some g => !readsClock p clockEnv g | .none => true) &&
+  (match t.key with | .some k => !readsClock p clockEnv k | .none => true)
+
+def checkArm (p : Program) (G Γ : Scope) (clockEnv : List (String × ClockVal)) (owner : Nat × Nat) : Bool :=
   p.states.all (fun st => !decide (st.owner = .some owner) || inferLe p G Γ st.init st.ty) &&
   p.tasks.all (fun t => !decide (t.owner = .some owner) ||
-    (inferLe p G Γ t.ms .number && !readsClock p clockEnv t.ms))
+    (inferLe p G Γ t.ms .number && taskNoClock p clockEnv t))
 
 def checkHandler (p : Program) (G Γ : Scope) (h : String × String × List Expr) : Bool :=
   match p.actions.find? (·.name == h.2.1), inferList p G Γ h.2.2 with
@@ -431,7 +651,7 @@ def checkElement (p : Program) (G Γ : Scope) (tag : String) (pos : List Expr)
   (tabProps props).all (fun (_, e) => (infer p G Γ e).isSome) &&
   hs.all (checkHandler p G Γ)
 
-def checkNodes (p : Program) (G : Scope) : Scope → List (String × Bool) → List Node → Bool
+def checkNodes (p : Program) (G : Scope) : Scope → List (String × ClockVal) → List Node → Bool
   | _, _, [] => true
   | Γ, C, .element tag pos props hs children :: rest =>
     checkElement p G Γ tag pos props hs && checkNodes p G Γ C children && checkNodes p G Γ C rest
@@ -441,17 +661,18 @@ def checkNodes (p : Program) (G : Scope) : Scope → List (String × Bool) → L
   | Γ, C, .each tag x ix l key body :: rest =>
     (match infer p G Γ l with
       | .some (.list a) =>
-        let tainted := readsClock p C l
+        let item := listItemClock p C l
+        let len := ClockVal.all (listLenClock p C l)
         let C' := match ix with
-          | .some i => (i, tainted) :: (x, tainted) :: C
-          | .none => (x, tainted) :: C
+          | .some i => (i, len) :: (x, item) :: C
+          | .none => (x, item) :: C
         a.complete && inferShows p G (eachScope x ix a Γ) key &&
           checkArm p G (eachScope x ix a Γ) C' (tag, 0) && checkNodes p G (eachScope x ix a Γ) C' body
       | _ => false) && checkNodes p G Γ C rest
   | Γ, C, .matchN tag s x sm nn :: rest =>
     (match infer p G Γ s with
       | .some (.option a) =>
-        let C' := (x, readsClock p C s) :: C
+        let C' := (x, bindingClockVal p C s) :: C
         checkArm p G ((x, a) :: Γ) C' (tag, 0) && checkNodes p G ((x, a) :: Γ) C' sm
       | _ => false) && checkArm p G Γ C (tag, 1) && checkNodes p G Γ C nn && checkNodes p G Γ C rest
 
@@ -546,7 +767,7 @@ def taskIntervalOK (t : TaskDecl) : Bool :=
 def checkTask (p : Program) (t : TaskDecl) : Bool :=
   taskAction p t && taskIntervalOK t &&
     match t.owner with
-    | .none => inferLe p (compScope p) [] t.ms .number && !readsClock p [] t.ms && taskGate p t
+    | .none => inferLe p (compScope p) [] t.ms .number && taskNoClock p [] t && taskGate p t
     | .some o => (viewArms p.view).contains o
 /-- A mutation's `then`, if any, names an action with the continuation's signature. -/
 def thenAction (p : Program) (m : MutationDecl) : Bool :=
@@ -1033,7 +1254,7 @@ theorem checkElement_sound {p : Program} {G Γ tag pos props hs}
     · next a ts ha hts => exact ⟨a, ha, ts, inferList_sound _ hts, this⟩
     · simp at this
 
-theorem checkNodes_sound {p : Program} {G : Scope} : ∀ {Γ : Scope} {C : List (String × Bool)} (ns : List Node),
+theorem checkNodes_sound {p : Program} {G : Scope} : ∀ {Γ : Scope} {C : List (String × ClockVal)} (ns : List Node),
     checkNodes p G Γ C ns = true → NodesTy p G Γ ns
   | _, _, [], _ => by simp [NodesTy]
   | Γ, C, .element tag pos props hs children :: rest, h => by

@@ -32,6 +32,11 @@ pub fn lean_path(path: &Path, name: &str) -> Result<String, CompileError> {
     lean_file(path, name, true)
 }
 
+/// Emit `def <name> : Contract.Program` for a file already compiled and loaded.
+pub fn lean_loaded_file(path: &Path, file: &File, name: &str) -> Result<String, CompileError> {
+    emit_file(file, name, strings_beside(path)?, true)
+}
+
 /// The component expansion before row-delete lowering, with its uses'
 /// arguments not ascribed (`difftest expansion` compares it with the Lean
 /// expander).

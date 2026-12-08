@@ -68,7 +68,7 @@ component App
               text "Start Large"
             link href="/osc" testId="open-osc"
               text "Osc"
-            dialog id="barred-fitted-dialog" testId="barred-fitted-dialog" navigationDetent="fit-content large" -exact-preserves-superview-layout-margins="true"
+            dialog id=`barred-fitted-dialog-${e.id}` testId="barred-fitted-dialog" navigationDetent="fit-content large" -exact-preserves-superview-layout-margins="true"
               header
                 text "Dialog Bar" role="heading" aria-level=2
               box testId="barred-dialog-body" height=dialogHeight -exact-preserves-superview-layout-margins="true" padding-top="var(--exact-layout-margins-inset-top, 0px)" padding-left="var(--exact-layout-margins-inset-left, 0px)"

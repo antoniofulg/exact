@@ -16,6 +16,7 @@
 use super::{escape, navigable, Document, DocumentError, Json, Source};
 use exact_kernel::{PropId, ViewId};
 use exact_plan::{Plan, RenderPolicy, Value};
+use exact_runner::failure::{Failure, FailureCode};
 use exact_runner::{Checkpoint, DataSource, Runner};
 use std::fmt::Write as _;
 
@@ -371,79 +372,87 @@ fn fonts(out: &mut String, plan: &Plan) -> Result<(), DocumentError> {
 /// dates): on RealWorld's `/` that took about 1.8 KB off the page (brotli,
 /// as sent).
 pub fn checkpoint<D: DataSource>(runner: &Runner<D>, location: &str) -> String {
-    let checkpoint = runner.document_checkpoint(location);
+    let cp = runner.document_checkpoint(location);
+    let prod = runner.delivery().production;
     let mut json = String::from("{\"location\":");
-    crate::batch::quote(&checkpoint.location, &mut json);
-    let _ = write!(
-        json,
-        ",\"time\":{},\"logic\":",
-        exact_runner::json::num(checkpoint.now_ms)
+    crate::batch::quote(&cp.location, &mut json);
+    let _ = write!(json, ",\"time\":{}", exact_runner::json::num(cp.now_ms));
+    let mut put = |name: &str, value: Option<Value>| {
+        if let Some(value) = value {
+            let _ = write!(json, ",\"{name}\":");
+            push_value(&value, &mut json);
+        }
+    };
+    let list = |xs: Vec<Value>| (!xs.is_empty()).then(|| Value::list(xs));
+    let nums = |xs: &[usize]| xs.iter().map(|&k| Value::Number(k as f64)).collect();
+    let indexed = |xs: &[(usize, String)]| {
+        xs.iter()
+            .map(|(k, p)| Value::list(vec![Value::Number(*k as f64), Value::str(p)]))
+            .collect()
+    };
+    let strs = |xs: &[String]| Value::list(xs.iter().map(|s| Value::str(s)).collect());
+    let ans = |(n, s, a, v): &(String, String, Vec<Value>, Value)| {
+        Value::list(vec![
+            Value::str(n),
+            Value::str(s),
+            Value::list(a.clone()),
+            v.clone(),
+        ])
+    };
+    put(
+        "logic",
+        Some(cp.logic.as_deref().map_or(Value::Unit, Value::str)),
     );
-    match &checkpoint.logic {
-        Some(logic) => crate::batch::quote(logic, &mut json),
-        None => json.push_str("null"),
+    put(
+        "answers",
+        Some(Value::list(cp.answers.iter().map(ans).collect())),
+    );
+    if !prod {
+        put(
+            "urls",
+            Some(Value::list(cp.urls.iter().map(|u| strs(u)).collect())),
+        );
     }
-    json.push_str(",\"answers\":[");
-    for (i, (name, source, args, value)) in checkpoint.answers.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        json.push('[');
-        crate::batch::quote(name, &mut json);
-        json.push(',');
-        crate::batch::quote(source, &mut json);
-        json.push(',');
-        push_value(&Value::list(args.clone()), &mut json);
-        json.push(',');
-        push_value(value, &mut json);
-        json.push(']');
-    }
-    json.push(']');
-    if !runner.delivery().production {
-        json.push_str(",\"urls\":[");
-        for (i, urls) in checkpoint.urls.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
-            push_names(urls, &mut json);
-        }
-        json.push(']');
-    }
-    json.push_str(",\"pending\":");
-    push_names(&checkpoint.pending, &mut json);
-    for (field, indices) in [("open", &checkpoint.open), ("readers", &checkpoint.readers)] {
-        if !indices.is_empty() {
-            let indices: Vec<String> = indices.iter().map(usize::to_string).collect();
-            json.push_str(&format!(",\"{field}\":[{}]", indices.join(",")));
-        }
-    }
-    if !checkpoint.instances.is_empty() {
-        json.push_str(",\"instances\":[");
-        for (i, (index, path)) in checkpoint.instances.iter().enumerate() {
-            if i > 0 {
-                json.push(',');
-            }
-            let _ = write!(json, "[{index},");
-            crate::batch::quote(path, &mut json);
-            json.push(']');
-        }
-        json.push(']');
+    put("pending", Some(strs(&cp.pending)));
+    put("open", list(nums(&cp.open)));
+    put("readers", list(nums(&cp.readers)));
+    put("instances", list(indexed(&cp.instances)));
+    if !prod {
+        put("memberKeys", list(indexed(&cp.member_keys)));
+        put("faults", cp.faults.as_deref().map(Value::str));
+        let rows = cp.fault_rows.iter().map(|r| {
+            debug_assert!(r.valid());
+            let fail = r.failure.as_ref().map_or(Value::Unit, |(a, f)| {
+                Value::list(vec![
+                    Value::list(a.clone()),
+                    Value::str(f.code.name()),
+                    Value::str(&f.message),
+                    Value::str(f.reason()),
+                    Value::Bool(f.is_overrun()),
+                ])
+            });
+            let again = r
+                .asked
+                .as_ref()
+                .map_or(Value::Bool(r.again), |a| Value::list(a.clone()));
+            Value::list(vec![
+                ans(&r.answer),
+                r.path.as_deref().map_or(Value::Unit, Value::str),
+                Value::Bool(r.placeholder),
+                again,
+                Value::Bool(r.asleep),
+                Value::Bool(r.slept),
+                fail,
+                Value::Bool(r.reads),
+                Value::Bool(r.value_fault),
+            ])
+        });
+        put("faultRows", list(rows.collect()));
     }
     json.push('}');
     json.replace('<', "\\u003c")
         .replace('>', "\\u003e")
         .replace('&', "\\u0026")
-}
-
-fn push_names(names: &[String], json: &mut String) {
-    json.push('[');
-    for (i, name) in names.iter().enumerate() {
-        if i > 0 {
-            json.push(',');
-        }
-        crate::batch::quote(name, json);
-    }
-    json.push(']');
 }
 
 /// A plan value as JSON that reads back to the same value ([`read_value`]):
@@ -488,18 +497,7 @@ fn read_value(json: &mut Json<'_>) -> Result<Value, String> {
     let word = |w: &str| rest.starts_with(w.as_bytes());
     match json.peek() {
         Some(b'"') => json.string().map(|s| Value::str(&s)),
-        Some(b'[') => {
-            json.next();
-            let mut items = Vec::new();
-            while json.peek() != Some(b']') {
-                if !items.is_empty() {
-                    json.expect(b',')?;
-                }
-                items.push(read_value(json)?);
-            }
-            json.next();
-            Ok(Value::list(items))
-        }
+        Some(b'[') => read_list(json, read_value).map(Value::list),
         Some(b'{') => {
             json.next();
             if json.peek() == Some(b'}') {
@@ -570,27 +568,7 @@ pub fn read_checkpoint(text: &str) -> Result<Checkpoint, String> {
             }
             "logic" => checkpoint.logic = Some(json.string()?),
             "answers" => {
-                json.expect(b'[')?;
-                while json.peek() != Some(b']') {
-                    if !checkpoint.answers.is_empty() {
-                        json.expect(b',')?;
-                    }
-                    json.expect(b'[')?;
-                    let name = json.string()?;
-                    json.expect(b',')?;
-                    let source = json.string()?;
-                    json.expect(b',')?;
-                    let Value::List(args) = read_value(&mut json)? else {
-                        return Err("answers: arguments not a list".into());
-                    };
-                    json.expect(b',')?;
-                    let value = read_value(&mut json).map_err(|e| format!("answers: {e}"))?;
-                    json.expect(b']')?;
-                    checkpoint
-                        .answers
-                        .push((name, source, args.to_vec(), value));
-                }
-                json.expect(b']')?;
+                checkpoint.answers = read_list(&mut json, |j| decode_answer(&read_value(j)?))?
             }
             "urls" => {
                 checkpoint.urls =
@@ -599,16 +577,14 @@ pub fn read_checkpoint(text: &str) -> Result<Checkpoint, String> {
             "pending" => checkpoint.pending = read_list(&mut json, |json| json.string())?,
             "open" => checkpoint.open = read_list(&mut json, read_index)?,
             "readers" => checkpoint.readers = read_list(&mut json, read_index)?,
-            "instances" => {
-                checkpoint.instances = read_list(&mut json, |json| {
-                    json.expect(b'[')?;
-                    let index = read_index(json)?;
-                    json.expect(b',')?;
-                    let path = json.string()?;
-                    json.expect(b']')?;
-                    Ok((index, path))
-                })?
+            "instances" => checkpoint.instances = read_indexed_strings(&mut json)?,
+            "memberKeys" => checkpoint.member_keys = read_indexed_strings(&mut json)?,
+            "faults" => {
+                let spec = json.string()?;
+                exact_runner::runner::faults::Faults::parse_source_only(&spec)?;
+                checkpoint.faults = Some(spec);
             }
+            "faultRows" => checkpoint.fault_rows = read_list(&mut json, read_fault_row)?,
             other => return Err(format!("unknown field `{other}`")),
         }
         match json.next() {
@@ -617,17 +593,97 @@ pub fn read_checkpoint(text: &str) -> Result<Checkpoint, String> {
             _ => return Err("expected `,` or the end".into()),
         }
     }
-    let instances = checkpoint.instances.iter().map(|(k, _)| k);
+    let indexed = (checkpoint.instances.iter())
+        .chain(&checkpoint.member_keys)
+        .map(|(k, _)| k);
     if (checkpoint
         .open
         .iter()
         .chain(&checkpoint.readers)
-        .chain(instances))
+        .chain(indexed))
     .any(|&k| k >= checkpoint.answers.len())
     {
         return Err("an index past the answers".into());
     }
     Ok(checkpoint)
+}
+
+fn decode_answer(value: &Value) -> Result<(String, String, Vec<Value>, Value), String> {
+    if let Value::List(xs) = value {
+        if let [n, s, Value::List(a), v] = xs.as_ref() {
+            if let (Some(n), Some(s)) = (n.as_str(), s.as_str()) {
+                return Ok((n.into(), s.into(), a.to_vec(), v.clone()));
+            }
+        }
+    }
+    Err("answers: invalid row".into())
+}
+
+fn read_indexed_strings(json: &mut Json) -> Result<Vec<(usize, String)>, String> {
+    read_list(json, |json| {
+        json.expect(b'[')?;
+        let index = read_index(json)?;
+        json.expect(b',')?;
+        let path = json.string()?;
+        json.expect(b']')?;
+        Ok((index, path))
+    })
+}
+
+fn read_fault_row(json: &mut Json) -> Result<exact_runner::runner::FaultRow, String> {
+    let err = || "faultRows: invalid row".to_string();
+    let s = |v: &Value| v.as_str().map(str::to_owned).ok_or_else(err);
+    let Value::List(xs) = read_value(json)? else {
+        return Err(err());
+    };
+    let [ans, path, Value::Bool(ph), ag, Value::Bool(asleep), Value::Bool(slept), fail, Value::Bool(reads), Value::Bool(vf)] =
+        xs.as_ref()
+    else {
+        return Err(err());
+    };
+    let (again, asked) = match ag {
+        Value::Bool(b) => (*b, None),
+        Value::List(a) => (true, Some(a.to_vec())),
+        _ => return Err(err()),
+    };
+    let failure = match fail {
+        Value::Unit => None,
+        Value::List(f) => match f.as_ref() {
+            [Value::List(fa), code, m, why, Value::Bool(overrun)] => {
+                let code = code
+                    .as_str()
+                    .and_then(FailureCode::from_name)
+                    .ok_or_else(err)?;
+                let (m, why) = (s(m)?, s(why)?);
+                if *overrun && (code != FailureCode::Error || why != "overrun") {
+                    return Err(err());
+                }
+                let f = if *overrun {
+                    Failure::overrun(m)
+                } else {
+                    Failure::source(code, m, why)
+                };
+                Some((fa.to_vec(), f))
+            }
+            _ => return Err(err()),
+        },
+        _ => return Err(err()),
+    };
+    let row = exact_runner::runner::FaultRow {
+        answer: decode_answer(ans)?,
+        path: (!matches!(path, Value::Unit))
+            .then(|| s(path))
+            .transpose()?,
+        placeholder: *ph,
+        value_fault: *vf,
+        again,
+        asked,
+        asleep: *asleep,
+        slept: *slept,
+        failure,
+        reads: *reads,
+    };
+    row.valid().then_some(row).ok_or_else(err)
 }
 
 fn read_index(json: &mut Json) -> Result<usize, String> {
@@ -720,8 +776,17 @@ impl<D: DataSource> crate::Host<D> {
                 return Ok((host, batch));
             }
         };
-        // The agent carries affected answer indices beside the digest, leaving the rendered bytes intact.
-        if let Some(indices) = driver.and_then(|s| s.strip_prefix(':')) {
+        if !driven {
+            checkpoint.faults = None;
+            checkpoint.fault_rows.clear();
+        }
+        // The agent carries affected answer indices and any page-side non-source
+        // fault byte budget beside the digest (`driven:<indices>[;<bytes>]`),
+        // leaving the rendered bytes intact.
+        if let Some(rest) = driver.and_then(|s| s.strip_prefix(':')) {
+            let (indices, bytes) = rest
+                .split_once(';')
+                .map_or((rest, None), |(i, b)| (i, Some(b)));
             for index in indices.split(',').filter(|s| !s.is_empty()) {
                 let index = index
                     .parse::<usize>()
@@ -733,6 +798,13 @@ impl<D: DataSource> crate::Host<D> {
                         ))
                     })?;
                 checkpoint.open.push(index);
+            }
+            if let Some(bytes) = bytes {
+                checkpoint.page_fault_bytes = bytes.parse::<usize>().map_err(|_| {
+                    crate::HostError::Runner(exact_runner::RunnerError::InvalidFaults(
+                        "invalid checkpoint fault byte count".into(),
+                    ))
+                })?;
             }
         }
         // A page served at another path (a static host's 404.html, or its

@@ -31,6 +31,7 @@ pub(crate) const FLAG_STORED: u32 = 1 << 13;
 pub(crate) const FLAG_STORE_READ_PENDING: u32 = 1 << 15;
 pub(crate) const FLAG_STORE_ACTIVATION_PENDING: u32 = 1 << 16;
 pub(crate) const FLAG_WAIT_CONTINUE: u32 = 1 << 21;
+pub(crate) const FLAG_NEEDS_APPLY: u32 = 1 << 22;
 
 // Optional envelope field bits (`envelope_opt_mask: u32`)
 const OPT_CLOCK: u32 = 1 << 0;
@@ -134,21 +135,32 @@ pub(crate) fn peek_binary_wire() -> Option<Vec<u8>> {
     LAST_BINARY.with(|slot| slot.borrow().clone())
 }
 
-/// Mark `waitContinue` on a finished batch, whether binary or JSON.
-pub(crate) fn mark_wait_continue(reply: &mut String) {
+fn mark_flag(reply: &mut String, flag: u32, key: &str) {
     if reply == BIN_MARKER {
         LAST_BINARY.with(|slot| {
             if let Some(buf) = slot.borrow_mut().as_mut() {
                 if buf.len() >= 10 && buf[0..2] == MAGIC {
                     let flags = u32::from_le_bytes([buf[6], buf[7], buf[8], buf[9]]);
-                    buf[6..10].copy_from_slice(&(flags | FLAG_WAIT_CONTINUE).to_le_bytes());
+                    buf[6..10].copy_from_slice(&(flags | flag).to_le_bytes());
                 }
             }
         });
     } else {
         reply.pop();
-        reply.push_str(",\"waitContinue\":true}");
+        reply.push_str(",\"");
+        reply.push_str(key);
+        reply.push_str("\":true}");
     }
+}
+
+/// Mark `waitContinue` on a finished batch, whether binary or JSON.
+pub(crate) fn mark_wait_continue(reply: &mut String) {
+    mark_flag(reply, FLAG_WAIT_CONTINUE, "waitContinue");
+}
+
+/// Mark `needsApply` on a finished batch, whether binary or JSON.
+pub(crate) fn mark_needs_apply(reply: &mut String) {
+    mark_flag(reply, FLAG_NEEDS_APPLY, "needsApply");
 }
 
 #[inline]
@@ -972,6 +984,9 @@ pub(crate) fn finish_binary(
     if batch.landing {
         flags |= FLAG_LANDING;
     }
+    if batch.needs_apply {
+        flags |= FLAG_NEEDS_APPLY;
+    }
     if batch.stored {
         flags |= FLAG_STORED;
     }
@@ -1221,6 +1236,7 @@ pub(crate) fn finish_json(
         ("controls", batch.controls),
         ("facts", batch.facts),
         ("landing", batch.landing),
+        ("needsApply", batch.needs_apply),
         ("stored", batch.stored),
     ] {
         if present {

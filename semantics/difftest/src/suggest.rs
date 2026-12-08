@@ -4,7 +4,6 @@ use crate::property::{changed, number, Step};
 use contract_syntax::{PropertyDecl, PropertyForm, PropertyKind, PropertyLine, PropertyTest, Span};
 use exact_plan::{Plan, TypeKind};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
 
 #[derive(Default)]
 pub(crate) struct Precision {
@@ -57,13 +56,11 @@ pub(crate) struct Suggestions {
     steps: usize,
 }
 impl Suggestions {
-    pub fn new(plan: &Plan, path: &Path) -> Result<Self, String> {
-        let (file, expanded) = contract::property_program(path).map_err(|es| {
-            es.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n")
-        })?;
+    pub fn new(
+        plan: &Plan,
+        file: &contract_syntax::File,
+        expanded: &contract_syntax::Expanded,
+    ) -> Self {
         let child_actions = expanded
             .component_actions()
             .filter(|(i, _)| i.parent.is_some())
@@ -107,7 +104,7 @@ impl Suggestions {
                 actions: Vec::new(),
             })
             .collect();
-        let refused: BTreeSet<_> = contract::check_properties(&file, &expanded, &mut properties)
+        let refused: BTreeSet<_> = contract::check_properties(file, expanded, &mut properties)
             .err()
             .unwrap_or_default()
             .into_iter()
@@ -137,11 +134,11 @@ impl Suggestions {
                 )
             })
             .collect();
-        Ok(Self {
+        Self {
             values,
             child_actions,
             ..Self::default()
-        })
+        }
     }
 
     pub fn observe(&mut self, observation: &[String]) {
@@ -152,25 +149,30 @@ impl Suggestions {
         self.scripts += 1;
         self.steps += steps.len();
         for (name, values) in &mut self.values {
-            let mut seen = BTreeSet::<String>::new();
+            let mut seen = BTreeSet::<&str>::new();
             for (i, step) in steps.iter().enumerate().filter(|(_, s)| s.config) {
                 let Some(value) = step.value(name) else {
                     continue;
                 };
-                values.seen.insert(value.to_string());
+                if !values.seen.contains(value) {
+                    values.seen.insert(value.to_string());
+                }
                 if i > 0 {
                     values.after_boot += 1;
                     values.not_some |= !value.starts_with("some(");
                 }
-                for old in &seen {
-                    if old != value {
-                        values.broken_stays.insert(old.clone());
+                let had_other = seen.len() > usize::from(seen.contains(value));
+                if had_other {
+                    for &old in &seen {
+                        if old != value && !values.broken_stays.contains(old) {
+                            values.broken_stays.insert(old.to_string());
+                        }
+                    }
+                    if !values.became.contains(value) {
+                        values.became.insert(value.to_string());
                     }
                 }
-                if seen.iter().any(|old| old != value) {
-                    values.became.insert(value.to_string());
-                }
-                seen.insert(value.to_string());
+                seen.insert(value);
             }
         }
         for (i, step) in steps.iter().enumerate().skip(1) {
@@ -211,7 +213,7 @@ impl Suggestions {
         frame.count += 1;
         frame.changed.extend(changed(Some(before), after));
         for (name, values) in &mut self.values {
-            if before.value(name) != after.value(name) {
+            if before.value(name) != after.value(name) && !values.writers.contains(action) {
                 values.writers.insert(action.to_string());
             }
         }
@@ -298,13 +300,19 @@ impl Suggestions {
     pub(crate) fn blocks(
         &self,
         existing: &[PropertyDecl],
-        file: &Path,
+        file: &contract_syntax::File,
+        expanded: &contract_syntax::Expanded,
     ) -> Result<(Vec<String>, Precision), String> {
-        check_blocks(self.observed_blocks(existing), existing, file)
+        check_blocks(self.observed_blocks(existing), existing, file, expanded)
     }
 
-    pub fn print(&self, existing: &[PropertyDecl], file: &Path) -> Result<Precision, String> {
-        let (blocks, precision) = self.blocks(existing, file)?;
+    pub fn print(
+        &self,
+        existing: &[PropertyDecl],
+        file: &contract_syntax::File,
+        expanded: &contract_syntax::Expanded,
+    ) -> Result<Precision, String> {
+        let (blocks, precision) = self.blocks(existing, file, expanded)?;
         println!(
             "Observed over {} scripts and {} steps and code-consistent, not proved; keep the ones the app means:\n",
             self.scripts, self.steps
@@ -319,7 +327,8 @@ impl Suggestions {
 fn check_blocks(
     observed: Vec<String>,
     existing: &[PropertyDecl],
-    file: &Path,
+    file: &contract_syntax::File,
+    expanded: &contract_syntax::Expanded,
 ) -> Result<(Vec<String>, Precision), String> {
     let properties = observed
         .iter()
@@ -330,7 +339,7 @@ fn check_blocks(
         })
         .collect::<Result<Vec<_>, _>>()?;
     let started = std::time::Instant::now();
-    let checked = contract::check_suggestions_path(file, &properties).map_err(|es| {
+    let checked = contract::check_suggestions(file, expanded, &properties).map_err(|es| {
         es.iter()
             .map(ToString::to_string)
             .collect::<Vec<_>>()

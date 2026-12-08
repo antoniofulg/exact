@@ -1,6 +1,7 @@
-// @exact/maps on Android (LLP 1133.021 D1-D5, §12; amended 2026-12-02): `exact-map` is the Maps SDK's `MapView`,
-// its pins the SDK's default red `Marker`s and its badged markers density- and appearance-aware pills drawn into
-// cached bitmaps anchored at their centre. The key is the app's configuration `apiKey`, which the build writes from
+// @exact/maps on Android (LLP 1133.021 D1-D5, §12; amended 2026-12-07): `exact-map` is the Maps SDK's `MapView`,
+// its pins the SDK's default red `Marker`s, its badged markers density- and appearance-aware pills drawn into
+// cached bitmaps anchored at their centre, and its image markers density-scaled bitmaps decoded from
+// `context.asset(path)` with bounded caching and anchor placement. The key is the app's configuration `apiKey`, which the build writes from
 // the variable `app.json` names into `context.config` and the manifest's `com.google.android.geo.API_KEY`, where the
 // SDK reads it. Without one the SDK throws `IllegalStateException` ("API key not found") as a `MapView` is made; a
 // release build cannot lack it (`maps-key-missing`), so a development build's map box says the key is missing, the log
@@ -25,6 +26,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ImageDecoder
 import android.graphics.Paint
 import android.graphics.RectF
 import android.graphics.Typeface
@@ -56,12 +58,16 @@ import dev.exact.canvas.ExtensionContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
 import kotlin.math.ceil
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.nextDown
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.roundToLong
+import kotlin.math.sqrt
 
 class MapsModule(context: ExtensionContext) : ExactExtension(context) {
     companion object {
@@ -103,7 +109,7 @@ class MapsModule(context: ExtensionContext) : ExactExtension(context) {
         val mapId = parseMapId(props).also { entry.mapId = it; entry.lastMapId = it }
         val view = if (mapId != null) HostedMapView(context, GoogleMapOptions().mapId(mapId)) else HostedMapView(context)
         container?.addView(view, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        return OneMap(entry.id, view, this.context.agent, props, entry.mapType, entry.emit!!, this.context::log).also {
+        return OneMap(entry.id, view, this.context.agent, props, entry.mapType, entry.emit!!, this.context::log, this.context::asset).also {
             view.owner = it
             entry.map = it
             entries[container ?: view] = entry
@@ -146,7 +152,7 @@ class MapsModule(context: ExtensionContext) : ExactExtension(context) {
         }
     }
 
-    override fun destroyView(view: View) { entries.remove(view) }
+    override fun destroyView(view: View) { entries.remove(view)?.map?.clearCaches() }
 
     override fun viewLifecycle(view: View, event: ViewLifecycle, state: android.os.Bundle?) {
         val entry = entries[view] ?: return
@@ -176,14 +182,207 @@ data class BadgeColorsSpec(val backgroundColor: SchemeColor?, val color: SchemeC
 
 data class BadgeSpec(val label: String, val base: BadgeColorsSpec, val selected: BadgeColorsSpec?)
 
+data class MarkerAnchorSpec(val x: Float, val y: Float) {
+    init {
+        require(x.isFinite() && x in 0f..1f) { "marker anchor x out of [0, 1]: $x" }
+        require(y.isFinite() && y in 0f..1f) { "marker anchor y out of [0, 1]: $y" }
+    }
+    companion object {
+        val DEFAULT_PIN = MarkerAnchorSpec(0.5f, 1.0f)
+    }
+}
+
+data class MarkerImageSpec(
+    val src: String,
+    val width: Float,
+    val height: Float,
+    val anchor: MarkerAnchorSpec,
+    val selected: String?,
+) {
+    init {
+        require(src.isNotEmpty())
+        require(width.isFinite() && width in MarkerImageStyle.MIN_SIZE_DP..MarkerImageStyle.MAX_SIZE_DP)
+        require(height.isFinite() && height in MarkerImageStyle.MIN_SIZE_DP..MarkerImageStyle.MAX_SIZE_DP)
+    }
+}
+
+data class ImageIconKey(
+    val filePath: String,
+    val widthPx: Int,
+    val heightPx: Int,
+    val minTouchPx: Int,
+)
+
+data class MarkerImageAnchors(
+    val anchorU: Float,
+    val anchorV: Float,
+    val infoWindowAnchorV: Float,
+)
+
+data class ResolvedImageDescriptor(
+    val descriptor: BitmapDescriptor,
+    val anchorU: Float,
+    val anchorV: Float,
+    val infoWindowAnchorV: Float,
+)
+
 data class MarkerSpec(
     val id: String,
     val latitude: Double,
     val longitude: Double,
     val title: String?,
     val badge: BadgeSpec?,
-    val zIndex: Float,
-)
+    val image: MarkerImageSpec?,
+    val imageAuthored: Boolean,
+    val zIndex: Double,
+) {
+    val accessibleName: String
+        get() = BadgeStyle.accessibleName(title, if (imageAuthored) null else badge?.label, id)
+}
+
+internal object MarkerImageStyle {
+    const val MIN_SIZE_DP = 1f
+    const val MAX_SIZE_DP = 128f
+    const val SELECTED_SCALE = 1.06f
+    const val MAX_CACHE_ENTRIES = 64
+    const val MAX_WARNINGS = 256
+    const val MAX_DECODE_PIXELS = 4_194_304L // 16 MiB ARGB_8888 intermediate bitmap cap.
+    const val MAX_SOURCE_SIDE = 16_384
+    const val SELECTED_Z_INDEX = Float.MAX_VALUE
+    const val MIN_UNSELECTED_Z_INDEX = -Float.MAX_VALUE
+    val MAX_UNSELECTED_Z_INDEX = SELECTED_Z_INDEX.nextDown()
+
+    private class DecodeBudgetExceeded : RuntimeException()
+
+    /** Preserve representable authored SDK priorities for unselected markers and reserve Float.MAX_VALUE for selection. */
+    fun effectiveZIndex(authoredZ: Double, selected: Boolean): Float {
+        check(MIN_UNSELECTED_Z_INDEX.isFinite() && MAX_UNSELECTED_Z_INDEX.isFinite() && MAX_UNSELECTED_Z_INDEX < SELECTED_Z_INDEX)
+        if (selected) return SELECTED_Z_INDEX
+        if (authoredZ.isNaN()) return 0f
+        val clamped = authoredZ.coerceIn(MIN_UNSELECTED_Z_INDEX.toDouble(), MAX_UNSELECTED_Z_INDEX.toDouble()).toFloat()
+        check(clamped.isFinite() && clamped < SELECTED_Z_INDEX)
+        return clamped
+    }
+
+    /** Bound ImageDecoder target dimensions to the draw target and 4 MP pixel cap without upscaling or rejecting valid strips. */
+    fun chooseTargetSize(srcW: Int, srcH: Int, widthPx: Int, heightPx: Int): Pair<Int, Int>? {
+        require(widthPx > 0 && heightPx > 0)
+        if (srcW <= 0 || srcH <= 0 || srcW > MAX_SOURCE_SIDE || srcH > MAX_SOURCE_SIDE) return null
+        var outW = min(srcW, widthPx)
+        var outH = min(srcH, heightPx)
+        val pixels = outW.toLong() * outH.toLong()
+        if (pixels > MAX_DECODE_PIXELS) {
+            val scale = sqrt(MAX_DECODE_PIXELS.toDouble() / pixels.toDouble())
+            outW = max(1, (outW * scale).toInt())
+            outH = max(1, (outH * scale).toInt())
+            for (step in 0 until 4) {
+                if (outW.toLong() * outH.toLong() <= MAX_DECODE_PIXELS) break
+                if (outW >= outH && outW > 1) outW-- else if (outH > 1) outH--
+            }
+        }
+        check(outW in 1..min(srcW, widthPx) && outH in 1..min(srcH, heightPx) && outW.toLong() * outH.toLong() <= MAX_DECODE_PIXELS)
+        return outW to outH
+    }
+
+    fun jsonDouble(obj: JSONObject, key: String): Double? {
+        val value = obj.opt(key) as? Number ?: return null
+        val d = value.toDouble()
+        return if (d.isFinite()) d else null
+    }
+
+    fun parseAnchor(raw: Any?, warn: (String, String) -> Unit): MarkerAnchorSpec {
+        if (raw == null || raw === JSONObject.NULL) return MarkerAnchorSpec.DEFAULT_PIN
+        val obj = raw as? JSONObject
+        val x = obj?.let { jsonDouble(it, "x") }
+        val y = obj?.let { jsonDouble(it, "y") }
+        if (x == null || y == null || x !in 0.0..1.0 || y !in 0.0..1.0) {
+            warn("img-anchor", "marker image.anchor: expected {x, y} in [0, 1]")
+            return MarkerAnchorSpec.DEFAULT_PIN
+        }
+        return MarkerAnchorSpec(x.toFloat(), y.toFloat())
+    }
+
+    fun parse(raw: Any?, warn: (String, String) -> Unit): Pair<Boolean, MarkerImageSpec?> {
+        if (raw == null || raw === JSONObject.NULL) return false to null
+        val obj = raw as? JSONObject
+        val src = obj?.opt("src") as? String
+        val width = obj?.let { jsonDouble(it, "width") }
+        val height = obj?.let { jsonDouble(it, "height") }
+        if (src.isNullOrEmpty() || width == null || height == null ||
+            width < MIN_SIZE_DP || width > MAX_SIZE_DP || height < MIN_SIZE_DP || height > MAX_SIZE_DP
+        ) {
+            warn("img-spec", "marker image: expected non-empty src and width/height in 1..128")
+            return true to null
+        }
+        val anchor = parseAnchor(obj.opt("anchor"), warn)
+        val rawSel = obj.opt("selected")
+        val selected = when {
+            rawSel == null || rawSel === JSONObject.NULL -> null
+            rawSel is String -> rawSel.ifEmpty { null }
+            else -> {
+                warn("img-sel-type", "marker image.selected: expected string asset path")
+                null
+            }
+        }
+        return true to MarkerImageSpec(src, width.toFloat(), height.toFloat(), anchor, selected)
+    }
+
+    fun computeAnchors(
+        widthPx: Int,
+        heightPx: Int,
+        anchor: MarkerAnchorSpec,
+        minTouchPx: Int,
+    ): MarkerImageAnchors {
+        require(widthPx > 0 && heightPx > 0 && minTouchPx > 0)
+        val bmpW = max(minTouchPx, widthPx)
+        val bmpH = max(minTouchPx, heightPx)
+        val left = (bmpW - widthPx) / 2f
+        val top = (bmpH - heightPx) / 2f
+        val anchorU = ((left + anchor.x * widthPx) / bmpW.toFloat()).coerceIn(0f, 1f)
+        val anchorV = ((top + anchor.y * heightPx) / bmpH.toFloat()).coerceIn(0f, 1f)
+        val infoWindowV = (top / bmpH.toFloat()).coerceIn(0f, 1f)
+        return MarkerImageAnchors(anchorU, anchorV, infoWindowV)
+    }
+
+    fun renderBitmap(
+        file: File,
+        widthPx: Int,
+        heightPx: Int,
+        minTouchPx: Int,
+    ): Bitmap? {
+        require(widthPx > 0 && heightPx > 0 && minTouchPx > 0)
+        // ImageDecoder opens the file once, applies EXIF orientation, and scales directly to the bounded target size.
+        val decoded = try {
+            ImageDecoder.decodeBitmap(ImageDecoder.createSource(file)) { decoder, info, _ ->
+                val (targetW, targetH) = chooseTargetSize(info.size.width, info.size.height, widthPx, heightPx)
+                    ?: throw DecodeBudgetExceeded()
+                decoder.allocator = ImageDecoder.ALLOCATOR_SOFTWARE
+                if (targetW != info.size.width || targetH != info.size.height) {
+                    decoder.setTargetSize(targetW, targetH)
+                }
+            }
+        } catch (_: DecodeBudgetExceeded) {
+            return null
+        } catch (_: IOException) {
+            return null
+        } catch (_: OutOfMemoryError) {
+            return null
+        }
+        return try {
+            val bmpW = max(minTouchPx, widthPx)
+            val bmpH = max(minTouchPx, heightPx)
+            val out = Bitmap.createBitmap(bmpW, bmpH, Bitmap.Config.ARGB_8888)
+            val canvas = Canvas(out)
+            val left = (bmpW - widthPx) / 2f
+            val top = (bmpH - heightPx) / 2f
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+            canvas.drawBitmap(decoded, null, RectF(left, top, left + widthPx, top + heightPx), paint)
+            out
+        } finally {
+            decoded.recycle()
+        }
+    }
+}
 
 data class BadgeKey(
     val label: String,
@@ -440,7 +639,7 @@ private class HostedMapView : MapView {
     }
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
-        owner?.refreshBadges(newConfig)
+        owner?.refreshMarkers(newConfig)
     }
 }
 
@@ -448,6 +647,7 @@ private class HostedMapView : MapView {
 private class OneMap(
     val id: String, val view: MapView, val plain: Boolean, initialProps: JSONObject,
     private var pendingMapType: Int?, val emit: (String, String) -> Unit, val log: (String) -> Unit,
+    val asset: (String) -> File?,
 ) {
     private var map: GoogleMap? = null
     private var props = JSONObject(initialProps.toString())
@@ -456,11 +656,17 @@ private class OneMap(
     private val markers = LinkedHashMap<String, Marker>()
     private val specs = LinkedHashMap<String, MarkerSpec>()
     private val iconCache = LruCache<BadgeKey, Pair<BitmapDescriptor, Float>>(256)
-    private val warnedColors = HashSet<String>()
+    private val imageIconCache = LruCache<ImageIconKey, BitmapDescriptor>(MarkerImageStyle.MAX_CACHE_ENTRIES)
+    private val warned = HashSet<String>()
     private var currentSelected = ""
     private var appliedMapType: Int? = null
     private var savedMapType: Int? = null
     init { check(pendingMapType == null || pendingMapType in MAP_TYPES.values) }
+
+    fun clearCaches() {
+        iconCache.evictAll()
+        imageIconCache.evictAll()
+    }
 
     // Compare authored camera values across reader replacement, independently of the SDK's saved camera.
     fun restore(state: android.os.Bundle?) {
@@ -490,7 +696,8 @@ private class OneMap(
                 applySelection(id, fromUser = true)
                 emit("change", id)
             }
-            specs[id]?.badge != null && specs[id]?.title.isNullOrEmpty()
+            val spec = specs[id]
+            (spec?.image != null || spec?.badge != null) && spec.title.isNullOrEmpty()
         }
         m.setOnMapClickListener {
             if (currentSelected.isNotEmpty()) {
@@ -517,21 +724,27 @@ private class OneMap(
         MapsModule.hatch?.invoke(m)
     }
 
-    fun refreshBadges(config: Configuration) {
+    fun refreshMarkers(config: Configuration) {
         iconCache.evictAll()
+        imageIconCache.evictAll()
+        val assetMemo = HashMap<String, File?>()
         for ((markerId, spec) in specs) {
-            if (spec.badge != null) {
-                markers[markerId]?.let { updateMarkerVisual(it, spec, markerId == currentSelected, config) }
+            if (spec.imageAuthored || spec.badge != null) {
+                markers[markerId]?.let { updateMarkerVisual(it, spec, markerId == currentSelected, config, assetMemo) }
             }
         }
+    }
+
+    private fun warnOnce(key: String, message: String) {
+        if (key in warned || warned.size >= MarkerImageStyle.MAX_WARNINGS) return
+        warned.add(key)
+        log("map $id: $message")
     }
 
     private fun parseColor(raw: String?): SchemeColor? {
         if (raw.isNullOrEmpty()) return null
         val parsed = BadgeStyle.parseCssColor(raw)
-        if (parsed == null && warnedColors.add(raw)) {
-            log("map $id: invalid badge color $raw")
-        }
+        if (parsed == null) warnOnce("color:$raw", "invalid badge color $raw")
         return parsed
     }
 
@@ -559,20 +772,90 @@ private class OneMap(
             val o = list.optJSONObject(i) ?: continue
             val id = o.optString("id")
             if (id.isEmpty()) continue
-            val lat = o.optDouble("latitude")
-            val lon = o.optDouble("longitude")
-            if (lat.isNaN() || lon.isNaN()) continue
-            val z = o.optDouble("zIndex").let { if (it.isNaN()) 0f else it.toFloat() }
+            val lat = MarkerImageStyle.jsonDouble(o, "latitude") ?: continue
+            val lon = MarkerImageStyle.jsonDouble(o, "longitude") ?: continue
+            val z = MarkerImageStyle.jsonDouble(o, "zIndex") ?: 0.0
+            val (imageAuthored, imageSpec) = MarkerImageStyle.parse(o.opt("image"), ::warnOnce)
             out.add(MarkerSpec(
                 id = id,
                 latitude = lat,
                 longitude = lon,
                 title = o.optString("title").ifEmpty { null },
                 badge = parseBadge(o.optJSONObject("badge")),
+                image = imageSpec,
+                imageAuthored = imageAuthored,
                 zIndex = z,
             ))
         }
         return out
+    }
+
+    private fun resolveAssetFile(path: String, memo: MutableMap<String, File?>, refresh: Boolean): File? {
+        if (!refresh && memo.containsKey(path)) return memo[path]
+        return asset(path).also { memo[path] = it }
+    }
+
+    private fun resolveImageIcon(
+        path: String,
+        field: String,
+        spec: MarkerImageSpec,
+        scaled: Boolean,
+        assetMemo: MutableMap<String, File?>,
+    ): ResolvedImageDescriptor? {
+        val density = view.resources.displayMetrics.density.takeIf { it > 0f } ?: 1f
+        val scale = if (scaled) MarkerImageStyle.SELECTED_SCALE else 1f
+        val widthPx = max(1, (spec.width * density * scale).roundToInt())
+        val heightPx = max(1, (spec.height * density * scale).roundToInt())
+        val minTouchPx = max(1, ceil(48f * density).toInt())
+        val anchors = MarkerImageStyle.computeAnchors(widthPx, heightPx, spec.anchor, minTouchPx)
+
+        // Bounded retry (2 attempts): Android may clear the spool copy in cacheDir between asset() and decode.
+        for (attempt in 0..1) {
+            val file = resolveAssetFile(path, assetMemo, refresh = attempt > 0)
+            if (file == null) {
+                warnOnce("img-$field-missing", "marker image.$field: missing or disallowed asset")
+                return null
+            }
+            val key = ImageIconKey(
+                filePath = file.path,
+                widthPx = widthPx,
+                heightPx = heightPx,
+                minTouchPx = minTouchPx,
+            )
+            imageIconCache.get(key)?.let { desc ->
+                return ResolvedImageDescriptor(desc, anchors.anchorU, anchors.anchorV, anchors.infoWindowAnchorV)
+            }
+            val bitmap = MarkerImageStyle.renderBitmap(file, widthPx, heightPx, minTouchPx)
+            if (bitmap != null) {
+                return try {
+                    val desc = BitmapDescriptorFactory.fromBitmap(bitmap)
+                    imageIconCache.put(key, desc)
+                    ResolvedImageDescriptor(desc, anchors.anchorU, anchors.anchorV, anchors.infoWindowAnchorV)
+                } catch (_: Exception) {
+                    bitmap.recycle()
+                    warnOnce("img-$field-decode", "marker image.$field: unreadable or oversized image")
+                    null
+                }
+            }
+            if (attempt == 0 && !file.exists()) continue
+            warnOnce("img-$field-decode", "marker image.$field: unreadable or oversized image")
+            return null
+        }
+        return null
+    }
+
+    private fun imageDescriptor(
+        spec: MarkerImageSpec,
+        selected: Boolean,
+        assetMemo: MutableMap<String, File?>,
+    ): ResolvedImageDescriptor? {
+        if (selected && spec.selected != null) {
+            // Establish that base src decodes before using its selected variant (matching Apple and web).
+            resolveImageIcon(spec.src, "src", spec, scaled = false, assetMemo = assetMemo) ?: return null
+            resolveImageIcon(spec.selected, "selected", spec, scaled = false, assetMemo = assetMemo)?.let { return it }
+            return resolveImageIcon(spec.src, "src", spec, scaled = true, assetMemo = assetMemo)
+        }
+        return resolveImageIcon(spec.src, "src", spec, scaled = selected, assetMemo = assetMemo)
     }
 
     private fun badgeDescriptor(spec: BadgeSpec, selected: Boolean, config: Configuration): Pair<BitmapDescriptor, Float>? {
@@ -591,34 +874,48 @@ private class OneMap(
         }
     }
 
-    private fun updateMarkerVisual(marker: Marker, spec: MarkerSpec, selected: Boolean, config: Configuration = view.resources.configuration) {
+    private fun updateMarkerVisual(
+        marker: Marker,
+        spec: MarkerSpec,
+        selected: Boolean,
+        config: Configuration = view.resources.configuration,
+        assetMemo: MutableMap<String, File?> = HashMap(),
+    ) {
         marker.position = LatLng(spec.latitude, spec.longitude)
         marker.title = spec.title
-        marker.zIndex = spec.zIndex + if (selected) 100000f else 0f
-        if (spec.badge != null) {
+        marker.zIndex = MarkerImageStyle.effectiveZIndex(spec.zIndex, selected)
+        if (spec.imageAuthored) {
+            val icon = spec.image?.let { imageDescriptor(it, selected, assetMemo) }
+            if (icon != null) {
+                marker.setIcon(icon.descriptor)
+                marker.setAnchor(icon.anchorU, icon.anchorV)
+                marker.setInfoWindowAnchor(0.5f, icon.infoWindowAnchorV)
+                return
+            }
+        } else if (spec.badge != null) {
             badgeDescriptor(spec.badge, selected, config)?.let { (icon, infoV) ->
                 marker.setIcon(icon)
                 marker.setAnchor(0.5f, 0.5f)
                 marker.setInfoWindowAnchor(0.5f, infoV)
+                return
             }
-        } else {
-            try { marker.setIcon(BitmapDescriptorFactory.defaultMarker()) } catch (_: Exception) {}
-            marker.setAnchor(0.5f, 1.0f)
-            marker.setInfoWindowAnchor(0.5f, 0.0f)
         }
+        try { marker.setIcon(BitmapDescriptorFactory.defaultMarker()) } catch (_: Exception) {}
+        marker.setAnchor(0.5f, 1.0f)
+        marker.setInfoWindowAnchor(0.5f, 0.0f)
     }
 
-    private fun applySelection(nextSelected: String, fromUser: Boolean) {
+    private fun applySelection(nextSelected: String, fromUser: Boolean, assetMemo: MutableMap<String, File?> = HashMap()) {
         val prev = currentSelected
         currentSelected = nextSelected
         if (prev.isNotEmpty() && prev != nextSelected) {
-            specs[prev]?.let { s -> markers[prev]?.let { updateMarkerVisual(it, s, false) } }
+            specs[prev]?.let { s -> markers[prev]?.let { updateMarkerVisual(it, s, false, assetMemo = assetMemo) } }
             markers[prev]?.hideInfoWindow()
         }
         if (nextSelected.isNotEmpty()) {
             specs[nextSelected]?.let { s ->
                 markers[nextSelected]?.let { m ->
-                    updateMarkerVisual(m, s, true)
+                    updateMarkerVisual(m, s, true, assetMemo = assetMemo)
                     if (!fromUser && !s.title.isNullOrEmpty()) m.showInfoWindow()
                 }
             }
@@ -668,24 +965,35 @@ private class OneMap(
         ) else null
         if (update != null) if (animate) m.animateCamera(update) else m.moveCamera(update)
         val selected = next.optString("selected")
-        if (changed("markers")) {
+        val assetMemo = HashMap<String, File?>()
+        val markersChanged = changed("markers")
+        if (markersChanged) {
             val incoming = parseMarkers(next.optString("markers", "[]"))
-            val nextIds = incoming.mapTo(HashSet()) { it.id }
-            val removed = markers.keys.filter { it !in nextIds }
+            val nextSpecs = LinkedHashMap<String, MarkerSpec>(incoming.size)
+            for (spec in incoming) {
+                nextSpecs.remove(spec.id)
+                nextSpecs[spec.id] = spec
+            }
+            val removed = markers.keys.filter { it !in nextSpecs }
             for (id in removed) {
                 markers.remove(id)?.remove()
                 specs.remove(id)
             }
+            val oldSpecs = HashMap(specs)
+            specs.clear()
+            specs.putAll(nextSpecs)
             val config = view.resources.configuration
-            for (spec in incoming) {
+            for (spec in nextSpecs.values) {
                 val isSelected = spec.id == selected
-                val oldSpec = specs[spec.id]
+                val targetZ = MarkerImageStyle.effectiveZIndex(spec.zIndex, isSelected)
+                val oldSpec = oldSpecs[spec.id]
                 val existing = markers[spec.id]
-                val name = BadgeStyle.accessibleName(spec.title, spec.badge?.label, spec.id)
-                if (existing != null && oldSpec != null && BadgeStyle.accessibleName(oldSpec.title, oldSpec.badge?.label, oldSpec.id) == name) {
-                    specs[spec.id] = spec
+                val name = spec.accessibleName
+                if (existing != null && oldSpec != null && oldSpec.accessibleName == name) {
                     if (oldSpec != spec || isSelected != (spec.id == currentSelected)) {
-                        updateMarkerVisual(existing, spec, isSelected, config)
+                        updateMarkerVisual(existing, spec, isSelected, config, assetMemo)
+                    } else if (existing.zIndex != targetZ) {
+                        existing.zIndex = targetZ
                     }
                 } else {
                     existing?.remove()
@@ -693,22 +1001,31 @@ private class OneMap(
                         .position(LatLng(spec.latitude, spec.longitude))
                         .title(spec.title)
                         .contentDescription(name)
-                        .zIndex(spec.zIndex + if (isSelected) 100000f else 0f)
-                    if (spec.badge != null) {
+                        .zIndex(targetZ)
+                    if (spec.imageAuthored) {
+                        spec.image?.let { imageDescriptor(it, isSelected, assetMemo) }?.let { icon ->
+                            options.icon(icon.descriptor).anchor(icon.anchorU, icon.anchorV).infoWindowAnchor(0.5f, icon.infoWindowAnchorV)
+                        }
+                    } else if (spec.badge != null) {
                         badgeDescriptor(spec.badge, isSelected, config)?.let { (icon, infoV) ->
                             options.icon(icon).anchor(0.5f, 0.5f).infoWindowAnchor(0.5f, infoV)
                         }
                     }
-                    m.addMarker(options)?.let {
-                        it.tag = spec.id
-                        markers[spec.id] = it
-                        specs[spec.id] = spec
+                    val created = m.addMarker(options)
+                    if (created != null) {
+                        created.tag = spec.id
+                        markers[spec.id] = created
+                    } else {
+                        markers.remove(spec.id)
+                        specs.remove(spec.id)
                     }
                 }
             }
+            currentSelected = selected
+        } else if (changed("selected")) {
+            applySelection(selected, fromUser = false, assetMemo = assetMemo)
         }
-        if (changed("selected") || changed("markers")) {
-            applySelection(selected, fromUser = false)
+        if (changed("selected") || markersChanged) {
             markers.forEach { (id, marker) ->
                 if (id == selected && !specs[id]?.title.isNullOrEmpty()) marker.showInfoWindow()
                 else marker.hideInfoWindow()

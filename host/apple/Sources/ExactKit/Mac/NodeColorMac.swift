@@ -5,6 +5,53 @@
 import AppKit
 
 extension NodeView {
+    /// Whether this view draws in the dark appearance. The **owning view's**
+    /// appearance, not `NSAppearance.currentDrawing()`: `currentDrawing()`
+    /// names whatever is drawing at that instant, and colours are not all
+    /// applied inside a draw — a field's `textColor` is assigned in
+    /// `applyStyle`. @ref LLP 1034 D2
+    package var drawsDark: Bool {
+        effectiveAppearance.bestMatch(from: [.aqua, .darkAqua]) == .darkAqua
+    }
+
+    /// The four channels a colour row carries, resolved. A fixed colour is
+    /// the four; a `light-dark()` pair is two fours and this picks one
+    /// (LLP 1034 D1). Anything else is not a colour.
+    package func channels(_ key: String, dark: Bool? = nil) -> [Double]? {
+        style[key].flatMap { $0.channels(dark: dark ?? drawsDark, contrast: drawsHighContrast, elevated: window is SheetWindow, tint: ownTint(for: $0)) }
+    }
+
+    /// Whether any colour on this node is a pair — what says an appearance
+    /// change is something to this view rather than nothing. A paragraph
+    /// with no `text_color` row counts: its ink is the canvas text's (`paragraphSpec`).
+    var hasSchemeColor: Bool {
+        style.values.contains { $0.isSchemeColor || $0.isSchemeGradient || $0.containsSystemColor }
+            || (isParagraph && (style["text_color"] ?? .null) == .null)
+    }
+
+    /// A system colour changed under this view (the accent, LLP 1095 D5):
+    /// what it resolved is applied again, as for an appearance change; an
+    /// untinted symbol follows the accent, so it counts too.
+    func systemColorsChanged() {
+        presenter?.navigation.stackSplit.recolor(self)
+        reapplyColors(repaintNode: hasSchemeColor || hasSymbolLeaf || inlineText.contains(where: { $0.hasSchemeColor }))
+    }
+
+    func reapplyColors(repaintNode: Bool = true) {
+        if repaintNode {
+            paragraphOwner.invalidateText()
+            paragraphOwner.needsDisplay = true
+            applyStyle(style)
+            needsDisplay = true
+        }
+        presenter?.controls.appearanceChanged(self)
+    }
+
+    package func number(_ key: String, _ fallback: CGFloat = 0) -> CGFloat {
+        if let n = style[key]?.number { return CGFloat(n) }
+        return fallback
+    }
+
     /// The colour of row `key` for a face Exact bakes into an image, as `channels` gives it: AppKit
     /// resolves the tint by the nearest accent wherever the node is (`carriedChannels` on UIKit)
     package func carriedChannels(_ key: String, dark: Bool) -> [Double]? { channels(key, dark: dark) }

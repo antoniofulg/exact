@@ -494,6 +494,11 @@ impl Module {
             }
             // `exactHeld` (LLP 1016.000 D9): no clock waits on it.
             request.held = r["held"] == true;
+            request.keepalive = match &r["keepalive"] {
+                Json::Null => false,
+                Json::Bool(b) => *b,
+                _ => return Err(unavailable("keepalive is true or false")),
+            };
             // `exactUploadProgress`: the page sends it with XMLHttpRequest.
             request.upload_progress = r["upload_progress"] == true;
             // `exactStreamOpen` (LLP 1016.000 D12): the page delivers the 2xx head on open.
@@ -533,6 +538,7 @@ impl Module {
             if let Some(why) = request
                 .long_poll_refusal()
                 .or(request.stream_open_refusal())
+                .or(request.keepalive_refusal())
             {
                 return Err(unavailable(why));
             }

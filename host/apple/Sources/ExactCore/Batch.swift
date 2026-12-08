@@ -122,14 +122,29 @@ extension BatchValue {
 }
 
 extension BatchOp {
-    /// An op that changes only where something is drawn and how large: a box (`frame`), a scroller's content
-    /// size (`content`), a field's or box's content box (`fieldContent`), a block's used size (a `block` op, which
-    /// arrives as `unknown` with its payload, LLP 1115.002 D8.2).
+    /// An op that changes only geometry, containing-block bounds, safe-area reach, or inset terms
+    /// without altering hierarchy, style, props, or inertness: `frame`, `content`, `fieldContent`,
+    /// and the kernel's per-node owner/reach/terms ops (`block`, `scrollTerms`, `reach`,
+    /// `holderReach`, `rootOffset`, `ownerCleared`, `edgeScrollers`, `ownerWrites`, `nativeTerms`).
     package var isGeometry: Bool {
         switch op {
         case .frame, .content, .fieldContent: true
-        case .unknown: payload["op"] as? String == "block"
+        case .unknown:
+            switch payload["op"] as? String {
+            case "block", "scrollTerms", "reach", "holderReach", "rootOffset", "ownerCleared",
+                 "edgeScrollers", "ownerWrites", "nativeTerms":
+                true
+            default:
+                false
+            }
         default: false
         }
+    }
+
+    /// A `props` op that sets or clears some of `keys` and nothing else, such as the `value` a field's app writes to
+    /// echo each key typed in it.
+    package func writesOnly(_ keys: String...) -> Bool {
+        op == .props && (!props.isEmpty || !clear.isEmpty)
+            && props.keys.allSatisfy(keys.contains) && clear.allSatisfy(keys.contains)
     }
 }

@@ -806,29 +806,22 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
             reject: release.reject,
             log: { [weak presenter] in presenter?.session?.log($0) }
         ) { [weak self] files, text, url, items, folder in
-            var delivered = false
-            defer { own?.landed(delivered: delivered) }
             own?.starting()
-            guard let self else { return }
+            guard let self else { own?.landed(delivered: false); return }
             // Check again that the taker lives as the loads settle (LLP 1094.002 D3)
             let appSession = presenter.session
-            let stillMounted = self.view(release.target) != nil
             let live = self.takes(release.target)
             if live, let appSession, !files.isEmpty { PastedImages.held(folder, by: appSession) }
             else { try? FileManager.default.removeItem(at: folder) }
-            let docs = live ? files.compactMap { appSession?.mintDocument($0) } : []
-            delivered = live && self.deliver(
-                docs, text, url,
-                types: release.types,
-                items: items,
-                to: release.target,
-                line: release.line
-            )
-            // Send the taker its `dragleave` when the drop failed and its incarnation is still mounted
-            if !delivered, stillMounted, let takerLeave = release.takerLeave {
-                self.leave([takerLeave])
+            let docs = live ? files.compactMap { appSession?.mintHanded($0, "drop") } : []
+            let settled: (Bool) -> Void = { [weak self] delivered in
+                defer { own?.landed(delivered: delivered) }
+                // Send the taker its `dragleave` when the drop failed and its incarnation is still mounted
+                if !delivered, self?.view(release.target) != nil, let takerLeave = release.takerLeave { self?.leave([takerLeave]) }
+                self?.lands([release.target])
             }
-            self.lands([release.target])
+            guard live else { return settled(false) }
+            self.deliver(docs, text, url, types: release.types, items: items, to: release.target, line: release.line, settled: settled)
         }
         // Send the other entered nodes still in the tree their `dragleave` on this turn, after the loads started
         if !release.nonOwnerLeaves.isEmpty {
@@ -1092,7 +1085,7 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         if live, release.rule.allowsAnyFile {
             for path in paths {
                 if let taken = DropItems.acceptedFile(URL(fileURLWithPath: path), rule: release.rule),
-                   let minted = presenter?.session?.mintDocument(taken) { docs.append(minted) }
+                   let minted = presenter?.session?.mintHanded(taken, "drop") { docs.append(minted) }
             }
         }
         let outText = (live && release.rule.allowsText) ? text : ""
@@ -1114,13 +1107,10 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         }
         let (admittedItems, skippedBudget) = DragAccept.filterAndBudgetCustomItems(decoded, reject: release.reject)
         if skippedBudget > 0 { presenter?.session?.log("drop: skipped \(skippedBudget) custom items past the 1 MiB limit") }
-        let delivered = live && deliver(
-            docs, outText, outUrl,
-            types: release.types,
-            items: admittedItems,
-            to: release.target,
-            line: release.line
-        )
+        var taken: Bool?
+        if live { deliver(docs, outText, outUrl, types: release.types, items: admittedItems, to: release.target, line: release.line) { taken = $0 } }
+        // A drop waiting for the batch being applied is taken as the presenter's other waiting events are
+        let delivered = live && taken != false
         if !release.nonOwnerLeaves.isEmpty { leave(release.nonOwnerLeaves) }
         if !delivered {
             if self.view(release.target) != nil, let takerLeave = release.takerLeave { leave([takerLeave]) }
@@ -1432,7 +1422,8 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         for record in records { hear(record.node, 56, record.line + "\n" + record.typesJSON) }
     }
 
-    /// Delivers kind 38 (`drop`) with `[files, text, url, types, items]` (LLP 1094.002 D7)
+    /// Delivers kind 38 (`drop`) with `[files, text, url, types, items]` (LLP 1094.002 D7); `settled` hears
+    /// whether the runner took it, now or after the batch being applied (`Presenter.drop`)
     private func deliver(
         _ files: [String],
         _ text: String,
@@ -1440,11 +1431,13 @@ final class DropTarget: NSObject, DragInTarget, UITextDropDelegate {
         types: [String],
         items: [DragAccept.DecodedCustomItem],
         to node: Node,
-        line: String
-    ) -> Bool {
-        guard !files.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty, takes(node),
-              let json = DragAccept.dropJSON(files: files, text: text, url: url, types: types, items: items) else { return false }
-        return hear(node, 38, line + "\n" + json)
+        line: String,
+        settled: @escaping (Bool) -> Void
+    ) {
+        guard !files.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty, takes(node), view(node) != nil, let presenter,
+              let json = DragAccept.dropJSON(files: files, text: text, url: url, types: types, items: items) else { return settled(false) }
+        own?.starting()
+        presenter.drop(node.id, line + "\n" + json, settled: settled)
     }
 
     @discardableResult

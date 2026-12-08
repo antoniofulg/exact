@@ -524,8 +524,9 @@ macro_rules! canvas_jni {
                 _class: jclass,
                 x: jfloat,
                 y: jfloat,
+                tool: jint,
             ) -> jintArray {
-                let words = with(|h| h.under(x, y)).unwrap_or_else(|| vec![0, 0, 0]);
+                let words = with(|h| h.under(x, y, tool)).unwrap_or_else(|| vec![0, 0, 0]);
                 ints(env, &words)
             }
 
@@ -579,7 +580,8 @@ macro_rules! canvas_jni {
 
             /// The reader's field `id` holds `value` after its edit number
             /// `seq`, with its selection at `start` to `end` (UTF-16
-            /// units): the person's edit, composing text included.
+            /// units): the person's edit, composing text included, and
+            /// `composing` when the field composes after it.
             #[no_mangle]
             pub unsafe extern "system" fn Java_dev_exact_canvas_Native_fieldEdited(
                 env: *mut JNIEnv,
@@ -590,18 +592,20 @@ macro_rules! canvas_jni {
                 value: jstring,
                 start: jint,
                 end: jint,
+                composing: jboolean,
             ) {
                 let value = $crate::canvas::field::text(env, value);
                 let (edit, selection) = (
                     (generation as u32, seq as u32),
                     (start.max(0) as u32, end.max(0) as u32),
                 );
-                with(|h| h.field_edited(id as u32, edit, &value, selection));
+                let composing = composing == JNI_TRUE;
+                with(|h| h.field_edited(id as u32, edit, &value, selection, composing));
             }
 
             /// The reader's field `id` began to compose, holding `value`,
-            /// or its composition ended: told before the edit that began
-            /// or ended it (`Presenter::reader_field_composing`).
+            /// or its composition ended: told before the edit that began it,
+            /// or after any edit that ended it (`Presenter::reader_field_composing`).
             #[no_mangle]
             pub unsafe extern "system" fn Java_dev_exact_canvas_Native_fieldComposing(
                 env: *mut JNIEnv,
@@ -724,19 +728,22 @@ macro_rules! canvas_jni {
                 y: jfloat,
                 tool: jint,
                 at: jlong,
+                crossing: jint,
             ) -> jintArray {
-                with(|h| h.touch(action, x, y, tool, at)).flatten().map_or(std::ptr::null_mut(), |words| ints(env, &words))
+                with(|h| h.touch(action, x, y, tool, at, crossing)).flatten().map_or(std::ptr::null_mut(), |words| ints(env, &words))
             }
 
             /// Whether a touch is down on the view, before the reader routes
-            /// it (`touching`). Whether a replacement waited for the lift.
+            /// it, and the tool type of its down (`touching`). Whether a turn
+            /// is wanted.
             #[no_mangle]
             pub unsafe extern "system" fn Java_dev_exact_canvas_Native_touching(
                 _env: *mut JNIEnv,
                 _class: jclass,
                 on: jboolean,
+                tool: jint,
             ) -> jboolean {
-                flag(with(|h| h.touching(on == JNI_TRUE)).unwrap_or(false))
+                flag(with(|h| h.touching(on == JNI_TRUE, tool)).unwrap_or(false))
             }
 
             /// A finger past the touch's first (0 down, 1 up, 2 move, 3
@@ -771,8 +778,9 @@ macro_rules! canvas_jni {
                 what: jint,
                 x: jfloat,
                 y: jfloat,
+                tool: jint,
             ) {
-                with(|h| h.surface(serial as u32, what, x, y));
+                with(|h| h.surface(serial as u32, what, x, y, tool));
             }
 
             /// What the reader is told of the app's bars (LLP 1115.001
@@ -800,8 +808,9 @@ macro_rules! canvas_jni {
                 what: jint,
                 x: jfloat,
                 y: jfloat,
+                tool: jint,
             ) {
-                with(|h| h.bar(which, what, x, y));
+                with(|h| h.bar(which, what, x, y, tool));
             }
 
             /// What the reader is told of the accessibility tree (LLP

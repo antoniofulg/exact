@@ -119,7 +119,7 @@ impl CharCluster {
                 }
 
                 let decomposer = analysis_data_sources.decomposing_normalizer();
-                let decomp = decomposer.decompose(self.chars[0].ch);
+                let decomp = decomposer.as_borrowed().decompose(self.chars[0].ch);
                 match decomp {
                     Decomposed::Default | Decomposed::Singleton(_) => {
                         return None;

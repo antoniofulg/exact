@@ -23,18 +23,22 @@ mod preload;
 mod reach;
 mod receipt;
 mod sandbox;
+mod web_only;
 mod widgets;
 mod windows_resources;
 
 pub use compat::{
     appdrop_origin_json, check_appdrop_signing_json, compatibility_digest, compatibility_id,
     compatibility_id_pinned, compatibility_id_sources, compatibility_id_sources_with_entries,
-    Compat,
+    compatibility_id_with_host, Compat, HostSpec,
 };
 /// Whether a source's type declares the host work it hands out (LLP 1047.001
 /// D12), for a build script's call of [`compatibility_id`].
 pub use exact_runner::hands_out_work;
 pub use link::{ahead, apple_link, take_linked};
+/// Cargo's rustc wrapper for build-host and target-cfg replay (`exact-bake compat`).
+pub use path_crates::host::{rustc_for_compat, TargetCfg, BUILD_HOST_RUSTC, TARGET_CFG_RUSTC};
+pub use path_crates::DataCrateReplay;
 pub use receipt::{plan_graph, plan_graph_entry, write_development_artifacts};
 pub use windows_resources::link_windows_resources;
 

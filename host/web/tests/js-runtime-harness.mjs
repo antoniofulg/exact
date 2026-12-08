@@ -2,7 +2,7 @@
 // run, beside stand-ins for the rest (stand-ins.mjs). A suite writes its own stubs into `dir` before it imports
 // anything from there: the loader reads the directory once.
 import { afterAll } from 'bun:test';
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -31,14 +31,18 @@ export function runtimeHarness() {
   afterAll(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(dir);
   // The suite writes its own ts-data.js (js-runtime.test.mjs).
-  stageRuntime(dir, REAL, STATED, ['ts-data.js']);
+  stageRuntime(dir, [...REAL, 'shared.js'], STATED, ['ts-data.js']);
   // A view transition that holds every tree update (shared.js's commit returns before its callback).
-  writeFileSync(resolve(dir, 'shared.js'), 'export const commit = (tail) => { globalThis.heldTail = tail; return true; };');
+  renameSync(resolve(dir, 'shared.js'), resolve(dir, 'shared-runtime.js'));
+  writeFileSync(resolve(dir, 'shared.js'), "export * from './shared-runtime.js';\nexport { commit } from './shared-commit.js';\n");
+  const stageCommit = (at, commit) => writeFileSync(resolve(at, 'shared-commit.js'), `export const commit = ${commit};\n`);
+  stageCommit(dir, '(tail) => { globalThis.heldTail = tail; return true; }');
   writeFileSync(resolve(dir, 'presence-glue.js'), 'globalThis.exact.presence = () => ({ before() {}, after() {}, exit() {} });');
   /** A copy of the runtime for one test (`tag`), so what that test sets reaches no other. */
-  const freshRuntime = tag => {
+  const freshRuntime = (tag, sharedCommit) => {
     const own = resolve(root, `web-js-${tag}`);
     cpSync(dir, own, { recursive: true });
+    if (sharedCommit) stageCommit(own, sharedCommit);
     return import(resolve(own, 'rt.js'));
   };
   return { root, dir, freshRuntime };

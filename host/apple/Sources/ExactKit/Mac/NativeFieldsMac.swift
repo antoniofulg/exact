@@ -136,6 +136,7 @@ extension NodeView {
         field.bezelStyle = standard.bezelStyle
         field.drawsBackground = bezel && standard.drawsBackground
         field.backgroundColor = bezel ? standard.backgroundColor : .clear
+        field.applyExactControlSize(native ? style["control_size"]?.string : nil)
         field.focusRingType = outlineNone || (native && fieldInCell) || themed ? .none : native ? .default : .exterior
         restyleFieldFocus()
         syncFieldSide()
@@ -157,10 +158,30 @@ extension NodeView {
         if field.alignment != fieldAlignment { field.alignment = fieldAlignment }
         if field.baseWritingDirection != fieldBaseDirection { field.baseWritingDirection = fieldBaseDirection }
     }
+    /// Applies authored `-exact-control-size` to a field lent to the window's
+    /// toolbar or an alert, capturing its pristine size and font on first
+    /// override and restoring both when cleared (LLP 1069.011.001 D8).
+    func applyLentFieldControlSize() {
+        guard pageField != nil, let field else { return }
+        let authored = isNativeTextControl ? style["control_size"]?.string : nil
+        let sizeChanged = field.applyExactControlSize(authored)
+        let fontChanged = field.applyExactControlSizeFont(authored)
+        if fontChanged, let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText(), let font = field.font {
+            editor.font = font
+        }
+        if sizeChanged || fontChanged {
+            field.invalidateIntrinsicContentSize()
+            if let stack = field.superview as? NSStackView {
+                stack.setFrameSize(stack.fittingSize)
+            }
+            field.needsDisplay = true
+        }
+    }
     /// A field lent to the toolbar or an alert, which no page chrome styles:
-    /// its side and base, its editor's text too (LLP 1001 §1).
+    /// its control size, side and base, its editor's text too (LLP 1001 §1, LLP 1069.011.001 D8).
     func styleLentFieldSide() {
         guard pageField != nil, let field else { return }
+        applyLentFieldControlSize()
         syncFieldSide()
         if let editor = field.currentEditor() as? NSTextView, !editor.hasMarkedText() {
             applyBaseDirection(to: editor)
@@ -359,13 +380,19 @@ extension NodeView {
         applyStyle(style)
         applyProps(set: [:], clear: [])
     }
-    /// What the page says of the field the toolbar hosts: its placeholder
-    /// and its names. Everything else of it is AppKit's.
+    /// What the page says of the field the toolbar hosts: its control size,
+    /// placeholder and names. Everything else of it is AppKit's.
     func syncBarField() {
         guard pageField != nil, let bar = field else { return }
+        if !(bar is NSSearchField) || bar.window != nil { applyLentFieldControlSize() }
         if let words = props["placeholder"], !words.isEmpty, bar.placeholderString != words { bar.placeholderString = words }
         if bar.accessibilityIdentifier() != props["testId"] ?? "" { bar.setAccessibilityIdentifier(props["testId"]) }
         if bar.accessibilityLabel() != authoredLabel { bar.setAccessibilityLabel(authoredLabel) }
+    }
+    /// AppKit's `controlSize` on a native single-line field, for `layout <id>`.
+    var fieldControlSizeObservation: String? {
+        guard let field, isNativeTextControl else { return nil }
+        return field.controlSize.exactName
     }
 }
 #endif

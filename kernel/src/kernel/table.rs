@@ -122,4 +122,14 @@ impl Kernel {
         let tree = self.layout.as_deref().and_then(LayoutMirror::tree_ref)?;
         tree.table_size(self.arena.slot_of(view)?)
     }
+
+    /// Whether `view` lays out in a non-scrollport table formatting context
+    /// (`table` without an authored `display`, or a row group, row or cell
+    /// placed by a table or anonymous table; `caption` and blockified parts
+    /// return `false`).
+    pub fn is_table_box(&self, view: ViewId) -> bool {
+        self.arena
+            .slot_of(view)
+            .is_some_and(|slot| crate::style::table::is_table_box(&self.arena, slot))
+    }
 }

@@ -40,7 +40,7 @@ use exact_kernel::{
 };
 use exact_plan::EventKind;
 use exact_runner::DataSource;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// Whether `node` is `ancestor` or inside it.
 fn within(kernel: &Kernel, node: ViewId, ancestor: ViewId) -> bool {
@@ -218,10 +218,17 @@ impl<D: DataSource> Host<D> {
             let popovers = kernel.preorder_where(&self.runner.roots(), |_, props| {
                 props.str(PropId::Popover).is_some()
             });
+            // A closed one that holds a shown one (the menu a shell shows in
+            // its own window, with a tooltip written in it) keeps its box,
+            // out of flow and never drawn, for the shown one to lie in.
+            let shown = &self.navigation.shown_popovers;
+            let holders: BTreeSet<ViewId> = (shown.iter())
+                .flat_map(|id| std::iter::successors(Some(*id), |id| kernel.node(*id)?.parent))
+                .collect();
             wanted.extend(
                 popovers
                     .into_iter()
-                    .filter(|id| !self.navigation.shown_popovers.contains(id))
+                    .filter(|id| !holders.contains(id))
                     .map(|id| (id, HostCover::Whole)),
             );
         }
@@ -368,9 +375,7 @@ impl<D: DataSource> Host<D> {
                             (safe[3] - sheet_margin).max(0.0),
                         ];
                         bands.insert(*route, cover);
-                        let fitted = modal
-                            .props
-                            .str(PropId::NavigationDetent)
+                        let fitted = crate::presenter::sheet_detent(&modal)
                             .is_some_and(|d| d.split_whitespace().any(|w| w == "fit-content"));
                         sheet_modals.insert(
                             *route,

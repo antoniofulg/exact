@@ -2,6 +2,7 @@ import { test, expect } from 'bun:test';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { open } from './test/lsp.mjs';
+import { need } from '../../scripts/coverage.mjs';
 import { project, ready } from './mapper.test.mjs';
 import { transform } from './mapper.js';
 
@@ -99,3 +100,15 @@ test('every tag and attribute the compiler reports in caltrain and the starter h
     for (const c of Object.values(counts)) expect(c.missing).toEqual([]);
   } finally { server.close(); p.end(); }
 }, 120_000);
+
+const contractMissing = Bun.which(contract)
+  ? null
+  : `no contract binary at ${contract}; build with cargo build -p contract --bin contract or set EXACT_CONTRACT`;
+need('fixture', contractMissing)('optional boolean ARIA attributes map union vocabulary types to nullable TypeScript types', () => {
+  const out = transform('app.contract', 'component App\n  view\n    button "Go" aria-expanded=none aria-pressed=none\n', { contract });
+  expect(out.diagnostics).toEqual([]);
+  expect(out.text).toContain('"aria-expanded"?: boolean | null;');
+  expect(out.text).toContain('"aria-pressed"?: string | boolean | null;');
+  expect(out.text).toContain('"aria-invalid"?: string | boolean | null;');
+  expect(out.text).toContain('"disabled"?: boolean;');
+});

@@ -24,10 +24,17 @@ package final class ScrollportHolder: UIView {
     @available(*, unavailable)
     package required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    // A touch goes to its bars in their paint order, and one on none of them to the scroll view beneath
+    // Send touches to bars in paint order, then to the scroll view beneath
+    // Allow D12 `region` bars outside the scrollport bounds to hit-test in the owner's bar region
     package override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        guard !isHidden, isUserInteractionEnabled, self.point(inside: point, with: event) else { return nil }
-        return NodeView.hitChildren(in: self, at: point, with: event)
+        guard !isHidden, isUserInteractionEnabled else { return nil }
+        if self.point(inside: point, with: event) {
+            return NodeView.hitChildren(in: self, at: point, with: event)
+        }
+        for bar in bars.reversed().compactMap(\.view) where bar.isRegionBar {
+            if let hit = bar.hitTest(convert(point, to: bar), with: event) { return hit }
+        }
+        return nil
     }
 }
 
@@ -98,12 +105,34 @@ package enum ScrollportBars {
             }
         }
         holder.bars = bars.map(ScrollportHolder.Bar.init)
+        holder.clipsToBounds = !bars.contains(where: \.isRegionBar)
         if bars.isEmpty, holder.subviews.isEmpty {
             holder.removeFromSuperview()
             parent.scrollportHolder = nil
         } else {
             raise(in: parent)
         }
+    }
+}
+
+extension NodeView {
+    /// Whether this box is a D12 `region` bar placed in its owner's native bar layout region.
+    package var isRegionBar: Bool {
+        style["safe_area_bar"]?.string?.split(separator: " ").contains("region") == true
+    }
+
+    /// Hit-tests direct D12 `region` bar children when a touch falls outside this box's border box.
+    package func hitRegionBars(at point: CGPoint, with event: UIEvent?) -> UIView? {
+        if let holder = scrollportHolder, !holder.isHidden, holder.isUserInteractionEnabled {
+            let p = convert(point, to: holder)
+            for bar in holder.bars.reversed().compactMap(\.view) where bar.isRegionBar {
+                if let hit = bar.hitTest(holder.convert(p, to: bar), with: event) { return hit }
+            }
+        }
+        for bar in childNodes.reversed() where bar.isRegionBar && bar.superview === container {
+            if let hit = bar.hitTest(convert(point, to: bar), with: event) { return hit }
+        }
+        return nil
     }
 }
 #endif

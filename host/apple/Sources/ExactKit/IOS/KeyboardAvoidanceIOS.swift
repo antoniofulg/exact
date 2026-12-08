@@ -34,26 +34,34 @@ extension Presenter {
             if let waiting = cur as? NodeView, waiting.scrollDormant { waiting.needScroll(); target = waiting.scrollView }
             if let sv = target {
                 visited.insert(ObjectIdentifier(sv))
-                // A grouped list's collection view puts back the offset it
-                // had in the layout that follows a change of its size or
-                // insets (`_restoreOrAdjustContentOffset…`), and the bar's
-                // large title collapsing as it scrolls is one: it went back
-                // to its top under the keys. Each pass lays the window out,
-                // so the next one sees what that restored, until it holds;
-                // and the rows of the cells it brought in are carried there
-                // (a cell kept from before the keys came up showed empty).
-                for _ in 0..<(sv is GroupedScroller ? 3 : 1) {
-                    let moved: Bool
-                    if sv.writerHolds, let owner = scrollingNode(of: sv) {
-                        moved = showWriterHeld(node, rect: rect, in: sv, owner: owner, keep: nearest && rect == nil)
-                    } else {
-                        moved = show(node, rect: rect, in: sv, keep: nearest && rect == nil, covered: pinnedCover(over: sv, field: node))
+                // Skip revealing while an active drag, fling, animation, or zoom moves this scroller (a still touch without panning still reveals)
+                let active: Bool = {
+                    if sv.isDragging || sv.isDecelerating || sv.isZooming || sv.isZoomBouncing { return true }
+                    if #available(iOS 17.4, tvOS 17.4, *) { return sv.isScrollAnimating || sv.isZoomAnimating }
+                    return false
+                }()
+                if !active {
+                    // A grouped list's collection view puts back the offset it
+                    // had in the layout that follows a change of its size or
+                    // insets (`_restoreOrAdjustContentOffset…`), and the bar's
+                    // large title collapsing as it scrolls is one: it went back
+                    // to its top under the keys. Each pass lays the window out,
+                    // so the next one sees what that restored, until it holds;
+                    // and the rows of the cells it brought in are carried there
+                    // (a cell kept from before the keys came up showed empty).
+                    for _ in 0..<(sv is GroupedScroller ? 3 : 1) {
+                        let moved: Bool
+                        if sv.writerHolds, let owner = scrollingNode(of: sv) {
+                            moved = showWriterHeld(node, rect: rect, in: sv, owner: owner, keep: nearest && rect == nil)
+                        } else {
+                            moved = show(node, rect: rect, in: sv, keep: nearest && rect == nil, covered: pinnedCover(over: sv, field: node))
+                        }
+                        guard moved else { break }
+                        guard sv is GroupedScroller else { continue }
+                        carryRows(laying: sv)
+                        sv.window?.layoutIfNeeded()
+                        carryRows(laying: sv)
                     }
-                    guard moved else { break }
-                    guard sv is GroupedScroller else { continue }
-                    carryRows(laying: sv)
-                    sv.window?.layoutIfNeeded()
-                    carryRows(laying: sv)
                 }
                 nearest = false
             }
@@ -359,7 +367,7 @@ extension Presenter {
         let insets = sv.adjustedContentInset
         guard abs(target.y - sv.contentOffset.y) > 0.5 || abs(target.x - sv.contentOffset.x) > 0.5 else { return false }
         let o = PixelGrid.offset(target, in: sv)
-        guard o != sv.contentOffset else { return false }
+        guard !PixelGrid.same(o, sv.contentOffset, in: sv) else { return false }
         ScrollView.writingOffset { sv.contentOffset = o }
         // The bar's large title collapsing as the list scrolls changes its
         // insets inside this assignment, and UIKit moves the offset on by the
@@ -368,7 +376,7 @@ extension Presenter {
         // asked for, within the new insets, is the least.
         if sv.adjustedContentInset != insets {
             let held = PixelGrid.offset(o, in: sv)
-            if held != sv.contentOffset { ScrollView.writingOffset { sv.contentOffset = held } }
+            if !PixelGrid.same(held, sv.contentOffset, in: sv) { ScrollView.writingOffset { sv.contentOffset = held } }
         }
         return true
     }
@@ -587,8 +595,9 @@ package final class PinnedRoom {
             guard let sv = room.scroll, !sv.writerHolds else { continue }
             sv.contentInset.bottom -= room.added
             let high = max(-sv.adjustedContentInset.top, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height)
-            if sv.contentOffset.y > high {
-                ScrollView.writingOffset { sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: high), in: sv) }
+            if !sv.scrollsItself, sv.contentOffset.y > high {
+                let target = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: high), in: sv)
+                if !PixelGrid.same(sv.contentOffset, target, in: sv) { ScrollView.writingOffset { sv.contentOffset = target } }
             }
         }
         grown = kept

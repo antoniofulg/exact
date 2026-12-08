@@ -1,4 +1,4 @@
-import { glueCase, glueNode } from './glue-fixture.mjs';
+import { glueCase, glueDeclarations } from './glue-fixture.mjs';
 import { hostFixtureFile as readFileSync } from './glue-fixture.mjs';
 // A `contextmenu` in a real browser (LLP 1021 §5.1; issues/closed/20261012-web-an-exact-contextmenu-inside-a.md): a
 // right-click, or on a Mac a Control-click, runs the nearest handler, which hides the browser's own menu only by
@@ -531,24 +531,24 @@ check('popover commands preserve HTML source, focus, idempotence and toggle coal
 check('wasm popover and focus commands preserve authored order', async () => {
   const glue = readFileSync(resolve(ROOT, 'host/web/glue.js'), 'utf8');
   const dispatch = glueCase(glue, 'command');
-  const drain = glueNode(glue, node => node.type === 'ForOfStatement' && node.right.name === 'focusCommands' && glue.slice(node.start, node.end).includes('popoverCommand') && node);
+  const commands = glueDeclarations(glue, ['focusCommands', 'needsLayout', 'runCommand', 'runQueuedCommands']);
   const browser = await suiteBrowser();
   try {
     const page = await browser.newPage();
     await page.setContent('<main id="root"><button id="trigger">Menu</button><div popover="auto" id="menu"><input id="first" autofocus></div></main>');
     const navigation = readFileSync(resolve(ROOT, 'host/web/navigation.js')).toString('base64');
-    const result = await page.evaluate(async ({ navigation, dispatch, drain }) => {
+    const result = await page.evaluate(async ({ navigation, commands, dispatch }) => {
       const { popoverCommand, runFocusCommands, inertAncestor } = await import('data:text/javascript;base64,' + navigation);
       const root = document.getElementById('root'), log = message => { throw new Error(message); };
       const apply = new Function('ops', 'root', 'popoverCommand', 'runFocusCommands', 'inertAncestor', 'log',
-        'const host = { inputReady: true }, focusCommands = []; for (const op of ops) { switch ("command") { ' + dispatch + ' } } ' + drain);
+        commands + '; const host = { inputReady: true }, domCommands = []; let firstRelativeScroll = Infinity; for (const op of ops) { switch ("command") { ' + dispatch + ' } } runQueuedCommands(domCommands, firstRelativeScroll);');
       const command = (name, ...args) => ({ name, args });
       const run = ops => { apply(ops, root, popoverCommand, runFocusCommands, inertAncestor, log); return document.activeElement.id; };
       const forward = run([command('focus', 'trigger'), command('showPopover', 'menu')]);
       document.getElementById('menu').hidePopover();
       const reverse = run([command('showPopover', 'menu'), command('focus', 'trigger')]);
       return [forward, reverse];
-    }, { navigation, dispatch, drain });
+    }, { navigation, commands, dispatch });
     expect(result).toEqual(['first', 'trigger']);
   } finally { await browser.close(); }
 }, 60000);

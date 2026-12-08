@@ -5,10 +5,11 @@
 //! 60px)"`. A colour is `"#rrggbb"` (`"#rrggbbaa"` when
 //! translucent), `"light-dark(#…, #…)"`, or the CSS text of a wide or profiled
 //! colour. An enum is its CSS name, a vector is `[x, y]`, and a clip path is
-//! its canonical text. The engine's and the grid's rows are named, not spelled.
+//! its canonical text. A held press's transition is written as a shorthand.
 
 use crate::json::{num, quote};
 use exact_kernel::{Color, ColorValue, Dimension, Edge, RowValue, StyleId};
+use exact_motion::{TimingFunction, TransitionProperty, Transitions};
 use std::fmt::Write as _;
 
 /// Row `row`'s value `v`, as JSON text, onto `out`.
@@ -141,6 +142,9 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
         RowValue::RotateAxis(a) => quote(&a.css(), out),
         RowValue::SymbolPalette(p) => quote(&p.css(), out),
         RowValue::ShapeOutside(p) => quote(&p.css(), out),
+        RowValue::Transitions(t) if row == StyleId::PressTransition => {
+            quote(&press_transition_css(t), out)
+        }
         RowValue::Transitions(_) => quote("(transition)", out),
         RowValue::Paint(p) => quote(&p.css(), out),
         RowValue::DashArray(d) => quote(&d.css(), out),
@@ -156,9 +160,54 @@ pub fn row_json(row: StyleId, v: RowValue<'_>, out: &mut String) {
     }
 }
 
+fn press_transition_css(transitions: &Transitions) -> String {
+    if transitions.0.is_empty() {
+        return "none".into();
+    }
+    let mut css = String::new();
+    for (index, transition) in transitions.0.iter().enumerate() {
+        if index != 0 {
+            css.push_str(", ");
+        }
+        let duration = num(transition.duration);
+        let property = match transition.property {
+            TransitionProperty::Property(property) => property.name(),
+            shorthand => shorthand.css_name(),
+        };
+        let timing = match &transition.timing {
+            TimingFunction::Easing(easing) => easing.css(),
+            TimingFunction::Spring(config) => format!(
+                "-exact-spring({}, {}, {})",
+                num(config.stiffness),
+                num(config.damping),
+                num(config.mass)
+            ),
+        };
+        let _ = write!(css, "{property} {duration}s {timing}");
+        if transition.delay != 0.0 {
+            let _ = write!(css, " {}s", num(transition.delay));
+        }
+    }
+    css
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_held_transition_round_trips_its_author_property_names() {
+        exact_motion::link_transitions();
+        let authored = Transitions::parse("-exact-tint-color 120ms ease-out").unwrap();
+        let mut json = String::new();
+        row_json(
+            StyleId::PressTransition,
+            RowValue::Transitions(&authored),
+            &mut json,
+        );
+        let text: String = serde_json::from_str(&json).unwrap();
+        assert_eq!(Transitions::parse(&text), Ok(authored), "{text}");
+    }
 
     #[test]
     fn an_unbounded_maximum_prints_none_as_css_does() {

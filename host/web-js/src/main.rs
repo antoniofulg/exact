@@ -98,7 +98,7 @@ impl std::ops::Deref for TestDir {
     }
 }
 
-const USAGE: &str = "usage: exact-web-js js <app.contract | app.plan> -o <dir> [--dump] [--sites] [--dev-reload] [--sizes] [--app <dir>] [--entries <dir>] [--app-types] [--frame <file>]\n       exact-web-js normalize-grants <file>\n       exact-web-js design <app.contract> <design text file, or - for stdin>\n       exact-web-js design-serve <app.contract>\n       exact-web-js inspect-table <app.plan> <out.json>\n       exact-web-js declarations <app.plan> -o <dir> --app <dir> [--entries <dir>] --rust-sources <JSON array> [--app-types] [--web]";
+const USAGE: &str = "usage: exact-web-js js <app.contract | app.plan> -o <dir> [--dump] [--sites] [--dev-reload] [--sizes] [--app <dir>] [--entries <dir>] [--app-types] [--frame <file>] [--answers <file>]\n       exact-web-js normalize-grants <file>\n       exact-web-js design <app.contract> <design text file, or - for stdin>\n       exact-web-js design-serve <app.contract>\n       exact-web-js inspect-table <app.plan> <out.json>\n       exact-web-js declarations <app.plan> -o <dir> --app <dir> [--entries <dir>] --rust-sources <JSON array> [--app-types] [--web]";
 
 /// `inspect-table <app.plan> <out.json>` (LLP 1122 T2b, the JS target): the
 /// plan's inspect table (inspect.rs), made when the dev loop is first asked
@@ -776,6 +776,10 @@ fn main() -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
+    let answers_path = match path_opt("--answers") {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
     let rust_sources = opt("--rust-sources")
         .map(|s| {
             serde_json::from_str::<Vec<String>>(&s).map_err(|e| format!("--rust-sources: {e}"))
@@ -787,7 +791,7 @@ fn main() -> ExitCode {
         .filter(|a| {
             let option = matches!(
                 a.as_str(),
-                "--app" | "--frame" | "--entries" | "--rust-sources"
+                "--app" | "--frame" | "--entries" | "--answers" | "--rust-sources"
             );
             let dropped = skip || option;
             skip = option;
@@ -1035,7 +1039,20 @@ fn main() -> ExitCode {
     if dump {
         dump_plan(&plan);
     }
-    match emit::emit(&plan, sites, dev_reload) {
+    let baked_answers = match answers_path.as_deref() {
+        Some(path) => match std::fs::read(path)
+            .map_err(|e| format!("{}: {e}", path.display()))
+            .and_then(|bytes| contract::web_bake::BakedAnswers::decode(&bytes, &plan))
+        {
+            Ok(answers) => Some(answers),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(1);
+            }
+        },
+        None => None,
+    };
+    match emit::emit_with_answers(&plan, sites, dev_reload, baked_answers.as_ref()) {
         Ok(out_files) => {
             let put =
                 |n: &str, b: &[u8]| std::fs::write(dir.join(n), b).map_err(|e| format!("{n}: {e}"));

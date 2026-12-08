@@ -75,23 +75,6 @@ extension DialogSheetController {
         host?.presenter?.navigation.dialogBarCovers(for: dialog) ?? []
     }
 
-    /// Sample UIKit's `OwnerUpdateIOS` for this dialog sheet, translating the
-    /// controller-root sample into `scroller`'s already-inset content rect (zeroing `band`, stripping
-    /// the cleared safe area from `margins.root`, and shifting `bounds`, `keyboard`, `regions`,
-    /// `segments`, `barRegions`, and `windowMap` to the dialog block's coordinate space).
-    func sampleDialogOwnerUpdate() -> OwnerUpdateIOS? {
-        guard !topLayer, let presenter = host?.presenter, let view = viewIfLoaded, view.window != nil else { return nil }
-        var update = OwnerUpdateIOS.sample(controller: self, view: view, session: presenter.session?.view)
-        let inset = scroller.adjustedContentInset
-        let contentSize = CGSize(
-            width: max(0, scroller.bounds.width - inset.left - inset.right),
-            height: max(0, scroller.bounds.height - inset.top - inset.bottom)
-        )
-        update.insetContentSpace(by: inset, size: contentSize, insetsMarginsFromSafeArea: view.insetsLayoutMarginsFromSafeArea)
-        update.holdsEditor = presenter.ownsKeyboard(in: scroller)
-        return update
-    }
-
     private func makeFitInputs(
         dialog: NodeView,
         sheetMax: CGFloat
@@ -532,12 +515,6 @@ extension DialogSheets {
         return entry.controller.fittedPublication(block: block)
     }
 
-    func ownerUpdate(for dialogID: UInt32) -> OwnerUpdateIOS? {
-        guard let entry = entries.first(where: { $0.dialog.id == dialogID && !$0.closing }),
-              !entry.controller.topLayer else { return nil }
-        return entry.controller.sampleDialogOwnerUpdate()
-    }
-
     func rollbackFittedPublications() {
         for entry in entries { entry.controller.rollbackFittedPublication() }
     }
@@ -545,6 +522,8 @@ extension DialogSheets {
     func commitFittedPublications() {
         for entry in entries { entry.controller.commitFittedPublication() }
     }
+
+    var hasClearedFitUnsettled: Bool { !pendingUnsettledClears.isEmpty }
 
     func takeClearedFitUnsettled() -> [UInt32] {
         guard !pendingUnsettledClears.isEmpty else { return [] }

@@ -98,6 +98,12 @@ pub(super) fn fetch_failure(e: ibex2::boundary::HostError, abort: &AbortControll
     }
 }
 
+pub(super) fn http_option_refusal(r: &Request) -> Option<&'static str> {
+    r.timeout_refusal()
+        .or(r.keepalive_refusal())
+        .or(r.long_poll_refusal())
+}
+
 /// Validate HTTP syntax before either a transport or a driver fixture can answer.
 pub(super) fn request_refusal(request: &Request) -> Option<&'static str> {
     if !request.url.starts_with("http://") && !request.url.starts_with("https://") {

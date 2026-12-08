@@ -31,16 +31,17 @@ final class ReachIOSTests: XCTestCase {
             reached += 1
             XCTAssertTrue(node.clipsToBounds, "\(edge): the box clips its other axis")
             node.setReach(edge.reach(band))
-            XCTAssertEqual(edge == .top ? scroll.frame.minY : scroll.frame.maxY, edge == .top ? -band : node.laidOutBox.height + band, "\(edge)")
+            XCTAssertEqual(edge == .top ? scroll.frame.minY - node.laidOutBox.minY : scroll.frame.maxY - node.laidOutBox.maxY,
+                           edge == .top ? -band : band, "\(edge)")
             XCTAssertFalse(node.clipsToBounds, "\(edge): the box's own clip would cut the reached strip off")
             ScrollInsetsIOS.write(scroll, in: owner, terms: .init(reach: edge.edges(band)), rows: .init())
             owner.layoutIfNeeded()
             XCTAssertEqual(edge == .top ? scroll.safeAreaInsets.top : scroll.safeAreaInsets.bottom, band, accuracy: 0.5, "\(edge): UIKit propagates real safeAreaInsets")
             if edge == .top {
-                XCTAssertEqual(scroll.convert(CGPoint.zero, to: node).y, 0, accuracy: 0.5, "the content's top is the box's")
+                XCTAssertEqual(scroll.convert(CGPoint.zero, to: node).y, node.laidOutBox.minY, accuracy: 0.5, "the content's top is the box's")
             } else {
                 scroll.contentOffset.y = scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height
-                XCTAssertEqual(scroll.convert(CGPoint(x: 0, y: scroll.contentSize.height), to: node).y, node.laidOutBox.height, accuracy: 0.5,
+                XCTAssertEqual(scroll.convert(CGPoint(x: 0, y: scroll.contentSize.height), to: node).y, node.laidOutBox.maxY, accuracy: 0.5,
                                "the content's end is the box's")
             }
             node.setReach(.zero)
@@ -108,10 +109,10 @@ final class ReachIOSTests: XCTestCase {
             let band = edge.band(owner)
             guard band >= 10 else { continue }
             reached += 1
-            let point = CGPoint(x: 20, y: edge == .top ? -band / 2 : node.bounds.height + band / 2)
-            XCTAssertFalse(isScroll(node.hitTest(point, with: nil), scroll), "\(edge): no reach, no touch past the box")
+            let point = { CGPoint(x: 20, y: edge == .top ? node.laidOutBox.minY - band / 2 : node.laidOutBox.maxY + band / 2) }
+            XCTAssertFalse(isScroll(node.hitTest(point(), with: nil), scroll), "\(edge): no reach, no touch past the box")
             node.setReach(edge.reach(band))
-            XCTAssertTrue(isScroll(node.hitTest(point, with: nil), scroll), "\(edge)")
+            XCTAssertTrue(isScroll(node.hitTest(point(), with: nil), scroll), "\(edge)")
         }
         XCTAssertGreaterThan(reached, 0, "the device has a band to reach into")
     }
@@ -323,6 +324,222 @@ final class ReachIOSTests: XCTestCase {
             XCTAssertFalse(ancestor.hitBounds.contains(CGPoint(x: 20, y: -bandTop / 2)))
         }
     }
+    /// Recycling a collection row whose inner scroller carried D13/D14 reach and scroll terms clears those terms,
+    /// releases D14 insets without queuing a scroll event on a parked view, keeps the reused child at its window-space
+    /// position, and lets direct zero-reach `writeTerms()` place the scroll view (LLP 1123 D13, D14; LLP 1068).
+    func testRecycledCollectionRowClearsScrollTermsAndInsets() throws {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
+        let host = UIViewController()
+        window.rootViewController = host
+        window.makeKeyAndVisible()
+        let p = Presenter()
+        host.view.addSubview(p.viewport)
+        p.viewport.frame = host.view.bounds
+        defer { p.reset(); window.isHidden = true }
+
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 10,
+                "totalExtent": 1200, "rows": [["view": 2, "root": 2, "epoch": 1]], "correction": NSNull()]]],
+            ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "style": [:]],
+            ["op": "create", "id": 3, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden"], "handlers": ["scroll"]],
+            ["op": "create", "id": 6, "kind": "view", "style": [:]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 3, "ids": [6]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 400.0],
+            ["op": "frame", "id": 2, "x": 80.0, "y": 0.0, "w": 240.0, "h": 120.0],
+            ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": 240.0, "h": 120.0],
+            ["op": "frame", "id": 6, "x": 0.0, "y": 0.0, "w": 60.0, "h": 40.0],
+            ["op": "content", "id": 1, "w": 400.0, "h": 1200.0],
+            ["op": "content", "id": 3, "w": 1000.0, "h": 120.0],
+            ["op": "scrollTerms", "id": 3, "scrollTerms": [
+                "reach": [0.0, 0.0, 0.0, 80.0],
+                "reserved": [NSNull(), NSNull(), NSNull(), 80.0],
+                "keyboard": [0.0, 0.0, 0.0, 0.0],
+                "bandReaches": [false, false, false, true],
+                "container": [false, false, false, true],
+            ]],
+        ]))
+        let oldRow = try XCTUnwrap(p.views[2]), oldInner = try XCTUnwrap(p.views[3])
+        XCTAssertEqual(oldRow.frame, CGRect(x: 0, y: 0, width: 320, height: 120), "wrapper expanded left for reaching inner scroller")
+        XCTAssertEqual(oldRow.laidOutOrigin, CGPoint(x: 80, y: 0))
+        XCTAssertEqual(oldInner.reach.left, 80)
+
+        // Queue a scroll event before retiring so a stale main-queue callback with the old incarnation is pending
+        // when the parked node is reused in the same turn.
+        var scrolled: [UInt32] = []
+        p.onScroll = { id, _ in scrolled.append(id) }
+        defer { p.onScroll = nil }
+        oldInner.queueScrollEvent()
+        XCTAssertTrue(oldInner.scrollEventQueued)
+        var stillQueuedAfterStale = false
+        DispatchQueue.main.async { stillQueuedAfterStale = oldInner.scrollEventQueued }
+
+        // Retire the row into `NodePool` (parent destroyed before children, then `children` updated, as the runner emits).
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 2, "scrollSequence": 0, "count": 10,
+                "totalExtent": 1200, "rows": [], "correction": NSNull()]]],
+            ["op": "destroy", "id": 2],
+            ["op": "destroy", "id": 3],
+            ["op": "destroy", "id": 6],
+            ["op": "children", "id": 1, "ids": []],
+        ]))
+        XCTAssertEqual(p.pool.parks, 1, "the row and its inner scroller parked in NodePool")
+        XCTAssertEqual(oldInner.reach, .zero)
+        XCTAssertFalse(oldInner.reachGiven)
+        XCTAssertNil(oldInner.extras?.scrollTerms, "retired scrollTerms cleared on recycle")
+        XCTAssertFalse(oldInner.scrollEventQueued, "releasing D14 insets on a parked scroller does not queue a scroll event")
+
+        // Reuse the parked tree for a new row with no scroll terms and assert visible child placement in the window.
+        p.apply(wireBatch([
+            ["op": "collections", "items": [["view": 1, "revision": 3, "scrollSequence": 0, "count": 10,
+                "totalExtent": 1200, "rows": [["view": 4, "root": 4, "epoch": 1]], "correction": NSNull()]]],
+            ["op": "create", "id": 4, "kind": "view", "style": [:]],
+            ["op": "create", "id": 5, "kind": "scroll", "style": ["overflow_x": "scroll", "overflow_y": "hidden"], "handlers": ["scroll"]],
+            ["op": "create", "id": 7, "kind": "view", "style": [:]],
+            ["op": "children", "id": 4, "ids": [5]],
+            ["op": "children", "id": 5, "ids": [7]],
+            ["op": "children", "id": 1, "ids": [4]],
+            ["op": "frame", "id": 4, "x": 80.0, "y": 120.0, "w": 240.0, "h": 120.0],
+            ["op": "frame", "id": 5, "x": 0.0, "y": 0.0, "w": 240.0, "h": 120.0],
+            ["op": "frame", "id": 7, "x": 0.0, "y": 0.0, "w": 60.0, "h": 40.0],
+            ["op": "content", "id": 5, "w": 1000.0, "h": 120.0],
+        ]))
+        let newRow = try XCTUnwrap(p.views[4]), newInner = try XCTUnwrap(p.views[5]), newItem = try XCTUnwrap(p.views[7])
+        let newScroll = try XCTUnwrap(newInner.scroll)
+        XCTAssertEqual(p.pool.takes, 1, "the parked tree was taken for the new row")
+        XCTAssertTrue(newRow === oldRow)
+        XCTAssertTrue(newInner === oldInner)
+        XCTAssertEqual(newRow.frame, CGRect(x: 80, y: 120, width: 240, height: 120), "reused wrapper keeps its laid-out frame")
+        XCTAssertEqual(newRow.frame, newRow.placedFrame)
+        XCTAssertEqual(newRow.laidOutOrigin, .zero)
+        XCTAssertEqual(newInner.reach, .zero)
+        XCTAssertFalse(newInner.reachGiven)
+        XCTAssertNil(newInner.extras?.scrollTerms)
+        XCTAssertEqual(newInner.frame, CGRect(x: 0, y: 0, width: 240, height: 120))
+        XCTAssertEqual(newScroll.frame, CGRect(x: 0, y: 0, width: 240, height: 120))
+        XCTAssertEqual(newScroll.contentInset, .zero, "D14 insets released on recycle")
+        XCTAssertEqual(newItem.convert(newItem.bounds, to: window).minX, 80, accuracy: 0.5, "child sits at the reused row's window-space x")
+        XCTAssertEqual(newItem.convert(newItem.bounds, to: window).minY, 120, accuracy: 0.5)
+        XCTAssertFalse(newInner.scrollEventQueued)
+
+        // Queue a scroll event on the reused row in the same turn and drain the main queue: the stale pre-park
+        // callback must not clear `scrollEventQueued` before the reused row's own callback runs, and only row 5 fires.
+        newInner.queueScrollEvent()
+        XCTAssertTrue(newInner.scrollEventQueued)
+        let drained = expectation(description: "queued scroll events drained")
+        DispatchQueue.main.async { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+        XCTAssertTrue(stillQueuedAfterStale, "stale pre-park async block does not clear scrollEventQueued for the reused row")
+        XCTAssertFalse(newInner.scrollEventQueued, "reused row's queued scroll event ran and cleared scrollEventQueued")
+        XCTAssertEqual(scrolled, [5], "only the reused row's scroll event delivered")
+
+        // Direct `writeTerms()` with zero-reach terms on a recycled scroller (`!reachGiven && reach == .zero`) still places `sv.frame`.
+        newScroll.frame = CGRect(x: -80, y: 0, width: 320, height: 120)
+        newInner.more.scrollTerms = ScrollInsetsIOS.Terms(reach: [0, 0, 0, 0], reserved: [nil, nil, nil, nil],
+                                                          keyboard: [0, 0, 0, 0], bandReaches: [false, false, false, false],
+                                                          container: [false, false, false, false])
+        newInner.writeTerms()
+        XCTAssertTrue(newInner.reachGiven)
+        XCTAssertEqual(newScroll.frame, CGRect(x: 0, y: 0, width: 240, height: 120), "writeTerms places sv when reach is unchanged and not yet given")
+        XCTAssertEqual(newItem.convert(newItem.bounds, to: window).minX, 80, accuracy: 0.5)
+    }
+
+    /// A plain `ScrollView` reached under a navigation bar keeps its top natively through UIKit's automatic inset
+    /// adjustment and slides smoothly when the bar hides and returns animated.
+    func testPlainScrollerKeepsTopAndSlidesSmoothlyWhenNavigationBarHidesAndReturns() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "a navigation bar transition requires a scene window") }
+        let localWindow = UIWindow(windowScene: scene)
+        localWindow.frame = CGRect(x: 0, y: 0, width: 900, height: 700)
+        localWindow.traitOverrides.horizontalSizeClass = .regular
+        let vc = UIViewController()
+        vc.title = "List"
+        let nav = UINavigationController(rootViewController: vc)
+        let split = UISplitViewController(style: .doubleColumn)
+        split.preferredDisplayMode = .oneBesideSecondary
+        split.setViewController(nav, for: .primary)
+        split.setViewController(UINavigationController(rootViewController: UIViewController()), for: .secondary)
+        localWindow.rootViewController = split
+        localWindow.makeKeyAndVisible()
+        self.window = localWindow
+        let p = Presenter()
+        defer { p.reset() }
+        waitFor("navigation bar lays out its top inset", cap: 5, facts: {
+            "bounds=\(vc.view.bounds) winSafe=\(localWindow.safeAreaInsets) vcSafe=\(vc.view.safeAreaInsets) bar=\(nav.navigationBar.frame)"
+        }) {
+            localWindow.layoutIfNeeded()
+            return vc.view.bounds.width > 100 && vc.view.safeAreaInsets.top > localWindow.safeAreaInsets.top + 10
+        }
+
+        p.viewport.frame = vc.view.bounds
+        p.viewport.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        vc.view.addSubview(p.viewport)
+        let w = vc.view.bounds.width, h = vc.view.bounds.height, barTop = vc.view.safeAreaInsets.top
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "create", "id": 2, "kind": "view", "style": ["background_color": "#007aff"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": Double(barTop), "w": Double(w), "h": Double(h - barTop)],
+            ["op": "frame", "id": 2, "x": 16.0, "y": 12.0, "w": Double(w - 32), "h": 44.0],
+            ["op": "content", "id": 1, "w": Double(w), "h": 2000.0],
+            ["op": "scrollTerms", "id": 1, "scrollTerms": [
+                "reach": [Double(barTop), 0, 0, 0],
+                "reserved": [NSNull(), NSNull(), NSNull(), NSNull()],
+                "keyboard": [0, 0, 0, 0],
+                "bandReaches": [true, true, true, true],
+                "container": [true, true, true, true],
+            ]],
+        ]))
+        nav.view.layoutIfNeeded()
+        let node = try XCTUnwrap(p.views[1]), child = try XCTUnwrap(p.views[2]), sv = try XCTUnwrap(node.scroll)
+        vc.setContentScrollView(sv, for: .top)
+        node.writeTerms()
+        nav.view.layoutIfNeeded()
+        XCTAssertEqual(sv.contentInset.top, 0, accuracy: 0.5)
+        XCTAssertEqual(sv.safeAreaInsets.top, barTop, accuracy: 0.5)
+        XCTAssertEqual(sv.contentOffset.y, -sv.adjustedContentInset.top, accuracy: 0.5)
+
+        func childY() -> CGFloat {
+            if let pres = child.layer.presentation(), let wPres = localWindow.layer.presentation() {
+                return pres.convert(pres.bounds, to: wPres).minY
+            }
+            return child.convert(child.bounds, to: localWindow).minY
+        }
+
+        // Wait until the initial frame has presented the scroller (`Presenter.showed`) so UIKit's bar animation runs.
+        waitFor("initial frame shows scroller", cap: 2) { p.showed(node) }
+
+        for hidden in [true, false] {
+            let beforeY = childY()
+            var ys: [CGFloat] = [beforeY], moved = false, still = 0
+            let sampler = ReachEachFrame {
+                let y = childY()
+                if abs(y - beforeY) > 1 { moved = true }
+                let same = ys.last.map { abs($0 - y) <= 0.1 } ?? false
+                still = moved && same ? still + 1 : 0
+                ys.append(y)
+            }
+            defer { sampler.stop() }
+            nav.setNavigationBarHidden(hidden, animated: true)
+            waitFor("navigation bar \(hidden ? "hide" : "show") settles", cap: 5, facts: {
+                "vcSafe=\(vc.view.safeAreaInsets.top) svSafe=\(sv.safeAreaInsets.top) adj=\(sv.adjustedContentInset.top) off=\(sv.contentOffset.y) moved=\(moved) still=\(still) last=\(String(describing: ys.last))"
+            }) { still >= 8 }
+            sampler.stop()
+            let afterY = try XCTUnwrap(ys.last)
+            if hidden {
+                XCTAssertLessThan(afterY, beforeY - 10, "child moved up when bar hid (before=\(beforeY), after=\(afterY))")
+            } else {
+                XCTAssertGreaterThan(afterY, beforeY + 10, "child moved back down when bar returned (before=\(beforeY), after=\(afterY))")
+            }
+            XCTAssertEqual(sv.contentOffset.y, -sv.adjustedContentInset.top, accuracy: 0.5, "UIKit natively keeps scroll top when bar \(hidden ? "hides" : "returns")")
+            let low = min(beforeY, afterY) + 1, high = max(beforeY, afterY) - 1
+            let intermediates = Set(ys.filter { $0 > low && $0 < high }.map { ($0 * 2).rounded() / 2 })
+            XCTAssertGreaterThanOrEqual(intermediates.count, 2, "plain scroller slides smoothly when bar \(hidden ? "hides" : "returns") (before=\(beforeY), after=\(afterY), samples=\(ys.prefix(30)))")
+        }
+    }
     private func isScroll(_ hit: UIView?, _ scroll: UIScrollView) -> Bool {
         hit.map { $0 === scroll || $0.isDescendant(of: scroll) } ?? false
     }
@@ -373,5 +590,20 @@ final class ReachIOSTests: XCTestCase {
         XCTAssertEqual(node.convert(CGPoint.zero, to: root.view).y, y, accuracy: 0.5, "the box is where layout put it")
         return (node, scroll, root.view)
     }
+}
+
+/// Runs `body` on each display frame until `stop`, which ends the display link's hold on it.
+private final class ReachEachFrame: NSObject {
+    private let body: () -> Void
+    private var link: CADisplayLink?
+    init(_ body: @escaping () -> Void) {
+        self.body = body
+        super.init()
+        link = CADisplayLink(target: self, selector: #selector(tick))
+        link?.add(to: .main, forMode: .common)
+    }
+    @objc private func tick() { body() }
+    func stop() { link?.invalidate(); link = nil }
+    deinit { link?.invalidate() }
 }
 #endif

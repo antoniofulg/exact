@@ -11,9 +11,11 @@ use rusqlite::{
     fallible_iterator::FallibleIterator,
     hooks::{AuthAction, AuthContext, Authorization},
     limits::Limit,
-    types::{Value as SqlValue, ValueRef},
-    Batch, Connection, OpenFlags, Transaction, TransactionBehavior,
+    types::ValueRef,
+    Batch, CachedStatement, Connection, OpenFlags, Statement, Transaction, TransactionBehavior,
 };
+use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
@@ -23,8 +25,11 @@ mod held;
 pub use held::{reserve, Refused, Reservation};
 
 const MAX_RESULT_BYTES: usize = 16 * 1024 * 1024;
+const MAX_SQL_BYTES: usize = 1024 * 1024;
 const MAX_ROWS: usize = 100_000;
 const MAX_COMMANDS: usize = 10_000;
+const STATEMENT_CACHE_CAPACITY: usize = 64;
+const MAX_VALIDATED_SQL: usize = STATEMENT_CACHE_CAPACITY;
 #[derive(Default)]
 pub struct SqliteProvider;
 /// Register this provider from an app shell that links SQL storage.
@@ -32,8 +37,18 @@ pub fn link() {
     sqlite::link(Arc::new(SqliteProvider));
 }
 
+struct State {
+    connection: Option<Connection>,
+    /// Trimmed SQL strings verified (with `checking == false`) to hold exactly
+    /// one statement, mapped to whether `execute()` must check
+    /// `PRAGMA schema_version`. Kept at `MAX_VALIDATED_SQL ==
+    /// STATEMENT_CACHE_CAPACITY` and flushed together with `connection`'s
+    /// prepared statement cache so both stay in 1:1 correspondence.
+    validated: HashMap<String, bool>,
+}
+
 struct Session {
-    connection: Mutex<Option<Connection>>,
+    state: Mutex<State>,
     /// The provider's own statement is running: its BEGIN and COMMIT, and
     /// its read of the schema version.
     internal: Arc<AtomicBool>,
@@ -70,6 +85,13 @@ thread_local! {
     /// authorizer on the thread that prepares the statement, while it
     /// prepares it.
     static REFUSED: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+    /// Whether compile-time authorization saw at least one pure DML/SELECT
+    /// action (no-op DDL such as `DROP TABLE IF EXISTS` for a missing table
+    /// emits zero authorizer callbacks and must stay marked schema-changing).
+    static SAW_SAFE_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether compile-time authorization saw any action outside pure
+    /// DML/SELECT that could advance `PRAGMA schema_version`.
+    static SAW_SCHEMA_OP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 /// `e` as a host error; a refusal by the authorizer names what it refused.
 /// SQLite reports most refusals as `SQLITE_AUTH` and a function's as
@@ -159,13 +181,17 @@ impl sqlite::Provider for SqliteProvider {
             .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
             .map_err(sql_error)?;
         connection
-            .execute_batch("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY;")
+            .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)
             .map_err(sql_error)?;
+        connection
+            .execute_batch("PRAGMA temp_store=MEMORY;")
+            .map_err(sql_error)?;
+        connection.set_prepared_statement_cache_capacity(STATEMENT_CACHE_CAPACITY);
         connection
             .set_limit(Limit::SQLITE_LIMIT_LENGTH, MAX_RESULT_BYTES as i32)
             .map_err(sql_error)?;
         connection
-            .set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, 1024 * 1024)
+            .set_limit(Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES as i32)
             .map_err(sql_error)?;
         connection
             .set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)
@@ -225,14 +251,30 @@ impl sqlite::Provider for SqliteProvider {
                     AuthAction::Unknown { code, .. } => {
                         format!("an operation SQLite names {code}")
                     }
-                    _ => return Authorization::Allow,
+                    _ => {
+                        match ctx.action {
+                            AuthAction::Insert { .. }
+                            | AuthAction::Update { .. }
+                            | AuthAction::Delete { .. }
+                            | AuthAction::Select
+                            | AuthAction::Read { .. }
+                            | AuthAction::Function { .. }
+                            | AuthAction::Recursive
+                            | AuthAction::Transaction { .. } => SAW_SAFE_OP.set(true),
+                            _ => SAW_SCHEMA_OP.set(true),
+                        }
+                        return Authorization::Allow;
+                    }
                 };
                 REFUSED.set(Some(refused));
                 Authorization::Deny
             }))
             .map_err(error)?;
         Ok(Arc::new(Session {
-            connection: Mutex::new(Some(connection)),
+            state: Mutex::new(State {
+                connection: Some(connection),
+                validated: HashMap::new(),
+            }),
             internal,
             checking,
             held,
@@ -240,7 +282,14 @@ impl sqlite::Provider for SqliteProvider {
     }
 }
 
+fn reject_nul(sql: &str) -> Result<(), HostError> {
+    if sql.as_bytes().contains(&0) {
+        return Err(error("SQL must not contain NUL bytes"));
+    }
+    Ok(())
+}
 fn validate(conn: &Connection, sql: &str) -> Result<StatementInfo, HostError> {
+    reject_nul(sql)?;
     REFUSED.take();
     let mut batch = Batch::new(conn, sql);
     let statement = batch
@@ -256,7 +305,117 @@ fn validate(conn: &Connection, sql: &str) -> Result<StatementInfo, HostError> {
     }
     Ok(info)
 }
-fn parameters(params: &[Value]) -> Result<Vec<SqlValue>, HostError> {
+fn validate_single_statement(conn: &Connection, sql: &str) -> Result<bool, HostError> {
+    reject_nul(sql)?;
+    REFUSED.take();
+    SAW_SAFE_OP.set(false);
+    SAW_SCHEMA_OP.set(false);
+    let mut batch = Batch::new(conn, sql);
+    let statement = batch
+        .next()
+        .map_err(sql_error)?
+        .ok_or_else(|| error("expected one SQL statement"))?;
+    drop(statement);
+    if batch.next().map_err(sql_error)?.is_some() {
+        return Err(error("expected one SQL statement"));
+    }
+    Ok(SAW_SCHEMA_OP.get() || !SAW_SAFE_OP.get())
+}
+enum Prepared<'a> {
+    Cached(CachedStatement<'a>),
+    Uncached(Statement<'a>),
+}
+impl<'a> Deref for Prepared<'a> {
+    type Target = Statement<'a>;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Prepared::Cached(s) => s,
+            Prepared::Uncached(s) => s,
+        }
+    }
+}
+impl DerefMut for Prepared<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Prepared::Cached(s) => s,
+            Prepared::Uncached(s) => s,
+        }
+    }
+}
+fn prepare_error(e: rusqlite::Error) -> HostError {
+    match e {
+        rusqlite::Error::InvalidQuery => error("expected one SQL statement"),
+        other => sql_error(other),
+    }
+}
+fn prepare_statement<'a>(
+    conn: &'a Connection,
+    validated: &mut HashMap<String, bool>,
+    checking: bool,
+    sql: &str,
+) -> Result<(Prepared<'a>, bool), HostError> {
+    reject_nul(sql)?;
+    if sql.len() > MAX_SQL_BYTES {
+        return Err(error("SQL exceeds 1 MiB limit"));
+    }
+    let key = sql.trim();
+    if key.is_empty() {
+        return Err(error("expected one SQL statement"));
+    }
+    if checking {
+        let may_change_schema = validate_single_statement(conn, key)?;
+        REFUSED.take();
+        let statement = conn.prepare(key).map_err(prepare_error)?;
+        return Ok((Prepared::Uncached(statement), may_change_schema));
+    }
+    if let Some(&may_change_schema) = validated.get(key) {
+        REFUSED.take();
+        let statement = conn.prepare_cached(key).map_err(prepare_error)?;
+        return Ok((Prepared::Cached(statement), may_change_schema));
+    }
+    let body = key.strip_suffix(';').unwrap_or(key).trim();
+    let needs_batch = body.is_empty()
+        || body.as_bytes().contains(&b';')
+        || body.starts_with("--")
+        || body.starts_with("/*")
+        || body.starts_with('\u{feff}');
+    let may_change_schema = if needs_batch {
+        validate_single_statement(conn, key)?
+    } else {
+        if validated.len() >= MAX_VALIDATED_SQL {
+            conn.flush_prepared_statement_cache();
+            validated.clear();
+        }
+        REFUSED.take();
+        SAW_SAFE_OP.set(false);
+        SAW_SCHEMA_OP.set(false);
+        let statement = conn.prepare_cached(key).map_err(prepare_error)?;
+        let may_change_schema = SAW_SCHEMA_OP.get() || !SAW_SAFE_OP.get();
+        validated.insert(key.to_owned(), may_change_schema);
+        return Ok((Prepared::Cached(statement), may_change_schema));
+    };
+    if validated.len() >= MAX_VALIDATED_SQL {
+        conn.flush_prepared_statement_cache();
+        validated.clear();
+    }
+    REFUSED.take();
+    let statement = conn.prepare_cached(key).map_err(prepare_error)?;
+    validated.insert(key.to_owned(), may_change_schema);
+    Ok((Prepared::Cached(statement), may_change_schema))
+}
+struct BoundParam<'a>(&'a Value);
+impl rusqlite::ToSql for BoundParam<'_> {
+    fn to_sql(&self) -> rusqlite::Result<rusqlite::types::ToSqlOutput<'_>> {
+        Ok(rusqlite::types::ToSqlOutput::Borrowed(match self.0 {
+            Value::Null => ValueRef::Null,
+            Value::Integer(v) => ValueRef::Integer(*v),
+            Value::Real(v) => ValueRef::Real(*v),
+            Value::Text(v) => ValueRef::Text(v.as_bytes()),
+            Value::Blob(v) => ValueRef::Blob(v.as_slice()),
+        }))
+    }
+}
+fn validate_parameters(params: &[Value]) -> Result<(), HostError> {
     let bytes = params.iter().try_fold(0usize, |size, value| {
         size.checked_add(std::mem::size_of::<Value>())?
             .checked_add(match value {
@@ -268,23 +427,16 @@ fn parameters(params: &[Value]) -> Result<Vec<SqlValue>, HostError> {
     if bytes.is_none_or(|bytes| bytes > MAX_RESULT_BYTES) {
         return Err(error("parameters exceed 16 MiB limit"));
     }
-    params
-        .iter()
-        .map(|value| {
-            Ok(match value {
-                Value::Null => SqlValue::Null,
-                Value::Integer(v) => SqlValue::Integer(*v),
-                Value::Real(v) if v.is_finite() => SqlValue::Real(*v),
-                Value::Real(_) => {
-                    return Err(HostError::InvalidArgument(
-                        "SQLite real must be finite".into(),
-                    ))
-                }
-                Value::Text(v) => SqlValue::Text(v.clone()),
-                Value::Blob(v) => SqlValue::Blob(v.clone()),
-            })
-        })
-        .collect()
+    for value in params {
+        if let Value::Real(v) = value {
+            if !v.is_finite() {
+                return Err(HostError::InvalidArgument(
+                    "SQLite real must be finite".into(),
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 /// The schema's version, which SQLite moves at each change to the schema
 /// (https://www.sqlite.org/pragma.html#pragma_schema_version). `internal`
@@ -292,35 +444,50 @@ fn parameters(params: &[Value]) -> Result<Vec<SqlValue>, HostError> {
 fn schema_version(conn: &Connection, internal: &AtomicBool) -> Result<i64, HostError> {
     internal.store(true, Ordering::Relaxed);
     let version = conn
-        .prepare_cached("PRAGMA schema_version")
+        .prepare("PRAGMA schema_version")
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)));
     internal.store(false, Ordering::Relaxed);
     version.map_err(sql_error)
 }
 fn execute(
     conn: &Connection,
+    validated: &mut HashMap<String, bool>,
     internal: &AtomicBool,
+    checking: bool,
     sql: &str,
     params: &[Value],
 ) -> Result<ExecuteResult, HostError> {
-    validate(conn, sql)?;
-    let mut statement = conn.prepare_cached(sql).map_err(sql_error)?;
+    let (mut statement, may_change_schema) = prepare_statement(conn, validated, checking, sql)?;
     if statement.column_count() != 0 {
         return Err(error(
             "execute does not accept a statement returning rows; use query",
         ));
     }
-    let params = rusqlite::params_from_iter(parameters(params)?);
-    let (rows, schema) = (conn.total_changes(), schema_version(conn, internal)?);
+    validate_parameters(params)?;
+    let params = rusqlite::params_from_iter(params.iter().map(BoundParam));
+    let rows = conn.total_changes();
+    let schema = if may_change_schema {
+        Some(schema_version(conn, internal)?)
+    } else {
+        None
+    };
+    REFUSED.take();
     let changes = statement.execute(params).map_err(sql_error)?;
     // `sqlite3_changes` keeps the last INSERT, UPDATE or DELETE's count
     // after any other statement (https://www.sqlite.org/c3ref/changes.html);
     // the connection's total, which triggers add to, moves only for a row.
     let rows = conn.total_changes() != rows;
+    let changed = if rows {
+        true
+    } else if let Some(schema) = schema {
+        schema_version(conn, internal)? != schema
+    } else {
+        false
+    };
     Ok(ExecuteResult {
         changes: if rows { changes as u64 } else { 0 },
         last_insert_rowid: conn.last_insert_rowid(),
-        changed: rows || schema_version(conn, internal)? != schema,
+        changed,
     })
 }
 /// `e`, naming the statement of a batch it came from.
@@ -423,6 +590,7 @@ impl Session {
     fn batch(
         &self,
         conn: &Connection,
+        validated: &mut HashMap<String, bool>,
         commands: &[Command],
         check: bool,
     ) -> Result<Vec<ExecuteResult>, HostError> {
@@ -431,16 +599,29 @@ impl Session {
         self.internal.store(false, Ordering::Relaxed);
         let transaction = transaction.map_err(sql_error)?;
         self.checking.store(check, Ordering::Relaxed);
-        let results: Result<Vec<_>, _> = commands
-            .iter()
-            .enumerate()
-            .map(|(i, command)| {
-                execute(&transaction, &self.internal, &command.sql, &command.params).map_err(|e| {
+        let mut results = Vec::with_capacity(commands.len());
+        let mut batch_err = None;
+        for (i, command) in commands.iter().enumerate() {
+            match execute(
+                &transaction,
+                validated,
+                &self.internal,
+                check,
+                &command.sql,
+                &command.params,
+            ) {
+                Ok(value) => results.push(value),
+                Err(e) => {
                     let at = format!("statement {} of {}", i + 1, commands.len());
-                    in_statement(e, &at, &command.sql)
-                })
-            })
-            .collect();
+                    batch_err = Some(in_statement(e, &at, &command.sql));
+                    break;
+                }
+            }
+        }
+        let results: Result<Vec<_>, _> = match batch_err {
+            Some(e) => Err(e),
+            None => Ok(results),
+        };
         self.checking.store(false, Ordering::Relaxed);
         let results = results.and_then(|values| match check {
             true => check_foreign_keys(&transaction).map(|()| values),
@@ -457,25 +638,34 @@ impl Session {
         self.internal.store(false, Ordering::Relaxed);
         outcome
     }
-    fn with<T>(&self, f: impl FnOnce(&Connection) -> Result<T, HostError>) -> Result<T, HostError> {
-        let guard = self
-            .connection
+    fn with<T>(
+        &self,
+        f: impl FnOnce(&Connection, &mut HashMap<String, bool>) -> Result<T, HostError>,
+    ) -> Result<T, HostError> {
+        let mut guard = self
+            .state
             .lock()
             .map_err(|_| error("connection lock poisoned"))?;
-        f(guard.as_ref().ok_or_else(|| error("database is closed"))?)
+        let State {
+            connection,
+            validated,
+        } = &mut *guard;
+        let conn = connection
+            .as_ref()
+            .ok_or_else(|| error("database is closed"))?;
+        f(conn, validated)
     }
 }
 impl sqlite::Connection for Session {
     fn prepare(&self, sql: &str) -> Result<StatementInfo, HostError> {
-        self.with(|conn| validate(conn, sql))
+        self.with(|conn, _| validate(conn, sql))
     }
     fn execute(&self, sql: &str, params: &[Value]) -> Result<ExecuteResult, HostError> {
-        self.with(|conn| execute(conn, &self.internal, sql, params))
+        self.with(|conn, validated| execute(conn, validated, &self.internal, false, sql, params))
     }
     fn query(&self, sql: &str, params: &[Value]) -> Result<Rows, HostError> {
-        self.with(|conn| {
-            validate(conn, sql)?;
-            let mut statement = conn.prepare_cached(sql).map_err(sql_error)?;
+        self.with(|conn, validated| {
+            let (mut statement, _) = prepare_statement(conn, validated, false, sql)?;
             // Read-only queries prevent a result-limit failure from committing a
             // partially consumed INSERT/UPDATE ... RETURNING.
             if !statement.readonly() {
@@ -483,8 +673,10 @@ impl sqlite::Connection for Session {
             }
             let columns: Vec<String> = statement.column_names().map(|s| s.to_string()).collect();
             let mut budget = columns.iter().map(String::len).sum::<usize>();
+            validate_parameters(params)?;
+            REFUSED.take();
             let mut cursor = statement
-                .query(rusqlite::params_from_iter(parameters(params)?))
+                .query(rusqlite::params_from_iter(params.iter().map(BoundParam)))
                 .map_err(sql_error)?;
             let mut rows = Vec::new();
             while let Some(row) = cursor.next().map_err(sql_error)? {
@@ -528,13 +720,19 @@ impl sqlite::Connection for Session {
             return Err(error("transaction exceeds 10000 commands"));
         }
         let mut guard = self
-            .connection
+            .state
             .lock()
             .map_err(|_| error("connection lock poisoned"))?;
-        let conn = guard.as_ref().ok_or_else(|| error("database is closed"))?;
+        let State {
+            connection,
+            validated,
+        } = &mut *guard;
+        let conn = connection
+            .as_ref()
+            .ok_or_else(|| error("database is closed"))?;
         REFUSED.take();
         if foreign_keys == ForeignKeys::Enforce {
-            return self.batch(conn, commands, false);
+            return self.batch(conn, validated, commands, false);
         }
         // SQLite ignores a change to enforcement inside a transaction, so it
         // goes off before BEGIN ("Making Other Kinds Of Table Schema
@@ -545,7 +743,7 @@ impl sqlite::Connection for Session {
             conn,
             checking: &self.checking,
         };
-        let outcome = self.batch(conn, commands, true);
+        let outcome = self.batch(conn, validated, commands, true);
         drop(restore);
         // The lock is held throughout, so no other batch on this connection
         // ran without enforcement; one that cannot have it back never runs.
@@ -553,7 +751,8 @@ impl sqlite::Connection for Session {
             conn.db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY),
             Ok(true)
         ) {
-            *guard = None;
+            *connection = None;
+            validated.clear();
             return Err(error(
                 "foreign keys could not be turned back on, so the database is closed",
             ));
@@ -562,15 +761,16 @@ impl sqlite::Connection for Session {
     }
     fn close(&self) -> Result<(), HostError> {
         let mut guard = self
-            .connection
+            .state
             .lock()
             .map_err(|_| error("connection lock poisoned"))?;
-        if let Some(conn) = guard.take() {
+        if let Some(conn) = guard.connection.take() {
             if let Err((conn, e)) = conn.close() {
-                *guard = Some(conn);
+                guard.connection = Some(conn);
                 return Err(error(e));
             }
         }
+        guard.validated.clear();
         self.held.release();
         Ok(())
     }

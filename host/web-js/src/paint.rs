@@ -127,6 +127,7 @@ pub enum Parser {
     Transition,
     Animation,
     ComposedAnimation,
+    PressTranslate,
 }
 
 impl Parser {
@@ -135,10 +136,14 @@ impl Parser {
             Self::Transition => transitions(words, sampler),
             Self::Animation => animations(plan, words),
             Self::ComposedAnimation => composed_animation(words),
+            Self::PressTranslate => unreachable!("pressTranslateParts is a runtime export"),
         }
     }
 
     pub fn emit(self, plan: &Plan, uses: &mut crate::code::Uses) -> String {
+        if matches!(self, Self::PressTranslate) {
+            return uses.rt("pressTranslateParts").to_string();
+        }
         let words = uses.constant("$motionWords", motion_words);
         // (Only a transition's parser lowers a spring, for a layout row's text)
         let (name, sampler) = match self {
@@ -148,6 +153,7 @@ impl Parser {
             ),
             Self::Animation => ("$animationStacks", String::new()),
             Self::ComposedAnimation => ("$composeAnimation", String::new()),
+            Self::PressTranslate => unreachable!(),
         };
         uses.constant(name, || self.source(plan, &words, &sampler))
     }
@@ -615,7 +621,7 @@ pub fn binding_with_props(
             return flag(STACK, &test);
         }
         StyleId::Perspective => "v!=null&&parseFloat(v)>0",
-        StyleId::PressTranslate => return flag(POLICY, "v!=null&&String(v).trim()!==\"\"&&!/^(none|unset|initial|inherit|revert|revert-layer)$/i.test(String(v).trim())"),
+        StyleId::PressTranslate => return flag(POLICY, &format!("({})(v)!=null", parser(Parser::PressTranslate))),
         // A `rotate` row stacks at any angle, as the kernel counts it (paint_order.rs `own_from`): `none` is the
         // zero angle, which rows.rs writes as `0deg`.
         StyleId::Rotate => "v!=null",

@@ -889,23 +889,23 @@ package final class TableFeed: NSObject, NSTableViewDataSource, NSTableViewDeleg
     }
     /// The list's start or its end, as the runner has them.
     fileprivate func scroll(toEnd: Bool) {
-        guard let scroll = list?.scroll, let home else { table.scrollToVisible(toEnd ? NSRect(x: 0, y: table.bounds.maxY - 1, width: 1, height: 1) : .zero); return }
-        let clip = scroll.contentView
-        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: toEnd ? max(0, home.frame.height - clip.bounds.height) : 0))
+        guard let scroll = list?.scroll, home != nil else { table.scrollToVisible(toEnd ? NSRect(x: 0, y: table.bounds.maxY - 1, width: 1, height: 1) : .zero); return }
+        let clip = scroll.contentView, r = scroll.scrollRange
+        clip.scroll(to: NSPoint(x: clip.bounds.minX, y: toEnd ? r.maxY : r.minY))
         scroll.reflectScrolledClipView(clip)
     }
     /// The port moved the least that shows `row` whole; the list's first
     /// row with the padding before it, its last with the padding after.
     package func show(row: Int) {
         guard row >= 0, row < count else { return }
-        guard let scroll = list?.scroll, let home else { table.scrollToVisible(table.rect(ofRow: row)); return }
-        let clip = scroll.contentView, port = clip.bounds
-        let span = span(ofRow: row)
-        let end = max(0, home.frame.height - port.height)
+        guard let scroll = list?.scroll, home != nil else { table.scrollToVisible(table.rect(ofRow: row)); return }
+        let clip = scroll.contentView, port = clip.bounds, visible = scroll.visibleScrollport, r = scroll.scrollRange
+        let span = span(ofRow: row), topInset = visible.minY - port.minY
         var y = port.minY
-        if row == 0 { y = 0 } else if row == count - 1 { y = end }
-        else if span.lowerBound < port.minY { y = span.lowerBound } else if span.upperBound > port.maxY { y = span.upperBound - port.height }
-        y = max(0, min(end, y))
+        if row == 0 { y = r.minY } else if row == count - 1 { y = r.maxY }
+        else if span.lowerBound < visible.minY { y = span.lowerBound - topInset }
+        else if span.upperBound > visible.maxY { y = span.upperBound - visible.height - topInset }
+        y = max(r.minY, min(r.maxY, y))
         guard y != port.minY else { return }
         clip.scroll(to: NSPoint(x: port.minX, y: y))
         scroll.reflectScrolledClipView(clip)

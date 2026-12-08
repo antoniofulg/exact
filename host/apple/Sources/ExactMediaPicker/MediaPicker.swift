@@ -36,10 +36,12 @@ final class MediaPicker: MediaPickerCapability {
         picker.delegate = delegate
         // The picker holds its delegate weakly; the delegate lives as long as it does.
         objc_setAssociatedObject(picker, &Delegate.key, delegate, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+        // A swipe down closes the sheet without `didFinishPicking`: only its presentation hears of it.
+        picker.presentationController?.delegate = delegate
         controller.present(picker, animated: true)
     }
 
-    private final class Delegate: NSObject, PHPickerViewControllerDelegate {
+    private final class Delegate: NSObject, PHPickerViewControllerDelegate, UIAdaptivePresentationControllerDelegate {
         nonisolated(unsafe) static var key = 0
         private var done: (([(url: URL, name: String)], String?) -> Void)?
         init(_ done: @escaping ([(url: URL, name: String)], String?) -> Void) { self.done = done }
@@ -49,6 +51,14 @@ final class MediaPicker: MediaPickerCapability {
             guard let done else { return }
             self.done = nil
             MediaPicker.stage(results.map(\.itemProvider), done: done)
+        }
+
+        /// The sheet swiped down: a cancel, as the close button is. UIKit calls
+        /// this only for a dismissal the person made, never after `dismiss`.
+        func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+            guard let done else { return }
+            self.done = nil
+            done([], nil)
         }
     }
 

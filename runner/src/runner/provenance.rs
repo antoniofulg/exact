@@ -32,10 +32,15 @@
 //! are part of a commit's checkpoint, and an invocation is superseded only
 //! when the commit that let go of its work stands (`let_go`).
 
+#[path = "provenance_tables.rs"]
+mod tables;
+use tables::OriginTables;
+pub(in crate::runner) use tables::OriginsSaved;
+
 use super::{CommitReceipt, DataSource, Event, Runner, RunnerError, Target};
 use crate::device::Input;
 use exact_plan::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 const TIMED_KINDS: u8 = Input::Shortcut.bit() | Input::Pointer.bit();
 const ALL_KINDS: u8 = Input::Window.bit() | TIMED_KINDS;
@@ -238,8 +243,8 @@ pub struct Cause {
 }
 
 /// Causes compare by authority: lineage is not part of it (LLP 1133.023
-/// D7a), so a send's replacement, a shortcut's installer and the app's own
-/// cause read alike whatever lineage each carries.
+/// D7a), so a send's replacement and the app's own cause read alike
+/// whatever lineage each carries.
 impl PartialEq for Cause {
     fn eq(&self, other: &Cause) -> bool {
         let Cause {
@@ -492,6 +497,40 @@ impl Cause {
         }
     }
 
+    /// This cause, an event's own (the app's or the device's), with evidence
+    /// of a press the runner heard at `at_ms` from a live registration whose
+    /// admitting grant lines name `kinds` (LLP 1133.023 D7a). The evidence
+    /// stands for [`TRANSIENT_ACTIVATION_MS`] on the session's clock.
+    pub(in crate::runner) fn heard(self, kinds: u8, at_ms: f64) -> Cause {
+        assert!(kinds != 0 && kinds & !TIMED_KINDS == 0, "kinds {kinds:#b}");
+        assert!(at_ms.is_finite(), "heard at {at_ms}");
+        // A notification, a wake and a tool call never carry input evidence.
+        let own = Causes::bit(CallOrigin::App) | Causes::bit(CallOrigin::Device);
+        assert!(
+            self.causes.0 & !own == 0 && self.input.is_none(),
+            "{self:?}"
+        );
+        let input = Evidence {
+            kinds,
+            at_ms: Some(at_ms),
+        };
+        input.debug_assert_valid();
+        Cause {
+            input: Some(input),
+            ..self
+        }
+    }
+
+    /// The same cause with no input evidence: a registration's, which
+    /// outlives the input that opened it, or a press of one that no answer
+    /// has said is installed yet (LLP 1133.023 D7a).
+    pub(in crate::runner) fn without_input(self) -> Cause {
+        Cause {
+            input: None,
+            ..self
+        }
+    }
+
     pub(in crate::runner) fn ordinary_app(self) -> bool {
         Cause {
             input: None,
@@ -571,18 +610,11 @@ impl Cause {
 pub(in crate::runner) struct Origins {
     /// The cause of the commit being made, or of the work running.
     current: Option<Cause>,
-    /// Each request in flight's cause, by ticket.
-    tickets: BTreeMap<u64, Cause>,
-    /// Each resource's last ask's cause, by resource.
-    asked: BTreeMap<usize, Cause>,
-    /// Each resource whose ask waits for the data source (`stale`): that
-    /// ask's cause, and the arguments it asked. `data_ready` asks it so.
-    deferred: BTreeMap<usize, (Cause, Vec<Value>)>,
+    /// Undo-logged ticket, resource-ask, deferred, `then`, and activation maps.
+    tables: OriginTables,
     /// A re-ask the device causes is being made: each resource asks under
     /// its own last ask's cause, or its waiting ask's.
     reasking: bool,
-    /// Each armed `then`'s cause, its answer's commit's, by mutation.
-    thens: BTreeMap<usize, Cause>,
     /// The last invocation id given.
     last_id: u64,
     /// The invocations whose work a commit let go of, each with whether
@@ -592,16 +624,7 @@ pub(in crate::runner) struct Origins {
     /// raised, arrived, on the session's clock ([`Runner::user_activation`]).
     activated: Option<f64>,
     /// The boot is being made.
-    booting: bool,
-    /// The resources whose stand-in the boot showed, leaving their ask to the
-    /// data source's activation without recording one: until one records an
-    /// ask, that activation asks it with the boot's lineage
-    /// ([`Runner::ready_cause`]). Lineage only; `asked` holds the authority.
-    boot_asked: BTreeSet<usize>,
-    /// The resources whose next ask an announcement or a package's report
-    /// asked for, behind a request in flight: that ask has no lineage of its
-    /// own, whichever commit makes it (LLP 1123 D6).
-    untraced: BTreeSet<usize>,
+    pub(in crate::runner) booting: bool,
     /// The resources the commit being made asked: once it stands, their
     /// asks are recorded, and neither set above holds them any longer. One
     /// decision covers every request and wait of one ask.
@@ -609,9 +632,6 @@ pub(in crate::runner) struct Origins {
     /// The data source's activation is being made, and whether a peer's
     /// change to the store came with it.
     activating: Option<bool>,
-    /// The arguments each resource's ask waited at when the activation
-    /// began: only an ask at those arguments is that ask.
-    waiting_at_activation: BTreeMap<usize, Vec<Value>>,
 }
 
 /// How long a person's input stands as user activation, in ms. HTML leaves
@@ -640,18 +660,6 @@ fn activates(event: &Event) -> bool {
         | Event::Submit => true,
         _ => false,
     }
-}
-
-/// The origin tables as a commit found them (`commit.rs`'s checkpoint).
-pub(in crate::runner) struct OriginsSaved {
-    tickets: BTreeMap<u64, Cause>,
-    asked: BTreeMap<usize, Cause>,
-    deferred: BTreeMap<usize, (Cause, Vec<Value>)>,
-    thens: BTreeMap<usize, Cause>,
-    let_go: usize,
-    boot_asked: BTreeSet<usize>,
-    untraced: BTreeSet<usize>,
-    waiting_at_activation: BTreeMap<usize, Vec<Value>>,
 }
 
 /// Every origin, least privileged first.
@@ -790,7 +798,7 @@ impl<D: DataSource> Runner<D> {
     /// The cause request `ticket` was asked under; none for a ticket the
     /// runner did not ask.
     pub(in crate::runner) fn ticket_cause(&self, ticket: u64) -> Cause {
-        (self.origins.tickets.get(&ticket).copied()).unwrap_or(Cause::none())
+        (self.origins.tables.tickets().get(&ticket).copied()).unwrap_or(Cause::none())
     }
 
     /// Record that request `ticket` needed a person: if its owning invocation
@@ -809,7 +817,7 @@ impl<D: DataSource> Runner<D> {
     /// `then`, a module statement, a held call or a queued send stamped with it.
     pub(in crate::runner) fn invocation_owns(&self, id: u64) -> bool {
         !self.invocation_tickets(id).is_empty()
-            || (self.origins.thens.iter())
+            || (self.origins.tables.thens().iter())
                 .any(|(m, c)| id != 0 && c.owner() == id && self.then_due[*m].is_some())
             || self.queued_of(id)
             || self.modules_own(id)
@@ -826,12 +834,12 @@ impl<D: DataSource> Runner<D> {
 
     /// Drop the `then`s stamped with invocation `id`.
     pub(in crate::runner) fn drop_invocation_thens(&mut self, id: u64) {
-        let thens: Vec<usize> = (self.origins.thens.iter())
+        let thens: Vec<usize> = (self.origins.tables.thens().iter())
             .filter(|(_, c)| id != 0 && c.owner() == id)
             .map(|(m, _)| *m)
             .collect();
         for m in thens {
-            self.origins.thens.remove(&m);
+            self.origins.tables.remove_then(m);
             self.then_due[m] = None;
         }
     }
@@ -848,32 +856,22 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    /// The origin tables, for a commit's checkpoint.
-    pub(in crate::runner) fn origins_saved(&self) -> OriginsSaved {
-        let o = &self.origins;
-        OriginsSaved {
-            tickets: o.tickets.clone(),
-            asked: o.asked.clone(),
-            deferred: o.deferred.clone(),
-            thens: o.thens.clone(),
-            let_go: o.let_go.len(),
-            boot_asked: o.boot_asked.clone(),
-            untraced: o.untraced.clone(),
-            waiting_at_activation: o.waiting_at_activation.clone(),
-        }
+    /// Open an undo checkpoint for the origin tables (`commit.rs`).
+    pub(in crate::runner) fn origins_saved(&mut self) -> OriginsSaved {
+        let let_go = self.origins.let_go.len();
+        self.origins.tables.open_checkpoint(let_go)
+    }
+
+    /// A commit stood (or poisoned): discard its origin undo entries.
+    pub(in crate::runner) fn origins_commit(&mut self, saved: OriginsSaved) {
+        self.origins.tables.commit_checkpoint(saved);
     }
 
     /// A refused commit's: the tables as it found them.
     pub(in crate::runner) fn origins_restore(&mut self, saved: OriginsSaved) {
-        let o = &mut self.origins;
-        o.tickets = saved.tickets;
-        o.asked = saved.asked;
-        o.deferred = saved.deferred;
-        o.thens = saved.thens;
-        o.let_go.truncate(saved.let_go);
-        o.boot_asked = saved.boot_asked;
-        o.untraced = saved.untraced;
-        o.waiting_at_activation = saved.waiting_at_activation;
+        let let_go = saved.let_go;
+        self.origins.tables.rollback_checkpoint(saved);
+        self.origins.let_go.truncate(let_go);
     }
 
     /// The invocations superseded by commits that stood: each ends so.
@@ -894,8 +892,8 @@ impl<D: DataSource> Runner<D> {
         let mut cause = self.cause();
         if let Target::Resource(i) = target {
             if o.reasking || o.current.is_none() {
-                let asked = o.asked.get(&i).copied();
-                let waiting = o.deferred.get(&i).map(|(c, _)| *c);
+                let asked = o.tables.asked().get(&i).copied();
+                let waiting = o.tables.deferred().get(&i).map(|(c, _)| *c);
                 if asked.is_some() || waiting.is_some() {
                     cause = asked
                         .into_iter()
@@ -914,7 +912,7 @@ impl<D: DataSource> Runner<D> {
                     let mut own = asked.iter().chain(waiting.iter());
                     let traced = match asked.is_some() || waiting.is_some() {
                         true => own.all(|c| c.independent),
-                        false => o.boot_asked.contains(&i),
+                        false => o.tables.boot_asked().contains(&i),
                     };
                     cause.independent = traced && !peer;
                 }
@@ -923,7 +921,7 @@ impl<D: DataSource> Runner<D> {
             // A commit with no cause of its own (a report's, a delivery's, a
             // topic's announcement) clears the lineage of what it asks
             // (LLP 1133.023 D7a).
-            if o.current.is_none() || o.untraced.contains(&i) {
+            if o.current.is_none() || o.tables.untraced().contains(&i) {
                 cause.independent = false;
             }
         }
@@ -972,7 +970,7 @@ impl<D: DataSource> Runner<D> {
     /// any kept request's. Its source was not asked, so it goes on answering
     /// at the arguments of its ask (`asked_args`).
     pub(in crate::runner) fn keep_upload_context(&mut self, i: usize, ticket: u64, args: &[Value]) {
-        let Some(request) = self.pending.iter_mut().find(|p| p.ticket == ticket) else {
+        let Some(request) = self.pending.get_mut(ticket) else {
             return;
         };
         let changed = !crate::compare::equivalent_all(&request.args, args);
@@ -994,10 +992,10 @@ impl<D: DataSource> Runner<D> {
         let was = self.ticket_cause(ticket);
         let cause = self.join_causes(was, now);
         self.origins
-            .tickets
-            .insert(ticket, cause.owned_by(was.owner));
+            .tables
+            .insert_ticket(ticket, cause.owned_by(was.owner));
         if let (Target::Resource(i), Some(_)) = (target, cause.hidden_show_reason()) {
-            self.origins.asked.insert(i, cause.unowned());
+            self.origins.tables.insert_asked(i, cause.unowned());
         }
     }
 
@@ -1016,10 +1014,10 @@ impl<D: DataSource> Runner<D> {
     pub(in crate::runner) fn ready_cause(&self, stale: &[usize], store_changed: bool) -> Cause {
         let sends = self.unsent.iter().map(|u| u.3);
         let writes = self.writes.records.iter().map(|w| w.cause);
-        let o = &self.origins;
+        let o = &self.origins.tables;
         let asks = (stale.iter()).map(|i| {
-            (o.deferred.get(i).map(|(c, _)| *c))
-                .or(o.asked.get(i).copied())
+            (o.deferred().get(i).map(|(c, _)| *c))
+                .or(o.asked().get(i).copied())
                 .unwrap_or(Cause::person())
         });
         let peer = store_changed.then(Cause::none);
@@ -1042,27 +1040,32 @@ impl<D: DataSource> Runner<D> {
         stale: &[usize],
         f: impl FnOnce(&mut Self) -> T,
     ) -> T {
-        let o = &self.origins;
-        let settled = |i: usize| self.settled.as_ref()?.resource_args.get(i).cloned();
+        let o = &self.origins.tables;
+        let settled = |i: usize| {
+            self.settled
+                .as_ref()?
+                .resource_args(i)
+                .map(<[Value]>::to_vec)
+        };
         let admitted = |i: usize| {
             let row = &self.resources[i];
             let awake = row.state.as_ref().is_some_and(|s| !s.asleep);
-            row.kept_admitted && awake && o.asked.contains_key(&i)
+            row.kept_admitted && awake && o.asked().contains_key(&i)
         };
         let waiting = (stale.iter()).filter_map(|&i| {
-            let args = match o.deferred.get(&i) {
+            let args = match o.deferred().get(&i) {
                 Some((_, args)) => args.clone(),
-                None if o.boot_asked.contains(&i) || admitted(i) => settled(i)?,
+                None if o.boot_asked().contains(&i) || admitted(i) => settled(i)?,
                 None => return None,
             };
             Some((i, args))
         });
         let waiting = waiting.collect();
-        let waited = std::mem::replace(&mut self.origins.waiting_at_activation, waiting);
+        let waited = self.origins.tables.replace_waiting_at_activation(waiting);
         let before = self.origins.activating.replace(peer);
         let out = self.as_cause(cause, f);
         self.origins.activating = before;
-        self.origins.waiting_at_activation = waited;
+        let _ = self.origins.tables.replace_waiting_at_activation(waited);
         out
     }
 
@@ -1073,17 +1076,17 @@ impl<D: DataSource> Runner<D> {
     pub(in crate::runner) fn note_activation_ask(&mut self, i: usize, args: &[Value]) {
         let o = &mut self.origins;
         // Numbers by bits: a source told -0 for 0 is asked anew.
-        let waited = o.waiting_at_activation.get(&i);
+        let waited = o.tables.waiting_at_activation().get(&i);
         let same = waited.is_some_and(|w| crate::compare::equivalent_all(w, args));
         if o.activating.is_some() && !same {
-            o.untraced.insert(i);
+            o.tables.insert_untraced(i);
         }
     }
 
     /// The data source's first activation asked nothing: no resource keeps
     /// the boot's lineage by having been answered at the boot.
     pub(in crate::runner) fn boot_asks_activated(&mut self) {
-        self.origins.boot_asked.clear();
+        self.origins.tables.clear_boot_asked();
     }
 
     /// The boot shows a stand-in for resource `i` (a kept module's answer, a
@@ -1091,7 +1094,7 @@ impl<D: DataSource> Runner<D> {
     /// without recording one: that ask keeps the boot's lineage.
     pub(in crate::runner) fn note_boot_ask(&mut self, i: usize) {
         if self.origins.booting {
-            self.origins.boot_asked.insert(i);
+            self.origins.tables.insert_boot_asked(i);
         }
     }
 
@@ -1106,8 +1109,10 @@ impl<D: DataSource> Runner<D> {
         let o = &mut self.origins;
         let asked = std::mem::take(&mut o.asked_in_commit);
         if stood {
-            o.untraced.retain(|i| !asked.contains(i));
-            o.boot_asked.retain(|i| !asked.contains(i));
+            for i in asked {
+                o.tables.remove_untraced(i);
+                o.tables.remove_boot_asked(i);
+            }
         }
     }
 
@@ -1115,7 +1120,7 @@ impl<D: DataSource> Runner<D> {
     /// report, by whichever commit lands the request in flight: that ask has
     /// no lineage.
     pub(in crate::runner) fn note_untraced_ask(&mut self, i: usize) {
-        self.origins.untraced.insert(i);
+        self.origins.tables.insert_untraced(i);
     }
 
     /// The commit being made asked resource `i`.
@@ -1137,7 +1142,7 @@ impl<D: DataSource> Runner<D> {
     /// under its own.
     pub(in crate::runner) fn note_deferred(&mut self, i: usize, args: &[Value]) {
         let now = self.cause_for(Target::Resource(i));
-        let cause = match self.origins.deferred.get(&i) {
+        let cause = match self.origins.tables.deferred().get(&i) {
             // The same ask keeps the older one's lineage only at the very
             // same arguments, numbers by bits; its authority joins as ever.
             Some((was, asked)) if asked[..] == *args => {
@@ -1152,7 +1157,9 @@ impl<D: DataSource> Runner<D> {
             }
             _ => now,
         };
-        self.origins.deferred.insert(i, (cause, args.to_vec()));
+        self.origins
+            .tables
+            .insert_deferred(i, (cause, args.to_vec()));
         self.asked_now(i);
     }
 
@@ -1160,40 +1167,40 @@ impl<D: DataSource> Runner<D> {
     /// lineage, no untraced re-ask, and within the data source's activation
     /// no ask that waited, should its gate open again there.
     pub(in crate::runner) fn forget_deferred(&mut self, i: usize) {
-        let o = &mut self.origins;
-        o.deferred.remove(&i);
-        o.boot_asked.remove(&i);
-        o.untraced.remove(&i);
-        o.waiting_at_activation.remove(&i);
+        let o = &mut self.origins.tables;
+        o.remove_deferred(i);
+        o.remove_boot_asked(i);
+        o.remove_untraced(i);
+        o.remove_waiting_at_activation(i);
     }
 
     /// Resource `i`'s owed re-ask is given up: no later ask inherits its
     /// want of lineage.
     pub(in crate::runner) fn forget_untraced(&mut self, i: usize) {
-        self.origins.untraced.remove(&i);
+        self.origins.tables.remove_untraced(i);
     }
 
     /// Resource `i` was asked, however it answered: its readers' cause is
     /// this ask's for the device's re-asks.
     pub(in crate::runner) fn note_ask(&mut self, i: usize) {
         let cause = self.cause_for(Target::Resource(i)).unowned();
-        self.origins.asked.insert(i, cause);
+        self.origins.tables.insert_asked(i, cause);
         self.asked_now(i);
     }
 
     /// Resource `i` answered at once: no ask of it waits.
     pub(in crate::runner) fn note_answered(&mut self, i: usize) {
-        self.origins.deferred.remove(&i);
+        self.origins.tables.remove_deferred(i);
         // Within the data source's activation, that answer ended the ask that
         // waited: a later ask of `i` there is the activation's own work.
-        self.origins.waiting_at_activation.remove(&i);
+        self.origins.tables.remove_waiting_at_activation(i);
     }
 
     /// Resource `i`'s ask is handed off, every request of it enqueued, kept
     /// or held under its own cause: within the data source's activation, a
     /// later ask of `i` there is the activation's own work.
     pub(in crate::runner) fn finish_activation_wait(&mut self, i: usize) {
-        self.origins.waiting_at_activation.remove(&i);
+        self.origins.tables.remove_waiting_at_activation(i);
     }
 
     /// Resource `i` is to be asked again for the commit being made, at a
@@ -1201,29 +1208,39 @@ impl<D: DataSource> Runner<D> {
     /// privileged than this commit (D12).
     pub(in crate::runner) fn note_reasked(&mut self, i: usize) {
         let now = self.cause().unowned();
-        let cause = match self.origins.asked.get(&i) {
+        let cause = match self.origins.tables.asked().get(&i) {
             Some(asked) => self.join_causes(*asked, now),
             None => now,
         };
-        self.origins.asked.insert(i, cause);
+        self.origins.tables.insert_asked(i, cause);
     }
 
     /// The cause of resource `i`'s last ask, if it was asked.
     pub(in crate::runner) fn asked_cause(&self, i: usize) -> Option<Cause> {
-        self.origins.asked.get(&i).copied()
+        self.origins.tables.asked().get(&i).copied()
     }
 
     /// Request `ticket` of `target` goes out: it keeps its cause, and a
     /// resource's ask is its readers' cause for the device's re-asks.
     pub(in crate::runner) fn note_asked(&mut self, target: Target, ticket: u64) {
         let cause = self.cause_for(target);
-        let o = &mut self.origins;
-        o.tickets.insert(ticket, cause);
+        let o = &mut self.origins.tables;
+        o.insert_ticket(ticket, cause);
         if let Target::Resource(i) = target {
-            o.deferred.remove(&i);
-            o.asked.insert(i, cause.unowned());
+            o.remove_deferred(i);
+            o.insert_asked(i, cause.unowned());
             self.asked_now(i);
         }
+    }
+
+    /// Kept ask `ticket` for an at-once answer keeps the ask's unowned cause (LLP 1103 D5a).
+    pub(in crate::runner) fn note_kept_asked(&mut self, i: usize, ticket: u64) {
+        let cause = self.cause_for(Target::Resource(i)).unowned();
+        let o = &mut self.origins.tables;
+        o.insert_ticket(ticket, cause);
+        o.remove_deferred(i);
+        o.insert_asked(i, cause);
+        self.asked_now(i);
     }
 
     /// A data-code call's cause, since such a call cannot be traced to the
@@ -1261,48 +1278,72 @@ impl<D: DataSource> Runner<D> {
     /// Mutation `m`'s `then` is armed under `cause`, that of the commit its
     /// answer landed in.
     pub(in crate::runner) fn note_then(&mut self, m: usize, cause: Cause) {
-        self.origins.thens.insert(m, cause);
+        self.origins.tables.insert_then(m, cause);
     }
 
     /// The cause mutation `m`'s armed `then` runs under, its answer's
     /// commit's; spent here.
     pub(in crate::runner) fn then_cause(&mut self, m: usize) -> Cause {
-        (self.origins.thens.remove(&m)).unwrap_or(Cause::none())
+        (self.origins.tables.remove_then(m)).unwrap_or(Cause::none())
     }
 
     /// Request `to` carries on request `from`'s ask: its cause.
     pub(in crate::runner) fn restamp(&mut self, from: u64, to: u64) {
-        let o = &mut self.origins;
-        if let Some(cause) = o.tickets.remove(&from) {
-            o.tickets.insert(to, cause);
+        let o = &mut self.origins.tables;
+        if let Some(cause) = o.remove_ticket(from) {
+            o.insert_ticket(to, cause);
         }
     }
 
     /// Kept ask `to` holds the result of request `from` (LLP 1103 D5a): its
     /// cause, which no invocation owns, since the request has ended.
     pub(in crate::runner) fn restamp_kept(&mut self, from: u64, to: u64) {
-        let o = &mut self.origins;
-        if let Some(cause) = o.tickets.remove(&from) {
-            o.tickets.insert(to, cause.unowned());
+        let o = &mut self.origins.tables;
+        if let Some(cause) = o.remove_ticket(from) {
+            o.insert_ticket(to, cause.unowned());
         }
     }
 
     /// Forget the causes of requests no longer in flight.
     pub(in crate::runner) fn prune_origins(&mut self) {
-        let pending = &self.pending;
-        (self.origins.tickets).retain(|t, _| pending.iter().any(|p| p.ticket == *t));
+        self.pending.prune_tickets(
+            &mut self.origins.tables,
+            |tables, ticket| {
+                tables.remove_ticket(ticket);
+            },
+            |tables, contains| {
+                let stale: Vec<u64> = tables
+                    .tickets()
+                    .keys()
+                    .copied()
+                    .filter(|&t| !contains(t))
+                    .collect();
+                for ticket in stale {
+                    tables.remove_ticket(ticket);
+                }
+            },
+        );
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.origins
+                .tables
+                .tickets()
+                .keys()
+                .all(|&t| self.pending.contains_ticket_unchecked(t)),
+            "prune_origins left a stale ticket in origins"
+        );
     }
 
     /// Resource row `i` is a new member's (`each.rs`): nothing an earlier
     /// member asked through it stands: its asks' causes, the arguments a
     /// child's start refused, and what the modules keep of it.
     pub(in crate::runner) fn forget_resource_row(&mut self, i: usize) {
-        let o = &mut self.origins;
-        o.asked.remove(&i);
-        o.deferred.remove(&i);
-        o.boot_asked.remove(&i);
-        o.untraced.remove(&i);
-        o.waiting_at_activation.remove(&i);
+        let o = &mut self.origins.tables;
+        o.remove_asked(i);
+        o.remove_deferred(i);
+        o.remove_boot_asked(i);
+        o.remove_untraced(i);
+        o.remove_waiting_at_activation(i);
         self.forget_geometry_row(i);
         self.forget_refused_row(i);
         self.forget_module_row(i);
@@ -1322,172 +1363,5 @@ mod evidence_tests;
 mod lineage_tests;
 
 #[cfg(test)]
-mod tests {
-    use crate::request::{Request, Response};
-    use crate::{Answer, CallOrigin, DataError, DataSource, Outcome, Runner, Store, Value};
-    use exact_kernel::Kernel;
-
-    /// Every send answers later.
-    struct Later;
-
-    impl DataSource for Later {
-        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
-            unreachable!("answers through answer")
-        }
-
-        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
-            Ok(Answer::Later(Request::native(b"{}".to_vec())))
-        }
-
-        fn parse(
-            &mut self,
-            _: &mut Store,
-            _: &str,
-            _: &[Value],
-            _: Outcome,
-        ) -> Result<Answer, DataError> {
-            Ok(Answer::Now(Value::Number(0.0)))
-        }
-    }
-
-    #[test]
-    fn a_module_less_session_forgets_the_origin_of_a_request_that_landed() {
-        let source = "component App\n  mutation m as shape number\n  action go\n    send m = save(1)\n  view\n    text \"x\"\n";
-        let plan = contract::compile(source).unwrap();
-        let mut r = Runner::boot(
-            plan,
-            Later,
-            Kernel::with_monospace(),
-            Default::default(),
-            "/",
-        )
-        .unwrap();
-        r.take_requests();
-        r.act_from(CallOrigin::Tool, "go", vec![]).unwrap();
-        let sent = r.take_requests();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(r.origins.tickets.len(), 1);
-        let ok = Outcome::Response(Response {
-            status: 200,
-            headers: Vec::new(),
-            body: b"{}".to_vec(),
-        });
-        r.fulfill(sent[0].ticket, ok).unwrap();
-        assert!(r.origins.tickets.is_empty());
-    }
-
-    #[test]
-    fn a_press_only_marks_the_native_request_of_its_mutation() {
-        let source = "component App\n  resource mounted = load() as shape number\n  mutation m as shape number\n  action paste\n    send m = save(1)\n  view\n    text \"x\"\n";
-        let plan = contract::compile(source).unwrap();
-        let mut r = Runner::boot(
-            plan,
-            Later,
-            Kernel::with_monospace(),
-            Default::default(),
-            "/",
-        )
-        .unwrap();
-        let mount = r.take_requests().remove(0);
-        r.as_person(|r| {
-            r.note_input(&crate::Event::Press);
-            r.act_named("paste", vec![])
-        })
-        .unwrap();
-        let press = r.take_requests().remove(0);
-        assert_eq!(press.request.mutation_ticket, Some(press.ticket));
-        assert!(r.ticket_cause(press.ticket).input_started());
-        assert!(mount.request.mutation_ticket.is_none());
-        assert!(!r.ticket_cause(mount.ticket).input_started());
-        for origin in [CallOrigin::App, CallOrigin::Tool, CallOrigin::Wake] {
-            r.act_from(origin, "paste", vec![]).unwrap();
-            let request = r.take_requests().remove(0);
-            assert!(!r.ticket_cause(request.ticket).input_started());
-        }
-    }
-
-    /// LLP 1133.023 D7a: the device's re-ask of a resource an invocation
-    /// asked carries that invocation's cause, but is not its work.
-    #[test]
-    fn a_device_reask_keeps_the_invocation_s_cause_and_is_not_its_work() {
-        let source = "component App\n  state k = 0\n  resource v = load(k) as shape number\n  action go\n    k = 1\n  view\n    text \"x\"\n";
-        let plan = contract::compile(source).unwrap();
-        let mut r = Runner::boot(
-            plan,
-            Later,
-            Kernel::with_monospace(),
-            Default::default(),
-            "/",
-        )
-        .unwrap();
-        let ok = || {
-            Outcome::Response(Response {
-                status: 200,
-                headers: Vec::new(),
-                body: b"{}".to_vec(),
-            })
-        };
-        let boot = r.take_requests();
-        r.fulfill(boot[0].ticket, ok()).unwrap();
-        let tool = super::Cause::call(false, 7);
-        r.as_cause(tool, |r| r.act_named("go", vec![])).unwrap();
-        let asked = r.take_requests();
-        assert_eq!(r.ticket_id(asked[0].ticket), 7, "the call's own ask");
-        r.fulfill(asked[0].ticket, ok()).unwrap();
-        r.reasking(|r| r.commit_again(vec![0], "changed")).unwrap();
-        let again = r.take_requests();
-        let cause = r.ticket_cause(again[0].ticket);
-        assert_eq!((cause.origin, cause.id), (CallOrigin::Tool, 7));
-        assert!(!r.invocation_owns(7), "a re-ask is no invocation's work");
-    }
-
-    fn runner_holding_modules() -> Runner<()> {
-        let path = std::path::Path::new(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../apps/module-fixture/app.contract"
-        ));
-        let source = "use requestReview from \"@exact/store-review\"\ncomponent App\n  action ask\n    requestReview()\n  view\n    text \"Review\"\n";
-        let plan = contract::compile_path_source(path, source).unwrap();
-        let mut r =
-            Runner::boot(plan, (), Kernel::with_monospace(), Default::default(), "/").unwrap();
-        r.set_module_target("ios");
-        r.hold_modules();
-        r
-    }
-
-    #[test]
-    fn waiting_module_statements_are_dropped_on_poison() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-
-        let mut r = runner_holding_modules();
-        let calls = Arc::new(AtomicUsize::new(0));
-        let seen = calls.clone();
-        r.native_slot().host(Some(Arc::new(move |_, _| {
-            seen.fetch_add(1, Ordering::Relaxed);
-        })));
-        r.act("ask", vec![]).unwrap();
-        assert!(r.holds_replacement());
-
-        r.poison();
-        assert!(!r.holds_replacement());
-        r.bind_extensions(&["store-review"], &[]);
-        assert_eq!(calls.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
-    fn waiting_module_statements_belong_to_their_invocation() {
-        let mut r = runner_holding_modules();
-        for id in [7, 8] {
-            r.as_cause(super::Cause::call(true, id), |r| r.act_named("ask", vec![]))
-                .unwrap();
-            assert!(r.invocation_owns(id));
-        }
-
-        r.drop_statements_of(7);
-        assert!(!r.invocation_owns(7));
-        assert!(r.invocation_owns(8));
-        r.drop_statements_of(8);
-        assert!(!r.holds_replacement());
-    }
-}
+#[path = "provenance_tests.rs"]
+mod tests;

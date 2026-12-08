@@ -52,7 +52,10 @@ final class AppleRuntimeFixesTests: XCTestCase {
         XCTAssertEqual(LineBreakPlan.snapRoom(0), 0)
     }
 
-    func testInvalidatePreferencesClearsPainterAndMeasurerCaches() {
+    /// A preference notice drops both engines' fonts and measurements when
+    /// it moved the system faces (Bold Text), and keeps them, and the
+    /// namespace that names them, when it moved none.
+    func testInvalidatePreferencesClearsPainterAndMeasurerCachesWhenTheSystemFacesMoved() {
         let painter = TextEngine(assets: { _ in nil })
         let measurer = TextEngine(assets: { _ in nil })
         painter.connect(measurer: measurer, answerBytes: 1 << 16)
@@ -70,12 +73,24 @@ final class AppleRuntimeFixesTests: XCTestCase {
 
         painter.invalidatePreferences()
         Owner.shared.sync { measurer.invalidatePreferences() }
+        XCTAssertFalse(painter.fonts.isEmpty, "a notice that moved no system face keeps the fonts")
+        XCTAssertEqual(painter.namespace, beforePainterNS)
+        let kept = Owner.shared.sync { (measurer.fonts.isEmpty, measurer.namespace) }
+        XCTAssertFalse(kept.0)
+        XCTAssertEqual(kept.1, beforeMeasurerNS)
+
+        // As if made before Bold Text moved the system faces' weights.
+        painter.fontStops = []
+        Owner.shared.sync { measurer.fontStops = [] }
+        painter.invalidatePreferences()
+        Owner.shared.sync { measurer.invalidatePreferences() }
 
         XCTAssertTrue(painter.fonts.isEmpty)
-        XCTAssertEqual(painter.namespace, beforePainterNS + 1)
+        XCTAssertNotEqual(painter.namespace, beforePainterNS)
+        XCTAssertEqual(painter.fontStops, TextEngine.systemStops)
         let after = Owner.shared.sync { (measurer.fonts.isEmpty, measurer.namespace) }
         XCTAssertTrue(after.0)
-        XCTAssertEqual(after.1, beforeMeasurerNS + 1)
+        XCTAssertNotEqual(after.1, beforeMeasurerNS)
     }
 
     // MARK: A2 — Nested sharedElement z-order, resting destination geometry, and orphan landing

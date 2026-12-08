@@ -234,5 +234,25 @@ final class GroupedCustomHeadersIOSTests: GroupedListFixture {
         XCTAssertTrue(try node("header-Ryu").superview === pinned.contentView)
         XCTAssertEqual(try node("avatar-Ryu").convert(try node("avatar-Ryu").bounds, to: c).minY - pinned.frame.minY, inset, accuracy: 0.5, "its views ride with it")
     }
+
+    /// Changing a custom section header's height uses targeted preferred-attributes invalidation
+    /// instead of invalidating the entire grouped-list layout.
+    func testCustomHeaderHeightChangeUsesTargetedInvalidationWithoutWholeLayoutReset() throws {
+        let p = presenter(height: 600, props: ["listStyle": "plain"]) { self.favorites("plain", custom: true) }
+        p.apply(wireBatch(headerOps()))
+        let l = try list(p)
+        l.collection.layoutIfNeeded()
+        let layout = try XCTUnwrap(l.collection.collectionViewLayout as? GroupedLayout)
+        XCTAssertEqual(try header(p, section: 0).frame.height, 44, accuracy: 0.5)
+
+        let beforeWhole = layout.testWholeInvalidations
+        let beforeTargeted = layout.testTargetedInvalidations
+        p.apply(wireBatch([["op": "frame", "id": 40, "x": 0.0, "y": 0.0, "w": 386.0, "h": 76.0]]))
+        l.collection.layoutIfNeeded()
+
+        XCTAssertEqual(try header(p, section: 0).frame.height, 76, accuracy: 0.5, "resized custom header adopts new height")
+        XCTAssertGreaterThan(layout.testTargetedInvalidations, beforeTargeted, "header height change uses targeted invalidation")
+        XCTAssertEqual(layout.testWholeInvalidations, beforeWhole, "custom header height change must not invalidate the whole layout")
+    }
 }
 #endif

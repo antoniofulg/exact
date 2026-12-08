@@ -405,7 +405,8 @@ impl Build<'_> {
         }
         for child in list {
             if let ListChild::Fixed(view, hidden) = child {
-                if let Some(root) = super::find::locate(&n.children, view, &mut Vec::new(), &mut 0)
+                if let Some(root) =
+                    super::find::locate(&n.children, view, &mut Default::default(), None)
                 {
                     self.node(root, here, depth + 1)?;
                     if hidden {
@@ -515,8 +516,10 @@ impl Build<'_> {
                 continue;
             };
             let value = &value;
+            let node_type = exact_kernel::NodeType::from_wire(row.node_type)
+                .unwrap_or(exact_kernel::NodeType::View);
             match binding.kind {
-                BindingKind::Prop => match bridge::prop_value(binding.id, value) {
+                BindingKind::Prop => match bridge::prop_value(node_type, binding.id, value) {
                     Ok((prop, value)) => {
                         let value = bridge::icon_source(plan, prop, value);
                         let value = match prop {

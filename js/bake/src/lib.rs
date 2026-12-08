@@ -605,9 +605,9 @@ pub struct Baked {
 }
 
 /// A temporary directory we created, cleaned on every success/refusal path.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub(crate) PathBuf);
 impl Scratch {
-    fn new(parent: &Path) -> Result<Self, String> {
+    pub(crate) fn new(parent: &Path) -> Result<Self, String> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         for _ in 0..100 {
             let path = parent.join(format!(
@@ -1281,14 +1281,8 @@ fn bake_in(
             contract::snapshot::bake_app_with_warnings(
                 &entries,
                 plan,
-                Seeded {
-                    module,
-                    seed: seed.clone(),
-                },
-                Seeded {
-                    module: refresh_module,
-                    seed,
-                },
+                Seeded::new(module, seed.clone()),
+                Seeded::new(refresh_module, seed),
             )
         }
         (None, None) => {
@@ -1370,7 +1364,7 @@ const RECORDER_TYPES: &str = "export declare function canvasSeam(draw: (...call:
 /// ES6 block scoping: without it Hermes scopes `let` and `const` like `var`,
 /// and every closure made in a loop sees the loop's last binding. `js/build.rs`
 /// compiles the prelude with the same flags.
-fn compile_bytecode(stage: &Path, hermesc: &Path) -> Result<(), String> {
+pub(crate) fn compile_bytecode(stage: &Path, hermesc: &Path) -> Result<(), String> {
     run(
         hermesc,
         &[

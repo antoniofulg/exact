@@ -1227,12 +1227,18 @@ fn a_part_answers_only_for_its_own_crop() {
         None,
         "a part is never the whole picture"
     );
-    let whole = session.request(demand(4, 1, 1, 0)).unwrap();
+    let opt = session.request_optional(demand(4, 1, 2, 0)).unwrap();
     complete(gate.next_decode().unwrap(), &drops);
+    let _opt_lease = session.take_ready(opt).unwrap();
+    assert_eq!(
+        session.covering(1, 1, variant::SRGB8, at_least, u64::MAX),
+        None
+    );
+    let whole = session.request(demand(5, 1, 2, 0)).unwrap();
     assert!(session.take_ready(whole).is_some());
     assert_eq!(
         session.covering(1, 1, variant::SRGB8, at_least, u64::MAX),
-        Some(demand(4, 1, 1, 0).key.pixels)
+        Some(demand(5, 1, 2, 0).key.pixels)
     );
 }
 

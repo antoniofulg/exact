@@ -15,7 +15,7 @@
 //! is the appearance the animation started under, as Chrome resolves a rule
 //! once.
 
-use crate::easing::{Easing, EasingError};
+use crate::easing::{Easing, EasingError, JUMP_WIDTH};
 use crate::property::{Property, Value};
 
 mod parse;
@@ -644,10 +644,16 @@ impl Animation {
 
     /// The active duration: duration × iteration count (0 when either is 0).
     pub fn active_duration(&self) -> f64 {
-        if self.duration == 0.0 || self.iterations == 0.0 {
+        Self::active_for(self.duration, self.iterations)
+    }
+
+    /// The active duration of `iterations` of `duration`: their product, 0
+    /// when either is 0.
+    pub fn active_for(duration: f64, iterations: f64) -> f64 {
+        if duration == 0.0 || iterations == 0.0 {
             0.0
         } else {
-            self.duration * self.iterations
+            duration * iterations
         }
     }
 
@@ -657,11 +663,52 @@ impl Animation {
         (self.delay + self.active_duration()).max(0.0)
     }
 
+    /// Whether its value jumps, or nearly, between its start and its end,
+    /// where a reader that rounds its times, keyframe offsets and `linear()`
+    /// stops to `f32`s can show a value the engine does not:
+    /// - two keyframes of a property whose easing moves the value its change
+    ///   over less than `JUMP_WIDTH` (2⁻¹⁰) of progress, times how many
+    ///   durations its delay and active duration span (at least 1; for a
+    ///   negative delay with backwards fill, also scaled by `(|delay| / end).max(1)`
+    ///   so before-phase `f32` end-time rounding stays within budget). A step
+    ///   easing moves it over none, as does a curve where its input stands
+    ///   still ([`Easing::narrowest`]); a zero duration or endless
+    ///   iterations span no finite number;
+    /// - a keyframe between two where the easing before it does not end at
+    ///   1, or the one after it does not start at 0 (`linear(0, 0)`);
+    /// - a list-valued property, which may not interpolate;
+    /// - an iteration that starts over rather than turning back;
+    /// - a delay that ends with no backwards fill before it.
+    ///
+    /// A jump between equal values counts.
+    pub fn jumps(&self) -> bool {
+        let mut span = (self.delay.abs() + self.active_duration()) / self.duration;
+        if self.delay < 0.0 && self.fill.backwards() {
+            let end = self.end_time();
+            if end > 0.0 {
+                span *= (self.delay.abs() / end).max(1.0);
+            }
+        }
+        if !span.is_finite() {
+            return true;
+        }
+        let least = JUMP_WIDTH * span.max(1.0);
+        let narrow = |p: Property| {
+            let track = self.keyframes.track(p, Value::ZERO, false, &self.easing);
+            (track.windows(2)).any(|w| (w[1].0 - w[0].0) * w[0].1.narrowest() < least)
+                || (track.windows(3))
+                    .any(|w| w[0].1.progress(1.0) != 1.0 || w[1].1.progress(0.0) != 0.0)
+        };
+        self.keyframes.0.iter().any(|f| !f.lists.is_empty())
+            || self.keyframes.properties().into_iter().any(narrow)
+            || self.iterations > 1.0
+                && matches!(self.direction, Direction::Normal | Direction::Reverse)
+            || self.delay > 0.0 && !self.fill.backwards()
+    }
+
     /// The phase at local time `t` (Web Animations §4.5.8, positive rate).
     pub fn phase(&self, t: f64) -> Phase {
-        let end = self.end_time();
-        let before = self.delay.min(end).max(0.0);
-        let after = (self.delay + self.active_duration()).min(end).max(0.0);
+        let [before, after] = Self::interval(self.delay, self.active_duration());
         if t < before {
             Phase::Before
         } else if t >= after {
@@ -669,6 +716,14 @@ impl Animation {
         } else {
             Phase::Active
         }
+    }
+
+    /// The local times an animation's active interval runs from and to, for
+    /// its `delay` and its `active` duration: Web Animations 1's
+    /// before-active and active-after boundary times (§4.5.8, positive rate).
+    pub fn interval(delay: f64, active: f64) -> [f64; 2] {
+        let end = (delay + active).max(0.0);
+        [delay.min(end).max(0.0), (delay + active).min(end).max(0.0)]
     }
 
     /// The directed progress at local time `t`, or `None` when the animation

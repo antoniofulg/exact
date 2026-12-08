@@ -9,13 +9,13 @@
 
 /// Define `dev.exact.widgets.Native` over the entry plans the build script
 /// wrote to `OUT_DIR` (`entries = [(kind, "plans/<kind>.plan"), …]`), with
-/// `data` the expression that makes the app's data source for a refresh and
+/// `data` the expression that makes the app's data source for a refresh,
 /// `module` whether the bake paired a TypeScript module (`app.module.json`,
-/// `app.hbc`) with them, and `separate` whether the APK maps these bytes from
-/// its data image.
+/// `app.hbc`) with them, `separate` whether the APK maps these bytes from
+/// its data image, and `fold_accents` whether this APK links `foldAccents`.
 #[macro_export]
 macro_rules! widgets_jni {
-    (data = $data:expr, module = $module:tt, separate = $separate:tt, entries = [$(($kind:literal, $path:literal)),* $(,)?] $(,)?) => {
+    (data = $data:expr, module = $module:tt, separate = $separate:tt, fold_accents = $fold:tt, entries = [$(($kind:literal, $path:literal)),* $(,)?] $(,)?) => {
         mod exact_widgets_jni {
             #![allow(clippy::missing_safety_doc, unsafe_code)]
             use super::*;
@@ -108,6 +108,7 @@ macro_rules! widgets_jni {
                         &sizes,
                         now,
                         font_scale,
+                        $crate::widgets_jni!(@fold $fold),
                     ),
                 };
                 answer(env, result)
@@ -138,6 +139,7 @@ macro_rules! widgets_jni {
                         module(),
                         now,
                         deadline,
+                        $crate::widgets_jni!(@fold $fold),
                     ),
                 };
                 answer(env, result)
@@ -173,4 +175,6 @@ macro_rules! widgets_jni {
             None
         }
     };
+    (@fold true) => { Some($crate::fold_accents_bounded as $crate::AccentFold) };
+    (@fold false) => { None::<$crate::AccentFold> };
 }

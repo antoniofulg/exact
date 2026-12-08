@@ -1451,7 +1451,7 @@ test('WASM early-drag guard handles file endings provisionally at hover and filt
   handlers.get('dragover')(hoverCsv);
   expect([hoverCsv.defaultPrevented, hoverCsv.dataTransfer.dropEffect]).toEqual([true, 'copy']);
 
-  const dropCsv = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'application/vnd.ms-excel' }], files: [csvFile] });
+  const dropCsv = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'application/vnd.ms-excel', getAsFile: () => csvFile }], files: [csvFile] });
   handlers.get('drop')(dropCsv);
   expect(dropCsv.exactEarlyDrop?.el).toBe(zone);
   const fired = [];
@@ -1471,7 +1471,7 @@ test('WASM early-drag guard handles file endings provisionally at hover and filt
   handlers.get('dragenter')(makeEv('dragenter', hoverTxt.dataTransfer));
   handlers.get('dragover')(hoverTxt);
   expect([hoverTxt.defaultPrevented, hoverTxt.dataTransfer.dropEffect]).toEqual([true, 'copy']);
-  const dropTxt = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'text/plain' }], files: [txtFile] });
+  const dropTxt = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'text/plain', getAsFile: () => txtFile }], files: [txtFile] });
   handlers.get('drop')(dropTxt);
   expect([dropTxt.defaultPrevented, dropTxt.stopped, dropTxt.dataTransfer.dropEffect, dropTxt.exactEarlyDrop]).toEqual([true, true, 'none', undefined]);
   expect(log).toEqual(['enter', 'leave']);

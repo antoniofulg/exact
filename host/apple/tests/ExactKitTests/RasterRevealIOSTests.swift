@@ -199,5 +199,31 @@ final class RasterRevealIOSTests: XCTestCase {
         let misses = (diag["misses"] as? [[String: Any]]) ?? []
         XCTAssertTrue(misses.contains { ($0["reason"] as? String) == "over 16 pictures" }, "17th sync image should journal cap miss: \(misses)")
     }
+
+    func testTakeReadyPixelsReturnsImmediatelyWhenNoDeliveryWaits() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "hosted test app required") }
+        ExactImages.install()
+        let session = ExactApp.shared.makeSession(label: "d6-ready-pixels-noop")
+        let presenter = session.presenter
+        let window = show(presenter, in: scene)
+        defer { session.destroy(); window.isHidden = true }
+        let loader = try XCTUnwrap(session.rasters as? RasterLoader)
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("d6-noop-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let appPath = try makeAppPNG(in: dir, name: "settled-\(UUID().uuidString).png", width: 32, height: 32)
+
+        session.applyNow(mountBatch(id: 30, source: appPath, decoding: "sync", size: 32))
+        waitFor("settled image delivered") { presenter.views[30]?.raster != nil }
+        let root = try XCTUnwrap(presenter.views[30])
+
+        let before = loader.reveal.testReadyPixelScans
+        for _ in 0..<10 {
+            loader.takeReadyPixels(under: root)
+        }
+        XCTAssertEqual(loader.reveal.testReadyPixelScans, before,
+                       "takeReadyPixels(under:) must return immediately without scanning interests when no delivery waits")
+    }
 }
 #endif

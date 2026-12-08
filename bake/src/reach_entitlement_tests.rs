@@ -146,3 +146,18 @@ fn calls_push_derives_aps_environment_and_requires_callincoming_handler() {
         "{err}"
     );
 }
+
+// The web popup's moved return (`host.web.authCallback`) is the browser's: the AASA names no webcredentials for it,
+// and the signed app asked for webcredentials:<app.origin> anyway.
+#[test]
+fn the_moved_web_callback_signs_no_webcredentials() {
+    let dir = app(&[("en", "{}")]);
+    let grants = "auth.session https://bsky.social\nauth.callback https://app.example/oauth/callback\nauth.callback https://auth.example/native";
+    let mut moved = compat(grants);
+    moved.inputs["webAuthCallback"] = json!("https://app.example/oauth/callback");
+    derive(&dir.0, "ios", None, &mut moved).unwrap();
+    assert_eq!(
+        moved.reach["auth"]["associatedDomains"],
+        json!(["webcredentials:auth.example"])
+    );
+}

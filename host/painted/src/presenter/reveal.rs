@@ -144,6 +144,7 @@ impl<D: DataSource> Presenter<D> {
             return false;
         }
         self.scroll.insert(id, (off.0, ny));
+        self.publish_scroll_offset(id);
         self.scroll_end_input(id, off, Completion::Instant);
         self.dirty = true;
         self.collection_scroll_input(id, off);
@@ -167,7 +168,7 @@ impl<D: DataSource> Presenter<D> {
                 &node,
                 limits.get(&id).copied(),
                 &|id| self.host.presented(id),
-                self.host.scaled_presented(),
+                self.host.transformed_presented(),
             )
         });
         Some((bounds.min.1.min(0.0), bounds.max.1.max(0.0)))
@@ -410,6 +411,7 @@ impl<D: DataSource> Presenter<D> {
             .collect();
         for (id, off) in scrolled {
             self.scroll.insert(id, (0.0, 0.0));
+            self.publish_scroll_offset(id);
             self.scroll_end_input(id, off, Completion::Instant);
             self.collection_scroll_input(id, off);
             self.dirty = true;
@@ -443,7 +445,7 @@ impl<D: DataSource> Presenter<D> {
                     &node,
                     limits.get(&id).copied(),
                     &|id| self.host.presented(id),
-                    self.host.scaled_presented(),
+                    self.host.transformed_presented(),
                 )
             });
             let (min_x, min_y, rx, ry) = (bounds.min.0, bounds.min.1, bounds.max.0, bounds.max.1);
@@ -470,6 +472,7 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             }
             self.scroll.insert(id, at);
+            self.publish_scroll_offset(id);
             self.scroll_end_input(id, before, Completion::Instant);
             self.collection_scroll_input(id, before);
             self.dirty = true;
@@ -550,7 +553,7 @@ impl<D: DataSource> Presenter<D> {
                 &node,
                 collection_limits.get(&id).copied(),
                 &|id| self.host.presented(id),
-                self.host.scaled_presented(),
+                self.host.transformed_presented(),
             )
         });
         let scrolls = |o| matches!(o, Overflow::Scroll | Overflow::Auto);
@@ -580,10 +583,7 @@ impl<D: DataSource> Presenter<D> {
         );
         let moved = self.anchor_input(id, off, if scrolls(oy) { by(2) } else { 0. }, next);
         if next != off || moved.is_some_and(|dy| dy != 0.) {
-            self.scroll.insert(id, next);
-            self.scroll_end_input(id, off, Completion::Instant);
-            self.dirty = true;
-            self.collection_scroll_input(id, off);
+            self.set_scroll_offset(id, off, next, Completion::Instant);
         }
     }
 
@@ -595,10 +595,13 @@ impl<D: DataSource> Presenter<D> {
     /// and every ancestor clip, with no shape clips or `mask-image`.
     pub(super) fn keep_in_view(&mut self, id: ViewId, cause: Cause) {
         let keep_x = matches!(cause, Cause::InsetAdjustment) && self.editing_visible_x(id);
-        self.scroll_into(
+        self.scroll_into_with(
             id,
             false,
             matches!(cause, Cause::FieldNavigation | Cause::FocusMove),
+            false,
+            true,
+            Geometry::Presented,
             |t, p| {
                 (
                     if keep_x {
@@ -688,7 +691,7 @@ impl<D: DataSource> Presenter<D> {
                         &node,
                         collection_limits.get(&a).copied(),
                         &|id| self.host.presented(id),
-                        self.host.scaled_presented(),
+                        self.host.transformed_presented(),
                     )
                 });
             // `auto` scrolls as `scroll` does (a `scroll`'s default, `wheel_at`).
@@ -788,6 +791,7 @@ impl<D: DataSource> Presenter<D> {
             if next != off || moved.is_some_and(|dy| dy != 0.) {
                 scrolled = true;
                 self.scroll.insert(a, next);
+                self.publish_scroll_offset(a);
                 if completion {
                     self.scroll_end_input(a, off, Completion::Instant);
                 }
@@ -858,10 +862,11 @@ impl<D: DataSource> Presenter<D> {
     /// a current presented picture, with no pending commit, motion, resize,
     /// density change, horizontal scroll shift, or horizontal safe-area claim.
     /// Non-field targets (`editing: None`) return `false`.
-    fn editing_visible_x(&mut self, id: ViewId) -> bool {
+    pub(super) fn editing_visible_x(&mut self, id: ViewId) -> bool {
         self.restore_scroll_anchors();
         if !self.display.is_current(
             self.host.kernel().epoch(),
+            self.host.kernel().layouts(),
             self.host.presented_generation,
             self.viewport,
             self.brush.scale,
@@ -948,19 +953,24 @@ impl<D: DataSource> Presenter<D> {
             if !caret.0.is_finite() || !caret.2.is_finite() {
                 return false;
             }
-            if caret.2 > 0.0 && (caret.0 < clip_l_pt - EPS || caret.0 + caret.2 > clip_r_pt + EPS) {
+            if caret.2 > 0.0
+                && (caret.0 < clip_l_pt - EPS
+                    || caret.0 + caret.2 > clip_r_pt + EPS
+                    || self.caret_occluded_by_sibling(id, caret))
+            {
                 return false;
             }
         }
         #[cfg(windows)]
-        if let Some([x, _, w, _]) = exact_ink::device::d3d11::fields::caret(id) {
+        if let Some([x, y, w, h]) = exact_ink::device::d3d11::fields::caret(id) {
             let s = self.brush.scale;
             if s.is_finite() && s > 0.0 && w > 0.0 {
-                let (cx, cw) = (x / s, w / s);
-                if !cx.is_finite()
-                    || !cw.is_finite()
-                    || cx < clip_l_pt - EPS
-                    || cx + cw > clip_r_pt + EPS
+                let caret = (x / s, y / s, w / s, h / s);
+                if !caret.0.is_finite()
+                    || !caret.2.is_finite()
+                    || caret.0 < clip_l_pt - EPS
+                    || caret.0 + caret.2 > clip_r_pt + EPS
+                    || self.caret_occluded_by_sibling(id, caret)
                 {
                     return false;
                 }
@@ -1033,6 +1043,58 @@ impl<D: DataSource> Presenter<D> {
         } else {
             e_fits_pt || layout_fits
         }
+    }
+
+    /// Whether any later-painted opaque box outside `id`'s subtree overlaps `caret` in the
+    /// acknowledged picture, so a keyboard-inset reveal should fall back to `nearest`.
+    fn caret_occluded_by_sibling(&self, id: ViewId, caret: Rect4) -> bool {
+        let Some(pos) = self.boxes.iter().rposition(|b| b.id == id) else {
+            return false;
+        };
+        let kernel = self.host.kernel();
+        let (cx0, cy0, cx1, cy1) = (caret.0, caret.1, caret.0 + caret.2, caret.1 + caret.3);
+        for later in &self.boxes[pos + 1..] {
+            if !later.visible || later.id == id || self.is_inside(later.id, id) {
+                continue;
+            }
+            let (mut x0, mut y0, mut x1, mut y1) = (
+                later.rect.0,
+                later.rect.1,
+                later.rect.0 + later.rect.2,
+                later.rect.1 + later.rect.3,
+            );
+            if let Some(c) = later.clip {
+                x0 = x0.max(c.0);
+                y0 = y0.max(c.1);
+                x1 = x1.min(c.0 + c.2);
+                y1 = y1.min(c.1 + c.3);
+            }
+            if x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1 {
+                continue;
+            }
+            let Some(node) = kernel.node(later.id) else {
+                continue;
+            };
+            if node.style.opacity < 1.0 {
+                continue;
+            }
+            let opaque_fill = node.style.background_color.is_some_and(|c| {
+                let _accent = crate::paint::accent_scope(&node);
+                crate::paint::rgba(c.resolve(self.dark_at(later.id)))[3] == 255
+            });
+            let replaced = matches!(
+                node.node_type,
+                NodeType::Image
+                    | NodeType::Canvas
+                    | NodeType::WebView
+                    | NodeType::Video
+                    | NodeType::NativeView
+            );
+            if opaque_fill || replaced {
+                return true;
+            }
+        }
+        false
     }
 
     pub(super) fn reveal_box(&mut self, id: ViewId, geometry: Geometry) -> Option<PaintedBox> {

@@ -483,7 +483,7 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
 
-    /// The agent's `prefer extension` in the input buffer (`Host::extension`).
+    /// The agent's `prefer extension` or `release source` in the input buffer (`Host::extension`).
     pub fn extension(&mut self, len: usize) -> u32 {
         let text = std::str::from_utf8(&self.input[..len.min(self.input.len())])
             .unwrap_or("")

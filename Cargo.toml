@@ -239,3 +239,13 @@ strip = false
 # The wildcard excludes workspace members; this runtime is one in the root.
 [profile.gpu-dev.package.exact-gpu]
 opt-level = 3
+
+# Optimized `contract verify` run of `contract-difftest`: inherits `dev` so
+# `debug_assert!` invariants, overflow checks, line tables and unwinding panics
+# stay active while optimizing the runner and verifier. Measured on Apple
+# Silicon after the in-process difftest optimizations: `apps/messages`
+# 13.01 -> 1.96 s (user 42.60 -> 5.07 s) and an app with 5,782 derives
+# 18.03 -> 2.66 s; costs a one-time cold build (~3.7 GB in `target/verify`).
+[profile.verify]
+inherits = "dev"
+opt-level = 2

@@ -25,41 +25,94 @@ import java.io.File
 /** Run the package and hosted lifecycle; replace only the SDK's remote map with a saved camera. */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [31], manifest = Config.NONE,
-    shadows = [MapsLifecycleTest.Engine::class, MapsLifecycleTest.MapSdk::class, MapsLifecycleTest.MarkerShadow::class, MapsLifecycleTest.MapSurface::class, MapsLifecycleTest.Updates::class],
+    shadows = [MapsLifecycleTest.Engine::class, MapsLifecycleTest.MapSdk::class, MapsLifecycleTest.MarkerShadow::class, MapsLifecycleTest.MapSurface::class, MapsLifecycleTest.Updates::class, MapsLifecycleTest.Icons::class, MapsLifecycleTest.OptionsShadow::class],
     instrumentedPackages = ["com.google.android.gms.maps", "dev.exact.canvas.Native"])
 class MapsLifecycleTest {
     @Implements(Native::class)
     class Engine {
         companion object {
             var agent = false
+            var otaRoot: String? = null
+            var packageAssetProvider: ((String) -> String?)? = null
+            val assetRequests = mutableListOf<String>()
             val journal = mutableListOf<String>()
             @Implementation @JvmStatic fun __staticInitializer__() {}
             @Implementation @JvmStatic fun underAgent(name: String) = agent
             @Implementation @JvmStatic fun journal(line: String) { journal.add(line) }
+            @Implementation @JvmStatic fun assetRoot(): String? = otaRoot
+            @Implementation @JvmStatic fun packageAsset(path: String): String? {
+                assetRequests.add(path)
+                return packageAssetProvider?.invoke(path)
+            }
         }
     }
 
-    @Before fun resetState() {
-        Engine.agent = false
-        Engine.journal.clear()
-        MapsModule.hatch = null
-        MapSurface.constructions = 0
-        ShadowLog.clear()
+    @Implements(BitmapDescriptorFactory::class)
+    class Icons {
+        companion object {
+            val bitmaps = java.util.IdentityHashMap<BitmapDescriptor, android.graphics.Bitmap>()
+            var fromBitmapCalls = 0
+            var defaultMarkerCalls = 0
+            var onFromBitmap: ((android.graphics.Bitmap) -> Unit)? = null
+            val defaultIcon: BitmapDescriptor by lazy { Shadow.newInstanceOf(BitmapDescriptor::class.java) }
+            fun reset() {
+                bitmaps.clear()
+                fromBitmapCalls = 0
+                defaultMarkerCalls = 0
+                onFromBitmap = null
+            }
+            @Implementation @JvmStatic fun fromBitmap(image: android.graphics.Bitmap): BitmapDescriptor {
+                fromBitmapCalls++
+                onFromBitmap?.invoke(image)
+                return Shadow.newInstanceOf(BitmapDescriptor::class.java).also { bitmaps[it] = image }
+            }
+            @Implementation @JvmStatic fun defaultMarker(): BitmapDescriptor {
+                defaultMarkerCalls++
+                return defaultIcon
+            }
+        }
     }
 
-    @After fun restoreState() {
-        Engine.agent = false
-        Engine.journal.clear()
-        MapsModule.hatch = null
-        MapSurface.constructions = 0
-        ShadowLog.clear()
+    @Implements(MarkerOptions::class)
+    class OptionsShadow {
+        @org.robolectric.annotation.RealObject lateinit var real: MarkerOptions
+        var contentDesc: String? = null
+        @Implementation fun contentDescription(desc: String?): MarkerOptions {
+            contentDesc = desc
+            return real
+        }
     }
+
+    companion object {
+        fun resetSharedState() {
+            Engine.agent = false
+            Engine.otaRoot = null
+            Engine.packageAssetProvider = null
+            Engine.assetRequests.clear()
+            Engine.journal.clear()
+            Icons.reset()
+            MapsModule.hatch = null
+            MapSurface.constructions = 0
+            ShadowLog.clear()
+        }
+    }
+
+    @Before fun resetState() = resetSharedState()
+
+    @After fun restoreState() = resetSharedState()
 
     @Implements(Marker::class)
     class MarkerShadow {
         var tagVal: Any? = null
         var pos = LatLng(0.0, 0.0)
         var titleVal: String? = null
+        var contentDescVal: String? = null
+        var zIndexVal = 0f
+        var iconVal: BitmapDescriptor? = null
+        var anchorU = 0.5f
+        var anchorV = 1.0f
+        var infoAnchorU = 0.5f
+        var infoAnchorV = 0.0f
         var removed = false
         var infoWindowOps = 0
         @Implementation fun setTag(t: Any?) { tagVal = t }
@@ -68,10 +121,11 @@ class MapsLifecycleTest {
         @Implementation fun getPosition() = pos
         @Implementation fun setTitle(t: String?) { titleVal = t }
         @Implementation fun getTitle() = titleVal
-        @Implementation fun setZIndex(z: Float) {}
-        @Implementation fun setIcon(i: BitmapDescriptor?) {}
-        @Implementation fun setAnchor(u: Float, v: Float) {}
-        @Implementation fun setInfoWindowAnchor(u: Float, v: Float) {}
+        @Implementation fun setZIndex(z: Float) { zIndexVal = z }
+        @Implementation fun getZIndex() = zIndexVal
+        @Implementation fun setIcon(i: BitmapDescriptor?) { iconVal = i }
+        @Implementation fun setAnchor(u: Float, v: Float) { anchorU = u; anchorV = v }
+        @Implementation fun setInfoWindowAnchor(u: Float, v: Float) { infoAnchorU = u; infoAnchorV = v }
         @Implementation fun showInfoWindow() { infoWindowOps++ }
         @Implementation fun hideInfoWindow() { infoWindowOps++ }
         @Implementation fun remove() { removed = true }
@@ -85,6 +139,7 @@ class MapsLifecycleTest {
         var mapTypeWrites = 0
         val markers = mutableListOf<Marker>()
         val tileOverlays = mutableListOf<TileOverlayOptions>()
+        var markerClickListener: GoogleMap.OnMarkerClickListener? = null
         @Implementation fun getCameraPosition() = camera
         @Implementation fun getMapType() = currentMapType
         @Implementation fun setMapType(type: Int) { currentMapType = type; mapTypeWrites++ }
@@ -96,13 +151,20 @@ class MapsLifecycleTest {
             val shadow = Shadow.extract<MarkerShadow>(it)
             shadow.pos = options.position
             shadow.titleVal = options.title
+            shadow.contentDescVal = Shadow.extract<OptionsShadow>(options).contentDesc
+            shadow.zIndexVal = options.zIndex
+            shadow.iconVal = options.icon
+            shadow.anchorU = options.anchorU
+            shadow.anchorV = options.anchorV
+            shadow.infoAnchorU = options.infoWindowAnchorU
+            shadow.infoAnchorV = options.infoWindowAnchorV
             markers.add(it)
         }
         @Implementation fun moveCamera(update: CameraUpdate) {
             camera = Updates.changes.getValue(update)(camera); moves++
         }
         @Implementation fun animateCamera(update: CameraUpdate) = moveCamera(update)
-        @Implementation fun setOnMarkerClickListener(listener: GoogleMap.OnMarkerClickListener?) {}
+        @Implementation fun setOnMarkerClickListener(listener: GoogleMap.OnMarkerClickListener?) { markerClickListener = listener }
         @Implementation fun setOnMapClickListener(listener: GoogleMap.OnMapClickListener?) {}
         @Implementation fun setOnCameraIdleListener(listener: GoogleMap.OnCameraIdleListener?) {}
     }
@@ -164,7 +226,7 @@ class MapsLifecycleTest {
         @Implementation fun onDestroy() { destroyed++ }
     }
 
-    private class Fixture(private val hasApiKey: Boolean = true) {
+    internal class Fixture(private val hasApiKey: Boolean = true) {
         val controller = Robolectric.buildActivity(android.app.Activity::class.java).setup()
         val activity = controller.get()
         val module: MapsModule

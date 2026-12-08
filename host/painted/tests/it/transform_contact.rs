@@ -430,7 +430,10 @@ fn confined_x_drag_clamps_without_geometry_and_yields_vertical_pan_to_scroller()
     );
     let card = key(&p, "card");
     // Android / reader scroll arbitration sees only X claimed, leaving Y open to the vertical scroller.
-    assert_eq!(p.scrollers_at(120., 60.).claims, (true, false));
+    assert_eq!(
+        p.scrollers_at(120., 60.).claims,
+        exact_painted::presenter::PanSet::X
+    );
     // Vertical pan declines the x drag instead of claiming it.
     assert!(p.pointer_down(120., 60., 0.).unwrap());
     assert!(!p.pointer_move(120., 30., 16.).unwrap());

@@ -98,14 +98,15 @@ impl Bitmap {
             _source: Some(source),
         }
     }
-    /// The GIF or WebP file this is the first frame of, which a reader with an
-    /// animated drawable of its own may play in its place.
+    /// The GIF or WebP file this is the first frame of, when its header says it
+    /// animates, which a reader with an animated drawable of its own may play
+    /// in its place.
     pub fn animation_file(&self) -> Option<std::path::PathBuf> {
         let source = self._source.as_ref()?;
         let name = source.name().to_ascii_lowercase();
         // A URL's path, not its query.
         let name = name.split(['?', '#']).next().unwrap_or_default();
-        if !(name.ends_with(".gif") || name.ends_with(".webp")) {
+        if !(name.ends_with(".gif") || name.ends_with(".webp")) || !source.animated() {
             return None;
         }
         source.file()

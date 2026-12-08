@@ -309,7 +309,11 @@ pub fn tab_routes(
     for list in lists {
         for tab in src.children(list).iter() {
             let Some(t) = src.facts(*tab) else { continue };
-            let Some(target) = t.props.str(PropId::AccessibilityControls) else {
+            let Some(target) = t
+                .props
+                .str(PropId::AccessibilityControls)
+                .filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             if t.props.str(PropId::AccessibilityRole) != Some("tab") {

@@ -107,16 +107,24 @@ for (const engine of engines) {
       // The browser's undo is the person's typing alone.
       await p.keyboard.press('ControlOrMeta+z');
       expect(await p.evaluate(() => field().value)).toBe(value);
-      // Nothing is repainted while text is composed.
+      // Nothing is repainted while text is composed: a composition the field began, or one a `compositionstart`
+      // handler handed it, which it hears in composing edits with no start (Chromium), until it ends or the focus
+      // leaves the field.
       const held = await p.evaluate(async () => {
-        const el = field(), before = [...CSS.highlights.keys()].join();
+        const el = field(), before = [...CSS.highlights.keys()].join(), spans = () => el.exactDecorations.applied.spans.length;
+        const decorate = spans => { el.setAttribute('data-decorations', JSON.stringify({ value: el.value, spans })); return new Promise(r => setTimeout(r)); };
         el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-        el.setAttribute('data-decorations', JSON.stringify({ value: el.value, spans: [] })); await new Promise(r => setTimeout(r));
+        await decorate([]);
         const during = [...CSS.highlights.keys()].join();
         el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-        return [before === during, [...CSS.highlights.keys()].length];
+        const ended = [[...CSS.highlights.keys()].length, spans()];
+        el.dispatchEvent(new InputEvent('input', { bubbles: true, isComposing: true }));
+        await decorate([{ name: 'tag', start: 0, end: 1 }]);
+        const handed = spans();
+        el.dispatchEvent(new FocusEvent('blur'));
+        return [before === during, ended, handed, spans()];
       });
-      expect(held).toEqual([true, 0]);
+      expect(held).toEqual([true, [0, 0], 0, 1]);
       expect(await p.evaluate(() => logs)).toEqual([]);
     });
   }, 30000);
@@ -129,8 +137,11 @@ for (const engine of engines) {
         const refused = [range(-1, 3), range(5, 3), range(0, el.value.length + 1), range(NaN, 3)];
         el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); const composing = range(3, 3);
         el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+        // A field the focus left composes no more, though the end went to the field that took it (Chromium).
+        el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true })); el.dispatchEvent(new FocusEvent('blur'));
+        const left = range(3, 3);
         el.style.display = 'none'; const hidden = range(3, 3); el.style.display = '';
-        return { box: [box.x, box.y, box.width, box.height], caret, word, truncated, refused, composing, hidden };
+        return { box: [box.x, box.y, box.width, box.height], caret, word, truncated, refused, composing, left, hidden };
       });
       expect(facts.refused).toEqual([null, null, null, null]);
       expect([facts.composing, facts.hidden]).toEqual([null, null]);
@@ -140,6 +151,7 @@ for (const engine of engines) {
       expect(x).toBeGreaterThan(facts.box[0]); expect(y).toBeGreaterThanOrEqual(facts.box[1]);
       expect(facts.word[2]).toBeGreaterThan(50); expect(facts.word[0]).toBe(x);
       expect(facts.truncated).toEqual(facts.word);
+      expect(facts.left).toEqual(facts.caret);
     });
   }, 30000);
 }

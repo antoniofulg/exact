@@ -454,6 +454,19 @@ test('Android auth filters schemes but retains complete callback endpoints', asy
   assert.equal((withShare.match(/<activity /g) ?? []).length, 1);
 });
 
+// A deployed web app grants its host.web.authCallback as an auth.callback: an App Link for it took the browser popup's
+// return into the installed app.
+test("Android registers no App Link for the app's configured web callback, only for its native ones", async () => {
+  const { withAuthCallbacks } = await import('./android-manifest.mjs');
+  const manifest = { app: { origin: 'https://app.test' }, host: { web: { authCallback: '/oauth/callback' } } };
+  const xml = withAuthCallbacks('', ['https://app.test/oauth/callback', 'https://app.test/native/return'], manifest);
+  assert.match(xml, /android:path="\/native\/return"/);
+  assert.doesNotMatch(xml, /oauth\/callback/);
+  assert.equal(withAuthCallbacks('unchanged', ['https://app.test/oauth/callback'], manifest), 'unchanged');
+  // The same path on another origin is that origin's native callback.
+  assert.match(withAuthCallbacks('', ['https://auth.test/oauth/callback'], manifest), /android:path="\/oauth\/callback"/);
+});
+
 test.each(['https://app.test/auth/return', 'app.test:/oauth'])(
   'auth browser queries share the package queries element for %s', async (callback) => {
     const { withAuthCallbacks } = await import('./android-manifest.mjs');

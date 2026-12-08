@@ -183,6 +183,7 @@ component App
                 column id=(mode == "ambiguous" ? "found" : "alternate") display="flex" testId="other-results"
                   button press=choose("/chapter/c") testId="other-result"
                     text "Chapter c"
+                  text heard testId="other-heard"
               if mode == "nested"
                 column
                   column id="found" testId="nested-results"

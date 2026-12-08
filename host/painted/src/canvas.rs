@@ -225,6 +225,8 @@ mod timers;
 #[cfg(target_os = "android")]
 pub use device::{configure, set_fine_pointer, window, Told};
 #[cfg(target_os = "android")]
+pub use input::ICON_UNCHANGED;
+#[cfg(target_os = "android")]
 #[path = "canvas/http_engine.rs"]
 pub(crate) mod http_engine;
 #[cfg(target_os = "android")]
@@ -1178,8 +1180,13 @@ pub struct CanvasHost<D: DataSource> {
     /// The kernel's layout stamp when the reader was last told where its
     /// scrollers are: `None` from a paint or a new reader until it is told.
     told: Option<(u64, u64, u64)>,
+    /// The visit's location the reader was last told: `None` from a new
+    /// reader until it is told ([`CanvasHost::visit`]).
+    told_visit: Option<Arc<str>>,
     /// The reader's window and what it was last told to draw around the page.
     shell: device::Shell,
+    /// The mouse or pen over the reader's view, and the icon it shows.
+    hovering: input::Hovering,
     /// Pictures the reader will report presented (LLP 1003.001 D9), by token.
     presents: present::Pictures,
     primed: present::Primed,
@@ -1220,6 +1227,10 @@ impl<D: DataSource + Default> CanvasHost<D> {
         self.p.hold_collections(false);
         if std::mem::take(&mut self.responding) {
             self.p.slice_collections(self.feed, None, 0.0);
+        }
+        // A paint, not a move of the last one (`follow_hover`).
+        if frame.is_some() && self.moved == 0 {
+            self.follow_hover();
         }
         frame
     }
@@ -1289,17 +1300,20 @@ impl<D: DataSource + Default> CanvasHost<D> {
         }
 
         if let Some(mut shift) = self.shift(now, false) {
+            let groups = self.shifted_groups();
             // A play that changed since the last stream (a row that came
             // into view starts its animations): its layer's tracks go with
             // the move, where the reader takes them there.
             if self.move_tracks && self.p.host().lowered_epoch() != self.tracks.epoch {
-                self.tracks.send(&self.p, self.origin_ns, &mut shift);
+                self.tracks
+                    .send(&self.p, self.origin_ns, &groups, &mut shift);
             }
-            let groups = self.shifted_groups();
+            let visit = self.p.host().router_op().map_or("", |op| op.url.as_str());
             return Some(stream::Stream {
                 ops: shift,
                 groups,
                 painted_basis: None,
+                visit: Some(stream::label(visit)),
             });
         }
         if !self.p.dirty() && !self.owed_at(now) {
@@ -1333,7 +1347,8 @@ impl<D: DataSource + Default> CanvasHost<D> {
         self.force = false;
         self.quiet = None;
         let mut stream = stream::take_finished()?;
-        self.tracks.send(&self.p, self.origin_ns, &mut stream.ops);
+        self.tracks
+            .send(&self.p, self.origin_ns, &stream.groups, &mut stream.ops);
         Some(stream)
     }
 
@@ -1409,31 +1424,6 @@ impl<D: DataSource + Default> CanvasHost<D> {
         self.moved += 1;
         self.moved_at = at;
         Some(ops)
-    }
-
-    /// Whether this host runs, for now, on a thread that only boots it: its
-    /// GPU canvases wait (see `canvas_jni!`'s `startAsync`). Clearing it
-    /// owes a frame.
-    pub fn set_borrowed(&mut self, borrowed: bool) {
-        if self.borrowed && !borrowed {
-            self.force = true;
-            self.owed_surfaces = true;
-        }
-        self.borrowed = borrowed;
-    }
-
-    /// Its session's roles as this thread's, or (`false`) no longer: a host
-    /// handed between threads (`startAsync`'s boot thread to the one that
-    /// runs it) leaves one and takes the other (LLP 1121 stage 5).
-    pub fn roles_here(&mut self, here: bool) {
-        let runner = self.p.host_mut().runner_mut();
-        if here {
-            // A reload on this thread boots a runner that awaits its present too.
-            present::await_present();
-            runner.install_roles();
-        } else {
-            runner.uninstall_roles();
-        }
     }
 
     /// Milliseconds until the next timer or sampled motion edge, if any.

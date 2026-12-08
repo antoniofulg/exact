@@ -4,8 +4,9 @@ Installed iOS, macOS, Android and Linux apps take signed updates to Contract,
 assets and `app.ts`. New grants or native code need a new binary
 ([store update](store-update.md); [reference](../reference.md#over-the-air-updates)).
 
-1. **Make a key.** `bun <exact2>/scripts/deploy.mjs keygen myapp` writes
-   `~/.config/exact/keys/myapp.pem` and prints the public half.
+1. **Make a key.** `bun <exact2>/scripts/deploy.mjs keygen myapp` writes a
+   composite `MLDSA65-Ed25519-SHA512` key to `~/.config/exact/keys/myapp.pem`
+   and prints the public half. For `"appdrop"`, add `--algorithm ed25519`.
 2. **Declare it in `app.json`:**
 
    ```json
@@ -22,7 +23,7 @@ assets and `app.ts`. New grants or native code need a new binary
    - `signing.keys`: all bare Ed25519 (32 bytes, canonical base64) or all composite
      `MLDSA65-Ed25519-SHA512:<base64>` (1,984 bytes, RFC 10073). Mixing kinds is
      refused at bake and load. Moving kinds is a new binary with its own stream;
-     installed binaries stay on theirs.
+     installed binaries stay on theirs ([steps](../reference.md#signing-keys)).
    - `activate`: `next-launch` (default; cold launch or `deliveryActivate()`),
      `app-decides` (`deliveryActivate()` only), or `immediate` (foreground).
    - `check.interval`: seconds between foreground checks (default 900; min 60 on resume).

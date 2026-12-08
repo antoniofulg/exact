@@ -18,8 +18,8 @@ final class MarkdownHost: MarkdownCapability {
     func expand(_ source: String, base: Run, lineHeightRatio: Double?, color: [Double]?, boldText: Bool, atoms: MarkdownAtoms) -> [Run] {
         MarkupRuns.expand(source, base: base, lineHeightRatio: lineHeightRatio, color: color, boldText: boldText, atoms: atoms)
     }
-    func editorRuns(_ source: String, base: Run, atoms: MarkdownAtoms, width: CGFloat?, font: (Run) -> PlatformFont) -> [Run] {
-        MarkupRuns.editor(source, base: base, atoms: atoms, width: width, font: font)
+    func editorRuns(_ source: String, base: Run, atoms: MarkdownAtoms, width: CGFloat?, reveal: NSRange?, font: (Run) -> PlatformFont) -> [Run] {
+        MarkupRuns.editor(source, base: base, atoms: atoms, width: width, reveal: reveal, font: font)
     }
     func editor() -> MarkdownEditing { MarkupEditor() }
     func plain(_ source: String, range: NSRange?, atoms: String, faces: String, spoken: Bool) -> String? {
@@ -33,7 +33,7 @@ final class MarkdownHost: MarkdownCapability {
     }
     func editLink(_ node: NodeView) { node.markdownEditLink() }
     func publishSelection(_ node: NodeView, force: Bool) { node.markdownPublishSelection(force: force) }
-    func restyle(_ node: NodeView) { node.markdownRestyle() }
+    func restyle(_ node: NodeView, selectionMoved: Bool) { node.markdownRestyle(selectionMoved: selectionMoved) }
     func formatElement(_ presenter: Presenter, _ args: [Any]) { presenter.markdownFormatElement(args) }
     #if os(iOS) || os(tvOS)
     func menu(_ node: NodeView, _ textView: UITextView, range: NSRange, suggested: [UIMenuElement]) -> UIMenu? {

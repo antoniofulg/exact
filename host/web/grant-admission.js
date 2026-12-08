@@ -1,4 +1,4 @@
-import { hasPageOrigin, isLocalNetwork, isLoopback, matchesPage } from "./navigation/network.js";
+import { hasPageOrigin, isLocalNetwork, isLoopback, matchesPage, networkGrantTuple, schemeGrants, validNetworkGrant } from "./navigation/network.js";
 // Admission matches the sealed, typed output of the Rust grant parser (LLP 1047.002 D3).
 // App code is the page, so this is parity admission rather than a sandbox.
 const INVALID_GRANTS = "the grant set was not validated";
@@ -10,20 +10,6 @@ const grantBody = (set) => JSON.stringify({
   entries: set.entries,
   error: set.error
 }).replaceAll("\u2028", "\\u2028").replaceAll("\u2029", "\\u2029");
-const networkGrants = new Set([
-  "fetch",
-  "fetch-subdomains",
-  "websocket",
-  "websocket-subdomains"
-]);
-const schemeGrants = {
-  "fetch-scheme": ["http", "https"],
-  "websocket-scheme": ["ws", "wss"]
-};
-// `local-network` (LLP 1133.036 D5): a host on the local network as the URL writes it; with `development`, loopback too.
-const localGrants = new Set(["fetch-local-network", "websocket-local-network"]);
-// `loopback` (LLP 1016 D6): a loopback host as the URL writes it, at any port, with no trailing modifier.
-const loopbackGrants = new Set(["fetch-loopback", "websocket-loopback"]);
 const pathGrants = new Set([
   "fs-read",
   "fs-write",
@@ -51,20 +37,7 @@ const grantTupleValid = (grant) => {
   if (!Array.isArray(grant) || typeof grant[0] !== "string") {
     return false;
   }
-  if (globalThis.__exactFetchSelf !== false && grant[0] === "fetch-self") return grant.length === 1;
-  if (networkGrants.has(grant[0])) {
-    const address = grant[2]?.startsWith("[") || /^(?:https?|wss?|ftp)$/.test(grant[1]) && /^[\d.]+$/.test(grant[2]);
-    return grant.length === 4 && /^[a-z][a-z0-9+.-]*$/.test(grant[1]) && (grant[0] !== "websocket-subdomains" || /^(ws|wss)$/.test(grant[1])) && typeof grant[2] === "string" && grant[2] === grant[2].toLowerCase() && grant[2].length > 0 && Number.isInteger(grant[3]) && grant[3] >= 0 && grant[3] <= 65535 && (!grant[0].endsWith("-subdomains") || !address && !grant[2].endsWith(".") && grant[2].split(".").filter(Boolean).length >= 2);
-  }
-  if (Object.hasOwn(schemeGrants, grant[0])) {
-    return grant.length === 2 && schemeGrants[grant[0]].includes(grant[1]);
-  }
-  if (localGrants.has(grant[0])) {
-    return grant.length === 1 || grant.length === 2 && grant[1] === "development";
-  }
-  if (loopbackGrants.has(grant[0])) {
-    return grant.length === 1;
-  }
+  if (validNetworkGrant(grant)) return true;
   if (pathGrants.has(grant[0])) {
     return grant.length >= 2 && ([
       "",
@@ -112,40 +85,6 @@ const pathTuple = (kind, target) => {
     ...parts
   ];
 };
-const networkTuple = (kind, target) => {
-  const wildcard = kind.endsWith("-subdomains");
-  if (wildcard && !target.includes("://*.")) {
-    return null;
-  }
-  // Userinfo is refused, as in Rust: `https://a.example@evil.com` is evil.com.
-  if (target.includes("@") || (wildcard ? target.replace("://*.", "://") : target).includes("*")) {
-    return null;
-  }
-  try {
-    const url = new URL(wildcard ? target.replace("://*.", "://") : target);
-    const port = Number(url.port || {
-      "http:": 80,
-      "https:": 443,
-      "ws:": 80,
-      "wss:": 443,
-      "ftp:": 21
-    }[url.protocol]);
-    if (!url.hostname || !Number.isInteger(port)) {
-      return null;
-    }
-    if (wildcard && (!["", "/"].includes(url.pathname) || url.search || url.hash)) {
-      return null;
-    }
-    return [
-      kind,
-      url.protocol.slice(0, -1).toLowerCase(),
-      url.hostname.toLowerCase(),
-      port
-    ];
-  } catch {
-    return null;
-  }
-};
 const sourceTuple = (source) => {
   const words = grantWords(source);
   const capability = words[0];
@@ -164,29 +103,14 @@ const sourceTuple = (source) => {
       }
     }
   }
-  if ((capability === "net.fetch" || capability === "net.websocket") && words[1] === "local-network") {
-    return words.length === 2 || words.length === 3 && words[2] === "development" ? [capability === "net.fetch" ? "fetch-local-network" : "websocket-local-network", ...words.slice(2)] : null;
-  }
-  if ((capability === "net.fetch" || capability === "net.websocket") && words[1] === "loopback") {
-    return words.length === 2 ? [capability === "net.fetch" ? "fetch-loopback" : "websocket-loopback"] : null;
+  if (capability === "net.fetch" || capability === "net.websocket") {
+    return networkGrantTuple(words);
   }
   if (words.length !== 2 && !(capability === "secret.keep" && /^(user-presence|biometry-any|biometry-current-set|device-credential)( optional)?( (apple\.accessible=when(PasscodeSet|Unlocked)ThisDeviceOnly|apple\.or(Watch|Companion)|android\.strongBox))*$/.test(words.slice(2).join(" ")))) {
     return null;
   }
   // a presence policy (LLP 1133.010 D4), which Rust's parser checks whole
   const target = words[1];
-  const scheme = (capability === "net.fetch" || capability === "net.websocket") && /^[a-z][a-z0-9+.-]*:$/i.test(target) ? target.slice(0, -1).toLowerCase() : null;
-  if (scheme != null) {
-    const kind = capability === "net.fetch" ? "fetch-scheme" : "websocket-scheme";
-    return schemeGrants[kind].includes(scheme) ? [kind, scheme] : null;
-  }
-  if (capability === "net.fetch") {
-    if (globalThis.__exactFetchSelf !== false && target === "self") return ["fetch-self"];
-    return networkTuple(target.includes("://*.") ? "fetch-subdomains" : "fetch", target);
-  }
-  if (capability === "net.websocket") {
-    return networkTuple(target.includes("://*.") ? "websocket-subdomains" : "websocket", target);
-  }
   if (capability === "fs.read") {
     return pathTuple("fs-read", target);
   }
@@ -379,7 +303,7 @@ export function admitsFetchHop(set, url, self, render, initial) {
   return admittingGrant(set, url, 'fetch', render, false) !== null;
 }
 export const sameOriginRequest = request => new Request(request, {
-  mode: 'same-origin', referrer: request.referrer, referrerPolicy: request.referrerPolicy
+  mode: 'same-origin', referrer: request.referrer, referrerPolicy: request.referrerPolicy, keepalive: request.keepalive
 });
 const isCspHost = host => {
   const body = host.endsWith('.') ? host.slice(0, -1) : host;
@@ -474,5 +398,22 @@ export function timeoutRefusal(req, url = req.url ?? '') {
     if (req.storage != null || req.canvas || req.surface || ['exact-native:', 'exact-auth:', 'exact-share-ack:'].includes(url))
       return 'only HTTP takes a timeout';
   }
+  return null;
+}
+
+// Request keepalive terms (`Request::keepalive_refusal`, LLP 1016 D4, LLP 1162).
+export function keepaliveRefusal(req, url = req.url ?? '') {
+  if (!req.keepalive) return null;
+  if (req.storage != null || req.canvas || req.surface || req.listen || ['exact-native:', 'exact-auth:', 'exact-share-ack:', 'exact-process:'].includes(url))
+    return 'keepalive: only HTTP takes keepalive';
+  if (req.stream || req.socket || req.bytes || req.streamOpen || req.upload || req.longPoll)
+    return 'keepalive: a stream cannot use keepalive';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^https?:/i.test(url))
+    return 'keepalive: only HTTP takes keepalive';
+  if (req.bodyFrom != null) return 'keepalive: cannot be combined with exactBodyFrom';
+  if (req.bodyTo != null) return 'keepalive: cannot be combined with exactBodyTo';
+  const bodyBytes = req.raw?.byteLength ?? req.bodyBytes?.byteLength
+    ?? (typeof req.body === 'string' && req.body ? (req.body.length > 65536 ? req.body.length : new TextEncoder().encode(req.body).byteLength) : 0);
+  if (bodyBytes > 65536) return 'keepalive: request body exceeds 64 KiB';
   return null;
 }

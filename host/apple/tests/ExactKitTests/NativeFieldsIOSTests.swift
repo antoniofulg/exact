@@ -55,7 +55,7 @@ final class NativeFieldsIOSTests: XCTestCase {
         let id = try XCTUnwrap(Owner.shared.sync { engine.platformControlID }, "the boot registered the control font")
         let cache = session.fieldChrome, body = cache.body
         XCTAssertEqual(cache.misses, 0)
-        let request = ExactFieldChromeRequest(kind: 0, family_id: id, size: Float(body.pointSize), weight: UInt16(TextEngine.controlWeight(body)), italic: 0)
+        let request = ExactFieldChromeRequest(kind: 0, control_size: 2, family_id: id, size: Float(body.pointSize), weight: UInt16(TextEngine.controlWeight(body)), italic: 0)
         let chrome = cache.answer(request, font: body)
         XCTAssertEqual(cache.misses, 1, "nothing was measured at boot")
         XCTAssertEqual(chrome.provisional, 0)
@@ -135,7 +135,7 @@ final class NativeFieldsIOSTests: XCTestCase {
         for size in [11, 17, 26, 34] {
             for family in [Int(id), 4] {
                 for kind in UInt8(0)...UInt8(3) {
-                    let request = ExactFieldChromeRequest(kind: kind, family_id: UInt16(family), size: Float(size), weight: 400, italic: 0)
+                    let request = ExactFieldChromeRequest(kind: kind, control_size: 2, family_id: UInt16(family), size: Float(size), weight: 400, italic: 0)
                     let font = engine.font(size: CGFloat(size), weight: 400, family: family, italic: false)
                     let misses = cache.misses
                     let first = cache.answer(request, font: font)
@@ -183,7 +183,7 @@ final class NativeFieldsIOSTests: XCTestCase {
                 }
             }
         }
-        let request = ExactFieldChromeRequest(kind: 0, family_id: id, size: 17, weight: 400, italic: 0)
+        let request = ExactFieldChromeRequest(kind: 0, control_size: 2, family_id: id, size: 17, weight: 400, italic: 0)
         let font = engine.font(size: 17, weight: 400, family: Int(id), italic: false)
         cache.configure(.init(traitsFrom: [traits, .init(preferredContentSizeCategory: .accessibilityExtraExtraExtraLarge), .init(legibilityWeight: .bold)]))
         let misses = cache.misses
@@ -209,7 +209,7 @@ final class NativeFieldsIOSTests: XCTestCase {
         engine.registerControlFont(cache.body, family: id)
         let font = engine.font(size: 17, weight: 400, family: Int(id), italic: false)
         for kind in [UInt8(0), 1] {
-            let chrome = cache.answer(ExactFieldChromeRequest(kind: kind | FieldChromeCache.cell, family_id: id, size: 17, weight: 400, italic: 0), font: font)
+            let chrome = cache.answer(ExactFieldChromeRequest(kind: kind | FieldChromeCache.cell, control_size: 2, family_id: id, size: 17, weight: 400, italic: 0), font: font)
             XCTAssertEqual(chrome.provisional, 0)
             let plain = UITextField()
             plain.borderStyle = .none
@@ -221,11 +221,11 @@ final class NativeFieldsIOSTests: XCTestCase {
             XCTAssertEqual(chrome.left, Float(rect.minX), accuracy: 0.00001)
             XCTAssertEqual(chrome.right, Float(bounds.maxX - rect.maxX), accuracy: 0.00001)
             XCTAssertGreaterThanOrEqual(chrome.minimum_height, Float(font.lineHeight))
-            let rounded = cache.answer(ExactFieldChromeRequest(kind: kind, family_id: id, size: 17, weight: 400, italic: 0), font: font)
+            let rounded = cache.answer(ExactFieldChromeRequest(kind: kind, control_size: 2, family_id: id, size: 17, weight: 400, italic: 0), font: font)
             XCTAssertLessThan(chrome.left, rounded.left, "no rounded rect's inset: the text starts at the cell's margin")
             XCTAssertLessThan(chrome.minimum_height, rounded.minimum_height)
         }
-        let area = cache.answer(ExactFieldChromeRequest(kind: 3 | FieldChromeCache.cell, family_id: id, size: 17, weight: 400, italic: 0), font: font)
+        let area = cache.answer(ExactFieldChromeRequest(kind: 3 | FieldChromeCache.cell, control_size: 2, family_id: id, size: 17, weight: 400, italic: 0), font: font)
         let standard = UITextView()
         XCTAssertEqual(area.provisional, 0)
         XCTAssertEqual([area.left, area.right], [0, 0])
@@ -629,6 +629,73 @@ final class NativeFieldsIOSTests: XCTestCase {
         area.applyProps(set: [:], clear: ["writingSuggestions"])
         XCTAssertEqual(tv.inlinePredictionType, .default)
         if #available(iOS 18.0, *) { XCTAssertEqual(tv.writingToolsBehavior, .default) }
+    }
+
+    /// LLP 1069.011.001 D8 (#3641): iOS `UITextField` keeps Dynamic Type `.body`
+    /// across `-exact-control-size` (kinds 6–9 return size 0) and reports the
+    /// declared stand-in when authored on a native field or unsizable UIKit control.
+    func testControlSizeKeepsTextFieldAtDynamicTypeBodyAndReportsStandIn() throws {
+        let engine = TextEngine.pair(resolve: { _ in nil })
+        let cache = FieldChromeCache()
+        engine.fieldChrome = cache
+        Owner.shared.sync { engine.measuring.fieldChrome = cache }
+        let body = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0, 9) }
+        XCTAssertGreaterThan(body.size, 0)
+        for kind in UInt8(6)...UInt8(9) {
+            let answer = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, kind, 9) }
+            XCTAssertEqual(answer.size, 0, "iOS returns size 0 for field size kind \(kind)")
+        }
+
+        let session = ExactApp.shared.makeSession(label: "ios-control-size-standin")
+        defer { session.destroy() }
+        let input = NodeView(id: 1, kind: "input", presenter: session.presenter)
+        input.applyStyle(["control_size": .string("small"), "written": .array([.string("control_size")])])
+        let obs = try XCTUnwrap(input.fieldControlSizeObservation)
+        XCTAssertEqual(obs["authored"] as? String, "small")
+        XCTAssertNil(obs["drawn"], "reports actual font rather than a hardcoded 'body' label")
+        let defaultFont = try XCTUnwrap(obs["font"] as? [String: Any])
+        XCTAssertEqual(try XCTUnwrap(defaultFont["size"] as? Double),
+                       Double(try XCTUnwrap(input.field?.font?.pointSize)), accuracy: 0.01)
+        XCTAssertNotNil(obs["standIn"] as? String)
+
+        // Authored font-size=28 alongside -exact-control-size="mini" draws 28pt
+        // and reports the displayed 28pt font separately from the UIKit stand-in.
+        input.applyStyle([
+            "font_size": .number(28),
+            "control_size": .string("mini"),
+            "written": .array([.string("font_size"), .string("control_size")]),
+        ])
+        let authoredObs = try XCTUnwrap(input.fieldControlSizeObservation)
+        XCTAssertEqual(authoredObs["authored"] as? String, "mini")
+        XCTAssertNil(authoredObs["drawn"])
+        let authoredFont = try XCTUnwrap(authoredObs["font"] as? [String: Any])
+        XCTAssertEqual(try XCTUnwrap(authoredFont["size"] as? Double), 28, accuracy: 0.01)
+        XCTAssertNotNil(authoredObs["standIn"] as? String)
+
+        input.applyStyle([:])
+        XCTAssertNil(input.fieldControlSizeObservation)
+
+        input.applyStyle(["appearance": .string("none"), "control_size": .string("small")])
+        XCTAssertNil(input.fieldControlSizeObservation, "bare input has no native stand-in")
+
+        // Unsized UIKit controls (switch, slider, checkbox) report standIns only when authored.
+        let p = session.presenter
+        p.apply(wireBatch([
+            ["op": "create", "id": 10, "kind": "view"],
+            ["op": "create", "id": 11, "kind": "control", "props": ["type": "checkbox", "accessibilityRole": "switch"],
+             "style": ["control_size": "small", "written": ["control_size"]]],
+            ["op": "create", "id": 12, "kind": "control", "props": ["type": "range", "value": "50"],
+             "style": ["control_size": "small", "written": ["control_size"]]],
+            ["op": "create", "id": 13, "kind": "control", "props": ["type": "checkbox"], "style": [:]],
+            ["op": "children", "id": 10, "ids": [11, 12, 13]],
+            ["op": "roots", "ids": [10]],
+        ]))
+        let swStandIns = p.controls.observation(try XCTUnwrap(p.views[11]))?["standIns"] as? [String: String]
+        let rgStandIns = p.controls.observation(try XCTUnwrap(p.views[12]))?["standIns"] as? [String: String]
+        let cbStandIns = p.controls.observation(try XCTUnwrap(p.views[13]))?["standIns"] as? [String: String]
+        XCTAssertNotNil(swStandIns?["-exact-control-size"])
+        XCTAssertNotNil(rgStandIns?["-exact-control-size"])
+        XCTAssertNil(cbStandIns)
     }
 }
 #endif

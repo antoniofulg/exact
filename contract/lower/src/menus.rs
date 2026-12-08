@@ -6,9 +6,11 @@
 //! none.
 
 use crate::alert_role::{alertdialog_role, AlertRole};
-use crate::{err, LowerError, Lowerer};
-use contract_syntax::{Attr, Expr, Node, Span};
+use crate::{err, LowerError, Lowerer, MAX_REFUSALS};
+use contract_syntax::{Attr, BinOp, Expr, Node, Span};
+use contract_types::Checked;
 use exact_kernel::StyleId;
+use std::{collections::BTreeMap, iter::successors, rc::Rc};
 
 /// LLP 1021 §5.3 and LLP 1133.025 D4, D5: a button's place in the Mac's
 /// menu bar, as one menu id; `dock` beside it or alone files it in the Dock
@@ -723,5 +725,208 @@ impl Lowerer<'_> {
                 arms.pop();
             }
         }
+    }
+}
+
+/// Where a dialog or a `for` is: its span, the component instance it was expanded in
+/// and the innermost `children` mount around it (`Expanded::slots`).
+type Place = (Span, u32, Option<u32>);
+/// An authored `id`'s source position, which every expanded copy of its dialog shares.
+type Site = (u32, u32, u32);
+/// Each authored `id` that takes a value in a region, with its first mount there.
+type Sites = BTreeMap<Site, (Place, Span)>;
+type DialogIds = BTreeMap<String, Sites>;
+
+/// LLP 1021, "One dialog per `id`": refuse a literal `dialog` `id` that can mount twice at once.
+pub(crate) fn duplicate_dialog_ids(checked: &Checked<'_>) -> Vec<LowerError> {
+    let (checking, ex) = (contract_checking::Checking::new(checked), &checked.expanded);
+    let (mut arms, mut reps) = (vec![DialogIds::new()], Vec::<Place>::new());
+    // One refusal per authored `id` and the value it takes there, first in source order:
+    // one edit there fixes every mount, so a repeated dialog's copies leave room for others.
+    let mut out = BTreeMap::<(Site, String), LowerError>::new();
+    let mut record = |id: &str, a: Place, b: Place, span: Span, rep: bool| {
+        let key = (site(span), id.to_owned());
+        let full = out.len() == MAX_REFUSALS && out.last_key_value().is_some_and(|l| key >= *l.0);
+        if full || out.contains_key(&key) {
+            return;
+        }
+        let (pa, pb) = (place(checked, a, span), place(checked, b, span));
+        let why = match rep {
+            true => format!("sits under the `for` at {pb}, which repeats it per row"),
+            _ => format!("and the dialog at {pb} are not on exclusive arms of one `if` or `match`"),
+        };
+        let message = format!("`dialog` `id=\"{id}\"` can be mounted twice at once: the dialog at {pa} {why}. A `dialog`'s `id` names one mounted dialog (LLP 1021). Give each dialog its own `id` (a component takes it as a prop; under a `for`, build it from the row's key like id=`edit-${{e.id}}` and pass the same string to `showModal`), or move one dialog out of the repetition");
+        let id = "lower-duplicate-id";
+        out.insert(key, LowerError { id, message, span });
+        if out.len() > MAX_REFUSALS {
+            out.pop_last();
+        }
+    };
+    let root = (0usize, Rc::new(crate::keyframes::Context::checked(checked)));
+    let tree = checking.expanded().structure();
+    let events = tree.events_regions_with(root, |v, (arm, ctx)| {
+        let next = match (v.repetition(), v.option_match()) {
+            (Some((_, var, idx, list, _)), _) => Rc::new(ctx.for_each(var, idx, list)),
+            (_, Some((e, k))) => Rc::new(ctx.for_match_some(k, e)),
+            _ => ctx.clone(),
+        };
+        // A choice's two regions own the next two maps on `arms`.
+        let n = arm.div_ceil(2) * 2 + 1;
+        match v.is_choice() {
+            true => [Some((n, next)), Some((n + 1, ctx.clone()))],
+            false => [Some((*arm, next)), None],
+        }
+    });
+    for (v, (arm, ctx), entering) in events {
+        match (entering, v.is_choice(), v.repetition()) {
+            (true, true, _) => arms.extend([DialogIds::new(), DialogIds::new()]),
+            (false, true, _) => {
+                // Exclusive arms unite unchecked; the union meets the enclosing region's dialogs.
+                let (b, mut a) = (arms.pop().unwrap(), arms.pop().unwrap());
+                debug_assert_eq!(arms.len(), arm.div_ceil(2) * 2 + 1);
+                merge(&mut a, b, |_, _, _, _| {});
+                merge(&mut arms[arm], a, |id, a, b, s| record(id, a, b, s, false));
+            }
+            (true, _, Some((tag, ..))) => {
+                let instance = ex.region_instances.get(&tag).copied();
+                debug_assert!(instance.is_some(), "every region tag has its instance");
+                reps.push((v.span(), instance.unwrap_or(0), None));
+            }
+            (false, _, Some(_)) => drop(reps.pop()),
+            _ => {}
+        }
+        let dialog = v.element().filter(|&(tag, ..)| entering && tag == "dialog");
+        let attr = dialog.and_then(|(_, _, attrs)| attrs.iter().rev().find(|a| a.name == "id"));
+        let Some((attr, id)) = attr.and_then(|a| Some((a, literal_id(a, &ctx)?))) else {
+            continue;
+        };
+        let span = Some(crate::routes::untyped(&attr.value).span());
+        let span = span.filter(|s| s.line != 0).unwrap_or(attr.span);
+        let p = (v.span(), v.instance().unwrap_or(0), v.slot_mount());
+        debug_assert!((p.1 as usize) < ex.instances.len());
+        debug_assert!(p.2.is_none_or(|s| (s as usize) < ex.slots.len()));
+        match (reps.last(), arms[arm].get(&id)) {
+            (Some(&r), _) => record(&id, p, r, span, true),
+            (_, Some(sites)) => record(&id, partner(sites, span), p, span, false),
+            _ => {}
+        }
+        // Every authored site stays (one under a `for` is refused for that already), so a
+        // later region meets each one, not only the first.
+        if reps.is_empty() {
+            let sites = arms[arm].entry(id).or_default();
+            sites.entry(site(span)).or_insert((p, span));
+        }
+    }
+    debug_assert!(arms.len() == 1 && reps.is_empty() && out.len() <= MAX_REFUSALS);
+    out.into_values().collect()
+}
+
+/// A `dialog` `id` whose value the build knows: the literal the attribute folder puts in
+/// the plan (`values::fold_attr_template`, each hole evaluated on its own), else the VM's
+/// value, without run-time input, of a template or a `+` or a call around one. The folder
+/// leaves a template with a `bool` hole, and the `let` an instance shares a prop through,
+/// whether the template is the `let`'s value or in its body.
+fn literal_id(attr: &Attr, ctx: &crate::keyframes::Context<'_>) -> Option<String> {
+    let mut folded = attr.clone();
+    crate::values::fold_attr_template(&mut folded, &|e, s| ctx.template_constant(e, s));
+    if let Expr::Str(id, _) = crate::routes::untyped(&folded.value) {
+        return Some(id.clone());
+    }
+    let value = crate::routes::untyped(&attr.value);
+    let mut body = value;
+    while let Expr::Typed(e, ..) | Expr::Let { body: e, .. } = body {
+        body = e;
+    }
+    let folds = matches!(
+        body,
+        Expr::Template(..) | Expr::Binary(BinOp::Add, ..) | Expr::Call(..)
+    );
+    let template = value.walk().any(|e| matches!(e, Expr::Template(..)));
+    (folds && template).then(|| ctx.constant(value).ok())?
+}
+
+fn site(span: Span) -> Site {
+    (span.source_id, span.line, span.col)
+}
+
+/// The mount a dialog at `span` is reported against: an earlier copy of the same
+/// dialog where there is one, else the first in source order.
+fn partner(sites: &Sites, span: Span) -> Place {
+    let first = || sites.values().next();
+    let (place, _) = sites
+        .get(&site(span))
+        .or_else(first)
+        .expect("an id holds a site");
+    *place
+}
+
+/// Unite two maps of dialog ids, smaller into larger. `dup` gets each site of `r` whose
+/// id `l` holds, with its partner in `l`, which comes first in the tree.
+fn merge(l: &mut DialogIds, mut r: DialogIds, mut dup: impl FnMut(&str, Place, Place, Span)) {
+    let swap = l.len() < r.len();
+    if swap {
+        std::mem::swap(l, &mut r);
+    }
+    for (id, mut later) in r {
+        let Some(earlier) = l.get_mut(&id) else {
+            l.insert(id, later);
+            continue;
+        };
+        if swap {
+            std::mem::swap(earlier, &mut later);
+        }
+        // A site of `r` meets only `l`'s: two of `r`'s own met as `r` was built, or are exclusive.
+        for &(p, span) in later.values() {
+            dup(&id, partner(earlier, span), p, span);
+        }
+        for (k, e) in later {
+            earlier.entry(k).or_insert(e);
+        }
+    }
+}
+
+/// `line N (via …)`: the component uses and `children` mounts that put a node
+/// there, innermost first. Another file's line is `file:N`.
+fn place<'a>(c: &'a Checked<'a>, (span, instance, slot): Place, primary: Span) -> String {
+    let (cs, uses, slots) = (&c.file.components, &c.expanded.instances, &c.expanded.slots);
+    let named = |c: &'a contract_syntax::Component| c.params.identity.as_deref()?.rsplit_once('#');
+    let at = |s: Span| {
+        let other = s.source_id != primary.source_id;
+        match cs
+            .iter()
+            .find(|c| other && c.span.source_id == s.source_id)
+            .and_then(named)
+        {
+            Some((f, _)) => format!("{f}:{}", s.line),
+            None => format!("line {}", s.line),
+        }
+    };
+    let up = |i: u32| successors(Some(i), |&i| uses.get(i as usize)?.parent).take(uses.len());
+    // The uses from `from` up to, not including, `to`.
+    let used = |from: u32, to: u32| {
+        up(from).take_while(move |&i| i != to).map(|i| {
+            let u = &uses[i as usize];
+            let name = cs.iter().find(|c| c.name == u.component).and_then(named);
+            let name = name.map_or(u.component.as_str(), |(_, n)| n);
+            format!("`{name}` used at {}", at(u.span))
+        })
+    };
+    let (mut chain, mut from) = (Vec::new(), instance);
+    for s in successors(slot, |&s| slots.get(s as usize)?.0).take(slots.len()) {
+        // A fill is expanded in the instance whose view holds its slot component's use.
+        let (_, owner, children) = slots[s as usize];
+        let to = uses[owner as usize].parent.unwrap_or(0);
+        debug_assert!(
+            up(from).any(|i| i == to),
+            "a fill descends from its use's holder"
+        );
+        chain.extend(used(from, to));
+        chain.push(format!("`children` at {}", at(children)));
+        from = owner;
+    }
+    chain.extend(used(from, 0));
+    match chain.is_empty() {
+        true => at(span),
+        false => format!("{} (via {})", at(span), chain.join(", ")),
     }
 }

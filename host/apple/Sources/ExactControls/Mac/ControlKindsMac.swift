@@ -159,17 +159,25 @@ final class BuiltInControlKinds: ControlKinding {
     }
 
     func configure(_ control: NSControl, _ owner: NodeView, checked on: Bool?) {
+        // @ref LLP 1069.011.001 D8, LLP 1115.002 D6 — map `-exact-control-size`
+        // to AppKit `controlSize` across native controls. `NSPopUpButton` and
+        // `NSDatePicker` do not resize their font when `controlSize` changes,
+        // while authored typography on the control still wins over the size font.
+        let authoredSize = owner.style["control_size"]?.string
+        let sizeChanged = control.applyExactControlSize(authoredSize)
+        if sizeChanged, let picker = control as? NSDatePicker, picker.datePickerStyle == .textFieldAndStepper {
+            // AppKit's NSDatePickerCell caches its stepper subcell at the old controlSize
+            // until datePickerStyle is toggled; re-applying rebuilds it to match a fresh picker.
+            picker.datePickerStyle = .textField
+            picker.datePickerStyle = .textFieldAndStepper
+        }
+        let fontChanged = (control is NSPopUpButton || control is NSDatePicker)
+            && control.applyExactControlFont(owner: owner, authoredSize: authoredSize)
+        // AppKit takes the new size's metrics at its next layout: now, so the size reported below is the one drawn.
+        if sizeChanged || fontChanged { control.layoutSubtreeIfNeeded() }
         guard control is NSSwitch || ["checkbox", "radio"].contains(host.kinds[owner.id]) else {
             host.configureValue(control, owner)
             return
-        }
-        // @ref LLP 1115.002 D6 — a grouped form's switch is the size its
-        // sheet names (`-exact-control-size`, a metric: AppKit's mini).
-        if let s = control as? NSSwitch {
-            let named: [String: NSControl.ControlSize] = ["mini": .mini, "small": .small, "large": .large]
-            let size = named[owner.style["control_size"]?.string ?? ""] ?? .regular
-            // AppKit takes the new size's metrics at its next layout: now, so the size reported below is the one drawn.
-            if s.controlSize != size { s.controlSize = size; s.layoutSubtreeIfNeeded() }
         }
         if let on { host.setOn(control, on) }
     }
@@ -199,8 +207,12 @@ final class BuiltInControlKinds: ControlKinding {
 
     func observation(_ control: NSControl) -> [String: Any] {
         let size = [InspectionValue.r2(control.frame.width), InspectionValue.r2(control.frame.height)]
-        if let value = host.valueObservation(control) { return value.merging(["size": size]) { a, _ in a } }
-        return ["view": control is NSSwitch ? "NSSwitch" : control is RadioButtonMac ? "NSButton(radio)" : "NSButton(checkbox)", "on": host.isOn(control), "size": size]
+        let controlSize = control.controlSize.exactName
+        if let value = host.valueObservation(control) {
+            return value.merging(["size": size, "controlSize": controlSize]) { a, _ in a }
+        }
+        return ["view": control is NSSwitch ? "NSSwitch" : control is RadioButtonMac ? "NSButton(radio)" : "NSButton(checkbox)",
+                "on": host.isOn(control), "size": size, "controlSize": controlSize]
     }
 
     func syncProgress() { host.syncProgress() }

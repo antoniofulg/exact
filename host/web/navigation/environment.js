@@ -1,4 +1,4 @@
-import { beneathApp } from "./type.js";
+import { beneathApp, onAppRootFontSize, readRootFontSize } from "./type.js";
 import { agentParameters, editQuery } from "../agent-parameters.js";
 const AGENT_ADMITTED = true; // false in a release, as the release gate writes it (agent-gate.mjs, LLP 1069.007 D2)
 // Read safe-area insets from probe padding and keyboard height from the visual viewport
@@ -114,6 +114,51 @@ export function onKeyboard(changed, platform = globalThis, read = readHostKeyboa
   });
 }
 /** The root's height under `interactive-widget=resizes-content` (`resizes`), which Safari before iOS 27.3 ignores: its keys shrink only the visual viewport. The root then takes the visual viewport's height while the page is at its own scale, does not scroll itself and has no VirtualKeyboard overlaying it (the page's policy is then `overlays-content`, `keyboardPolicy`), so what ends at the root's bottom stays above the keys. While the visual viewport is so a pixel or more shorter than the layout viewport's client box, keys cover what the root gave up and the root is marked `data-exact-above-keys`: its tab bar along the bottom is hidden, as the keys cover UIKit's (tab-bar.js). A pan of the visual viewport returns none of that height, so the mark stays through one. Chromium's keys resize the layout viewport as well and leave nothing below the root, so no mark. A marked root that this call made shorter can have left the editor that has the focus below its bottom, where Safari does not bring it back. In the next frame's callbacks, so after the commit that answers the keys has laid the page out and before that frame is painted, what has the focus inside the root and can be typed in (`:read-write`: a text field, a textarea or an editable region), unless it is whole in view, is scrolled to the middle of its scroller, where WebKit's `scrollIntoViewIfNeeded` puts one: flush against the keys, a field's focus ring is cut off. A root that grows, or whose height changes with nothing over the page, as a window's does and as Chromium's keys make it, moves no scroller: the reader may have scrolled the field away. Each target calls it as the visual viewport resizes (`onVisualViewport`). */
+function focusedEditor(root) {
+  const active = document.activeElement;
+  if (!active || !root.contains(active)) return null;
+  let editor = active, target = active;
+  while (editor?.shadowRoot?.activeElement) {
+    editor = editor.shadowRoot.activeElement;
+    target = editor;
+  }
+  if (editor?.tagName === "IFRAME") {
+    try {
+      let inner = editor.contentDocument?.activeElement;
+      while (inner?.shadowRoot?.activeElement) inner = inner.shadowRoot.activeElement;
+      if (inner?.matches?.(":read-write")) return { editor: inner, target: editor };
+    } catch {}
+    return null;
+  }
+  return editor?.matches?.(":read-write") ? { editor, target } : null;
+}
+function revealCaret(editor, rootBox) {
+  if (editor.tagName === "INPUT" || editor.tagName === "TEXTAREA") return false;
+  const s = editor.getRootNode?.()?.getSelection?.() ?? editor.ownerDocument?.getSelection?.();
+  if (!s?.rangeCount || !editor.contains(s.focusNode)) return false;
+  const range = s.getRangeAt(0);
+  let caret = range.getBoundingClientRect();
+  if (!caret?.height) {
+    const focus = s.focusNode?.nodeType === 3 ? s.focusNode.parentElement : s.focusNode;
+    caret = focus?.getBoundingClientRect?.();
+  }
+  if (!caret || (!caret.height && !caret.top && !caret.bottom)) return false;
+  if (caret.top >= rootBox.top && caret.bottom <= rootBox.bottom) return true;
+  let remaining = (caret.top + caret.bottom) / 2 - (rootBox.top + rootBox.bottom) / 2;
+  let scrolled = false;
+  for (let p = editor; p && p !== document.documentElement; p = p.parentElement ?? p.getRootNode?.()?.host) {
+    const ov = getComputedStyle(p).overflowY;
+    if ((ov === "auto" || ov === "scroll" || ov === "overlay") && p.scrollHeight > p.clientHeight) {
+      const before = p.scrollTop;
+      p.scrollTop += remaining;
+      const moved = p.scrollTop - before;
+      if (moved !== 0) scrolled = true;
+      remaining -= moved;
+      if (Math.abs(remaining) < 1) return true;
+    }
+  }
+  return scrolled;
+}
 export function fitVisualViewport(root, resizes) {
   const vv = globalThis.visualViewport;
   const fit = !!resizes && vv?.scale === 1 && !document.documentElement.hasAttribute("data-scrolldocument") && globalThis.navigator?.virtualKeyboard?.overlaysContent !== true;
@@ -121,23 +166,24 @@ export function fitVisualViewport(root, resizes) {
   // Read before the mark is written: a read after it would lay the page out for the mark alone
   const height = fit ? `${Math.min(innerHeight, vv.height)}px` : "";
   root.toggleAttribute("data-exact-above-keys", above);
-  root.style.height = height;
+  if (root.style.height !== height) root.style.height = height;
   // A root that was not fitted has no height to compare (`NaN`), and is taken as made shorter
   if (above && !(parseFloat(root.style.height) >= was)) {
     requestAnimationFrame(() => {
-      const editor = document.activeElement;
-      if (!root.contains(editor) || !editor.matches(":read-write")) return;
-      const top = editor.getBoundingClientRect().top, reveal = (block) => editor.scrollIntoView({ block, inline: "nearest", behavior: "instant" });
-      // The least scroll moves only a box that is not whole in view
-      reveal("nearest");
-      if (editor.getBoundingClientRect().top !== top) reveal("center");
+      const found = focusedEditor(root);
+      if (!found) return;
+      const box = found.target.getBoundingClientRect(), rootBox = root.getBoundingClientRect();
+      if (found.target === found.editor && box.height > rootBox.height && revealCaret(found.editor, rootBox)) return;
+      if (box.top >= rootBox.top && box.bottom <= rootBox.bottom) return;
+      found.target.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
     });
   }
 }
-/** Calls `fit` as the visual viewport resizes and as the window does. Each target calls this before it adds a listener of either event that commits or projects, so a commit that answers the resize, and its projection, measure the root at its new height. The capture phase would not put `fit` first: Chromium runs a window's and a visual viewport's listeners in the order they were added, whatever their phase. */
+/** Calls `fit` as the visual viewport resizes, as the window does, and as VirtualKeyboard geometry changes. Each target calls this before it adds a listener of either event that commits or projects, so a commit that answers the resize, and its projection, measure the root at its new height. The capture phase would not put `fit` first: Chromium runs a window's and a visual viewport's listeners in the order they were added, whatever their phase. */
 export function onVisualViewport(fit) {
   globalThis.visualViewport?.addEventListener("resize", fit);
   addEventListener("resize", fit);
+  globalThis.navigator?.virtualKeyboard?.addEventListener?.("geometrychange", fit);
 }
 // Read CSS when the JS fold interfaces are absent (LLP 1078 D6). Share agent substitutes with agent-navigation.js; they change facts, not CSS env() resolution (D7).
 // Where the browser reports segments to script, that report alone is read: as the device opens, Safari on the iPhone Duo
@@ -537,6 +583,7 @@ function snapshotRootFont(root) {
       if (hasHost) set("--exact-host-font-size", host || " ", hostPrio);
       else del("--exact-host-font-size");
     });
+    step(() => { doc?.defaultView?.exact?.onRootFontSize?.(); });
     if (failed.length) throw failed.length === 1 ? failed[0] : new Error(failed.map((e) => e?.message ?? String(e)).join("; "));
   };
 }
@@ -549,6 +596,48 @@ export function preparePrefer(req, readBefore, root, checkFoldSize = true) {
   const page = read ? Object.fromEntries(Object.keys(req.page).filter((k) => k !== "display-scale" && Object.hasOwn(read, k)).map((k) => [k, read[k]])) : undefined;
   const before = { page, font: req.page?.["root-font-size"] !== undefined && root ? snapshotRootFont(root) : null, fold: req.fold ? (globalThis.exact?.foldSubstitute ? { ...globalThis.exact.foldSubstitute } : null) : undefined, display: display != null ? ("__exactDisplayMode" in globalThis ? globalThis.__exactDisplayMode : null) : undefined };
   return { display, foldReq, nextFold, before };
+}
+/** Observe changes to `:root`'s computed `font-size` — from browser settings, stylesheets, or direct DOM writes —
+ * including sub-pixel changes (10000rem amplifies 1 ULP of f32 at 16px past Blink's 1/64 px LayoutUnit quantum,
+ * while 1rem height still tracks sizes past 3355px). The measuring element stays inside a zero-size clipped wrapper
+ * so a transformed `body` (fixed containing block) never gains scrollable overflow. Returns a cleanup callback. */
+export function watchRootFontSize(changed, platform = globalThis) {
+  const doc = platform.document, root = doc?.documentElement;
+  if (!doc || !root || (typeof root.computedStyleMap !== "function" && typeof platform.getComputedStyle !== "function")) return () => {};
+  let wrap = null, probe = null, resize = null, mutate = null, waiting = false, stopped = false;
+  const check = () => { if (!stopped) changed(); };
+  const attachProbe = () => {
+    waiting = false;
+    if (stopped || resize || !doc.body || typeof platform.ResizeObserver !== "function") return;
+    wrap = doc.createElement("div");
+    wrap.setAttribute("aria-hidden", "true");
+    wrap.style.cssText = "all:initial;display:block;position:fixed;top:0;left:0;width:0;height:0;overflow:hidden;visibility:hidden;pointer-events:none;contain:strict";
+    probe = doc.createElement("div");
+    probe.style.cssText = "all:initial;display:block;width:10000rem;height:1rem";
+    wrap.append(probe);
+    doc.body.append(wrap);
+    resize = new platform.ResizeObserver(check);
+    resize.observe(probe);
+  };
+  if (typeof platform.ResizeObserver === "function") {
+    if (doc.body) attachProbe();
+    else if (typeof doc.addEventListener === "function") {
+      waiting = true;
+      doc.addEventListener("DOMContentLoaded", attachProbe, { once: true });
+    }
+  }
+  if (typeof platform.MutationObserver === "function") {
+    mutate = new platform.MutationObserver(check);
+    mutate.observe(root, { attributes: true, attributeFilter: ["style", "class"] });
+  }
+  return () => {
+    stopped = true;
+    if (waiting) doc.removeEventListener?.("DOMContentLoaded", attachProbe);
+    resize?.disconnect();
+    mutate?.disconnect();
+    wrap?.remove();
+    resize = mutate = probe = wrap = null;
+  };
 }
 // LLP 1069.000 D2/D6: pack page facts; agent preferences replace browser readings except display scale.
 // Picture sharing is agent-only; persisted pageshow events count back/forward cache restores.
@@ -585,7 +674,7 @@ export function pageReporter(agent, platform = globalThis) {
     }
   })();
   // LLP 1069.000 D3: read the browser root font beneath the app override; the agent supplies its preference.
-  const rootFontSize = () => agent ? facts["root-font-size"] : beneathApp(platform, () => parseFloat(platform.getComputedStyle(platform.document.documentElement).fontSize) || 16), displayScale = () => platform.devicePixelRatio > 0 ? platform.devicePixelRatio : 1;
+  const rootFontSize = () => agent ? facts["root-font-size"] : beneathApp(platform, () => readRootFontSize(platform)), displayScale = () => platform.devicePixelRatio > 0 ? platform.devicePixelRatio : 1;
   // @ref LLP 1115.000 D10.3 — the display's scale is the page's own `devicePixelRatio`, read under the agent too: the drive sets it through the browser's emulation (`prefer display-scale`), never by a substitute, and a zoom fires `resize`, which tells it again
   const loaded = agent ? "" : platform.performance?.getEntriesByType?.("navigation")?.[0]?.type;
   let told;
@@ -636,6 +725,7 @@ export function pageReporter(agent, platform = globalThis) {
         style.fontSize = px;
       }
       style.setProperty("--exact-host-font-size", px);
+      platform.exact?.onRootFontSize?.();
     }
     // the size an app's percentage is of
   };
@@ -668,6 +758,28 @@ export function pageReporter(agent, platform = globalThis) {
           cache.restores = cache.restores + 1 & 65535;
         }
         changed();
+      });
+    }
+    const rootEl = platform.document?.documentElement;
+    const canReadRoot = Boolean(rootEl && (typeof rootEl.computedStyleMap === "function" || typeof platform.getComputedStyle === "function"));
+    let lastRoot = canReadRoot ? rootFontSize() : null;
+    const checkRoot = () => {
+      const next = rootFontSize();
+      if (next !== lastRoot) {
+        lastRoot = next;
+        changed();
+      }
+    };
+    watchRootFontSize(checkRoot, platform);
+    if (canReadRoot) {
+      let queued = false;
+      onAppRootFontSize(platform.document, () => {
+        if (queued) return;
+        queued = true;
+        queueMicrotask(() => {
+          queued = false;
+          checkRoot();
+        });
       });
     }
   };

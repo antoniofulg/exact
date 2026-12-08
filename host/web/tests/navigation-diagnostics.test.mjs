@@ -7,8 +7,12 @@ import { glueDeclarations, hostFixtureFile } from './glue-fixture.mjs';
 
 function runtimeServer() {
   return Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
-    const path = new URL(request.url).pathname;
-    if (path === '/host/web-js/shared.js') return new Response('export const commit = tail => { globalThis.heldTail = tail; return true; };', { headers: { 'content-type': 'text/javascript' } });
+    let path = new URL(request.url).pathname;
+    if (path === '/host/web-js/shared.js') return new Response(
+      "export * from './shared-runtime.js';\nexport const commit = tail => { globalThis.heldTail = tail; return true; };",
+      { headers: { 'content-type': 'text/javascript' } },
+    );
+    if (path === '/host/web-js/shared-runtime.js') path = '/host/web-js/shared.js';
     if (path === '/favicon.ico') return new Response(null, { status: 204 });
     if (path.endsWith('/names.js')) return new Response('export const sourceTypes = {};', { headers: { 'content-type': 'text/javascript' } });
     if (path === '/' || path.startsWith('/item/')) return new Response('<div id="exact-root"></div>', { headers: { 'content-type': 'text/html' } });
@@ -46,7 +50,15 @@ for (const launch of ['/', '/#top', '/item/a%7Cb', '/item/a%7Cb?view=one#top']) 
       window.fixture = { rt, router, navigation, lines: () => rt.journal.filter(l => l.includes('popped the stack')) };
       if (deferred) { rt.useShared(); rt.pr(document.createElement('div')); await rt.pieces(); }
     }, { launch, deferred, home, detail });
-    const release = () => page.evaluate(() => { const tail = globalThis.heldTail; globalThis.heldTail = null; tail?.(); });
+    const release = async () => {
+      const released = await page.evaluate(() => {
+        const tail = globalThis.heldTail;
+        globalThis.heldTail = null;
+        if (tail) tail();
+        return !!tail;
+      });
+      expect(released).toBe(deferred);
+    };
     const click = async text => {
       await page.getByRole('link', { name: text, exact: true }).click();
       await release();

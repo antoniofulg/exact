@@ -234,7 +234,7 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
     /// name belongs to the segment image; it is not a visible fallback title.
     /// A text-only tab's words are its title, and an `aria-label` that says
     /// otherwise its accessibility label (`SegmentFace`, LLP 1116 D6).
-    private func content(_ tab: NodeView, at index: Int, in control: ExactSegmentedControl) {
+    private func content(_ tab: NodeView, at index: Int, in control: ExactSegmentedControl, traits: UITraitCollection) {
         let label = tab.segmentName
         if case .image(let icon)? = tab.segmentFace {
             let raster = icon.raster?.image.image
@@ -260,7 +260,7 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
         } else if case .symbol(let name)? = tab.segmentFace {
             // A native tab's symbol, carrying its label (LLP 1069.011.000 D4).
             // A path is drawn at the control's body size, again as that changes (an SF Symbol follows it itself).
-            let points = UIFont.preferredFont(forTextStyle: .body, compatibleWith: control.traitCollection).pointSize
+            let points = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits).pointSize
             let size = FaceSymbol.isCustom(name) ? CGSize(width: points, height: points) : CGSize(width: -1, height: -1)
             if let old = control.icons[index], (old.source as? NSString) == name as NSString, old.size == size, old.label == label { return }
             let image = FaceSymbol.image(name, points: points) ?? UIGraphicsImageRenderer(size: CGSize(width: 1, height: 1)).image { _ in }
@@ -425,23 +425,20 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
             }
             // A path's glyph is sized by the idiom and the size class (`FaceSymbol.tabBarPoints`): drawn again as either changes.
             value.registerForTraitChanges([UITraitUserInterfaceIdiom.self, UITraitHorizontalSizeClass.self]) { (bar: ExactTabBar, _: UITraitCollection) in bar.redrawPaths() }
-            owner.addSubview(value)
             bars[owner.id] = value
             return value
         }()
-        if bar.superview !== owner { owner.addSubview(bar) }
         // Across the content box, its edges on the pixel grid, the box's whole
         // height: a tablist padded at a side keeps its tabs inside the padding,
         // as the web lays them out.
         let box = owner.contentBox(), origin = owner.grid?.origin ?? .zero, scale = presenter.gridScale(under: origin)
         let left = PixelGrid.length(box.minX, from: origin, vertical: false, scale: scale), right = PixelGrid.length(box.maxX, from: origin, vertical: false, scale: scale)
         let frame = CGRect(x: left, y: owner.bounds.minY, width: right - left, height: owner.bounds.height)
-        if bar.frame != frame { bar.frame = frame }
         assign(bar, \.isUserInteractionEnabled, available(owner, forActivation: false))
         assign(bar, \.accessibilityLabel, owner.props["accessibilityLabel"])
         let current = bar.items ?? []
         // Made with the symbol and, for a path, the size its glyph was drawn at.
-        let points = FaceSymbol.tabBarPoints(bar.traitCollection)
+        let points = FaceSymbol.tabBarPoints(bar.window != nil ? bar.traitCollection : owner.traitCollection)
         let made = { (symbol: String) in FaceSymbol.isCustom(symbol) ? "\(points)|\(symbol)" : symbol }
         if current.count != faces.count || zip(current, faces).contains(where: { $0.title != $1.title || $0.madeWith != made($1.symbol) }) {
             bar.setItems(faces.enumerated().map { index, face in
@@ -465,6 +462,9 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
             if item.accessibilityLabel != face.label { item.accessibilityLabel = face.label }
         }
         if choosing { choose(bar, tabs, faces) }
+        if bar.superview !== owner { owner.addSubview(bar) }
+        // Set frame after joining `owner`: UIKit resets a newly added `UITabBar`'s height to its intrinsic bar height.
+        if bar.frame != frame { bar.frame = frame }
         owner.bringSubviewToFront(bar)
         measure(owner, bar)
     }
@@ -576,10 +576,8 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
             let context = UILongPressGestureRecognizer(target: self, action: #selector(longPressed(_:)))
             context.delegate = self
             value.addGestureRecognizer(context)
-            value.autoresizingMask = [.flexibleWidth, .flexibleTopMargin, .flexibleBottomMargin]
             // A path segment is drawn at the body size: again as the text size changes.
             value.registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (control: ExactSegmentedControl, _: UITraitCollection) in control.redrawPaths() }
-            owner.addSubview(value)
             controls[owner.id] = value
             return value
         }()
@@ -594,8 +592,9 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
             control.icons.removeAll()
             for index in tabs.indices { control.insertSegment(withTitle: "", at: index, animated: false) }
         }
+        let traits = control.window != nil ? control.traitCollection : owner.traitCollection
         for (index, tab) in tabs.enumerated() {
-            content(tab, at: index, in: control)
+            content(tab, at: index, in: control, traits: traits)
             if control.isEnabledForSegment(at: index) == tab.disabled {
                 control.setEnabled(!tab.disabled, forSegmentAt: index)
             }
@@ -606,9 +605,17 @@ final class SegmentHost: NSObject, UIGestureRecognizerDelegate, UITabBarDelegate
         control.segmentOwners = tabs.map(\.id)
         control.segmentUnavailable = tabs.map { $0.disabled || $0.ariaUnavailable }
         if choosing { choose(control, tabs) }
-        // Joins its owner holding its segments and choice: UIKit animates a choice made in a window, so a control
-        // given its first choice there would slide to it as it first shows
-        if control.superview !== owner { owner.addSubview(control) }
+        // Joins its owner holding its segments, choice, and initial frame: UIKit animates a choice or initial
+        // layout made in a window, so a control given its first choice there would slide to it as it first shows
+        if control.superview !== owner {
+            let box = owner.contentBox()
+            let h = height(owner, control)
+            control.frame = CGRect(x: box.minX, y: box.midY - h / 2, width: box.width, height: h)
+            assign(control, \.apportionsSegmentWidthsByContent, control.frame.width + 0.5 < natural(owner.id, control).width)
+            control.layoutIfNeeded()
+            owner.addSubview(control)
+            control.updateTraitsIfNeeded()
+        }
     }
 
     /// `control`'s choice, the chosen tab's.

@@ -322,6 +322,7 @@ pub fn main_with<D: DataSource + 'static>(
             &delivery,
             None,
             active_tables,
+            shell.as_deref(),
         )
         .and_then(|rendered| {
             let page = shell

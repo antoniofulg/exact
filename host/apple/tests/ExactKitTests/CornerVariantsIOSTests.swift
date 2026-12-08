@@ -89,5 +89,90 @@ final class CornerVariantsIOSTests: XCTestCase {
         let first = try XCTUnwrap(WindowCornersIOS.corners(of: fresh))
         XCTAssertTrue(first.radii.contains { $0 > 0 }, "first read reports the window's radii: \(first)")
     }
+
+    /// LLP 1123 D8, D10: presented sheets and popovers adapt corners against their presentation
+    /// card's own container-concentric radii rather than the display's corners, while split columns
+    /// adapt against the window's corners.
+    func testPresentedSheetPopoverAndSplitCornersMatchUIKit() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "presented containers need a hosted window scene") }
+        guard #available(iOS 26.0, *) else { throw XCTSkip("UIView.LayoutRegion is iOS 26's") }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        let root = UIViewController()
+        root.view.backgroundColor = .systemBackground
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        window.layoutIfNeeded()
+
+        final class NoAdaptPopover: NSObject, UIPopoverPresentationControllerDelegate {
+            func adaptivePresentationStyle(for controller: UIPresentationController, traitCollection: UITraitCollection) -> UIModalPresentationStyle { .none }
+        }
+        let popoverDelegate = NoAdaptPopover()
+
+        func verifyPresented(_ label: String, configure: (UIViewController) -> Void) throws {
+            let vc = UIViewController()
+            vc.view.backgroundColor = .systemBackground
+            configure(vc)
+            let presented = expectation(description: "present \(label)")
+            root.present(vc, animated: false) { presented.fulfill() }
+            wait(for: [presented], timeout: 5)
+            window.layoutIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+            window.layoutIfNeeded()
+
+            let reported = try XCTUnwrap(WindowCornersIOS.corners(for: vc, in: window), label)
+            let rect = vc.view.convert(vc.view.bounds, to: window)
+            XCTAssertEqual(reported.origin.x, rect.minX, accuracy: 0.5, "\(label) origin.x")
+            XCTAssertEqual(reported.origin.y, rect.minY, accuracy: 0.5, "\(label) origin.y")
+            XCTAssertEqual(reported.size.width, rect.width, accuracy: 0.5, "\(label) size.width")
+            XCTAssertEqual(reported.size.height, rect.height, accuracy: 0.5, "\(label) size.height")
+
+            // Measure plain UIKit's corner-adapted safe area on a top-left subview of the card
+            let probe = UIView(frame: CGRect(x: 0, y: 0, width: 100, height: 100))
+            vc.view.addSubview(probe)
+            window.layoutIfNeeded()
+            let scale = window.screen.scale
+            let expected = ((reported.radii[0] * (1 - 1 / sqrt(2))) * scale).rounded() / scale
+            let uikitLeft = probe.edgeInsets(for: .safeArea(cornerAdaptation: .horizontal)).left
+            let uikitTop = probe.edgeInsets(for: .safeArea(cornerAdaptation: .vertical)).top
+            XCTAssertEqual(expected, uikitLeft, accuracy: 0.5, "\(label) left adaptation matches UIKit")
+            XCTAssertEqual(expected, uikitTop, accuracy: 0.5, "\(label) top adaptation matches UIKit")
+            // Reader inside the presented card is recognized as a corner reader
+            XCTAssertTrue(vc.view.subviews.contains { WindowCornersIOS.isReader($0) }, "\(label) reader tagged")
+
+            let dismissed = expectation(description: "dismiss \(label)")
+            root.dismiss(animated: false) { dismissed.fulfill() }
+            wait(for: [dismissed], timeout: 5)
+        }
+
+        try verifyPresented("pageSheet-medium") { vc in
+            vc.modalPresentationStyle = .pageSheet
+            vc.sheetPresentationController?.detents = [.medium(), .large()]
+            vc.sheetPresentationController?.selectedDetentIdentifier = .medium
+        }
+        try verifyPresented("formSheet") { vc in
+            vc.modalPresentationStyle = .formSheet
+        }
+        try verifyPresented("popover") { vc in
+            vc.modalPresentationStyle = .popover
+            vc.preferredContentSize = CGSize(width: 260, height: 220)
+            vc.popoverPresentationController?.sourceView = root.view
+            vc.popoverPresentationController?.sourceRect = CGRect(x: 100, y: 100, width: 40, height: 40)
+            vc.popoverPresentationController?.delegate = popoverDelegate
+        }
+
+        // Unpresented split columns inherit window corners (origin .zero)
+        let svc = UISplitViewController(style: .doubleColumn)
+        let primary = UIViewController()
+        let secondary = UIViewController()
+        svc.setViewController(primary, for: .primary)
+        svc.setViewController(secondary, for: .secondary)
+        window.rootViewController = svc
+        window.layoutIfNeeded()
+        let winCorners = try XCTUnwrap(WindowCornersIOS.corners(of: window))
+        XCTAssertEqual(WindowCornersIOS.corners(for: primary, in: window), winCorners)
+        XCTAssertEqual(WindowCornersIOS.corners(for: secondary, in: window), winCorners)
+    }
 }
 #endif

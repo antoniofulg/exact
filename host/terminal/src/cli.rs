@@ -580,14 +580,15 @@ fn drive_ops<D: DataSource>(mut host: Host<D>, mut args: Vec<String>) -> Result<
             "tap" => {
                 let id = arg();
                 match host.by_test_id(&id) {
-                    // An inline run (a link in a paragraph) as a click on it.
-                    Some(v) if host.is_presented_run(v) => {
-                        host.press_run(v);
-                    }
-                    Some(v) if host.on_screen(v) => host.press(v),
-                    Some(_) => {
+                    Some(v) if !host.on_screen(v) => {
                         eprintln!("tap: #{id} is not on the screen");
                         return Err(ExitCode::FAILURE);
+                    }
+                    Some(v) => {
+                        if !host.tap(v) {
+                            eprintln!("tap: #{id} has no reachable cell");
+                            return Err(ExitCode::FAILURE);
+                        }
                     }
                     None => {
                         eprintln!("tap: no node #{id}");

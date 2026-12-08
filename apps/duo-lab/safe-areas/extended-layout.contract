@@ -28,6 +28,7 @@ component ExtendedLayoutScreen
   resource text = exactGeometry("sa-extended-text", "window") as shape Box
   derive raw = ownerRaw(chain)
   derive native = match raw { case some(r) => true, case none => false }
+  derive verticalBar = match text.chrome { case some(c) => match c.verticalBarEdge { case some(e) => e != "none", case none => false }, case none => false }
   derive view = entryFrame(chain)
   derive textTop = match text.frame { case some(f) => f.y, case none => -1 }
   view
@@ -46,6 +47,6 @@ component ExtendedLayoutScreen
             button press=toggleOpaque aria-pressed=opaque testId="sa-extended-opaque"
               text "Under opaque bars"
           text "The text below keeps its place in the window as the route's view moves between the bars." id="sa-extended-text" testId="sa-extended-text"
-          Readout(label="The route's view in the window: top and bottom", value=`${pt(frameTop(view))} ${pt(frameBottom(view))}`, expected=(native ? (edges == "none" ? "its top at the navigation bar's bottom" : "its top at the window's, under the bar") : "unavailable on the web"), ok=(native ? (edges == "none" ? frameTop(view) > 0 : near(frameTop(view), 0)) : true), testId="sa-extended-view")
-          Readout(label="UIKit's safe area for the route's view", value=insetsSaid(raw), expected=(native ? (edges == "none" ? "0 on the top, the view starting below the bar" : "the navigation bar's depth on the top") : ""), ok=(native ? (edges == "none" ? near(topOf(raw), 0) : topOf(raw) > 0) : true), testId="sa-extended-raw")
+          Readout(label="The route's view in the window: top and bottom", value=`${pt(frameTop(view))} ${pt(frameBottom(view))}`, expected=(native ? (edges == "none" and not verticalBar ? "its top at the navigation bar's bottom" : "its top at the window's, under the bar") : "unavailable on the web"), ok=(native ? (edges == "none" and not verticalBar ? frameTop(view) > 0 : near(frameTop(view), 0)) : true), testId="sa-extended-view")
+          Readout(label="UIKit's safe area for the route's view", value=insetsSaid(raw), expected=(native ? (edges == "none" and not verticalBar ? "0 on the top, the view starting below the bar" : "the bar's or status bar's depth on the top") : ""), ok=(native ? (edges == "none" and not verticalBar ? near(topOf(raw), 0) : topOf(raw) > 0) : true), testId="sa-extended-raw")
           Readout(label="This text's top in the window", value=pt(textTop), expected=(before < 0 ? "" : `${pt(before)}, where it stood before the last choice`), ok=(before < 0 or near(textTop, before)), testId="sa-extended-text")

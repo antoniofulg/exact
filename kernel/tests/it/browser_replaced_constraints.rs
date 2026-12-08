@@ -60,6 +60,59 @@ fn ratio_cross_maximum_still_caps_replaced_minima() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+// Chromium 159.0.8154.6, 2026-12-08, an absolute replaced element at (14, 100)
+// in a 400px by 600px block: a content keyword height limit is its height at
+// an automatic height, the ratio's from its given or natural width within its
+// width limits, not from the width its definite height gives.
+#[test]
+fn absolute_replaced_keyword_height_limits_follow_the_natural_width() {
+    use crate::browser_cases::{css_rows, lay_out_as, props};
+    let cases = [
+        ("height:300px;max-height:min-content", [300.0, 150.0]),
+        ("height:300px;max-height:fit-content", [300.0, 150.0]),
+        (
+            "width:100px;height:300px;max-height:min-content",
+            [100.0, 50.0],
+        ),
+        ("height:20px;min-height:min-content", [300.0, 150.0]),
+        (
+            "height:300px;max-width:50px;max-height:min-content",
+            [50.0, 25.0],
+        ),
+        (
+            "height:300px;aspect-ratio:1;max-height:min-content",
+            [300.0, 300.0],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for kind in [NodeType::Canvas, NodeType::Image] {
+        for (item, [width, height]) in cases {
+            let images = if kind == NodeType::Image {
+                vec![(2, Some((300.0, 150.0)))]
+            } else {
+                vec![]
+            };
+            let k = lay_out_as(
+                props(&css_rows("position:relative;width:400px;height:600px")),
+                vec![(
+                    2,
+                    1,
+                    css_rows(&format!("position:absolute;left:14px;top:100px;{item}")),
+                )],
+                &[],
+                &images,
+                kind,
+            );
+            failures.extend(mismatches(
+                &format!("{kind:?} {item}"),
+                &k,
+                &[(2, [14.0, 100.0, width, height])],
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn flexing_and_constraints_preserve_the_replaced_ratio_box() {
     let cases: &[(&str, &str, [Frames; 2])] = &[

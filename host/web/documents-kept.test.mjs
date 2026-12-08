@@ -126,7 +126,7 @@ chromeTest('a kept document reopens after a reload, asks again under a press, an
       const drops = {};
       for (const name of ['notes.MD', 'cardboard', 'archive.TAR.GZ', 'archive.gz', 'notes.gz']) {
         const dropped = await root.getFileHandle(name, { create: true });
-        [drops[name]] = await host.dropped([dropped], [await dropped.getFile()]);
+        [[drops[name]]] = await host.dropped([dropped], [await dropped.getFile()]);
       }
       const recent = await listed();
       return { types: pickerTypes, acceptAll, drops, recent };

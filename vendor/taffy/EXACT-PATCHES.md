@@ -3034,3 +3034,99 @@ use `CompactLength`'s `KEYWORD_BIT`/`PERCENTAGE_BIT` bit layout directly.
 
 All `bench/layout` digests stay bitwise identical; every `exact-kernel` layout and
 differential suite passes.
+
+## Patch 100: an absolute box's keywords, ratio and crossed insets — to upstream
+
+LLP 1021 D2 (expo/exact#3150). Against Chromium 159, rules of CSS Box
+Sizing 4 §5 and CSS Position 3 §4.1 that `compute::ratio` (patch 12) and
+the absolute solver (patch 18) missed:
+
+- **A content keyword height follows the width.** With a ratio, an
+  absolutely positioned box's `min-content`, `max-content` or `fit-content`
+  height is the height its width transfers, which its content can pass, as
+  an automatic height's is (§5.1). It is neither measured before the width
+  nor stretched between the insets: `left: 14px; right: 14px; height:
+  fit-content; aspect-ratio: 2` around a 40×20 child is 372×186, not 40×20.
+  A content keyword minimum or maximum height is the ratio's height from
+  the used width, resolved once the width is known and transferring nothing
+  into it: it keeps content from passing the ratio's height, so
+  `min-height: min-content` there around a 40×300 child is 372×186, not
+  600×300; it bounds a definite height, so `width: 100px; height: 300px;
+  max-height: min-content` is 100×50, not 100×300; and as a minimum it beats
+  a maximum, so `width: 100px; min-height: min-content; max-height: 30px` is
+  100×50. A replaced element's is its height at an automatic height, the
+  ratio's from its given or natural width within its width limits: a
+  300×150 canvas with `height: 20px; min-height: min-content` is 300×150,
+  not 40×20.
+- **Between block insets the height gives the width.** With a ratio, an
+  automatic size and both block insets but not both inline ones, the height
+  the insets stretch to, clamped, gives the width, at least the automatic
+  minimum width (patch 50); the ratio then gives the height back from that
+  width, which content can pass as an automatic height's can (§5.2). `top:
+  370px; bottom: 220px; aspect-ratio: 2` around a 40×80 child is 40×80, not
+  20×10, and with `max-width: 100px` around a 40×200 child it is 100×200,
+  not 100×50.
+- **A keyword width is measured at the stretched height.** An absolute box's
+  keyword width and keyword minimum and maximum widths are measured at the
+  height both block insets stretch an automatic one to, as patch 40's
+  shrink-to-fit probe is, so a ratio transfers it; the height is then the
+  ratio's, from the width. `top: 10px; bottom: 300px; width: 100px;
+  min-width: min-content; aspect-ratio: 2` is 580×290, not 100×50.
+- **A size below the padding and border is that sum.** `Ratio::height` and
+  `Ratio::width` floor what they transfer at the padding and border, as the
+  content box is never negative (CSS Box Sizing 3 §3): `max-width: 30px;
+  padding: 0 20px; box-sizing: border-box; aspect-ratio: 2` is 40×20, not
+  40×15, in flow and absolute.
+- **A transferred limit never overrides the target axis's own.**
+  `Ratio::resolve` clamps a limit transferred into an axis by that axis's
+  opposite limit (§5.2): between block insets, `max-width: 100px;
+  min-height: 80px; aspect-ratio: 2` is 100×80, not 160×80.
+- **Crossed insets leave an empty block before the margins come off.** The
+  inset-modified containing block is floored at zero and only then loses
+  the margins, as patch 86 places the box (CSS Position 3 §4.1): `left:
+  150px; right: 300px; margin-right: -60px` in a 400px block is 60px wide,
+  not 10px. One inset past the block's edge is the same: the space for
+  shrink-to-fit and for `fit-content` and `stretch` is the negative margins'.
+
+**Held by** `kernel/tests/it/browser_position.rs` (the `Chrome 159 absolute
+ratio keyword`, `Chrome 159 absolute ratio block insets`, `Chrome 159 ratio
+padding floor` and `Chrome 159 crossed insets` cases),
+`kernel/tests/it/browser_replaced_constraints.rs`
+(`absolute_replaced_keyword_height_limits_follow_the_natural_width`) and, for
+popover cards, `exact-kernel`'s `position_try::anchor::tests`
+(`dual_block_insets_transfer_inline_min_max_through_aspect_ratio`,
+`keyword_height_takes_the_ratio_of_the_inset_width_and_flips`,
+`room::flip_block_weighs_a_ratio_cards_content_between_block_insets`,
+`room::crossed_inline_insets_widen_by_a_negative_margin_and_keep_the_first_try`,
+`room::keyword_height_limits_bound_a_ratio_cards_height_by_its_width`).
+
+## Patch 101: a scroll container's in-flow bounds, for its caller — Exact's
+
+A box's `transform` moves its scrollable overflow and not its layout, so the
+kernel recomputes a scroll container's overflow when something below it is
+transformed (`kernel/src/scroll_extent.rs`, `transformed_overflow_bounds`):
+each box's overflow rectangle mapped through its transform, unioned as
+`compute_scrollable_overflow_contribution` unions them. The end padding of
+patch 67 extends the in-flow children's margin boxes before their relative
+offsets, which a transform does not move. Those bounds hold what the
+published overflow rectangle cannot give back: a margin that collapsed
+through a child, and the margins of a box that contributes nothing of its
+own.
+
+`ScrollableOverflowContainer::inflow` gathers the signed edges the end padding
+takes each in-flow child's margin box to, from `Rect::ZERO`, in the container's
+padding-box frame (recorded before the zero-area and unreachable early returns
+so a zero-height wide child or a relatively shifted child keeps its signed
+pre-offset margin bounds).
+After its final layout the block, flexbox and grid algorithms hand them to
+`LayoutPartialTree::set_inflow_bounds` (default: nothing), for a scroll
+container only. `TaffyTree` keeps them (`inflow_bounds(node)`, `None` until
+a final layout gives the box some), and a replay (patch 29) writes them as the
+recorded layout did (`Event::Inflow`). No algorithm reads them; layouts are
+unchanged.
+
+**Held by** `kernel/src/layout/memo_tests.rs`:
+`a_replayed_rows_scroller_keeps_its_in_flow_bounds` (a replayed row's
+scroller keeps a collapsed end margin), and `host/apple/src/scroll_overflow.rs`:
+`a_sheared_sibling_leaves_the_scrollable_overflow_layout_takes` (a scroller's
+overflow under a transform equals its overflow without one).

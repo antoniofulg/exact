@@ -115,6 +115,40 @@ impl ControlKind {
         }
     }
 
+    /// [`Self::default_size`] adjusted for an authored `-exact-control-size`
+    /// (`None` when unsaid or `appearance: none`).
+    pub fn default_size_for(self, em: f32, control_size: Option<crate::ControlSize>) -> (f32, f32) {
+        let (w, h) = self.default_size(em);
+        let Some(size) = control_size else {
+            return (w, h);
+        };
+        match crate::style::metrics::column() {
+            crate::style::metrics::Column::Neutral
+                if matches!(
+                    self,
+                    ControlKind::Select
+                        | ControlKind::Date
+                        | ControlKind::Time
+                        | ControlKind::DateTimeLocal
+                ) =>
+            {
+                let factor = em / crate::style::relative::MEDIUM;
+                (w * factor, h * factor)
+            }
+            crate::style::metrics::Column::Material => {
+                let factor = size_scale(size);
+                match self {
+                    ControlKind::Checkbox | ControlKind::Radio | ControlKind::Switch => {
+                        (w * factor, h * factor)
+                    }
+                    ControlKind::Range => (w, h * factor),
+                    _ => (w, h),
+                }
+            }
+            _ => (w, h),
+        }
+    }
+
     /// Whether `value` is one a date control's kind takes, in HTML's value
     /// format (a valid date, time or local date and time string): the
     /// empty string, a cleared control's, included. Other kinds take any.
@@ -147,17 +181,78 @@ impl ControlKind {
     }
 }
 
-/// The kind and font size of a mark its host draws one size for every node
-/// of a font size: a checkbox's, a radio's and a switch's, shown natively.
-pub(crate) fn mark_key(arena: &crate::arena::NodeArena, slot: u32) -> Option<(ControlKind, u32)> {
+/// Painted/Material scale factor for `-exact-control-size` (LLP 1069.011.001 D8).
+pub fn size_scale(size: crate::ControlSize) -> f32 {
+    match size {
+        crate::ControlSize::Mini => 0.75,
+        crate::ControlSize::Small => 0.875,
+        crate::ControlSize::Medium => 1.0,
+        crate::ControlSize::Large => 1.125,
+    }
+}
+
+/// The neutral look's font-size multiplier in `rem` for `-exact-control-size`
+/// (LLP 1069.011.001 D8; LLP 1115.000 D4 part B): subheadline for `mini` and
+/// `small`, body for `medium`, and body × 18/16 for `large`. Independent of
+/// the process's metric column so every neutral caller reads the same ratio.
+pub fn neutral_font_rem(size: crate::ControlSize) -> f32 {
+    let medium = crate::style::relative::MEDIUM;
+    let body_index = crate::TEXT_STYLE_BODIES
+        .iter()
+        .position(|&b| b == medium)
+        .expect("schema textStyleBodies includes 16");
+    let style_rem = |name| {
+        let id = crate::style::relative::text_style(name).expect("schema text style");
+        crate::TEXT_STYLES[usize::from(id)].sizes[body_index] / medium
+    };
+    let rem = match size {
+        crate::ControlSize::Mini | crate::ControlSize::Small => style_rem("-exact-subheadline"),
+        crate::ControlSize::Medium => style_rem("-exact-body"),
+        crate::ControlSize::Large => style_rem("-exact-body") * 18.0 / 16.0,
+    };
+    debug_assert!(rem.is_finite() && rem > 0.0);
+    rem
+}
+
+/// Default content size for `slot`, passing its authored `-exact-control-size`
+/// when native.
+pub(crate) fn default_size(
+    arena: &crate::arena::NodeArena,
+    slot: u32,
+    kind: ControlKind,
+) -> (f32, f32) {
+    let style = arena.style(slot);
+    let em = arena.computed_source(slot, StyleId::FontSize).font_size;
+    let size = (style.appearance != crate::Appearance::None
+        && style.mask.has(StyleId::ControlSize))
+    .then_some(style.control_size);
+    kind.default_size_for(em, size)
+}
+
+/// Cache key for a shared native mark size (`kind`, `font_size.to_bits()`, `control_size`).
+pub(crate) type MarkSizeKey = (ControlKind, u32, crate::ControlSize);
+
+/// The kind, font size and (where the host sizes marks by it) control size of a
+/// mark its host draws one size for every node of that combination: a
+/// checkbox's, a radio's and a switch's, shown natively.
+///
+/// UIKit (`Column::Ios`) has no control-size API on checkboxes, radios or
+/// switches, so all `-exact-control-size` values share one measurement key per
+/// `(kind, font_size)` there (LLP 1069.011.001 D8).
+pub(crate) fn mark_key(arena: &crate::arena::NodeArena, slot: u32) -> Option<MarkSizeKey> {
     let kind = ControlKind::of(arena.node_type(slot), arena.props(slot))?;
     let mark = matches!(
         kind,
         ControlKind::Checkbox | ControlKind::Radio | ControlKind::Switch
     );
     let font = arena.computed_source(slot, StyleId::FontSize).font_size;
-    (mark && arena.style(slot).appearance != crate::Appearance::None)
-        .then(|| (kind, font.to_bits()))
+    let style = arena.style(slot);
+    let size = if crate::style::metrics::column() == crate::style::metrics::Column::Ios {
+        crate::ControlSize::Medium
+    } else {
+        style.control_size
+    };
+    (mark && style.appearance != crate::Appearance::None).then(|| (kind, font.to_bits(), size))
 }
 
 /// The size `slot`'s host last reported for a mark of its kind and font
@@ -802,6 +897,68 @@ impl Kernel {
 
     fn role_eligible(&self, view: ViewId) -> bool {
         self.role_eligible_in(view, &[])
+    }
+
+    /// The first answer `found` gives at `view` or, walking up, its nearest
+    /// ancestor.
+    fn closest<T>(&self, view: ViewId, found: impl Fn(&NodeRef<'_>) -> Option<T>) -> Option<T> {
+        let mut at = self.node(view);
+        for _ in 0..=self.live_count() {
+            let node = at?;
+            if let Some(answer) = found(&node) {
+                return Some(answer);
+            }
+            at = node.parent.and_then(|id| self.node(id));
+        }
+        debug_assert!(
+            at.is_none(),
+            "a parent chain longer than the live node count"
+        );
+        None
+    }
+
+    /// Whether `aria-disabled` keeps `view` from a menu's keys (LLP 1166.000
+    /// D4): the nearest of `view` and its ancestors that sets it says `true`.
+    /// ARIA gives the state to an element's focusable descendants, and the
+    /// web's menu code reads it so; D1's eligibility reads only the member's
+    /// own. A view the tree does not hold, such as a tray menu's own Exit
+    /// row, has none.
+    pub fn role_menu_disabled(&self, view: ViewId) -> bool {
+        self.closest(view, |node| node.props.bool(PropId::AccessibilityDisabled)) == Some(true)
+    }
+
+    /// The `role="menu"` popover that ArrowDown or ArrowUp at `invoker`, a
+    /// focused button, opens, and whether the menu takes the focus at its
+    /// last eligible member (ArrowUp) rather than its first (LLP 1166.000 D4,
+    /// the WAI-ARIA APG's Menu Button pattern). `None` for any other key, for
+    /// an invoker that is no button element (a `button` with an `href` is the
+    /// web's link), that D1 makes ineligible or [`Self::role_menu_disabled`]
+    /// holds, for one inside a tablist or a menu, whose arrows the web leaves
+    /// to that group, and for a button that shows or toggles no menu by
+    /// HTML's rule (`Invocation::of`). The host knows whether the menu is
+    /// already open and which modifiers are held.
+    pub fn role_menu_button(&self, invoker: ViewId, key: &str) -> Option<(crate::NodeKey, bool)> {
+        let last = match key {
+            "ArrowDown" => false,
+            "ArrowUp" => true,
+            _ => return None,
+        };
+        let button = self.node(invoker).filter(NodeRef::is_button_element)?;
+        let grouped = |node: &NodeRef<'_>| {
+            let role = node.props.str(PropId::AccessibilityRole);
+            matches!(role, Some("tablist" | "menu")).then_some(())
+        };
+        if !self.role_eligible(invoker)
+            || self.role_menu_disabled(invoker)
+            || self.closest(invoker, grouped).is_some()
+        {
+            return None;
+        }
+        let invocation =
+            crate::Invocation::of(self, &button).filter(crate::Invocation::opens_popover)?;
+        let menu = self.node_by_key(invocation.target)?;
+        (menu.props.str(PropId::AccessibilityRole) == Some("menu"))
+            .then_some((invocation.target, last))
     }
 
     /// A painted group's key destination and whether to press it (LLP 1166.000 D2).

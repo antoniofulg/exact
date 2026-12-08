@@ -110,14 +110,14 @@ pub fn same_launch(a: &Step, b: &Step) -> bool {
             _ => None,
         }
     }
-    if let (Some(x), Some(y)) = (fetch_rule(a), fetch_rule(b)) {
-        return x == y;
-    }
-    if let (Some(x), Some(y)) = (hold_rule(a), hold_rule(b)) {
-        return x == y;
-    }
-    if let (Some(x), Some(y)) = (stream_rule(a), stream_rule(b)) {
-        return x == y;
+    for (a, b) in [
+        (fetch_rule(a), fetch_rule(b)),
+        (hold_rule(a), hold_rule(b)),
+        (stream_rule(a), stream_rule(b)),
+    ] {
+        if let (Some((prefix, method)), Some((other_prefix, other_method))) = (a, b) {
+            return method == other_method && exact_grants::same_fault_prefix(prefix, other_prefix);
+        }
     }
     if let (Step::FailSource { source: x, .. }, Step::FailSource { source: y, .. }) = (a, b) {
         return x == y;
@@ -210,4 +210,28 @@ pub(super) fn iso_date(s: &str) -> bool {
             }
         })
         && (b.len() == 10 || b[10] == b'T')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_fetch_defaults_and_expectations_use_canonical_prefixes() {
+        let file = parse(
+            r#"answer fetch "https://Api.Example:443/recipes" method GET with 201
+answer fetch "https://api.example/recipes" method POST with 202
+
+test "canonical overrides"
+  answer fetch "https://api.example/recipes" method GET with 200
+  expect fetch "https://Api.Example:443/recipes" method GET times == 1
+"#,
+        )
+        .unwrap();
+        let inherited: Vec<_> = inherited_launch(&file.launch, &file.tests[0].steps).collect();
+        assert!(matches!(
+            inherited.as_slice(),
+            [Step::AnswerFetch { method: Some(method), .. }] if method == "POST"
+        ));
+    }
 }

@@ -13,7 +13,9 @@ import { loadOnce } from '../web/load-once.js';
 const say = line => journal.push(`t=${clock.now} ${line}`);
 const RANK = ["device", "wake", "tool", "action", "app"];
 const foldOrigin = (a, b) => (RANK.indexOf(b) >= 0 && (RANK.indexOf(a) < 0 || RANK.indexOf(b) < RANK.indexOf(a)) ? b : a);
-const CALLBACK = "/.exact/auth/callback";
+// The page's own callback path: app.json's `host.web.authCallback`, which build.mjs passes to install.
+const EXACT_CALLBACK = "/.exact/auth/callback";
+let CALLBACK = EXACT_CALLBACK;
 const authWindowName = () => 'exact-auth-' + Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, '0')).join('');
 const AUTH_RESERVATION_MS = 10 * 60 * 1000;
 const authReservations = () => ((globalThis.exact ??= {}).authReservations ??= new Map());
@@ -186,13 +188,20 @@ function settle(ticket, status, body) {
 }
 
 /** Install `authCallback` and `openAuthSession` for the page's source.
- * `target()` names the resource or mutation whose answer is running. */
+ * `target()` names the resource or mutation whose answer is running; `callback` is the page's callback path. */
 const bent = s => /^\s*https?:/i.test(s) && /[\\\t\n\r]/.test(s);
 
-export function install(grants, target, callOf) {
+export function install(grants, target, callOf, callback = EXACT_CALLBACK) {
+  CALLBACK = callback;
   if (LetGo && !LetGo.includes(prune)) LetGo.push(prune);
   (globalThis.exact ??= {}).auth = { holds, answer, prune };
-  globalThis.authCallback = () => location.origin + CALLBACK;
+  globalThis.authCallback = () => {
+    if (globalThis.__exactRender) {
+      const call = callOf?.();
+      if (call) call.fact = true;
+    }
+    return location.origin + CALLBACK;
+  };
   globalThis.prepareAuthSession = () => prepareAuthWindow();
   globalThis.cancelAuthSession = prepared => { if (typeof prepared === "string" && prepared) cancelAuthWindow(prepared); };
   if (!clock.agent && typeof requestAnimationFrame === "function") {
@@ -205,7 +214,7 @@ export function install(grants, target, callOf) {
   // An implementation's session (LLP 1133.014 D10 item 3): admitted against what the runtime derives from the app's
   // `auth.apple` and `auth.google` lines (D8), never the app's `auth.session` lines, and never a list the package
   // supplies. It may adopt the window the provider's button opened at the press (D5).
-  globalThis.exact.authSession = { open: ({ url, callback, state, cancelled }) => start(url, { callback, state }, `sign-in ${nextTicket()}`, s => checkDerived(s, grants), cancelled, false) };
+  globalThis.exact.authSession = { callback: location.origin + CALLBACK, open: ({ url, callback, state, cancelled }) => start(url, { callback, state }, `sign-in ${nextTicket()}`, s => checkDerived(s, grants), cancelled, false) };
   function start(url, o, name, check, cancelled, owned) {
     const prepared = o.prepared;
     const active = callOf?.();

@@ -439,7 +439,7 @@ fn a_two_finger_pan_y_leaves_the_vertical_scroller_its_axis() {
         p.set_pointer_kind(PointerKind::Touch);
         let under = p.scrollers_at(100., 100.);
         assert!(under.chain.iter().any(|s| s.axes.1));
-        assert!(!under.claims.1);
+        assert!(!under.claims.intersects(PanSet::Y));
         p.pointer_down(100., 100., 0.).unwrap();
         assert!(p
             .begin_transform_pinch((1, (100., 100.)), 2, (200., 100.), 0.)
@@ -453,6 +453,44 @@ fn a_two_finger_pan_y_leaves_the_vertical_scroller_its_axis() {
         assert_eq!(number(&p, "releases"), 0.);
         assert!(p.scroll_of(named(&p, "port")).1 > 0.);
     }
+
+    // Directional `pan-down`: upward two-finger drag (dy < 0, physical DOWN) scrolls the list,
+    // while downward two-finger drag (dy > 0, physical UP) stays with the transform hold.
+    let pan_down = listed_photo().replace("touch-action=\"pan-y\"", "touch-action=\"pan-down\"");
+    let mut p = boot_source(&pan_down);
+    p.set_pointer_kind(PointerKind::Touch);
+    assert_eq!(
+        p.scrollers_at(100., 100.).claims,
+        PanSet::X.union(PanSet::UP)
+    );
+    p.pointer_down(100., 100., 0.).unwrap();
+    assert!(p
+        .begin_transform_pinch((1, (100., 100.)), 2, (200., 100.), 0.)
+        .unwrap());
+    p.transform_finger((2, (200., 80.)), Some((1, (100., 80.))), 2, 20., 20.)
+        .unwrap();
+    p.transform_finger((2, (200., 80.)), None, 1, 30., 30.)
+        .unwrap();
+    p.transform_finger((1, (100., 80.)), None, 1, 30., 30.)
+        .unwrap();
+    assert_eq!(number(&p, "releases"), 0.);
+    assert!(p.scroll_of(named(&p, "port")).1 > 0.);
+
+    let mut p = boot_source(&pan_down);
+    p.set_pointer_kind(PointerKind::Touch);
+    p.scroll_to(named(&p, "port"), (0., 40.)).unwrap();
+    p.pointer_down(100., 60., 0.).unwrap();
+    assert!(p
+        .begin_transform_pinch((1, (100., 60.)), 2, (200., 60.), 0.)
+        .unwrap());
+    p.transform_finger((2, (200., 90.)), Some((1, (100., 90.))), 2, 20., 20.)
+        .unwrap();
+    p.transform_finger((2, (200., 90.)), None, 1, 30., 30.)
+        .unwrap();
+    p.transform_finger((1, (100., 90.)), None, 1, 30., 30.)
+        .unwrap();
+    assert_eq!(number(&p, "releases"), 1.);
+    assert_eq!(p.scroll_of(named(&p, "port")).1, 40.);
 }
 
 /// The reader's own finger, as `CanvasHost` names it.

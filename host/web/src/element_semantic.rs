@@ -175,6 +175,7 @@ pub fn attributes_by_data(node_type: NodeType) -> Vec<&'static str> {
     let mut names = vec![
         "allow",
         "data-exact-anchor-inset",
+        "data-exact-fixed",
         "data-exact-inset",
         "data-exact-list",
         "data-exact-said",
@@ -222,56 +223,32 @@ pub fn attributes_by_data(node_type: NodeType) -> Vec<&'static str> {
     names
 }
 
-/// Whether an empty string on `prop` (written as DOM attribute `name`) means
-/// the attribute is absent on the web rather than written as `name=""`.
+/// Whether an empty string on `prop` (on `node_type`) means the attribute is
+/// absent on the web rather than written as `name=""`.
 ///
-/// Follows `kernel/tables/schema.json` (`PropId::kind`): `Str` `aria-*`
-/// attributes omit `""` except `aria-invalid` (deferred alongside bool ARIA)
-/// and those a host, sheet or kernel reads back (`aria-controls` in tab lookup
-/// and `[aria-controls]` selectors: `routes.js`, `web-js/document.js`,
-/// `document.rs`, `answers.rs`, `runner/src/{head,instance/tabs}.rs`,
-/// `kernel/src/{bars,segmented,arena/button,arena/defaults}.rs`, `index.html`,
-/// `neutral.css`; `aria-labelledby` in `input-glue.js` `dialog`; `aria-label`
-/// in `input-glue.js` `dialog`/`typeAhead`, `[aria-label]` in `index.html`/
-/// `neutral.css`, `page-checkpoint.js`, `list-text.js`, `runner/src/desktop.rs`,
-/// `kernel/src/{control,arena/button,layout/alert}.rs`; `aria-orientation` in
-/// `input-glue.js`, `navigation/tab-bar.js`, `neutral.css`,
-/// `kernel/src/{control,segmented,bars}.rs`). `Bool`/`Int` ARIA and decorative
-/// `<img alt="">` (HTML §4.8.4.4.4) stay written.
+/// The rule is the kernel's (`PropId::omits_empty`), which the runner's bridge
+/// also applies to bound values: every `Str` `aria-*` attribute omits `""`
+/// except `aria-invalid` (which omits or clears through `option<bool>` `none`
+/// via `PropId::admits_option_bool`, alongside bool ARIA) and a decorative
+/// image's `alt=""` (`AccessibilityLabel` on `NodeType::Image`, HTML
+/// §4.8.4.4.4). `Bool`/`Int` ARIA, `role` and `writingsuggestions` (§6.10.2,
+/// whose `""` overrides an ancestor's `false`) stay written.
 ///
 /// WAI-ARIA 1.2 §6.6 treats `""` as undefined/false (`aria-current`,
 /// `aria-activedescendant`, `aria-keyshortcuts`, `aria-valuenow` where Chromium
-/// exposes `""` as `0`). HTML §6.10.1 (`spellcheck`) and §6.9.2 (`autocorrect`)
+/// exposes `""` as `0`, and empty ID references `aria-controls` and
+/// `aria-labelledby`). HTML §6.10.1 (`spellcheck`) and §6.9.2 (`autocorrect`)
 /// map `""` to true/on; §6.8.1 (`inputmode`), §6.8.2 (`enterkeyhint`) and §6.9
-/// (`autocapitalize`) map `""` to their default states; `writingsuggestions`
-/// (§6.10.2) stays written so `""` overrides an ancestor's `false`.
-pub fn omits_empty(prop: PropId, name: &str) -> bool {
-    debug_assert!(!name.is_empty(), "DOM attribute name must be non-empty");
-    let omit = (name.starts_with("aria-")
-        && prop.kind() == exact_kernel::PropKind::Str
-        && !matches!(
-            prop,
-            PropId::AccessibilityInvalid
-                | PropId::AccessibilityControls
-                | PropId::AccessibilityLabelledBy
-                | PropId::AccessibilityLabel
-                | PropId::AccessibilityOrientation
-        ))
-        || matches!(
-            prop,
-            PropId::Spellcheck
-                | PropId::Autocapitalize
-                | PropId::Autocorrect
-                | PropId::EnterKeyHint
-                | PropId::InputMode
-        );
+/// (`autocapitalize`) map `""` to their default states.
+pub fn omits_empty(prop: PropId, node_type: NodeType) -> bool {
+    let omit = prop.omits_empty(node_type);
     debug_assert!(!omit || prop.kind() == exact_kernel::PropKind::Str);
     omit
 }
 
-/// `None` when `(prop, name, value)` is omitted on mount/SSR and removed on update.
-pub fn attr_value<'a>(prop: PropId, name: &str, value: &'a str) -> Option<&'a str> {
-    (!(value.is_empty() && omits_empty(prop, name))).then_some(value)
+/// `None` when `(prop, node_type, value)` is omitted on mount/SSR and removed on update.
+pub fn attr_value(prop: PropId, node_type: NodeType, value: &str) -> Option<&str> {
+    (!(value.is_empty() && omits_empty(prop, node_type))).then_some(value)
 }
 
 pub(super) fn datetime_text(n: f64) -> Option<String> {

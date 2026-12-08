@@ -118,7 +118,8 @@ def panels (index : Index) (root : TabInfo) : Index := Id.run do
   for list in zone.filter (·.str "role" == .some "tablist") do
     let named := (children index list.path).filterMap fun tab =>
       if tab.str "role" != .some "tab" then .none else
-      (tab.str "aria-controls").bind fun name => candidates.find? (·.str "id" == .some name)
+      (tab.str "aria-controls").bind fun name =>
+        if name.isEmpty then .none else candidates.find? (·.str "id" == .some name)
     if !named.isEmpty then return named
   return []
 
@@ -127,7 +128,9 @@ root's tablist names. Repeating this after rendering the opened contents
 also opens all panels when none of their routes holds the root's key. -/
 def toOpen (index : Index) : List TabId := Id.run do
   let named := index.filterMap fun n =>
-    if (lookup "aria-selected" n.props matches .some (.bool true)) then n.str "aria-controls" else .none
+    if (lookup "aria-selected" n.props matches .some (.bool true) | .some (.some (.bool true))) then
+      (n.str "aria-controls").bind fun name => if name.isEmpty then .none else .some name
+    else .none
   let mut roots : List TabId := []
   let mut opened : List TabId := []
   for w in index.filter (fun n => n.panel && !n.opened) do

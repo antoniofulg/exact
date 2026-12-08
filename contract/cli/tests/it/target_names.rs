@@ -115,6 +115,12 @@ fn a_reservation_reads_only_incoming_observations() {
             "-exact-additional-safe-area",
             "--exact-native-2-safe-area-inset-top",
         ),
+        (
+            "",
+            "column -exact-safe-area-bar=\"top\" height=\"var(--exact-owner-safe-area-inset-top)\"",
+            "height",
+            "--exact-owner-safe-area-inset-top",
+        ),
     ] {
         let (id, message) = refused(styles, body).expect(body);
         assert_eq!(id, "lower-reservation-reads-raw", "{body}: {message}");
@@ -128,4 +134,19 @@ fn a_reservation_reads_only_incoming_observations() {
     let hover = "column\n  :hover\n    -exact-safe-area-padding=\"var(--exact-native-1-safe-area-inset-top)\"";
     let (id, _) = refused("", hover).expect("hover reservation");
     assert_eq!(id, "lower-state-row");
+}
+
+#[test]
+fn keep_is_refused_on_geometry_sources() {
+    let source = "\
+shape G
+  available: bool
+
+component App
+  resource g = exactGeometry(\"a\") as shape G keep
+  view
+    column id=\"a\"
+";
+    let err = contract::compile(source).unwrap_err();
+    assert!(err.message.contains("has nothing to keep"), "{err:?}");
 }

@@ -429,14 +429,15 @@ function keptDetents(said) {
   return kept;
 }
 export function selectedDetent(route) {
-  const said = route.getAttribute("data-navigationdetent") ?? "";
+  const sizing = route.getAttribute("data-navigationsizing") ?? "";
+  const said = sizing === "fitted" ? "fit-content" : (route.getAttribute("data-navigationdetent") ?? "");
   let chosen = sheetDetents.get(route);
-  if (chosen?.said !== said) {
+  if (chosen?.said !== said || chosen?.sizing !== sizing) {
     const kept = keptDetents(said), initial = route.getAttribute("data-navigationinitialdetent");
     const { kind = "large", height = 100, word } = kept.find((d) => d.word === initial) ?? kept[0] ?? {};
     const css = kind === "share" ? `calc(${TALLEST} * ${word === "medium" ? ".5" : height / 100})` : kind === "points" ? `${height}px` : "";
     const kindAttr = kind === "content" ? "fit-content" : kept.length > 1 && kept.at(-1)?.kind === "content" && css ? "fit-capped" : css ? "height" : null;
-    sheetDetents.set(route, chosen = { said, canGrow: word !== kept.at(-1)?.word, kind: kindAttr, css });
+    sheetDetents.set(route, chosen = { said, sizing, canGrow: word !== kept.at(-1)?.word, kind: kindAttr, css });
   }
   return chosen;
 }

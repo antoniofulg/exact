@@ -14,6 +14,14 @@ package struct LineBreakPlan {
     package var boundaryIndex = 0, hardIndex = 0
     private var ordinary: [Int] = [], ordinaryContent: [Int] = []
     private var ordinaryIndex = 0
+    /// TextKit 2's lines (`prepare`'s `textKit`): the end of each run of
+    /// no-break spaces, with its content end, where it breaks a word too
+    /// wide for its line before breaking between clusters.
+    private var noBreakEnds: [Int] = [], noBreakContent: [Int] = []
+    private var noBreakIndex = 0
+    private var textKit = false
+    /// TextKit 2's lines: where the soft hyphens are, in order.
+    private var softHyphens: [Int] = []
 
     /// The opportunities a line ends at by choice, each with its content
     /// end: all of them less the emergency hyphens, which only a word too
@@ -33,27 +41,53 @@ package struct LineBreakPlan {
         return abs(grid - room) <= halfUlp ? max(room, grid) : room
     }
 
-    package mutating func prepare(_ text: NSString, length: Int, emergency: [Int] = []) {
-        (contentEnds, hardEnds) = TextEngine.breakEnds(text, boundaries: boundaries, length: length)
+    /// Each opportunity's content end, and the forced breaks. `textKit`
+    /// fits lines as a Markdown editor's TextKit 2 does: a no-break space
+    /// (U+00A0) hangs at a line's end, a word too wide for its line breaks
+    /// after its last run of them that fits (`suggest`), a line holds the
+    /// first cluster it shows however wide (`next`) and the zero-width
+    /// clusters after its last (`fit`), and a word with a soft hyphen breaks
+    /// at the hyphenator's points too (`hyphenated`).
+    package mutating func prepare(_ text: NSString, length: Int, emergency: [Int] = [],
+                                  keepsZeroWidth: (Int) -> Bool = { _ in false }, textKit: Bool = false) {
+        (contentEnds, hardEnds) = TextEngine.breakEnds(text, boundaries: boundaries, length: length,
+                                                       keepsZeroWidth: keepsZeroWidth, noBreakSpaceHangs: textKit)
         if !emergency.isEmpty {
             let ends = Set(emergency.map { $0 + 1 })
             ordinary = boundaries.filter { !ends.contains($0) }
-            ordinaryContent = TextEngine.breakEnds(text, boundaries: ordinary, length: length).0
+            ordinaryContent = TextEngine.breakEnds(text, boundaries: ordinary, length: length, keepsZeroWidth: keepsZeroWidth).0
+        }
+        self.textKit = textKit
+        if textKit {
+            noBreakEnds = (0..<length).filter { text.character(at: $0) == 0xA0 && ($0 + 1 == length || text.character(at: $0 + 1) != 0xA0) }.map { $0 + 1 }
+            noBreakContent = TextEngine.breakEnds(text, boundaries: noBreakEnds, length: length,
+                                                  keepsZeroWidth: keepsZeroWidth, noBreakSpaceHangs: true).0
+            softHyphens = (0..<length).filter { text.character(at: $0) == 0xAD }
         }
     }
     package mutating func advance(to start: Int) {
         while boundaryIndex < boundaries.count && boundaries[boundaryIndex] <= start { boundaryIndex += 1 }
         while ordinaryIndex < ordinary.count && ordinary[ordinaryIndex] <= start { ordinaryIndex += 1 }
+        while noBreakIndex < noBreakEnds.count && noBreakEnds[noBreakIndex] <= start { noBreakIndex += 1 }
         while hardIndex < hardEnds.count && hardEnds[hardIndex] <= start { hardIndex += 1 }
     }
     /// The line's length from `start` in `room`. No opportunities (an
     /// infinite offer): CoreText's own break. A zero-width offer keeps
     /// CoreText's degenerate breaking, as the region worker does, a `normal`
-    /// word kept whole.
-    package func suggest(_ typesetter: CTTypesetter, start: Int, room: Double, offerWidth: CGFloat, breakWord: Bool, length: Int, text: NSString) -> Int {
-        guard !boundaries.isEmpty else { return CTTypesetterSuggestLineBreak(typesetter, start, room) }
+    /// word kept whole. `offset` is the line's horizontal origin from the
+    /// paragraph start for tab stops (`CTTypesetter*WithOffset`). When
+    /// `skipSoftHyphens` is set (TextKit 2 after `hyphenated` found no fitting
+    /// hyphen break), unfitting U+00AD opportunities are skipped in favor of
+    /// earlier ordinary boundaries, no-break-space breaks, or cluster breaks.
+    package func suggest(_ typesetter: CTTypesetter, start: Int, room: Double, offerWidth: CGFloat, breakWord: Bool,
+                         length: Int, text: NSString, offset: Double = 0, skipSoftHyphens: Bool = false) -> Int {
+        guard !boundaries.isEmpty else {
+            return offset != 0 ? CTTypesetterSuggestLineBreakWithOffset(typesetter, start, room, offset)
+                               : CTTypesetterSuggestLineBreak(typesetter, start, room)
+        }
         if offerWidth <= 0 {
-            var count = CTTypesetterSuggestLineBreak(typesetter, start, room)
+            var count = offset != 0 ? CTTypesetterSuggestLineBreakWithOffset(typesetter, start, room, offset)
+                                    : CTTypesetterSuggestLineBreak(typesetter, start, room)
             if !breakWord {
                 var i = boundaryIndex
                 while i < boundaries.count && boundaries[i] < start + count { i += 1 }
@@ -63,13 +97,38 @@ package struct LineBreakPlan {
         }
         // A forced break ends the line wherever the room is.
         let hard = (hardIndex < hardEnds.count ? hardEnds[hardIndex] : length) - start
-        let fitted = min(CTTypesetterSuggestClusterBreak(typesetter, start, Self.snapRoom(room)), hard)
+        let fitted = fit(typesetter, start: start, room: room, hard: hard, text: text, offset: offset)
         // UILabel keeps a whole word on its own line before using a syllable
         // break inside it. Authored soft hyphens remain ordinary opportunities.
         if !ordinary.isEmpty {
             var i = ordinaryIndex
             while i < ordinary.count && ordinary[i] - start <= hard && ordinaryContent[i] <= start + fitted { i += 1 }
             if i > ordinaryIndex { return ordinary[i - 1] - start }
+        }
+        if skipSoftHyphens {
+            var best = -1
+            var i = boundaryIndex
+            while i < boundaries.count && boundaries[i] - start <= hard && contentEnds[i] <= start + fitted {
+                let boundary = boundaries[i]
+                if boundary >= length || text.character(at: boundary - 1) != 0xAD { best = boundary }
+                i += 1
+            }
+            if best > start { return best - start }
+            // TextKit 2 breaks a word too wide for its line after its last run
+            // of no-break spaces that fits, before it breaks between clusters.
+            if noBreakIndex < noBreakEnds.count {
+                var j = noBreakIndex
+                while j < noBreakEnds.count && noBreakEnds[j] - start <= hard && noBreakContent[j] <= start + fitted { j += 1 }
+                if j > noBreakIndex { return noBreakEnds[j - 1] - start }
+            }
+            if !breakWord {
+                var j = boundaryIndex
+                while j < boundaries.count && boundaries[j] - start <= hard
+                      && boundaries[j] < length && text.character(at: boundaries[j] - 1) == 0xAD { j += 1 }
+                if j < boundaries.count { return min(boundaries[j] - start, hard) }
+            }
+            if fitted > 0 { return fitted }
+            return start < text.length ? text.rangeOfComposedCharacterSequence(at: start).length : 0
         }
         return TextEngine.cssBreak(start: start, fitted: fitted, hard: hard, boundaries: boundaries, contentEnds: contentEnds,
                                    from: boundaryIndex, breakWord: breakWord, text: text)
@@ -79,16 +138,111 @@ package struct LineBreakPlan {
     package mutating func next(_ typesetter: CTTypesetter, source: NSAttributedString, text: NSString, start: Int, room: Double,
                        offerWidth: CGFloat, breakWord: Bool, length: Int, insets: LineInsets = LineInsets()) -> Int {
         advance(to: start)
+        let origin = textKit ? Double(insets.at(start).width) : 0
+        // A Markdown editor's line holds the first cluster or box it shows,
+        // after the fillers it starts with, however wide: its room is at
+        // least that cluster's width rounded up to a whole point
+        // (`MarkdownEditing.leastLineWidth`, `TextAreaContainer`).
+        var room = room
+        if textKit {
+            var shown = start
+            while shown < length, Self.filler(text.character(at: shown)) { shown += 1 }
+            if shown < length, !TextEngine.forcedBreak(text.character(at: shown)) {
+                let cluster = text.rangeOfComposedCharacterSequence(at: shown)
+                let visible = CFRange(location: shown, length: NSMaxRange(cluster) - shown)
+                let line = CTTypesetterCreateLine(typesetter, visible)
+                room = max(room, CTLineGetTypographicBounds(line, nil, nil, nil).rounded(.up))
+            }
+        }
         let plan = self
         func suggest(_ room: Double) -> Int {
-            plan.suggest(typesetter, start: start, room: room, offerWidth: offerWidth, breakWord: breakWord, length: length, text: text)
+            plan.suggest(typesetter, start: start, room: room, offerWidth: offerWidth, breakWord: breakWord,
+                         length: length, text: text, offset: origin, skipSoftHyphens: textKit)
         }
-        let count = TextEngine.fitSoftHyphen(start: start, count: suggest(room), room: room, boundaries: boundaries, source: source,
+        let count: Int
+        if textKit {
+            count = hyphenated(typesetter, source: source, text: text, start: start, room: room, length: length, offset: origin)
+                ?? suggest(room)
+        } else {
+            count = TextEngine.fitSoftHyphen(start: start, count: suggest(room), room: room, boundaries: boundaries, source: source,
                                              typesetter: typesetter, length: length, retry: suggest)
+        }
         let adjusted = TextEngine.breakBeforeRoom(typesetter, source: source, start: start, count: count, room: room, boundaries: boundaries,
                                                   hard: hardIndex < hardEnds.count ? hardEnds[hardIndex] : length)
         return TextEngine.fitCloneEnd(typesetter, source: source, text: text, start: start, count: adjusted, room: room,
                                       offerWidth: offerWidth, breakWord: breakWord, length: length, insets: insets, retry: suggest)
+    }
+
+    /// Whether `ch` is a zero-width filler a Markdown editor draws for hidden
+    /// source (MarkupHidden.swift), or one the source holds.
+    static func filler(_ ch: unichar) -> Bool { ch == 0x200B || ch == 0x2060 }
+
+    /// The clusters from `start` that fit `room`, no further than `hard`.
+    /// TextKit 2 takes the zero-width ones after them too, fillers and soft
+    /// hyphens, which CoreText leaves out at an exact fit (`**👨**`).
+    private func fit(_ typesetter: CTTypesetter, start: Int, room: Double, hard: Int, text: NSString, offset: Double = 0) -> Int {
+        let snapped = Self.snapRoom(room)
+        let broken = offset != 0
+            ? CTTypesetterSuggestClusterBreakWithOffset(typesetter, start, snapped, offset)
+            : CTTypesetterSuggestClusterBreak(typesetter, start, snapped)
+        var fitted = min(broken, hard)
+        func zeroWidth(_ ch: unichar) -> Bool { Self.filler(ch) || ch == 0xAD }
+        if textKit { while fitted < hard, zeroWidth(text.character(at: start + fitted)) { fitted += 1 } }
+        assert(fitted >= 0 && fitted <= hard)
+        return fitted
+    }
+
+    /// TextKit 2's line whose last word holds a soft hyphen and does not fit:
+    /// once the line reaches a soft hyphen in that word, it breaks at the last
+    /// soft hyphen or hyphenator point past that soft hyphen (in the current
+    /// locale) that fits with its hyphen, before any earlier opportunity. Nil
+    /// when the line has not reached a soft hyphen in the overflowing word or
+    /// when none fits with a hyphen.
+    private func hyphenated(_ typesetter: CTTypesetter, source: NSAttributedString, text: NSString,
+                            start: Int, room: Double, length: Int, offset: Double = 0) -> Int? {
+        guard textKit, !softHyphens.isEmpty, room.isFinite, room > 0 else { return nil }
+        let hard = hardIndex < hardEnds.count ? hardEnds[hardIndex] : length
+        let fitted = start + fit(typesetter, start: start, room: room, hard: hard - start, text: text, offset: offset)
+        guard fitted < hard else { return nil }
+        // The overflowing word lies between the opportunities around
+        // `fitted` that are no soft hyphen's.
+        func ordinary(_ end: Int) -> Bool { text.character(at: end - 1) != 0xAD }
+        var i = boundaryIndex, wordStart = start, wordEnd = hard
+        while i < boundaries.count, boundaries[i] <= fitted { if ordinary(boundaries[i]) { wordStart = boundaries[i] }; i += 1 }
+        while i < boundaries.count, boundaries[i] < hard, !ordinary(boundaries[i]) { i += 1 }
+        if i < boundaries.count { wordEnd = min(boundaries[i], hard) }
+        var first = 0, last = softHyphens.count
+        while first < last { let middle = (first + last) / 2; if softHyphens[middle] < wordStart { first = middle + 1 } else { last = middle } }
+        guard first < softHyphens.count, softHyphens[first] < wordEnd else { return nil }
+        var points = softHyphens[first...].prefix { $0 < fitted }.map { $0 + 1 }
+        // TextKit 2 hyphenates the word only when the line reaches one of its
+        // soft hyphens, and never before the last soft hyphen the line holds.
+        guard let floor = points.last else { return nil }
+        let locale = CFLocaleCopyCurrent()
+        if CFStringIsHyphenationAvailableForLocale(locale) {
+            var before = min(fitted + 1, wordEnd)
+            // Each point comes before the last, so the word bounds the loop.
+            for _ in wordStart..<wordEnd {
+                let point = CFStringGetHyphenationLocationBeforeIndex(text, before, CFRange(location: wordStart, length: wordEnd - wordStart), 0, locale, nil)
+                guard point != kCFNotFound, point > floor, point < before else { break }
+                points.append(point)
+                before = point
+            }
+        }
+        for end in Set(points).sorted(by: >) where end > start && end <= fitted {
+            let range = CFRange(location: start, length: end - start)
+            let line = offset != 0 ? CTTypesetterCreateLineWithOffset(typesetter, range, offset) : CTTypesetterCreateLine(typesetter, range)
+            let width: Double
+            if text.character(at: end - 1) == 0xAD {
+                width = CTLineGetTypographicBounds(TextEngine.inkedSoftHyphen(line, source: source, range: range, offset: offset), nil, nil, nil)
+            } else {
+                let hyphen = NSAttributedString(string: "-", attributes: source.attributes(at: end - 1, effectiveRange: nil))
+                width = CTLineGetTypographicBounds(line, nil, nil, nil)
+                    + CTLineGetTypographicBounds(CTLineCreateWithAttributedString(hyphen), nil, nil, nil)
+            }
+            if width <= room { return end - start }
+        }
+        return nil
     }
 
     /// CSS `text-wrap-style: balance` (LLP 1001 §6) as Blink does it
@@ -251,19 +405,38 @@ extension TextEngine {
         }
         return upper < box ? Double(upper) / 64 : nil
     }
+    /// Whether UTF-16 offset `i` in `source` owns an inline box edge (first-line
+    /// indent, its run's start or end padding, an adjacent empty run's room, or
+    /// a cloned break edge), so a U+200B there is not dropped as hanging space.
+    package static func keepsZeroWidth(source: NSAttributedString, insets: LineInsets) -> (Int) -> Bool {
+        let text = source.string as NSString
+        return { i in
+            assert(i >= 0 && i < text.length)
+            if i == 0, insets.textIndent != 0 { return true }
+            if insets.edgeStarts[i] != nil { return true }
+            let room = source.attribute(.exactEdgeRoom, at: i, effectiveRange: nil) as? CGFloat ?? 0
+            if room - (insets.edgeStarts[i + 1] ?? 0) != 0 { return true }
+            return insets.cloneStart(at: i) != 0 || insets.cloneEnd(endingAt: i + 1, text: text, length: text.length) != 0
+        }
+    }
     /// Each opportunity's content end, and the ends of the forced breaks
     /// (CR LF one), in one forward pass. A boundary's own forced break is no
     /// content, and the spaces before it hang (CSS Text 3 §4.1.3): U+0020,
-    /// tabs and the other space separators; no-break spaces do not.
-    package static func breakEnds(_ text: NSString, boundaries: [Int], length: Int) -> ([Int], [Int]) {
-        func hangs(_ ch: unichar) -> Bool { hangingSpace(ch) }
+    /// tabs and the other space separators; no-break spaces do not, but for
+    /// U+00A0 where `noBreakSpaceHangs` (TextKit 2's lines). U+200B hangs
+    /// only when it owns no inline box edge (`keepsZeroWidth`).
+    package static func breakEnds(_ text: NSString, boundaries: [Int], length: Int,
+                                  keepsZeroWidth: (Int) -> Bool = { _ in false }, noBreakSpaceHangs: Bool = false) -> ([Int], [Int]) {
+        func hangs(_ i: Int, _ ch: unichar) -> Bool {
+            hangingSpace(ch) || (ch == 0x200B && !keepsZeroWidth(i)) || (noBreakSpaceHangs && ch == 0xA0)
+        }
         // runStart[e]: where the spaces and tabs ending at e begin.
         var runStart = [Int](repeating: 0, count: length + 1)
         var hard: [Int] = []
         var i = 0
         while i < length {
             let ch = text.character(at: i)
-            runStart[i + 1] = hangs(ch) ? runStart[i] : i + 1
+            runStart[i + 1] = hangs(i, ch) ? runStart[i] : i + 1
             if ch == 13, i + 1 < length, text.character(at: i + 1) == 10 {
                 runStart[i + 2] = i + 2; hard.append(i + 2); i += 2; continue
             }
@@ -287,6 +460,11 @@ extension TextEngine {
     package static func forcedBreak(_ ch: unichar) -> Bool {
         ch == 10 || ch == 13 || ch == 0x0B || ch == 0x0C || ch == 0x85 || ch == 0x2028 || ch == 0x2029
     }
+    /// Whether `ch` starts a new TextKit / Cocoa paragraph (`NSString.getParagraphStart`:
+    /// LF, CR, and U+2029 Paragraph Separator, with CRLF as one break).
+    package static func paragraphBreak(_ ch: unichar) -> Bool {
+        ch == 0x0A || ch == 0x0D || ch == 0x2029
+    }
 
     /// CSS's choice of where a line ends, `fitted` the most clusters that fit
     /// from `start` (no further than the next forced break, `hard`): the last
@@ -309,6 +487,8 @@ extension TextEngine {
     /// earlier opportunity, which shows no hyphen, takes the original room;
     /// only the first opportunity falls back to `retry` with the hyphen's
     /// advance taken from the room (a break inside it, or its overflow).
+    /// TextKit 2 handles soft hyphens in `LineBreakPlan.hyphenated` and skips
+    /// unfitting U+00AD boundaries rather than drawing an overflowing hyphen.
     package static func fitSoftHyphen(start: Int, count: Int, room: Double, boundaries: [Int], source: NSAttributedString,
                               typesetter: CTTypesetter, length: Int, retry: (Double) -> Int) -> Int {
         var count = count
@@ -348,6 +528,28 @@ extension TextEngine {
         }
         return widest
     }
+    /// Where a line may end, as UTF16 offsets, the last being `length`:
+    /// TextKit 2's for a Markdown text area (`textKit`), else Chrome's, the walker's.
+    package func lineBoundaries(_ text: NSString, length: Int, textKit: Bool = false) -> [Int] {
+        textKit ? Self.textKitLineBreaks(text, length: length) : Self.lineBreaks(text, length: length)
+    }
+    /// Where TextKit 2 may end a line, as UTF16 offsets, the last being
+    /// `length`: UAX #14 as CFStringTokenizer gives it, which, unlike Chrome's
+    /// (`lineBreaks`), breaks after a `/` before a letter. Fitted as CSS fits
+    /// (`cssBreak`: spaces and U+200B hang, `break-word`), with TextKit 2's
+    /// own rules (`LineBreakPlan.prepare`'s `textKit`), they give TextKit 2's
+    /// lines.
+    package static func textKitLineBreaks(_ text: NSString, length: Int) -> [Int] {
+        guard length > 0 else { return [0] }
+        let tokenizer = CFStringTokenizerCreate(nil, text, CFRange(location: 0, length: length), kCFStringTokenizerUnitLineBreak, nil)
+        var boundaries: [Int] = []
+        while CFStringTokenizerAdvanceToNextToken(tokenizer).rawValue != 0 {
+            let token = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+            if token.location + token.length > (boundaries.last ?? 0) { boundaries.append(token.location + token.length) }
+        }
+        if boundaries.last != length { boundaries.append(length) }
+        return boundaries
+    }
     /// Where a line may end, as UTF16 offsets, the last being `length`: the
     /// shared walker's opportunities (`exact_text_line_breaks`), Chrome's, with
     /// CFStringTokenizer's dictionary words inside Thai, Lao, Khmer and Myanmar
@@ -376,8 +578,12 @@ extension TextEngine {
     }
     /// The pieces as UTF-16 ranges of `text`. A piece is `hyphenated` when it
     /// breaks right after a soft hyphen, which then shows as a hyphen
-    /// (CSS Text 3 §5.3) and counts toward the piece's width.
-    package static func pieceRanges(_ text: NSString, boundaries: [Int]) -> [(range: NSRange, hyphenated: Bool)] {
+    /// (CSS Text 3 §5.3) and counts toward the piece's width. A trailing
+    /// U+200B is trimmed only when it sits after a hanging space following
+    /// content and carries no inline box edge of its own (`keepsZeroWidth`),
+    /// so an inline span whose text is U+200B keeps its padding in min-content.
+    package static func pieceRanges(_ text: NSString, boundaries: [Int],
+                                    keepsZeroWidth: (Int) -> Bool = { _ in false }) -> [(range: NSRange, hyphenated: Bool)] {
         guard text.length > 0 else { return [] }
         func trims(_ ch: unichar) -> Bool { hangingSpace(ch) || forcedBreak(ch) }
         var pieces: [(range: NSRange, hyphenated: Bool)] = []
@@ -385,6 +591,19 @@ extension TextEngine {
         for end in boundaries where end > start {
             var trimmed = end
             while trimmed > start, trims(text.character(at: trimmed - 1)) { trimmed -= 1 }
+            if trimmed > start, text.character(at: trimmed - 1) == 0x200B {
+                // Step past trailing U+200B only to trim a hanging space before
+                // it when content precedes that space and none of the trimmed
+                // units owns inline box edges.
+                var z = trimmed
+                while z > start, text.character(at: z - 1) == 0x200B, !keepsZeroWidth(z - 1) { z -= 1 }
+                if z < trimmed, z > start,
+                   hangingSpace(text.character(at: z - 1)), !keepsZeroWidth(z - 1) {
+                    var w = z
+                    while w > start, hangingSpace(text.character(at: w - 1)), !keepsZeroWidth(w - 1) { w -= 1 }
+                    if w > start { trimmed = w }
+                }
+            }
             var lead = start
             while lead < trimmed, trims(text.character(at: lead)) { lead += 1 }
             if trimmed > lead {
@@ -398,11 +617,22 @@ extension TextEngine {
     /// joined `text`, from `boundaries` taken over the whole of it, so a run's
     /// end inside a word is no break (CSS Text 3, "Line Breaking Details").
     /// A hung run (a list marker) is no piece and ends the pieces before it.
-    /// Each piece carries the indent of the run it starts in.
-    package static func paragraphPieces(_ text: NSString, runs: [Run], boundaries: [Int]) -> [(range: NSRange, hyphenated: Bool, indent: CGFloat)] {
+    /// Each piece carries its run's indent, plus `continuationIndent` after
+    /// the first piece of its paragraph (matching `LineInsets`).
+    package static func paragraphPieces(_ text: NSString, runs: [Run], boundaries: [Int],
+                                        keepsZeroWidth: (Int) -> Bool = { _ in false }) -> [(range: NSRange, hyphenated: Bool, indent: CGFloat)] {
         var pieces: [(range: NSRange, hyphenated: Bool, indent: CGFloat)] = []
-        var starts: [(at: Int, indent: CGFloat)] = []
+        var starts: [(at: Int, indent: CGFloat, continuationIndent: CGFloat)] = []
         var spanStart = 0, offset = 0, next = 0, run = 0
+        var prevEnd: Int? = nil
+        func hasBreak(from start: Int, to end: Int) -> Bool {
+            var i = start
+            while i < end {
+                if paragraphBreak(text.character(at: i)) { return true }
+                i += 1
+            }
+            return false
+        }
         func flush(_ end: Int) {
             guard end > spanStart else { return }
             while next < boundaries.count, boundaries[next] <= spanStart { next += 1 }
@@ -410,10 +640,14 @@ extension TextEngine {
             while next < boundaries.count, boundaries[next] < end { inside.append(boundaries[next] - spanStart); next += 1 }
             inside.append(end - spanStart)
             let span = text.substring(with: NSRange(location: spanStart, length: end - spanStart)) as NSString
-            for piece in pieceRanges(span, boundaries: inside) {
+            for piece in pieceRanges(span, boundaries: inside, keepsZeroWidth: { keepsZeroWidth(spanStart + $0) }) {
                 let at = spanStart + piece.range.location
                 while run + 1 < starts.count, starts[run + 1].at <= at { run += 1 }
-                pieces.append((NSRange(location: at, length: piece.range.length), piece.hyphenated, starts[run].indent))
+                assert(run < starts.count)
+                let firstInParagraph = prevEnd.map { hasBreak(from: $0, to: at) } ?? true
+                let indent = starts[run].indent + (firstInParagraph ? 0 : starts[run].continuationIndent)
+                pieces.append((NSRange(location: at, length: piece.range.length), piece.hyphenated, indent))
+                prevEnd = at + piece.range.length
             }
         }
         for r in runs {
@@ -422,11 +656,58 @@ extension TextEngine {
                 flush(offset)
                 spanStart = end
             } else {
-                starts.append((offset, r.indent))
+                starts.append((offset, r.indent, r.continuationIndent))
             }
             offset = end
         }
         flush(offset)
         return pieces
+    }
+
+    /// Min-content width under `overflow-wrap: anywhere` (CSS Text 3 §5.5):
+    /// the widest grapheme plus any cloned box-decoration insets and its
+    /// paragraph head inset (including list or task continuation indents).
+    package static func minContentAnywhereWidth(_ spec: Spec, source: NSAttributedString) -> CGFloat {
+        let value = source.string as NSString
+        let insets = LineInsets(spec, source: source)
+        var widest: CGFloat = 0
+        var start = 0
+        while start < value.length {
+            let range = value.rangeOfComposedCharacterSequence(at: start)
+            start = NSMaxRange(range)
+            let first = value.character(at: range.location)
+            let indent = (range.location == 0 ? spec.firstLineIndent : (insets.edgeStarts[range.location] ?? 0))
+                + insets.headInset(at: range.location)
+            if forcedBreak(first) {
+                // No advance, and no break before it (UAX #14 LB6): it starts
+                // a line only at the text's start or after another forced
+                // break, an empty line with that line's start edges. Its
+                // run's end room counts, less the next run's start room, which
+                // goes to the next line; a box it closes closes on its line,
+                // so only the boxes that go on clone their end.
+                let empty = range.location == 0 || forcedBreak(value.character(at: range.location - 1))
+                let room = source.attribute(.exactEdgeRoom, at: range.location, effectiveRange: nil) as? CGFloat ?? 0
+                let end = max(0, room - (insets.edgeStarts[NSMaxRange(range)] ?? 0)) + insets.cloneEnd(afterBreak: range, length: value.length)
+                widest = max(widest, end + (empty ? insets.cloneStart(at: range.location) + indent : 0))
+                continue
+            }
+            let extra = insets.cloneStart(at: range.location)
+                + insets.cloneEnd(endingAt: NSMaxRange(range), text: value, length: value.length)
+                + indent
+            let nextIsBreak = start < value.length && forcedBreak(value.character(at: start))
+            if range.length == 1, hangingSpace(first) {
+                // The space hangs (CSS Text 3 §4.1.3) and the box edges beside it
+                // do not: its run's end room counts, and the next run's start room
+                // goes to the next line unless LB6 forbids breaking before a forced break.
+                let room = source.attribute(.exactEdgeRoom, at: range.location, effectiveRange: nil) as? CGFloat ?? 0
+                let leaves = nextIsBreak ? 0 : (insets.edgeStarts[start] ?? 0)
+                widest = max(widest, max(0, room - leaves) + extra)
+                continue
+            }
+            let line = CTLineCreateWithAttributedString(source.attributedSubstring(from: range))
+            let leaves = nextIsBreak ? 0 : breakRoom(endingAt: start, in: source)
+            widest = max(widest, max(0, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) - leaves) + extra)
+        }
+        return CSSLineBox.layoutWidth(widest)
     }
 }

@@ -6,15 +6,21 @@ import { hostFixtureFile as readFileSync, hostFixtureModule } from './glue-fixtu
 // whose paint goes over the hover; a hover look replaces the unsaid wash; rows neither names show the base, also a base
 // that moves while pressed; a disabled node takes no look.
 import { expect, beforeAll, afterAll } from 'bun:test';
+import { spawnSync } from 'node:child_process';
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { cdpBrowser, chromium } from '../../../scripts/agent-launch.mjs';
+import { cdpBrowser, chromium, DESKTOP_INPUT } from '../../../scripts/agent-launch.mjs';
 import { withLook } from '../look.mjs';
+import { serveBuildTree } from '../serve.mjs';
+import { webCompiler } from '../../web-js/module.mjs';
 import { need } from '../../../scripts/coverage.mjs';
 import { readyPage } from './page.mjs';
 import { fileURLToPath } from 'node:url';
 
 const WEB = resolve(fileURLToPath(new URL('..', import.meta.url)));
+const ROOT = resolve(WEB, '../..');
 const { unavailable } = chromium();
 const check = need('chrome', unavailable);
 
@@ -58,7 +64,7 @@ const page = sheet + `<style id="exact-looks">${rules}${boundary}</style>
 </script>`;
 
 let server;
-const suite = unavailable ? null : await cdpBrowser({ args: ['--window-size=600,900'] });
+const suite = unavailable ? null : await cdpBrowser({ args: ['--window-size=600,900', DESKTOP_INPUT] });
 const cdp = suite?.cdp;
 beforeAll(async () => {
   if (unavailable) return;
@@ -333,3 +339,103 @@ check("a look's and a press's colour reach a boundary below, in its own modes", 
     await cdp.send('Target.closeTarget', { targetId });
   }
 }, 60000);
+
+check('compiled Contract select sharing a field style with input applies hover and Tab focus-visible borders', async () => {
+  if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
+  const dir = realpathSync(mkdtempSync(resolve(tmpdir(), 'exact-select-looks-')));
+  const dist = resolve(dir, 'dist');
+  const source = `style Field
+  border-radius=8
+  :hover
+    border-color="#ff0000"
+  :focus-visible
+    border-color="#00aa00"
+
+component App
+  state kind = "a"
+  action pick(x: string)
+    kind = x
+  view
+    column padding=24 gap=12
+      text "Away" testId="away"
+      input class=Field width=160 aria-label="Name" testId="name"
+      select class=Field width=160 value=kind change=pick aria-label="Kind" testId="kind"
+        option value="a"
+          text "A"
+        option value="b"
+          text "B"
+      input class=Field border="1px solid #888888" width=160 aria-label="Bordered" testId="bordered-input"
+      select class=Field border="1px solid #888888" width=160 value=kind change=pick aria-label="BorderedKind" testId="bordered-select"
+        option value="a"
+          text "A"
+        option value="b"
+          text "B"
+`;
+  writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Select Looks', app: { id: 'test.select-looks', name: 'Select Looks' }, host: { web: {} } }));
+  writeFileSync(resolve(dir, 'app.contract'), source);
+  let appServer, targetId;
+  try {
+    const built = spawnSync(process.execPath, ['host/web-js/build.mjs', 'select-looks', '--out', dist, '--render', 'none'], {
+      cwd: ROOT, env: { ...process.env, EXACT_APP_DIR: dir }, encoding: 'utf8', timeout: 60000,
+    });
+    expect(built.status, `${built.stdout}\n${built.stderr}`).toBe(0);
+    appServer = createServer((req, res) => serveBuildTree(dist, req, res));
+    await new Promise((ok) => appServer.listen(0, '127.0.0.1', ok));
+    const opened = await suite.page();
+    targetId = opened.targetId;
+    const call = (method, params) => cdp.send(method, params, opened.sessionId);
+    const evaluate = async (expression) => {
+      const reply = await call('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.exception?.description ?? reply.exceptionDetails.text);
+      return reply.result.value;
+    };
+    await call('Page.navigate', { url: `http://127.0.0.1:${appServer.address().port}/` });
+    await evaluate(`new Promise((ok, bad) => { const end = Date.now() + 15000; const step = () => { if (document.getElementById('exact-root')?.dataset.bootMs != null) ok(); else if (Date.now() > end) bad(new Error('boot timeout')); else setTimeout(step, 20); }; step(); })`);
+    await evaluate(`globalThis.exact?.ready`);
+    const q = (id) => `document.querySelector('[data-testid="${id}"]')`;
+    const at = (id) => evaluate(`(() => { const r = ${q(id)}.getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; })()`);
+    const border = (id) => evaluate(`new Promise(r => requestAnimationFrame(() => { const s = getComputedStyle(${q(id)}); r([s.borderTopWidth, s.borderTopStyle, s.borderTopColor]); }))`);
+    const mouse = (pos) => call('Input.dispatchMouseEvent', { type: 'mouseMoved', x: pos[0], y: pos[1], button: 'none', buttons: 0, clickCount: 1 });
+    const tab = async () => {
+      await call('Input.dispatchKeyEvent', { type: 'keyDown', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+      await call('Input.dispatchKeyEvent', { type: 'keyUp', key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 });
+    };
+    const away = await at('away');
+
+    // Issue #3623's exact shared style: input devolves to appearance:none (0px border),
+    // while select keeps Exact's 1px solid sheet border and applies :hover and :focus-visible.
+    expect(await evaluate(`${q('name')}.hasAttribute('data-native')`)).toBe(false);
+    expect((await border('name'))[0]).toBe('0px');
+    const [restWidth, restStyle, restColor] = await border('kind');
+    expect([restWidth, restStyle]).toEqual(['1px', 'solid']);
+    expect(restColor).not.toBe('rgb(255, 0, 0)');
+    expect(restColor).not.toBe('rgb(0, 170, 0)');
+    await mouse(await at('kind'));
+    expect(await border('kind')).toEqual(['1px', 'solid', 'rgb(255, 0, 0)']);
+    await mouse(away);
+    expect(await border('kind')).toEqual(['1px', 'solid', restColor]);
+    await evaluate(`${q('name')}.focus()`);
+    await tab();
+    expect(await evaluate(`[document.activeElement.dataset.testid, document.activeElement.matches(':focus-visible')]`)).toEqual(['kind', true]);
+    expect(await border('kind')).toEqual(['1px', 'solid', 'rgb(0, 170, 0)']);
+    await evaluate(`${q('kind')}.blur()`);
+    expect(await border('kind')).toEqual(['1px', 'solid', restColor]);
+
+    // Bordered shared style: both input and select paint visible hover and Tab focus borders.
+    for (const id of ['bordered-input', 'bordered-select']) {
+      expect(await border(id)).toEqual(['1px', 'solid', 'rgb(136, 136, 136)']);
+      await mouse(await at(id));
+      expect(await border(id)).toEqual(['1px', 'solid', 'rgb(255, 0, 0)']);
+      await mouse(away);
+      expect(await border(id)).toEqual(['1px', 'solid', 'rgb(136, 136, 136)']);
+    }
+    await evaluate(`${q('bordered-input')}.focus()`);
+    await tab();
+    expect(await evaluate(`[document.activeElement.dataset.testid, document.activeElement.matches(':focus-visible')]`)).toEqual(['bordered-select', true]);
+    expect(await border('bordered-select')).toEqual(['1px', 'solid', 'rgb(0, 170, 0)']);
+  } finally {
+    if (targetId) await cdp.send('Target.closeTarget', { targetId });
+    if (appServer) await new Promise((ok) => appServer.close(ok));
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 90000);

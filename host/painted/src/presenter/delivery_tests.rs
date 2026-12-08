@@ -1306,28 +1306,28 @@ fn a_press_with_no_contact_holds_a_replacement_until_its_release() {
         ReloadResult::Applied(None)
     );
     // A finger on a shell's bar stays down when it leaves its target.
-    p.bar_event(crate::presenter::bars::TOP, 0, 10., 10., 11.);
-    p.bar_event(crate::presenter::bars::TOP, 2, 10., 400., 12.);
-    p.bar_event(crate::presenter::bars::TOP, 4, 10., 400., 12.);
+    p.bar_tool(crate::presenter::bars::TOP, 0, (10., 10.), 1, 11.);
+    p.bar_tool(crate::presenter::bars::TOP, 2, (10., 400.), 1, 12.);
+    p.bar_tool(crate::presenter::bars::TOP, 4, (10., 400.), 1, 12.);
     assert_eq!(
         p.reload(&plan("six"), ()).unwrap(),
         ReloadResult::Held("pointer")
     );
-    p.bar_event(crate::presenter::bars::TOP, 1, 10., 400., 13.);
+    p.bar_tool(crate::presenter::bars::TOP, 1, (10., 400.), 1, 13.);
     p.run_commands(|| ());
     assert_eq!(label(&p), "six");
     // A finger on each bar: lifting either leaves the other down.
     use crate::presenter::bars::{BOTTOM, TOP};
     for (first, second) in [(TOP, BOTTOM), (BOTTOM, TOP)] {
-        p.bar_event(first, 0, 10., 10., 14.);
-        p.bar_event(second, 0, 10., 10., 14.);
-        p.bar_event(first, 1, 10., 10., 15.);
+        p.bar_tool(first, 0, (10., 10.), 1, 14.);
+        p.bar_tool(second, 0, (10., 10.), 1, 14.);
+        p.bar_tool(first, 1, (10., 10.), 1, 15.);
         assert_eq!(
             p.reload(&plan("seven"), ()).unwrap(),
             ReloadResult::Held("pointer"),
             "bar {second} still down"
         );
-        p.bar_event(second, 3, 10., 10., 16.);
+        p.bar_tool(second, 3, (10., 10.), 1, 16.);
         p.run_commands(|| ());
         assert_eq!(label(&p), "seven");
         p.reload(&plan("six"), ()).unwrap();
@@ -1356,9 +1356,12 @@ fn a_touch_the_reader_took_holds_a_replacement_until_the_finger_lifts() {
     .unwrap();
     assert!(error.is_none(), "{error:?}");
     assert!(!p.set_touching(true));
-    p.reader_touch(0, 100., 100., 0., 0.).unwrap();
-    p.reader_touch(2, 100., 140., 1., 1.).unwrap();
-    p.reader_touch(3, 100., 140., 2., 2.).unwrap();
+    p.reader_touch_device(0, (100., 100.), "touch", (0., 0.))
+        .unwrap();
+    p.reader_touch_device(2, (100., 140.), "touch", (1., 1.))
+        .unwrap();
+    p.reader_touch_device(3, (100., 140.), "touch", (2., 2.))
+        .unwrap();
     assert!(p.contact_position().is_none());
     let held = p.reload(&plan("two"), ()).unwrap();
     assert_eq!(held, ReloadResult::Held("pointer"));

@@ -137,6 +137,9 @@ theorem stdlib_unsupported {env : Env} {p : Program} {name : String} {vs : List 
   by_cases hn : name = "toLowerCase" ∨ name = "toUpperCase"
   · rcases hn with rfl | rfl <;> simp [stdlib, routing, GoodR, Legit]
   rw [ite_neg hn] at h
+  by_cases hn : name = "foldAccents"
+  · subst hn; simp [stdlib, routing, GoodR, Legit]
+  rw [ite_neg hn] at h
   by_cases hn : name = "elementFromPoint"
   · subst hn; simp [stdlib, routing, GoodR, Legit]
   rw [ite_neg hn] at h

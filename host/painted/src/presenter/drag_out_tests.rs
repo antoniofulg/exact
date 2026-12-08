@@ -334,12 +334,14 @@ fn a_held_finger_moving_on_from_a_menu_lifts_the_drag() {
     let drags = taken(&mut p, 23);
     assert!(drags.is_empty() && p.surface().is_some(), "its menu");
     let slop = exact_motion::gesture::SLOP as f32;
-    p.reader_touch(2, x + slop - 1., y, 120., 120.).unwrap();
+    p.reader_touch_device(2, (x + slop - 1., y), "touch", (120., 120.))
+        .unwrap();
     assert!(
         taken(&mut p, 23).is_empty() && p.surface().is_some(),
         "within the slop"
     );
-    p.reader_touch(2, x + slop + 1., y, 140., 140.).unwrap();
+    p.reader_touch_device(2, (x + slop + 1., y), "touch", (140., 140.))
+        .unwrap();
     let drags = taken(&mut p, 23);
     assert_eq!(drags.len(), 1, "past it");
     assert_eq!(drags[0][0], held as i32);
@@ -350,8 +352,10 @@ fn a_held_finger_moving_on_from_a_menu_lifts_the_drag() {
     assert_eq!(p.long_presses(), before.wrapping_add(2));
     // Lifted, the finger lifts nothing more.
     assert!(p.long_press(x, y, 200.));
-    p.reader_touch(1, x, y, 210., 210.).unwrap();
-    p.reader_touch(2, x + 40., y, 220., 220.).unwrap();
+    p.reader_touch_device(1, (x, y), "touch", (210., 210.))
+        .unwrap();
+    p.reader_touch_device(2, (x + 40., y), "touch", (220., 220.))
+        .unwrap();
     assert!(taken(&mut p, 23).is_empty());
 }
 
@@ -392,9 +396,10 @@ fn a_press_or_a_picture_inside_lifts_the_node_and_a_control_that_follows_keeps_i
     // A press the finger armed on the button presses nothing once the drag lifts.
     let rect = p.box_of(id(&p, "kid-button")).unwrap().rect;
     let (x, y) = (rect.0 + 3., rect.1 + 3.);
-    p.reader_touch(0, x, y, 0., 0.).unwrap();
+    p.reader_touch_device(0, (x, y), "touch", (0., 0.)).unwrap();
     assert!(p.long_press(x, y, 500.));
-    p.reader_touch(1, x, y, 600., 600.).unwrap();
+    p.reader_touch_device(1, (x, y), "touch", (600., 600.))
+        .unwrap();
     p.run_commands(|| Granted);
     assert_eq!(taken(&mut p, 23).len(), 1);
     let menus = p.host().kernel().node(id(&p, "menus")).unwrap();
@@ -416,7 +421,8 @@ fn a_menu_stays_when_the_node_carries_nothing_and_a_new_contact_ends_the_lift() 
     let rect = p.box_of(id(&p, "empty")).unwrap().rect;
     let (x, y) = (rect.0 + 10., rect.1 + 10.);
     assert!(p.long_press(x, y, 100.));
-    p.reader_touch(2, x + 40., y, 120., 120.).unwrap();
+    p.reader_touch_device(2, (x + 40., y), "touch", (120., 120.))
+        .unwrap();
     p.run_commands(|| Granted);
     assert!(
         taken(&mut p, 23).is_empty() && p.surface().is_some(),
@@ -427,8 +433,10 @@ fn a_menu_stays_when_the_node_carries_nothing_and_a_new_contact_ends_the_lift() 
     let (x, y) = (rect.0 + 10., rect.1 + 10.);
     for end in [0, 3] {
         assert!(p.long_press(x, y, 200.));
-        p.reader_touch(end, x, y, 210., 210.).unwrap();
-        p.reader_touch(2, x + 40., y, 220., 220.).unwrap();
+        p.reader_touch_device(end, (x, y), "touch", (210., 210.))
+            .unwrap();
+        p.reader_touch_device(2, (x + 40., y), "touch", (220., 220.))
+            .unwrap();
         p.run_commands(|| Granted);
         assert!(taken(&mut p, 23).is_empty(), "action {end}");
         p.close_surface(230.);

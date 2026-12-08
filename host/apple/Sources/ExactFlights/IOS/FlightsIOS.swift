@@ -531,13 +531,20 @@ extension Presenter {
                 let r = sv.convert(slot.bounds, from: slot)
                 let inset = sv.adjustedContentInset
                 let visible = sv.pageBounds.inset(by: inset)
-                var offset = sv.contentOffset
-                offset.x += IntoView.aligned("nearest", target: r.minX, r.maxX, port: visible.minX, size: visible.width) - visible.minX
-                offset.y += IntoView.aligned("nearest", target: r.minY, r.maxY, port: visible.minY, size: visible.height) - visible.minY
-                offset.x = min(max(offset.x, -inset.left), max(-inset.left, sv.contentSize.width - sv.bounds.width + inset.right))
-                offset.y = min(max(offset.y, -inset.top), max(-inset.top, sv.contentSize.height - sv.bounds.height + inset.bottom))
-                if offset != sv.contentOffset {
-                    ScrollView.writingOffset { sv.setContentOffset(PixelGrid.offset(offset, in: sv), animated: false) }
+                let dx = IntoView.aligned("nearest", target: r.minX, r.maxX, port: visible.minX, size: visible.width) - visible.minX
+                let dy = IntoView.aligned("nearest", target: r.minY, r.maxY, port: visible.minY, size: visible.height) - visible.minY
+                if abs(dx) > 0.5 || abs(dy) > 0.5 {
+                    var offset = sv.contentOffset
+                    if abs(dx) > 0.5 {
+                        offset.x = min(max(offset.x + dx, -inset.left), max(-inset.left, sv.contentSize.width - sv.bounds.width + inset.right))
+                    }
+                    if abs(dy) > 0.5 {
+                        offset.y = min(max(offset.y + dy, -inset.top), max(-inset.top, sv.contentSize.height - sv.bounds.height + inset.bottom))
+                    }
+                    let target = PixelGrid.offset(offset, in: sv)
+                    if !PixelGrid.same(sv.contentOffset, target, in: sv) {
+                        ScrollView.writingOffset { sv.setContentOffset(target, animated: false) }
+                    }
                 }
             }
             if current === root { break }

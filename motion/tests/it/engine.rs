@@ -304,6 +304,29 @@ fn a_reversal_of_a_reversal_compounds_the_factor() {
 }
 
 #[test]
+fn a_reversal_during_a_step_easings_delay_uses_the_before_flag() {
+    exact_motion::link_transitions();
+    let press = Transitions::parse("opacity 60ms linear").unwrap();
+    for timing in [
+        "opacity 280ms steps(2, jump-start) 100ms",
+        "opacity 280ms steps(2, jump-both) 100ms",
+    ] {
+        let mut engine = engine_with(press.0.clone());
+        engine.observe(opacity(0.0)).unwrap();
+        engine.advance(0.03).unwrap();
+        engine
+            .set_transitions(NODE, Transitions::parse(timing).unwrap())
+            .unwrap();
+        engine.observe(opacity(1.0)).unwrap();
+        engine.advance(0.06).unwrap();
+        close(engine.value(NODE, Property::Opacity).unwrap().x, 0.5);
+        engine.set_transitions(NODE, press.clone()).unwrap();
+        engine.observe(opacity(0.0)).unwrap();
+        close(engine.settle_time().unwrap() - 0.06, 0.03);
+    }
+}
+
+#[test]
 fn delay_holds_the_start_value_and_negative_delay_starts_partway() {
     exact_motion::link_transitions();
     let mut engine = engine_with(vec![Transition {

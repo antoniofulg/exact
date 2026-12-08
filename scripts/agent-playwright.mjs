@@ -502,7 +502,7 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
         if (kind === 'key' && (opts.phase != null || await page.evaluate(id => globalThis.exact.gpu?.wantsInput(id) || globalThis.exact.views.get(id)?.matches('button, a[href], [role="button"], [role="link"]') || false, id))) return browserKey(id, opts, true);
         const box = id == null ? null : (await ask({ op: 'layout' })).nodes.find(n => n.id === id);
         if (id != null && (!box || (box.w === 0 && box.h === 0))) throw new Error(`view ${id} has no box on screen`);
-        const point = ['contextmenu', 'press', 'clicks', 'wheel'].includes(kind) ? opts.at : null;
+        const point = ['contextmenu', 'press', 'clicks', 'wheel', 'hover'].includes(kind) ? opts.at : null;
         const line = box && !point && (['press', 'contextmenu', 'dblclick', 'auxclick', 'clicks', 'hover'].includes(kind) || kind === 'wheel' && opts.hover)
           ? await page.evaluate(pagePoint, { id }) : null;
         let x = line ? line[0] : box ? box.x + (point?.[0] ?? box.w / 2) : undefined, y = line ? line[1] : box ? box.y + (point?.[1] ?? box.h / 2) : undefined;
@@ -512,8 +512,9 @@ export async function openPlaywrightWeb({ browser: name, plan, world, size, url:
           const guest = await ask(request);
           if (guest.guest === true || guest.handled === true) { if (guest.error) throw new Error(guest.error); await frame(); return { ...guest, at: [x, y] }; }
         }
-        if (id != null && ['press', 'contextmenu', 'dblclick'].includes(kind)) {
-          let why = await page.evaluate(({ id, x, y }) => { const view = globalThis.exact.views.get(id), el = globalThis.exact.backButton?.(view) ?? view, hit = (el?.getRootNode() ?? document).elementFromPoint(x, y); return !el ? null : !hit ? 'outside' : el === hit || el.contains(hit) || hit.contains(el) ? null : `${hit.dataset?.view ? `node #${hit.dataset.view}` : hit.tagName.toLowerCase()} covers its middle`; }, { id, x, y });
+        const outOfBox = box != null && point != null && (point[0] < 0 || point[1] < 0 || point[0] >= box.w || point[1] >= box.h);
+        if (id != null && (['press', 'contextmenu', 'dblclick'].includes(kind) || (kind === 'hover' && outOfBox))) {
+          let why = await page.evaluate(({ id, x, y, outOfBox }) => { const view = globalThis.exact.views.get(id), el = globalThis.exact.backButton?.(view) ?? view, hit = (el?.getRootNode() ?? document).elementFromPoint(x, y); return !el ? null : !hit ? 'outside' : el === hit || el.contains(hit) || (!outOfBox && hit.contains(el)) ? null : `${hit.dataset?.view ? `node #${hit.dataset.view}` : hit.tagName.toLowerCase()} covers its middle`; }, { id, x, y, outOfBox });
           if (why === 'outside') why = await page.evaluate(pageOutside, { id });
           if (why) throw new Error(`tap #${id} at (${x}, ${y}): ${why}`);
         }

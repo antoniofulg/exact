@@ -11,7 +11,7 @@ use serde_json::Value;
 pub(crate) enum AgentContact {
     #[default]
     None,
-    Held(f32, f32),
+    Held(f32, f32, crate::presenter::PointerKind),
     /// A physical primary press took over while `Held` was active; later
     /// scripted terminal phases acknowledge retirement without touching it.
     Superseded,
@@ -19,41 +19,39 @@ pub(crate) enum AgentContact {
 
 impl AgentContact {
     pub(crate) fn is_held(self) -> bool {
-        matches!(self, Self::Held(..))
+        self.kind().is_some()
     }
-
     pub(crate) fn is_superseded(self) -> bool {
         matches!(self, Self::Superseded)
     }
-
+    pub(crate) fn kind(self) -> Option<crate::presenter::PointerKind> {
+        match self {
+            Self::Held(_, _, k) => Some(k),
+            _ => None,
+        }
+    }
     pub(crate) fn position(self) -> Option<(f32, f32)> {
         match self {
-            Self::Held(x, y) => Some((x, y)),
-            Self::None | Self::Superseded => None,
+            Self::Held(x, y, _) => Some((x, y)),
+            _ => None,
         }
     }
-
     pub(crate) fn move_to(&mut self, at: (f32, f32)) {
-        if let Self::Held(x, y) = self {
-            *x = at.0;
-            *y = at.1;
+        if let Self::Held(x, y, _) = self {
+            (*x, *y) = at;
         }
     }
-
-    pub(crate) fn take_held(&mut self) -> Option<(f32, f32)> {
-        match *self {
-            Self::Held(x, y) => {
-                *self = Self::None;
-                Some((x, y))
-            }
-            Self::None | Self::Superseded => None,
-        }
+    pub(crate) fn take_held(&mut self) -> Option<(f32, f32, crate::presenter::PointerKind)> {
+        let Self::Held(x, y, k) = *self else {
+            return None;
+        };
+        *self = Self::None;
+        Some((x, y, k))
     }
-
-    pub(crate) fn supersede(&mut self) {
-        if matches!(self, Self::Held(..)) {
-            *self = Self::Superseded;
-        }
+    pub(crate) fn supersede(&mut self) -> Option<crate::presenter::PointerKind> {
+        let k = self.kind()?;
+        *self = Self::Superseded;
+        Some(k)
     }
 }
 
@@ -106,21 +104,34 @@ pub(crate) fn duration(request: &Value) -> Result<f64, &'static str> {
 }
 
 fn chrome_held<D: DataSource>(p: &Presenter<D>) -> bool {
-    p.overlay_pointer_held() || p.brush.scrollbars.pressed || p.brush.scrollbars.drag.is_some()
+    p.overlay_pointer_held()
+        || p.brush.scrollbars.pressed.is_some()
+        || p.brush.scrollbars.drag.is_some()
 }
 
 pub(crate) fn answer<D: DataSource>(p: &mut Presenter<D>, request: &Value) -> String {
-    let previous = p.pointer_kind();
-    p.set_pointer_kind(if request["mouse"].as_bool() == Some(true) {
-        crate::presenter::PointerKind::Mouse
-    } else {
-        crate::presenter::PointerKind::Touch
-    });
-    let out = perform(p, request).unwrap_or_else(|e| e.0);
-    p.set_pointer_kind(previous);
-    out
+    use crate::presenter::PointerKind;
+    let active = p
+        .agent_contact
+        .kind()
+        .or_else(|| p.contact_owner())
+        .or_else(|| p.stage_owner());
+    let explicit = request.get("mouse").and_then(Value::as_bool);
+    let kind = match explicit {
+        Some(true) => PointerKind::Mouse,
+        None if request["phase"].as_str() != Some("down") => active.unwrap_or(PointerKind::Touch),
+        _ => PointerKind::Touch,
+    };
+    p.with_pointer(kind, |p| {
+        perform(p, request, explicit, active).unwrap_or_else(|e| e.0)
+    })
 }
-fn perform<D: DataSource>(p: &mut Presenter<D>, request: &Value) -> Result<String, InputError> {
+fn perform<D: DataSource>(
+    p: &mut Presenter<D>,
+    request: &Value,
+    explicit: Option<bool>,
+    active: Option<crate::presenter::PointerKind>,
+) -> Result<String, InputError> {
     let phase = request["phase"]
         .as_str()
         .ok_or_else(|| InputError::malformed("contact needs a phase"))?;
@@ -179,13 +190,14 @@ fn perform<D: DataSource>(p: &mut Presenter<D>, request: &Value) -> Result<Strin
         }
         let (x, y, w, h) = p.rect_of(id).ok_or("contact target has no painted box")?;
         let (x, y) = xy.unwrap_or((x + w / 2., y + h / 2.));
-        let had_press = p.pressed & 1 != 0;
+        let bit = p.pointer_kind().press_bit();
+        let had_press = p.pressed & bit != 0;
         p.agent_contact = AgentContact::None;
         let taken = p.pointer_down(x, y, from);
         if matches!(taken, Ok(true)) {
-            p.agent_contact = AgentContact::Held(x, y);
+            p.agent_contact = AgentContact::Held(x, y, p.pointer_kind());
         } else if !had_press {
-            p.pointer_released(); // release only the press this down began
+            p.buttons_released(bit); // release only the press this down began
         }
         if !taken? {
             return Err("contact down did not hit eligible input".into());
@@ -194,6 +206,18 @@ fn perform<D: DataSource>(p: &mut Presenter<D>, request: &Value) -> Result<Strin
     } else {
         if p.agent_contact.is_superseded() {
             return Err("no contact is down".into());
+        }
+        if phase != "cancel" {
+            if let (Some(mouse), Some(owner)) = (explicit, active) {
+                let want = if mouse {
+                    crate::presenter::PointerKind::Mouse
+                } else {
+                    crate::presenter::PointerKind::Touch
+                };
+                if want != owner {
+                    return Err("contact phase does not match the held pointer".into());
+                }
+            }
         }
         let (x, y) = p
             .contact_position()

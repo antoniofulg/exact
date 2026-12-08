@@ -5,10 +5,12 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { compatibilityId } from './app.mjs';
+import { generateCompositeKeyPair } from './deploy-composite.mjs';
 import { inspectHead } from './deploy-heads.mjs';
 import { canonicalBytes } from './deploy-signing.mjs';
 import { sha256 } from './origin.mjs';
-import { verifyHeads } from './verify-heads.mjs';
+import { verifyCohortInputs, verifyHeads } from './verify-heads.mjs';
 
 const fixture = new URL('../update/tests/it/fixtures/publisher/', import.meta.url);
 const { privateKey, publicKey } = generateKeyPairSync('ed25519');
@@ -129,9 +131,8 @@ test('native head inspection against the origin/main script reader', () => {
     disagreement('a wide inline cohort', inlineSigned, 'authenticated', 'refused',
       'Native is right because its canonical bytes preserve the signed integer exactly.',
       { receipt: ['inlineCohort', { raw: inlineRaw, canonical: inlineCanonical, value: { signature: 'example', wide: 9007199254740993n } }] }),
-    disagreement('a repeated signed member', signed().replace('"release":', '"release":"ignored","release":'), 'refused',
-      'authenticated', 'Native is right because a repeated member name has no one reading (LLP 1026 D11).',
-      { nativeProblem: 'the member name "release" repeats' }),
+    equal('a repeated signed member', signed().replace('"release":', '"release":"ignored","release":'), 'refused',
+      { nativeProblem: 'the member name "release" repeats', scriptProblem: 'the member name "release" repeats' }),
     equal('a changed signed member', signed().replace('"release":"old"', '"release":"bad"'), 'refused'),
     equal('a foreign exact 1 head', signed({ ...head, app: foreign }), 'foreignApp'),
     disagreement('a foreign exact 2 head', JSON.stringify({ exact: 2, app: foreign }), 'foreignApp', 'refused',
@@ -158,10 +159,9 @@ test('native head inspection against the origin/main script reader', () => {
       JSON.stringify({ ...head, app: [JSON.stringify(foreign)] }), 'refused'),
     equal('a same-app head with an out-of-range extension', foreignWithExtension.replace(foreign.id, app.id), 'refused',
       { nativeProblem: 'number out of range' }),
-    disagreement('a foreign ID superseded by the current ID',
-      signed().replace(`"id":"${app.id}"`, `"id":"${foreign.id}","id":"${app.id}"`), 'refused', 'authenticated',
-      'Native is right because a repeated member name has no one reading (LLP 1026 D11).',
-      { nativeProblem: 'the member name "id" repeats' }),
+    equal('a foreign ID superseded by the current ID',
+      signed().replace(`"id":"${app.id}"`, `"id":"${foreign.id}","id":"${app.id}"`), 'refused',
+      { nativeProblem: 'the member name "id" repeats', scriptProblem: 'the member name "id" repeats' }),
     equal('a foreign head with malformed JSON', foreignWithExtension.slice(0, -1), 'refused', { malformedJson: true }),
     equal('a foreign head with invalid UTF-8',
       Buffer.concat([Buffer.from(foreignWithExtension.replace('1e400}', '"')), Buffer.from([0xff]), Buffer.from('"}')]),
@@ -267,3 +267,13 @@ function planCard(url) {
   const { sha256, bytes } = plan;
   return { url, sha256, bytes };
 }
+
+// A request names the trust roots once: with cohort inputs, their `keys`. A table more than half the 64 MiB request
+// bound still fits.
+test('a cohort check sends a key table of over 32 MiB once', async () => {
+  const pair = await generateCompositeKeyPair();
+  const keys = Object.fromEntries(Array.from({ length: 13_000 }, (_, i) => [`k${i}`, pair.publicKey]));
+  const inputs = { app: app.id, platform: 'linux', store: { L: 'A' }, trust: 'production', keys };
+  expect(Buffer.byteLength(JSON.stringify(inputs))).toBeGreaterThan(32 << 20);
+  expect(() => verifyCohortInputs(app, { channel: 'prod', compatibilityId: compatibilityId(inputs) }, inputs, 'the stream')).not.toThrow();
+}, 120_000);

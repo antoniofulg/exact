@@ -365,7 +365,7 @@ component App
         assert!(h.dispatch_at(id, Event::Press, 0.).is_none());
         assert_eq!(h.lowered_mask(strip), LOWER_TRANSFORM);
         for (size, expected) in [((200., 100.), [-90., 21.]), ((360., 40.), [-170., 6.])] {
-            let tracks = read_tracks(&h.layer_tracks(strip, &Presented::IDENTITY, size));
+            let tracks = read_tracks(&h.layer_tracks(strip, &Presented::IDENTITY, size, &[]));
             for (code, end) in [TX, TY].into_iter().zip(expected) {
                 let keys = &tracks.iter().find(|t| t.prop == code).unwrap().keys;
                 assert_eq!(keys.first().unwrap().1, 0.);
@@ -486,6 +486,38 @@ fn a_press_scale_keeps_its_nodes_transform_from_the_reader() {
         h.kernel().motion_sync_node(key, &mut sync);
         h.lower_eligibility(&sync);
         assert_eq!(h.lowered_mask(key), lowered, "{press:?}");
+    }
+}
+
+/// A symbol's effect multiplies its opacity or its scale where the painter
+/// draws it (LLP 1077 D12): keyframes of what it multiplies stay with the
+/// engine, and those of anything else go to the reader.
+#[test]
+fn a_symbols_effect_keeps_what_it_multiplies_from_the_reader() {
+    for (effect, keyframes, lowered) in [
+        ("pulse", "fade", 0),
+        ("bounce", "grow", 0),
+        ("scale", "grow", 0),
+        ("bounce", "fade", LOWER_OPACITY),
+        ("pulse", "grow", LOWER_TRANSFORM),
+        ("none", "fade", LOWER_OPACITY),
+    ] {
+        let source = format!("keyframes fade\n  from opacity=0.2\n  to opacity=1\nkeyframes grow\n  from scale=0.5\n  to scale=1\ncomponent App\n  view\n    image \"symbol:heart-fill\" testId=\"t\" width=40 height=40 -exact-symbol-effect=\"{effect}\" animation=\"{keyframes} 1s linear both\"\n");
+        let (mut h, error) = Host::boot(
+            &contract::compile(&source).unwrap().encode(),
+            (),
+            Box::new(MonospaceMeasurer::default()),
+            300.,
+            300.,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        h.pin_lowering(true);
+        let key = h.kernel().find_by_test_id("t")[0];
+        let mut sync = MotionSync::default();
+        h.kernel().motion_sync_node(key, &mut sync);
+        h.lower_eligibility(&sync);
+        assert_eq!(h.lowered_mask(key), lowered, "{effect} {keyframes}");
     }
 }
 
@@ -1020,7 +1052,7 @@ component App
             scale: (1., 0.5),
             ..Presented::IDENTITY
         };
-        let tracks = read_tracks(&h.layer_tracks(key, &base, (100., 100.)));
+        let tracks = read_tracks(&h.layer_tracks(key, &base, (100., 100.), &[]));
         let x = tracks.iter().find(|t| t.prop == SCALE).unwrap();
         let y = tracks.iter().find(|t| t.prop == SCALE_Y).unwrap();
         assert_eq!((sample(x, 0.5), sample(y, 0.5)), (2., 0.25));

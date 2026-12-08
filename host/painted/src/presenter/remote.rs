@@ -186,7 +186,7 @@ impl<D: DataSource> Presenter<D> {
     /// Select at `id`: a bar's target is chosen, a radio is checked, a
     /// checkbox or switch toggled, anything else pressed.
     fn remote_select(&mut self, id: ViewId, now_ms: f64) {
-        if let Some(Err(e)) = self.bar_tap(id) {
+        if let Some(Err(e)) = self.bar_tap(id, false) {
             self.host.log(e);
             return;
         }
@@ -234,7 +234,7 @@ impl<D: DataSource> Presenter<D> {
         let Some(id) = self.remote_back_target() else {
             return false;
         };
-        match self.bar_tap(id) {
+        match self.bar_tap(id, false) {
             Some(Err(e)) => self.host.log(e),
             Some(Ok(_)) => {}
             None => self.press_shortcut(id, now_ms),

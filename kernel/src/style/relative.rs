@@ -5,8 +5,9 @@
 //! A row authored as `1.5rem` or `0.8em` keeps what was written here, beside
 //! the row, and the row itself always holds the pixels it resolves to — what
 //! CSS calls the computed value. Layout, measurement and native paint read
-//! those pixels. Live web CSS keeps authored `em` and viewport units and writes
-//! `rem` as pixels; the JS target's CSS keeps all three
+//! those pixels. Live web CSS keeps authored `em`, viewport units, and
+//! `rem` on `translate`, `:active translate`, and `translate_z` while writing
+//! other `rem` rows as pixels; the JS target's CSS keeps all three
 //! (`exact_web::css::css_text_relative`). SVG
 //! geometry attributes on both targets keep authored `em` and `rem` for the
 //! browser to resolve. The kernel resolves relative rows at the end of a
@@ -259,8 +260,10 @@ pub enum LengthSpec {
     /// `admits_math` row (`line-height`, `font-size`, `border-*-width`, etc.).
     Math(crate::style::calc::Comparison),
     /// Retained x/y lengths for `Translate` or `PressTranslate` where at least
-    /// one axis reads a non-container viewport unit (LLP 1001 §1).
+    /// one axis reads `rem` or a non-container viewport unit (LLP 1001 §1).
     Translate([TranslateLength; 2]),
+    /// Retained z length for `TranslateZ` when z reads `rem` (LLP 1001 §1).
+    TranslateZ(TranslateLength),
 }
 
 impl LengthSpec {
@@ -281,6 +284,10 @@ impl LengthSpec {
                 )));
                 false
             }
+            Self::TranslateZ(z) => {
+                debug_assert!(matches!(z, TranslateLength::Rem { .. }));
+                false
+            }
         }
     }
 
@@ -288,7 +295,7 @@ impl LengthSpec {
     pub(crate) fn reads_viewport_change(&self, old: &crate::Env, new: &crate::Env) -> bool {
         match self {
             Self::Scaled(Unit::Viewport(u), _) => u.basis(old) != u.basis(new),
-            Self::Scaled(..) => false,
+            Self::Scaled(..) | Self::TranslateZ(..) => false,
             Self::Math(c) => c.reads_viewport_change(old, new),
             Self::Translate(axes) => axes.iter().any(|a| a.reads_viewport_change(old, new)),
         }
@@ -329,8 +336,8 @@ impl LengthSpec {
                     px
                 }
             }
-            Self::Translate(_) => {
-                debug_assert!(false, "LengthSpec::Translate resolves via vec2");
+            Self::Translate(_) | Self::TranslateZ(_) => {
+                debug_assert!(false, "LengthSpec::Translate* resolves via TranslateLength");
                 0.0
             }
         }
@@ -355,7 +362,7 @@ impl Relative {
             .find(|(row, _)| *row == id)
             .and_then(|(_, spec)| match spec {
                 LengthSpec::Scaled(unit, n) => Some((*unit, *n)),
-                LengthSpec::Math(_) | LengthSpec::Translate(_) => None,
+                LengthSpec::Math(_) | LengthSpec::Translate(_) | LengthSpec::TranslateZ(_) => None,
             })
     }
 
@@ -371,7 +378,7 @@ impl Relative {
     pub fn iter(&self) -> impl Iterator<Item = (StyleId, Unit, f32)> + '_ {
         self.0.iter().filter_map(|(row, spec)| match spec {
             LengthSpec::Scaled(unit, n) => Some((*row, *unit, *n)),
-            LengthSpec::Math(_) | LengthSpec::Translate(_) => None,
+            LengthSpec::Math(_) | LengthSpec::Translate(_) | LengthSpec::TranslateZ(_) => None,
         })
     }
 
@@ -446,8 +453,23 @@ impl Relative {
                                 out.push(*unit as u8);
                                 out.extend_from_slice(&n.to_bits().to_le_bytes());
                             }
+                            TranslateLength::Rem { px, rem } => {
+                                debug_assert!(rem.is_finite() && *rem != 0.0 && px.is_finite());
+                                out.push(2);
+                                out.extend_from_slice(&px.to_bits().to_le_bytes());
+                                out.extend_from_slice(&rem.to_bits().to_le_bytes());
+                            }
                         }
                     }
+                }
+                LengthSpec::TranslateZ(z) => {
+                    let TranslateLength::Rem { px, rem } = z else {
+                        unreachable!("TranslateZ retains only Rem lengths");
+                    };
+                    debug_assert!(rem.is_finite() && *rem != 0.0 && px.is_finite());
+                    out.push(9);
+                    out.extend_from_slice(&px.to_bits().to_le_bytes());
+                    out.extend_from_slice(&rem.to_bits().to_le_bytes());
                 }
             }
         }

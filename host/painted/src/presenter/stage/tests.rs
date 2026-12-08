@@ -446,8 +446,11 @@ fn a_sheets_claim_on_a_drag_is_told_apart_from_a_gestures() {
     let map = rect(&mut p, "map");
     let (x, y) = (map.0 + map.2 / 2., map.1 + map.3 / 2.);
     let under = p.scrollers_at(x, y);
-    assert_eq!((under.claims, under.sheet), ((false, true), true));
-    assert_eq!(p.reader_under(x, y, 1.0)[0], 0b110);
+    assert_eq!((under.claims, under.sheet), (PanSet::Y, true));
+    assert_eq!(
+        p.reader_under(x, y, 1.0)[0],
+        i32::from(PanSet::Y.bits()) | crate::presenter::scrollers::UNDER_SHEET
+    );
     assert_ne!(p.reader_module(x, y, 1.0)[0], 0, "the map is offered it");
     // The map kept the drag: with the contact cancelled, the sheet is not
     // dragged by what the finger does next.
@@ -470,8 +473,8 @@ fn a_sheets_claim_on_a_drag_is_told_apart_from_a_gestures() {
     let strip = rect(&mut p, "strip");
     let (x, y) = (strip.0 + strip.2 / 2., strip.1 + strip.3 / 2.);
     let under = p.scrollers_at(x, y);
-    assert_eq!((under.claims, under.sheet), ((true, true), false));
-    assert_eq!(p.reader_under(x, y, 1.0)[0], 0b011);
+    assert_eq!((under.claims, under.sheet), (PanSet::ALL, false));
+    assert_eq!(p.reader_under(x, y, 1.0)[0], i32::from(PanSet::ALL.bits()));
 }
 
 /// Android moves the last paint instead of painting while

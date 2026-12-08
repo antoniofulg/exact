@@ -15,6 +15,6 @@ fn embedded_data() -> ExactEmbeddedData {
     )
 }
 include!(concat!(env!("OUT_DIR"), "/logic.rs"));
-fn main() {
-    std::process::exit(exact_linux::run::<AppData>(PLAN, COMPAT));
-}
+include!(concat!(env!("OUT_DIR"), "/packages.rs"));
+include!(concat!(env!("OUT_DIR"), "/hatches.rs"));
+include!(concat!(env!("OUT_DIR"), "/linux.rs"));

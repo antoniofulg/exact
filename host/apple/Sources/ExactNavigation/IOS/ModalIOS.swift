@@ -70,8 +70,9 @@ final class ModalController: UIViewController, UIGestureRecognizerDelegate {
         #endif
     }
     /// A sheet route's presentation, its `navigationSizing` as it is presented (LLP 1123 D7): UIKit's own choice
-    /// unsaid or `automatic`, which resolves a form sheet on iOS 18 and later and a page sheet before, as UIKit
-    /// presents a controller that names no style; `page` its page sheet and `form` its form sheet. tvOS presents a route over the full screen (§"Host matrix").
+    /// unsaid, `automatic` or `fitted` (which resolves a form sheet on iPadOS 18 and later and a page sheet before,
+    /// with `fitted` fitting height to content via D7's fitted transaction); `page` its page sheet and `form` its form
+    /// sheet. tvOS presents a route over the full screen (§"Host matrix").
     static func sheetStyle(_ sizing: String?) -> UIModalPresentationStyle {
         #if os(tvOS)
         .overFullScreen
@@ -105,41 +106,45 @@ final class ModalController: UIViewController, UIGestureRecognizerDelegate {
         guard route.wrote("border_radius_top_left") else { return nil }
         return BorderPaint.radii(route.style, in: route.bounds)[0].width
     }
-    var detentValue: String?, grabberValue: String?
+    var detentValue: String?, rawDetentValue: String?, grabberValue: String?
     private var cornerRadius: CGFloat?
     #if !os(tvOS)
     var observedMaximum: CGFloat?
     private var lastTerminalSync: (CGFloat?, CGFloat?, UIUserInterfaceSizeClass, UIUserInterfaceSizeClass)?
     #endif
     /// The route's other sheet choices as last applied (LLP 1123 D7): the detent it holds the sheet at, its edge
-    /// attachment in a compact height, whether it then takes its content's preferred width, and its scroll expansion.
+    /// attachment in a compact height, whether it then takes its content's preferred width, its scroll expansion, and
+    /// its sizing mode.
     var choices = SheetChoices()
     struct SheetChoices: Equatable {
-        var selected: String?, undimmed: String?, edgeAttached: String?, widthFollows: String?, scrollExpands: String?
+        var selected: String?, undimmed: String?, edgeAttached: String?, widthFollows: String?, scrollExpands: String?, sizing: String?
         init(_ props: [String: String]? = nil) {
             selected = props?["navigationSelectedDetent"].flatMap { $0.isEmpty ? nil : $0 }
             undimmed = props?["navigationUndimmedDetent"].flatMap { $0.isEmpty ? nil : $0 }
             edgeAttached = props?["navigationEdgeAttachedInCompactHeight"]
             widthFollows = props?["navigationWidthFollowsPreferredContentSize"]
             scrollExpands = props?["navigationScrollExpands"]
+            sizing = props?["navigationSizing"]
         }
     }
-    func updateSheet(detent value: String?, cornerRadius radius: CGFloat?, grabber: String?) {
+    func updateSheet(detent rawValue: String?, cornerRadius radius: CGFloat?, grabber: String?) {
         #if !os(tvOS)
+        let value = route.map { SheetDetents.effectiveDetent(of: $0, explicit: rawValue) } ?? rawValue
         let next = SheetChoices(route?.props)
         // No detent selected yet: UIKit's own (`large`), never set here, as
         // when the sheet is made; a selection is set with every detent list.
         guard isSheet, let sheet = sheetPresentationController,
-              detentValue != value || cornerRadius != radius || grabberValue != grabber || choices != next
+              detentValue != value || rawDetentValue != rawValue || cornerRadius != radius || grabberValue != grabber || choices != next
                 || sheet.selectedDetentIdentifier == nil else { return }
         // A grabber or radius alone changes only itself: the detents and the
         // one the person dragged the sheet to stay.
-        let newDetents = detentValue != value || sheet.selectedDetentIdentifier == nil
+        let newDetents = detentValue != value || rawDetentValue != rawValue || choices.sizing != next.sizing || sheet.selectedDetentIdentifier == nil
         // A held detent moves the sheet only as it changes or over new detents; let go, the sheet returns to the
         // one it opens at, as unsaid
         let held = next.selected != choices.selected || newDetents ? next.selected : nil
         let released = choices.selected != nil && next.selected == nil
         detentValue = value
+        rawDetentValue = rawValue
         cornerRadius = radius
         grabberValue = grabber
         choices = next
@@ -161,6 +166,7 @@ final class ModalController: UIViewController, UIGestureRecognizerDelegate {
                         on: sheet,
                         node: route,
                         owner: owner,
+                        detent: rawValue,
                         maximum: self.observedMaximum,
                         observedMaximum: { [weak self] max in self?.observedMaximum = max },
                         fitted: self.fitted
@@ -1064,9 +1070,12 @@ final class ModalHost: NSObject, UIAdaptivePresentationControllerDelegate {
 
     /// A sheet the person swipes down: what is beneath shows from the
     /// dismissal's first frame, not when the app hears of it after (Observe's
-    /// render mark); a swipe let go cancels it.
+    /// render mark); a swipe let go cancels it. Editing ends when the swipe
+    /// starts, so the keyboard leaves with the sheet and stays down if the
+    /// swipe is let go.
     func presentationControllerWillDismiss(_ presentationController: UIPresentationController) {
         guard livePresenter != nil, let layer = layers.last, layer.controller === presentationController.presentedViewController else { return }
+        layer.controller.view.endEditing(true)
         NavigationMarks.shared.platformBeganShowing()
         presentationController.presentedViewController.transitionCoordinator?.animate(alongsideTransition: nil) { context in
             if context.isCancelled { NavigationMarks.shared.platformCancelled() }

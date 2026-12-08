@@ -122,9 +122,8 @@ fn attrs(tag: &str, attrs: &[Attr], errors: &mut Vec<CompileError>) {
             Some(AttrTarget::Surface | AttrTarget::MediaMetadata) => errors.push(fail("snapshot-request", "render only supplied props; move this work into the refresh function and use an image")),
             Some(AttrTarget::DataTransfer) => errors.push(fail("snapshot-request", "a widget lifts nothing to drag; remove `dataTransfer` from the entry")),
             Some(AttrTarget::Prop(p) | AttrTarget::InvertedBoolProp(p)) if !admits_prop(p) => {
-                let why = p.aria_set_number().map_or(
+                let why = p.aria_number_refusal(Some(tag)).unwrap_or(
                     "this prop requires a running host; remove it from the entry",
-                    |_| exact_kernel::props::ARIA_SET_NATIVE_REFUSAL,
                 );
                 errors.push(fail("snapshot-prop", why));
             }
@@ -326,23 +325,35 @@ fn referenced_styles(file: &File) -> (HashSet<String>, Vec<CompileError>) {
 }
 
 #[cfg(test)]
-mod set_position_tests {
+mod aria_number_tests {
     use super::{compile, tests};
 
     #[test]
-    fn set_positions_are_refused_with_native_panel_message() {
+    fn positions_and_counts_are_refused_with_the_reason_for_their_element() {
         let src = tests::source(
-            "    text title role=\"option\" aria-posinset=5 aria-setsize=100",
+            "    column role=\"grid\" aria-rowcount=10\n      text title role=\"option\" aria-posinset=5 aria-setsize=100\n      text title role=\"row\" aria-rowindex=2\n    table aria-rowcount=10\n      tr aria-rowindex=2",
             "",
             "",
         );
         let errs = compile(&src, &tests::widget()).unwrap_err();
-        assert_eq!(errs.len(), 2, "{errs:?}");
-        for (e, name) in errs.iter().zip(["aria-posinset", "aria-setsize"]) {
+        let props: Vec<_> = errs.iter().filter(|e| e.id == "snapshot-prop").collect();
+        let (owed, boxes) = (
+            "expo/exact#2779",
+            "a grid built from boxes has no row numbers",
+        );
+        let expected = [
+            ("aria-rowcount", boxes),
+            ("aria-posinset", owed),
+            ("aria-setsize", owed),
+            ("aria-rowindex", boxes),
+            ("aria-rowcount", owed),
+            ("aria-rowindex", owed),
+        ];
+        assert_eq!(props.len(), expected.len(), "{errs:?}");
+        for (e, (name, why)) in props.iter().zip(expected) {
             assert!(
-                e.id == "snapshot-prop"
-                    && e.message.contains(name)
-                    && e.message.contains("expo/exact#2779")
+                e.message.contains(name)
+                    && e.message.contains(why)
                     && e.message.contains("label text"),
                 "{e}"
             );

@@ -79,7 +79,7 @@ pub(crate) struct State {
     /// Hovered ports by owner and axis, with the one whose track takes the pointer.
     pub hovered: Vec<(exact_kernel::NodeKey, bool, bool)>,
     pub drag: Option<(exact_kernel::NodeKey, bool, f32)>,
-    pub pressed: bool,
+    pub pressed: Option<crate::presenter::PointerKind>,
     pub bars: Vec<Bar>,
     pub limits: BTreeMap<ViewId, f32>,
 }
@@ -141,7 +141,7 @@ impl Painter {
             node,
             self.scrollbars.limits.get(&node.id).copied(),
             walk.scene.presented,
-            walk.scene.scaled_presented,
+            walk.scene.transformed_presented,
         );
         let field = walk.fields.get(&node.id);
         if let Some(field) = field {

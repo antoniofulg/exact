@@ -12,6 +12,8 @@ fn read(plan: &Plan, row: u32, frames: &[Frame]) -> Result<Value, Trap> {
         traversal: None,
         lists: None,
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         slots: &[],
         derives: &[],
@@ -135,6 +137,8 @@ fn accounted_row_sum(len: usize, caller_step: bool) -> (Result<Outcome, Trap>, A
         traversal: None,
         lists: None,
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         slots: &[],
         derives: &[],

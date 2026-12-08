@@ -130,3 +130,20 @@ build checks.
      cloud style configured for that ID. Changing `android.mapId` at run time
      logs one refusal naming `android.mapId` and keeps the existing map, camera
      and markers.
+
+## Marker images (web, Apple, Android)
+
+Add two category PNGs under `assets/` (for example a `64×80` pin at `width=32,
+height=40, anchor=none, selected=none`, and a `192×192` area marker at `width=96,
+height=96` with `anchor=some(MapMarkerAnchor(x=0.5, y=0.5))` and a second
+`selected` PNG; markers without an image pass `image=none`):
+
+1. **Placement and sharpness.** Both images draw crisply at `32×40` and `96×96`
+   logical pixels on Retina / high-DPI displays. Zoom in and out: the pin's
+   bottom tip and the area's centre remain fixed on their coordinates.
+2. **Selection.** Tap the pin: it enlarges to `1.06×` about its bottom tip
+   without shifting the tip and stacks above neighbouring markers. Tap the area:
+   it swaps to its `selected` picture at `96×96` without scaling and stacks
+   above neighbouring markers.
+3. **Fallback.** Point one marker at a missing `assets/` path: the platform's
+   default marker draws in its place, never an empty box.

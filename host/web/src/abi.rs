@@ -235,8 +235,7 @@ impl<D: DataSource> Bridge<D> {
     /// Requests in flight refuse it unless `let_go` (the dev loop's, LLP 1007 §6):
     /// then it boots carrying state as [`Self::boot_plan`] does.
     pub fn boot_module(&mut self, lengths: [usize; 3], admitted: D, let_go: bool) -> u32 {
-        let busy = self.host.as_ref().is_some_and(|h| h.runner().has_pending());
-        if !let_go && busy {
+        if !let_go && self.requests_pending() != 0 {
             return self.refuse(
                 "module replacement waits for in-flight requests to settle; retry the update",
             );
@@ -530,8 +529,9 @@ impl<D: DataSource> Bridge<D> {
             // their targets, toggle (50), scrollend (51), a file drag's enter
             // and leave (55, 56), a paste with files (57), an iframe's record (58), an atom's press (59),
             // a left swipe (61), a scroll drag's start (62) and release (63), a drag source's start (69) and end
-            // (70), `dragover` (71) and `keyboardgeometrychange` (73) (`Event::of_host_kind`).
-            6 | 10 | 13 | 19 | 20 | 21 | 28..=48 | 50..=59 | 61..=63 | 65 | 69..=71 | 73 => {
+            // (70), `dragover` (71), `keyboardgeometrychange` (73), and
+            // `compositionstart` and `compositionend` (74, 75) (`Event::of_host_kind`).
+            6 | 10 | 13 | 19 | 20 | 21 | 28..=48 | 50..=59 | 61..=63 | 65 | 69..=71 | 73..=75 => {
                 match Event::of_host_kind(kind, &payload) {
                     Ok(event) => event,
                     Err(error) => return self.refuse(error),
@@ -757,7 +757,7 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
 
-    /// `key\nblock\ninline` in the input buffer (LLP 1070.000 §5); the key may hold a newline.
+    /// The agent's `key\nblock\ninline`, or a deferred authored reveal with view zero.
     pub fn into_view(&mut self, view: u32, len: usize) -> u32 {
         let text = String::from_utf8_lossy(self.input.get(..len).unwrap_or(&[])).into_owned();
         let mut parts = text.rsplitn(3, '\n');
@@ -767,6 +767,7 @@ impl<D: DataSource> Bridge<D> {
         );
         let key = parts.next().unwrap_or("");
         let out = match self.host.as_mut() {
+            Some(host) if view == 0 => host.scroll_into_view_command(&text),
             Some(host) => host.scroll_into_view(view, key, block, inline),
             None => crate::batch::Batch::new().finish(None, false, 0.0, Some("not booted")),
         };
@@ -931,6 +932,9 @@ impl<D: DataSource> Bridge<D> {
         // `tap @t` / `type @t` answer a held device request (LLP 1069.007
         // D4) before any view is looked up.
         let out = match self.host.as_mut() {
+            Some(h) if exact_runner::agent::source_hold_refusal(&request).is_some() => {
+                h.agent(&request)
+            }
             Some(h) => match exact_runner::agent::drop_stream(h.runner_mut(), &request) {
                 Some(Ok(drop)) => h.advanced(drop),
                 Some(Err(e)) => exact_runner::json::error(&e),

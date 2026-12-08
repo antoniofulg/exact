@@ -147,14 +147,7 @@ fn empty_collection_padding_resolves_lengths_and_percentages() {
         )
         .unwrap();
         assert!(error.is_none());
-        let facts = geometry(
-            host.kernel(),
-            &host.collections()[0],
-            400.,
-            None,
-            host.box_transform_enabled(),
-        )
-        .unwrap();
+        let facts = geometry(&host, &host.collections()[0], 400., None).unwrap();
         assert_eq!(facts.width, 100., "{padding}");
         assert_eq!(facts.cross, cross, "{padding}");
         assert_eq!(facts.origin, 0., "{padding}");
@@ -197,14 +190,7 @@ fn a_negative_resolved_padding_is_zero_on_either_axis() {
         .unwrap();
         assert!(error.is_none());
         let snapshot = host.collections()[0].clone();
-        let facts = geometry(
-            host.kernel(),
-            &snapshot,
-            400.,
-            None,
-            host.box_transform_enabled(),
-        )
-        .unwrap();
+        let facts = geometry(&host, &snapshot, 400., None).unwrap();
         assert_eq!((facts.origin, facts.padding), (0., [0.; 2]), "{list}");
         let feedback = CollectionFeedback {
             view: snapshot.view,
@@ -264,22 +250,8 @@ fn a_claimed_list_reports_its_reached_port_and_its_insets_as_padding() {
             .unwrap();
         assert!(error.is_none());
         let snapshot = host.collections()[0].clone();
-        let plain = geometry(
-            host.kernel(),
-            &snapshot,
-            400.,
-            None,
-            host.box_transform_enabled(),
-        )
-        .unwrap();
-        let claimed = geometry(
-            host.kernel(),
-            &snapshot,
-            400.,
-            Some(claim),
-            host.box_transform_enabled(),
-        )
-        .unwrap();
+        let plain = geometry(&host, &snapshot, 400., None).unwrap();
+        let claimed = geometry(&host, &snapshot, 400., Some(claim)).unwrap();
         assert_eq!((plain.main(), plain.origin, plain.padding), (100., 0., [0.; 2]), "{list}");
         assert_eq!((claimed.main(), claimed.origin, claimed.padding), (200., 40., [40., 100.]), "{list}");
         // The insets add 140 to the range and the reach takes 100 off it
@@ -289,14 +261,7 @@ fn a_claimed_list_reports_its_reached_port_and_its_insets_as_padding() {
         let mut negative = claim;
         negative.insets = negative.insets.map(|_| 0.);
         negative.insets[if list.contains("flex") { 3 } else { 0 }] = -10.;
-        let g = geometry(
-            host.kernel(),
-            &snapshot,
-            400.,
-            Some(negative),
-            host.box_transform_enabled(),
-        )
-        .unwrap();
+        let g = geometry(&host, &snapshot, 400., Some(negative)).unwrap();
         assert_eq!(g.padding, [-10., 0.], "{list}");
         let feedback = CollectionFeedback {
             view: snapshot.view,
@@ -401,14 +366,7 @@ fn a_claimed_list_follows_the_claims_end() {
         .into_iter()
         .find(|s| s.view == view)
         .unwrap();
-    let g = geometry(
-        p.host.kernel(),
-        &snapshot,
-        400.,
-        p.list_claim(&snapshot),
-        p.host.box_transform_enabled(),
-    )
-    .unwrap();
+    let g = geometry(&p.host, &snapshot, 400., p.list_claim(&snapshot)).unwrap();
     assert_eq!(g.padding, [40., 209.]);
     let grown = p.collection_scroll_limits()[&view];
     assert_eq!(grown, claimed + 26.);

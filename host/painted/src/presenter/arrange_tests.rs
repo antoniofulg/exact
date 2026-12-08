@@ -80,11 +80,13 @@ fn start(p: &mut Presenter<Rows>) -> (NodeKey, ReorderToken, HoldToken) {
 }
 #[test]
 fn a_reader_grip_yields_to_scroll_until_a_long_press_or_an_authored_axis_claim() {
-    for (action, immediate) in [
-        ("auto", false),
-        ("pan-y", false),
-        ("pan-x", true),
-        ("none", true),
+    for (action, immediate_up, expected_claims) in [
+        ("auto", false, PanSet::NONE),
+        ("pan-y", false, PanSet::X),
+        ("pan-x", true, PanSet::Y),
+        ("none", true, PanSet::ALL),
+        ("pan-up", true, PanSet::X.union(PanSet::DOWN)),
+        ("pan-down", false, PanSet::X.union(PanSet::UP)),
     ] {
         let mut p = boot_source(&APP.replace(
             "reorderFor=",
@@ -93,22 +95,28 @@ fn a_reader_grip_yields_to_scroll_until_a_long_press_or_an_authored_axis_claim()
         p.serve_windows(Box::new(crate::presenter::drag_out_tests::Blank));
         p.set_pointer_kind(PointerKind::Touch);
         let (x, y) = centre(&mut p, "grip-2");
-        assert_eq!(p.scrollers_at(x, y).claims.1, immediate, "{action}");
-        p.reader_touch(0, x, y, 0., 0.).unwrap();
-        p.reader_touch(2, x, y - 16., 16., 16.).unwrap();
-        assert_eq!(p.arrange.is_some(), immediate, "{action}");
-        p.reader_touch(3, x, y, 32., 32.).unwrap();
+        assert_eq!(p.scrollers_at(x, y).claims, expected_claims, "{action}");
+        p.reader_touch_device(0, (x, y), "touch", (0., 0.)).unwrap();
+        p.reader_touch_device(2, (x, y - 16.), "touch", (16., 16.))
+            .unwrap();
+        assert_eq!(p.arrange.is_some(), immediate_up, "{action}");
+        p.reader_touch_device(3, (x, y), "touch", (32., 32.))
+            .unwrap();
 
-        p.reader_touch(0, x, y, 50., 50.).unwrap();
+        p.reader_touch_device(0, (x, y), "touch", (50., 50.))
+            .unwrap();
         let before = p.long_presses();
-        p.reader_touch(4, x, y, 550., 550.).unwrap();
+        p.reader_touch_device(4, (x, y), "touch", (550., 550.))
+            .unwrap();
         assert!(
             p.arrange.is_some(),
             "the system recognized the hold on {action}"
         );
         assert_eq!(p.long_presses(), before.wrapping_add(1));
-        p.reader_touch(2, x, y - 64., 590., 590.).unwrap();
-        p.reader_touch(1, x, y - 64., 600., 600.).unwrap();
+        p.reader_touch_device(2, (x, y - 64.), "touch", (590., 590.))
+            .unwrap();
+        p.reader_touch_device(1, (x, y - 64.), "touch", (600., 600.))
+            .unwrap();
         assert_eq!(p.host.runner().slot("count"), Some(&AppValue::Number(1.)));
     }
 }
@@ -126,8 +134,9 @@ fn a_menu_on_the_grip_yields_to_reorder_and_a_nearer_menu_takes_the_hold() {
         p.set_pointer_kind(PointerKind::Touch);
         let (x, y) = centre(&mut p, "grip-2");
         assert!(p.context_menu_at(x, y).is_some());
-        p.reader_touch(0, x, y, 0., 0.).unwrap();
-        p.reader_touch(4, x, y, 500., 500.).unwrap();
+        p.reader_touch_device(0, (x, y), "touch", (0., 0.)).unwrap();
+        p.reader_touch_device(4, (x, y), "touch", (500., 500.))
+            .unwrap();
         assert_eq!(p.arrange.is_some(), !inside);
     }
 }

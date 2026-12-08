@@ -98,6 +98,11 @@ extension NodeView {
         return look
     }
 
+    /// Native `select` (not `appearance="none"`): its bezel owns hover/focus feedback.
+    func dropsNativeSelectLooks(_ s: NodeStyle? = nil) -> Bool {
+        kind == "control" && props["type"] == "select" && (s ?? pressPaint.lookBase ?? style)["appearance"]?.string != "none"
+    }
+
     /// How much opacity a full press takes away, by style `s`, from what
     /// shows (a look's, else the node's own): to `:active`'s absolute target,
     /// or the pressed paint's share of it, as the web and Linux take it.
@@ -115,6 +120,9 @@ extension NodeView {
         HeldState.propsChanged() // a node disabled, or under a disabled one, holds no state
         refreshLookMotion()
         guard let base = pressPaint.lookBase else { return }
+        #if os(iOS)
+        if dropsNativeSelectLooks() { lookHover(false) }
+        #endif
         restyleForPress(pressPainted(looked(base)))
         inkLooks()
         refreshPressOpacity()
@@ -441,16 +449,16 @@ extension NodeView {
     func presented(_ s: NodeStyle) -> NodeStyle {
         pressPaint.lookBase = s["looks"] == nil ? nil : s
         #if os(iOS)
-        lookHover(Self.look("hover", in: s) != nil) // a pointer's hover (LookHoverIOS.swift)
+        lookHover(!dropsNativeSelectLooks(s) && Self.look("hover", in: s) != nil) // a pointer's hover (LookHoverIOS.swift)
         #endif
-        refreshLookMotion()
+        refreshLookMotion(s)
         let shown = pressPainted(looked(s))
         applyLookOpacity()
         return shown
     }
 
-    private func refreshLookMotion() {
-        let states: UInt8 = disabled ? 0 : (pressPaint.hovered || holds("hover") ? 1 : 0) | (pressPaint.focusShown || holds("focus-visible") ? 2 : 0)
+    private func refreshLookMotion(_ s: NodeStyle? = nil) {
+        let states: UInt8 = disabled || dropsNativeSelectLooks(s) ? 0 : (pressPaint.hovered || holds("hover") ? 1 : 0) | (pressPaint.focusShown || holds("focus-visible") ? 2 : 0)
         guard states != pressPaint.lookMotionStates else { return }
         pressPaint.lookMotionStates = states
         let view = id
@@ -467,7 +475,7 @@ extension NodeView {
     private func looked(_ s: NodeStyle) -> NodeStyle {
         pressPaint.lookOpacity = nil
         pressPaint.lookInk = nil
-        guard !disabled else { return s }
+        guard !disabled, !dropsNativeSelectLooks(s) else { return s }
         var s = s
         // The real state's, or one held beside it (HeldState.swift).
         for (state, on) in [("hover", pressPaint.hovered || holds("hover")), ("focus_visible", pressPaint.focusShown || holds("focus-visible"))] where on {

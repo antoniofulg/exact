@@ -11,7 +11,7 @@ use exact_kernel::id::{IdSet, ViewId};
 use exact_kernel::motion::motion_node;
 use exact_kernel::svg::scene::{Kind, Scene, ShapePaint};
 use exact_kernel::svg::Seg;
-use exact_kernel::{ColorValue, PointerEvents};
+use exact_kernel::{ColorValue, Cursor, PointerEvents};
 use exact_motion::Engine;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -124,10 +124,11 @@ pub(crate) fn try_encode_simple(
     resolved: &Scene,
     engine: &Engine,
     press: &IdSet<ViewId>,
+    hover: &IdSet<ViewId>,
     bx: (f32, f32, f32, f32),
 ) -> Option<Vec<u8>> {
-    // Reject anything non-flat or with effects/transforms/animations up front
-    // before allocating a payload buffer.
+    // Reject anything non-flat or with effects/transforms/animations/custom cursors
+    // up front before allocating a payload buffer.
     for item in &resolved.items {
         if item.filter.is_some()
             || item.transform.is_some()
@@ -135,6 +136,7 @@ pub(crate) fn try_encode_simple(
             || item.mask.is_some()
             || item.blend != 0
             || item.isolate
+            || item.instance
         {
             return None;
         }
@@ -145,6 +147,7 @@ pub(crate) fn try_encode_simple(
             || shape.non_scaling
             || shape.order != [0, 1, 2]
             || !shape.dash.is_empty()
+            || shape.cursor != Cursor::Auto
         {
             return None;
         }
@@ -182,10 +185,9 @@ pub(crate) fn try_encode_simple(
         };
         let fill = simple_paint(shape.fill.as_ref())?;
         let stroke = simple_paint(shape.stroke.as_ref())?;
-        let (hit_fill, hit_stroke) = shape.hit_paints().unwrap_or((
-            !matches!(fill, SimplePaint::None),
-            !matches!(stroke, SimplePaint::None),
-        ));
+        let hit_paints = shape.hit_paints();
+        let hit_bounds = hit_paints.is_none();
+        let (hit_fill, hit_stroke) = hit_paints.unwrap_or((false, false));
         let centered = shape.circle;
         let circle_path = match centered {
             Some((_, _, r)) => exact_kernel::svg::circle(0.0, 0.0, r),
@@ -197,6 +199,8 @@ pub(crate) fn try_encode_simple(
             (None, _) => &shape.path.0,
         };
 
+        let passes = shape.pointer_events == PointerEvents::None;
+        debug_assert!(!(passes && (hit_fill || hit_stroke || hit_bounds)));
         let mut sflags = 0u8;
         if centered.is_some() {
             sflags |= 1 << 0;
@@ -204,13 +208,14 @@ pub(crate) fn try_encode_simple(
         if shape.fill_rule as u8 == 1 {
             sflags |= 1 << 1;
         }
-        if shape.pointer_events == PointerEvents::None {
+        // Bit 2 alone is `pointer-events: none`; bits 2|3|4 together encode `bounding-box`.
+        if passes || hit_bounds {
             sflags |= 1 << 2;
         }
-        if hit_fill {
+        if hit_fill || hit_bounds {
             sflags |= 1 << 3;
         }
-        if hit_stroke {
+        if hit_stroke || hit_bounds {
             sflags |= 1 << 4;
         }
         let has_stroke = !matches!(stroke, SimplePaint::None);
@@ -219,6 +224,9 @@ pub(crate) fn try_encode_simple(
         }
         if press.contains(&item.id) {
             sflags |= 1 << 6;
+        }
+        if hover.contains(&item.id) {
+            sflags |= 1 << 7;
         }
 
         push_var_u64(&mut out, item.uid);

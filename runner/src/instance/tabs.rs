@@ -19,8 +19,9 @@
 use super::bound::literal_str;
 use super::*;
 use crate::head::{tab_panels, HeadNode};
-use exact_kernel::{PropId, PropList, PropValue};
-use std::collections::HashMap;
+use exact_kernel::{props::split_width, PropId, PropList, PropValue};
+use exact_plan::StrId;
+use std::collections::{HashMap, HashSet};
 
 /// The props the selection reads.
 const READ: [PropId; 8] = [
@@ -152,6 +153,316 @@ pub(crate) fn split_panel_sites(plan: &Plan) -> Vec<NodesId> {
     sites
 }
 
+/// Matches `e.name == "X"` or a binary `||` tree of such comparisons (`expr.rs`).
+fn route_guard(plan: &Plan, r: RegionsId, d: usize, out: &mut Vec<StrId>) -> Option<()> {
+    use exact_plan::Opcode::*;
+    let r = plan.region(r);
+    let (code, owner) =
+        (r.kind == RegionKind::When).then(|| plan.read_code(plan.code(r.subject)))?;
+    // An alias's body runs in its owner's frame, `cut` frames above the region's.
+    let cut = owner.map_or(Option::Some(0), |o| plan.frame_cut(r.arm, o))?;
+    let d = d.checked_sub(cut as usize)? as u64;
+    let (mut it, mut open) = (crate::vm::instructions(code), Vec::new());
+    let (mut next, ok) = (|| it.next()?.ok(), |b: bool| b.then_some(()));
+    out.clear();
+    for _ in 0..code.len() {
+        let [a, b, s, e] = [next()?, next()?, next()?, next()?];
+        ok((a.op, b.op, s.op, e.op, a.args[0], b.args[0]) == (LoadItem, Field, Str, Eq, d, 1))?;
+        ok((s.args[0] as usize) < plan.strings.len())?;
+        out.push(StrId(s.args[0] as u32));
+        let mut i = next()?;
+        while i.op == Jump {
+            let ((other, slot), l, g) = (open.pop()?, next()?, next()?);
+            ok((l.op, g.op, l.pc, g.pc + 1, l.args[0])
+                == (LoadLocal, DropLocal, other, i.args[0] as usize, slot))?;
+            i = next()?;
+        }
+        if i.op == Return {
+            return ok(open.is_empty() && it.next().is_none());
+        }
+        let [b, n, j, g] = [next()?, next()?, next()?, next()?];
+        ok((i.op, b.op, n.op, j.op, g.op) == (BindLocal, LoadLocal, Not, JumpIfFalse, DropLocal))?;
+        open.push((j.args[0] as usize, b.args[0]));
+    }
+    Option::None
+}
+
+/// The slot (`(1, i)`) or settled derive (`(2, i)`) a `when` region tests, and whether
+/// it is negated: row-independent regions with one key read one value in every row.
+fn cond_key(plan: &Plan, r: RegionsId) -> Option<((u8, u32), bool)> {
+    use exact_plan::Opcode as O;
+    let r = plan.region(r);
+    let mut c = (r.kind == RegionKind::When).then(|| plan.code(r.subject))?;
+    let mut neg = false;
+    for _ in 0..64 {
+        c = plan.read_code(c).0.strip_suffix(&[O::Return as u8])?;
+        if let Some(rest) = c.strip_suffix(&[O::Not as u8]) {
+            (c, neg) = (rest, !neg);
+        }
+        let &[op, a, b, x, d] = c else { return None };
+        let i = u32::from_le_bytes([a, b, x, d]);
+        if op == O::LoadSlot as u8 {
+            return Some(((1, i), neg));
+        }
+        match (op == O::LoadDerive as u8).then(|| plan.unsettled_body(i))? {
+            Some(row) => c = plan.code(row.body),
+            None => return Some(((2, i), neg)),
+        }
+    }
+    None
+}
+
+/// Euler-tour `(tin, tout)` intervals on the plan's arm tree (`O(N)` time and space).
+fn arm_spans(plan: &Plan) -> Vec<(u32, u32)> {
+    let n = plan.arms.len();
+    let (mut kids, mut span) = (vec![Vec::new(); n + 1], vec![(0, 0); n]);
+    let (mut st, mut clock) = (vec![(n, false)], 0);
+    for r in &plan.regions {
+        kids[r.arm.map_or(n, |a| a.0 as usize)].push(r.arms);
+    }
+    for _ in 0..n * 2 + 1 {
+        let Some((a, exit)) = st.pop() else { break };
+        if exit {
+            span[a].1 = clock;
+        } else {
+            if a < n {
+                (span[a].0, clock) = (clock, clock + 1);
+                st.push((a, true));
+            }
+            for r in &kids[a] {
+                st.extend(r.iter().map(|k| (k.0 as usize, false)));
+            }
+        }
+    }
+    debug_assert_eq!(clock as usize, n);
+    span
+}
+
+/// Paired three-column split sites, each stored once (LLP 1127 D1): roots by site with
+/// their stack loop, and middles with their loop, route and root route.
+pub(crate) type SplitMiddleSites = (
+    Vec<(NodesId, RegionsId)>,
+    HashMap<NodesId, (RegionsId, StrId, StrId)>,
+);
+pub(crate) fn split_middle_sites(plan: &Plan, deps: &Deps) -> SplitMiddleSites {
+    use exact_plan::{Opcode as O, Stdlib};
+    use {std::iter::successors, Input::*, PropId::*};
+    let (has, txt) = (|n, p| binds(plan, n, p), |id| plan.str(id));
+    let lit = |n, p| literal_str(plan, n, p);
+    let parent = |r: &exact_plan::RoutesRow| {
+        let p = plan.route(r.parent?);
+        (!r.tab && p.parent.is_none() && !p.tab).then_some((txt(r.name), p.name))
+    };
+    let parents: HashMap<_, _> = plan.routes.iter().filter_map(parent).collect();
+    let Some(rt) = plan.router.filter(|_| !parents.is_empty()) else {
+        return Default::default();
+    };
+    let root_routes: HashSet<_> = parents.values().map(|&id| txt(id)).collect();
+    let root = |g| root_routes.get(txt(g)).copied();
+    let tail = [O::Call as u8, Stdlib::Stack as u8, O::Return as u8];
+    let stack = |c: &[u8]| {
+        c.len() == 8 && c[0] == O::LoadSlot as u8 && c[1..5] == rt.0.to_le_bytes() && c[5..] == tail
+    };
+    let indep = |r: RegionsId, d: usize, m: u64, ea| {
+        let rd = &deps.subjects[r.0 as usize];
+        let hi = 1u64.checked_shl(d as u32 + 1).map_or(u64::MAX, |x| x - 1);
+        let forbid = (hi & !m) | (u64::from(d >= 63) << 63);
+        let owner = |x| match x {
+            Slot(i) => plan.slots[i].owner,
+            Derive(i) => plan.derives[i].owner,
+            Resource(i) | PendingResource(i) | FailedResource(i) => plan.resources[i].owner,
+            PendingMutation(i) => plan.mutations[i].owner,
+            _ => None,
+        };
+        let cut = |x| plan.frame_cut(ea, owner(x)).is_some();
+        !rd.opaque && rd.frames & forbid == 0 && deps.inputs(rd).all(cut)
+    };
+    let is_panel =
+        |p| has(p, AccessibilityRole) && lit(p, AccessibilityRole).is_none_or(|r| r == "tabpanel");
+    let (reg, span) = (|a| plan.region(plan.arm(a).region), arm_spans(plan));
+    let anc = |at, arm, climb: bool, f: &dyn Fn(NodesId) -> bool| {
+        successors(Some((at, arm)), |&(at, arm)| match (at, arm) {
+            (Some(p), _) => Some((plan.node(p).parent, plan.node(p).arm.filter(|_| climb))),
+            (None, Some(a)) if climb => Some((reg(a).parent, reg(a).arm)),
+            _ => None,
+        })
+        .take(plan.regions.len() + plan.nodes.len() + 1)
+        .any(|(at, _)| at.is_some_and(f))
+    };
+    let key = |i| has(i, NavigationKey);
+    // Per stack loop: `guards` holds each route guard's two arm spans per root route it
+    // names, `conds` each row-independent condition's arm spans by key and the value the
+    // arm needs, and `prev` chains an arm's conditions up to the loop. A keyed site that
+    // is neither an asking root nor a middle is a veto; `req` counts the guard first arms
+    // that hold it.
+    let (mut ask_roots, mut vetos, mut guards) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut conds, mut roots_in, mut mids_in) = (Vec::new(), Vec::new(), Vec::new());
+    let mut seen = HashSet::new();
+    let mut prev = vec![((0u8, 0u32), false, None); plan.arms.len()];
+    let (mut path, mut gbuf) = (Vec::<(_, ArmsId, bool)>::new(), Vec::new());
+    for n in (0..plan.nodes.len() as u32).map(NodesId) {
+        let node = plan.node(n);
+        if !has(n, NavigationKey) || has(n, NavigationBack) || anc(node.parent, None, false, &key) {
+            continue;
+        }
+        let Some(site_arm) = node.arm else { continue };
+        let ask = lit(n, NavigationSplit).is_some_and(|s| s == "split" || split_width(s).is_some());
+        let pres = has(n, NavigationPresentation);
+        let unpres = !pres
+            || lit(n, NavigationPresentation)
+                .is_some_and(|w| !matches!(w, "modal" | "popover" | "fullscreen"));
+        let tin = span[site_arm.0 as usize].0;
+        let (mut up, mut crossed_each, mut inner_panel) = (Some(site_arm), false, false);
+        path.clear();
+        for _ in 0..plan.regions.len() {
+            let Some(arm) = up else { break };
+            let (cur, r) = (plan.arm(arm).region, reg(arm));
+            let f = r.arms.start == arm.0;
+            if f && r.kind == RegionKind::Each
+                && stack(plan.read_code(plan.code(r.subject)).0)
+                && !anc(r.parent, r.arm, true, &is_panel)
+            {
+                let top = !crossed_each && !inner_panel && node.parent.is_none();
+                let cand = path.first().filter(|x| x.2 && top && ask).and_then(|x| {
+                    route_guard(plan, x.0, path.len() - 1, &mut gbuf)
+                        .filter(|_| gbuf.len() == 1)
+                        .map(|_| gbuf[0])
+                });
+                let (mut ri, mut mask, mut req) = (None, 0u64, 0u32);
+                let (mut saw_each, mut dead) = (false, false);
+                for (d, &(reg, a, t)) in path.iter().rev().enumerate() {
+                    let (m, rr) = (mask, plan.region(reg));
+                    let s = rr.arms.start as usize;
+                    mask <<= 1;
+                    saw_each |= rr.kind == RegionKind::Each;
+                    if route_guard(plan, reg, d, &mut gbuf).is_some() {
+                        if seen.insert((reg, cur)) {
+                            debug_assert_eq!(rr.arms.len, 2);
+                            gbuf.sort_unstable_by_key(|&g| txt(g));
+                            gbuf.dedup_by_key(|&mut g| txt(g));
+                            let (b0, b1) = (span[s], span[s + 1]);
+                            for rt in gbuf.iter().filter_map(|&g| root(g)) {
+                                guards.extend([((true, cur, rt), b0), ((false, cur, rt), b1)]);
+                            }
+                        }
+                        req += u32::from(t);
+                        dead |= cand.is_some_and(|c| gbuf.iter().any(|&g| txt(g) == txt(c)) != t);
+                    } else if !saw_each && indep(reg, d, m, r.arm) {
+                        debug_assert_eq!(rr.arms.len, 2);
+                        let (k, neg) = cond_key(plan, reg).unwrap_or(((0, reg.0), false));
+                        if seen.insert((reg, cur)) {
+                            conds.extend([((cur, k, !neg), span[s]), ((cur, k, neg), span[s + 1])]);
+                        }
+                        let pol = t ^ neg;
+                        match successors(ri, |&p: &ArmsId| prev[p.0 as usize].2)
+                            .take(prev.len())
+                            .find(|&p| prev[p.0 as usize].0 == k)
+                        {
+                            Some(p) => dead |= prev[p.0 as usize].1 != pol,
+                            None => (prev[a.0 as usize], ri) = ((k, pol, ri), Some(a)),
+                        }
+                        mask |= 1;
+                    }
+                    if dead {
+                        break;
+                    }
+                }
+                if !dead {
+                    match cand.map(|name| (name, txt(name))) {
+                        Some((name, s)) if !pres && parents.contains_key(s) => {
+                            mids_in.push((n, cur, name, parents[s], tin, ri));
+                        }
+                        Some((_, s)) if unpres && root_routes.contains(s) => {
+                            ask_roots.push(((cur, s), tin));
+                            roots_in.push((n, cur, s, ri));
+                        }
+                        _ => vetos.push((cur, (tin, req))),
+                    }
+                }
+            }
+            crossed_each |= r.kind == RegionKind::Each;
+            inner_panel |= anc(r.parent, None, false, &is_panel);
+            path.push((cur, arm, f));
+            up = r.arm.filter(|_| !anc(r.parent, None, false, &key));
+        }
+    }
+    ask_roots.sort_unstable();
+    vetos.sort_unstable();
+    guards.sort_unstable();
+    conds.sort_unstable();
+    fn slice<K: Ord, V>(s: &[(K, V)], k: K) -> &[(K, V)] {
+        let lo = s.partition_point(|x| x.0 < k);
+        &s[lo..lo + s[lo..].partition_point(|x| x.0 <= k)]
+    }
+    fn compat<T>(v: &[T], f: &[(u32, u32)], tin: impl Fn(&T) -> u32) -> usize {
+        let (mut bad, mut end) = (0, 0);
+        for &(lo, hi) in f {
+            if hi > end {
+                debug_assert!(lo >= end);
+                bad += v.partition_point(|x| tin(x) < hi) - v.partition_point(|x| tin(x) < lo);
+                end = hi;
+            }
+        }
+        debug_assert!(v.len() >= bad);
+        v.len() - bad
+    }
+    let fill = |e, h, f: &mut Vec<(u32, u32)>| {
+        f.clear();
+        for a in successors(h, |&a: &ArmsId| prev[a.0 as usize].2).take(prev.len()) {
+            let (k, pol, _) = prev[a.0 as usize];
+            f.extend(slice(&conds, (e, k, !pol)).iter().map(|x| x.1));
+        }
+        f.sort_unstable();
+    };
+    mids_in.sort_unstable_by_key(|&(_, e, _, r, tin, _)| (e, txt(r), tin));
+    let (mut middles, mut valid, mut active) = (HashMap::new(), Vec::new(), Vec::new());
+    let (mut open, mut forbid, mut last) = (Vec::new(), Vec::new(), None);
+    for (s, e, n, r, tin, ri) in mids_in {
+        let rt = txt(r);
+        if last.replace((e, rt)) != Some((e, rt)) {
+            // A veto can mount for `rt` when no second arm of a guard naming `rt` holds it
+            // (`cover`) and every guard first arm holding it names `rt` (`open`).
+            active.clear();
+            open.clear();
+            let g = |t| slice(&guards, (t, e, rt));
+            let (mut es, mut is, mut cover) = (g(false), g(true), 0);
+            for &(_, (vtin, req)) in slice(&vetos, e) {
+                while es.first().is_some_and(|a| a.1 .0 <= vtin) {
+                    (cover, es) = (cover.max(es[0].1 .1), &es[1..]);
+                }
+                while open.last().is_some_and(|&hi| hi <= vtin) {
+                    open.pop();
+                }
+                while is.first().is_some_and(|a| a.1 .0 <= vtin) {
+                    open.extend((is[0].1 .1 > vtin).then_some(is[0].1 .1));
+                    is = &is[1..];
+                }
+                debug_assert!(open.windows(2).all(|w| w[0] >= w[1]));
+                active.extend((vtin >= cover && open.len() == req as usize).then_some(vtin));
+            }
+        }
+        fill(e, ri, &mut forbid);
+        if compat(&active, &forbid, |&t| t) == 0
+            && compat(slice(&ask_roots, (e, rt)), &forbid, |x| x.1) > 0
+        {
+            valid.push(((e, rt), tin));
+            middles.insert(s, (e, n, r));
+        }
+    }
+    let roots: Vec<_> = roots_in
+        .into_iter()
+        .filter_map(|(s, e, r, ri)| {
+            fill(e, ri, &mut forbid);
+            (compat(slice(&valid, (e, r)), &forbid, |x| x.1) > 0).then_some((s, e))
+        })
+        .collect();
+    debug_assert!(valid.windows(2).all(|w| w[0] <= w[1]));
+    debug_assert!(
+        roots.windows(2).all(|w| w[0].0 < w[1].0) && roots.is_empty() == middles.is_empty()
+    );
+    (roots, middles)
+}
+
 /// Whether node `n` binds `prop`.
 fn binds(plan: &Plan, n: NodesId, prop: PropId) -> bool {
     plan.node(n)
@@ -206,6 +517,7 @@ impl Index {
             match c {
                 Child::Node(n) => {
                     let row = plan.node(n.node);
+                    let node_type = NodeType::from_wire(row.node_type).unwrap_or(NodeType::View);
                     let mut props = PropList::new();
                     for (i, b) in row.bindings.iter().enumerate() {
                         let b = plan.binding(b);
@@ -214,13 +526,12 @@ impl Index {
                             let Some(v) = n.emitted(plan, sites, i) else {
                                 continue;
                             };
-                            if let Ok((prop, value)) = bridge::prop_value(b.id, &v) {
+                            if let Ok((prop, value)) = bridge::prop_value(node_type, b.id, &v) {
                                 props.set(prop, bridge::icon_source(plan, prop, value));
                             }
                         }
                     }
                     let kids = roots_of(&n.children);
-                    let node_type = NodeType::from_wire(row.node_type).unwrap_or(NodeType::View);
                     self.nodes.insert(n.view, (node_type, props, kids));
                     if let Some(p) = parent {
                         self.parent.insert(n.view, p);
@@ -468,6 +779,7 @@ fn to_open(index: &Index, waiting: &[ViewId]) -> Vec<ViewId> {
         .values()
         .filter(|(_, p, _)| p.get(PropId::AccessibilitySelected) == Some(&PropValue::Bool(true)))
         .filter_map(|(_, p, _)| p.str(PropId::AccessibilityControls))
+        .filter(|name| !name.is_empty())
         .collect();
     let (mut open, mut roots) = (Vec::new(), Vec::new());
     for &w in waiting {
@@ -645,7 +957,7 @@ fn open_panel(
             if !v.conforms(plan, s.ty) {
                 return Err(InstanceError::slot_type(plan, &v, s.ty, name));
             }
-            slots.borrow_mut().slots.insert(i as u32, v);
+            super::region::write_initializer(u, i as u32, v, &slots, &inner);
         }
         super::region::init_requests(u, contents, &slots);
     }

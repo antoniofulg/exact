@@ -1494,7 +1494,7 @@ final class PressCanvasProbe: CanvasInput {
     func pointer(_ event: NSEvent, phase: String) -> Bool { phases.append(phase); return false }
     func blur() {}
     func key(_ event: NSEvent, down: Bool, source: NodeView) -> Bool { false }
-    func flags(_ event: NSEvent) -> Bool { false }
+    func flags(_ event: NSEvent, source: NodeView) -> Bool { false }
     func wheel(_ event: NSEvent) -> Bool { false }
 }
 #endif

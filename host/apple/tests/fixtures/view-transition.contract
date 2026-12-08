@@ -33,12 +33,12 @@ component App
     startViewTransition()
     game = g
     nav = go(nav, "/item")
-  action openNote
-    showModal("note")
-  action pickAndCloseNote(g: string)
+  action openNote(id: string)
+    showModal(id)
+  action pickAndCloseNote(g: string, id: string)
     startViewTransition()
     game = g
-    close("note")
+    close(id)
   view
     main navigationKey=`${top(nav).id}` navigate=follow width="100%" height="100%"
       for e in stack(nav) key=e.id
@@ -51,10 +51,10 @@ component App
               text "Pick and push"
             link href="/settings" testId="open"
               text "Settings"
-            button press=openNote testId="open-note"
+            button press=openNote(`note-${e.id}`) testId="open-note"
               text "Note"
-            dialog id="note" width=300 height=200
-              button press=pickAndCloseNote("e") testId="pick-and-close-note"
+            dialog id=`note-${e.id}` width=300 height=200
+              button press=pickAndCloseNote("e", `note-${e.id}`) testId="pick-and-close-note"
                 text "Pick and close"
         if e.name == "settings"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="large" position="absolute" inset=0 padding=16

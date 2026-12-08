@@ -332,7 +332,7 @@ impl Server {
                 .unwrap_or_else(|| contract::source_graph_base(&root))
             {
                 Ok(base) => (base.tail(), Some(base)),
-                Err(refused) => (refused, None),
+                Err(refused) => (*refused, None),
             };
             // (A test's: the graph a design-only change folded is a cold walk's, byte for byte.)
             if folded && verifying() {

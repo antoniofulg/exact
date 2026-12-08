@@ -147,6 +147,9 @@ static POPOVER: LazyLock<StyleProps> = LazyLock::new(|| {
         (StyleId::MarginBottom, "4"),
     ])
 });
+/// Anchor-inset popovers keep `margin: 0` in the neutral look (`host/web/neutral.css`).
+static POPOVER_ANCHOR: LazyLock<StyleProps> =
+    LazyLock::new(|| rows(&[(StyleId::OverflowX, "auto"), (StyleId::OverflowY, "auto")]));
 static SURFACE: LazyLock<StyleProps> = LazyLock::new(|| {
     rows(&[
         (StyleId::OverflowX, "auto"),
@@ -163,6 +166,16 @@ static RAISED: LazyLock<StyleProps> = LazyLock::new(|| {
     for id in [StyleId::MarginTop, StyleId::MarginBottom] {
         s.set_dynamic(id, &StyleValue::Number(4.)).unwrap();
     }
+    surface(
+        &mut s,
+        metric::RAISED_SHADOW_Y,
+        metric::RAISED_SHADOW_BLUR,
+        metric::RAISED_SHADOW_ALPHA,
+    );
+    s
+});
+static RAISED_ANCHOR: LazyLock<StyleProps> = LazyLock::new(|| {
+    let mut s = SURFACE.clone();
     surface(
         &mut s,
         metric::RAISED_SHADOW_Y,
@@ -391,15 +404,21 @@ impl NodeArena {
                 && props.str(PropId::Popover).is_some()
                 && props.str(PropId::AccessibilityRole) != Some("menu")
             {
-                // A retained popover must relayout when its role changes its padding.
+                let anchored = crate::position_try::anchor::uses_anchor(self.style(slot));
+                // A retained popover must relayout when its role or anchor insets change defaults.
                 return match (
                     props.bool(PropId::DefaultSurface) == Some(true),
                     self.neutral_content_popover(slot),
+                    anchored,
                 ) {
-                    (false, false) => 14,
-                    (true, false) => 15,
-                    (false, true) => 16,
-                    (true, true) => 17,
+                    (false, false, false) => 14,
+                    (true, false, false) => 15,
+                    (false, true, false) => 16,
+                    (true, true, false) => 17,
+                    (false, false, true) => 19,
+                    (true, false, true) => 20,
+                    (false, true, true) => 21,
+                    (true, true, true) => 22,
                 };
             }
             if has_semantic && props.str(PropId::SemanticTag) == Some("dialog") {
@@ -592,6 +611,8 @@ impl NodeArena {
             14 | 16 => Some(&POPOVER),
             15 | 17 => Some(&RAISED),
             18 => Some(&MAC_MENU),
+            19 | 21 => Some(&POPOVER_ANCHOR),
+            20 | 22 => Some(&RAISED_ANCHOR),
             _ => None,
         }
     }

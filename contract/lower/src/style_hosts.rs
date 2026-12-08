@@ -145,17 +145,11 @@ pub(crate) fn undrawn(view: &View<'_>, styles: &[StyleDecl], out: &mut Vec<Lower
 }
 
 /// Targets that do not yet honour `:active transition`, and what a press does there.
-/// Delete each row as its hosts take `press_transition` (LLP 1061 D7, #3306).
-const ACTIVE_TRANSITION_UNHONOURED: [(&[&str], &str); 2] = [
-    (
-        &["ios", "macos", "tvos", "watchos"],
-        "an authored press takes 120 ms both ways there, whatever `transition` says, until the Apple hosts honour authored press timing (LLP 1061 D7)",
-    ),
-    (
-        &["linux", "windows", "android"],
-        "the press goes in on the node's own `transition` there",
-    ),
-];
+/// Delete this row when the Apple hosts take `press_transition` (LLP 1061 D7, #3306).
+const ACTIVE_TRANSITION_UNHONOURED: [(&[&str], &str); 1] = [(
+    &["ios", "macos", "tvos", "watchos"],
+    "an authored press takes 120 ms both ways there, whatever `transition` says, until the Apple hosts honour authored press timing (LLP 1061 D7)",
+)];
 
 /// Warn once per `:active transition` declaration when the app ships targets
 /// that do not yet honour it (LLP 1061 D7, #3306).

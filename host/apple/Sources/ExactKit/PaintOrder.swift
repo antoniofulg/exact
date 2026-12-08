@@ -115,6 +115,7 @@ extension NodeView {
         refreshPaintOrder()
         #if os(macOS)
         followShadowStand() // a backdrop's shadow moves, or leaves, with it
+        followBackdropStand()
         #endif
     }
 
@@ -361,15 +362,21 @@ extension PaintView {
         if layer.zPosition != value { layer.zPosition = value }
         Shadow.active?.rank(layer, value)
         #endif
-        if let picture = (self as? NodeView)?.boxFilter?.picture {
-            if picture.zPosition != value { picture.zPosition = value }
-            #if os(iOS) || os(tvOS)
-            Shadow.active?.rank(picture, value)
+        if let node = self as? NodeView {
+            if let picture = node.boxFilter?.picture {
+                #if os(macOS)
+                let z = picture.superlayer === layer || (picture.superlayer == nil && node.frameHolder != nil) ? 0 : value
+                if picture.zPosition != z { picture.zPosition = z }
+                #else
+                if picture.zPosition != value { picture.zPosition = value }
+                Shadow.active?.rank(picture, value)
+                #endif
+            }
+            #if os(macOS)
+            if let stand = node.shadowStand, stand.zPosition != value { stand.zPosition = value }
+            if let stand = node.backdropStand, stand.zPosition != value { stand.zPosition = value }
             #endif
         }
-        #if os(macOS)
-        if let stand = (self as? NodeView)?.shadowStand, stand.zPosition != value { stand.zPosition = value }
-        #endif
     }
 }
 
@@ -513,7 +520,7 @@ extension NodeView: ZeroRankProbe {
     fileprivate var zeroRankBlocked: Bool { false }
     fileprivate var zeroRankNeedsReset: Bool {
         #if os(macOS)
-        return boxFilter?.picture != nil || shadowStand != nil
+        return boxFilter?.picture != nil || shadowStand != nil || backdropStand != nil
         #else
         return boxFilter?.picture != nil
         #endif

@@ -24,7 +24,8 @@ extension NodeView {
         let top = color("border_color_top", .clear)
         let colors = sides.map { color("border_color_" + $0, top).cgColor }
         let styles = sides.map { style["border_style_" + $0]?.string ?? "solid" }
-        BorderPaint.paint(ctx, box: bounds, widths: widths, colors: colors, radii: BorderPaint.radii(style, in: bounds), styles: styles, shape: CornerShape(style["corner_shape"]))
+        let box = ownBox
+        BorderPaint.paint(ctx, box: box, widths: widths, colors: colors, radii: BorderPaint.radii(style, in: box), styles: styles, shape: CornerShape(style["corner_shape"]))
     }
 
     /// A node whose box can ride its layer: not a paragraph (its raster and
@@ -126,10 +127,11 @@ extension NodeView {
         p.oneBorder = p.widths.allSatisfy { $0 == width } && (width == 0 || p.colors.allSatisfy { $0 == p.colors[0] })
         // One radius over the corners that have one; CSS's reduction first,
         // and Core Animation's own limit (half the shorter side) not reached.
-        let radii = cornerRadii(in: bounds)
+        let box = ownBox
+        let radii = cornerRadii(in: box)
         p.radius = radii.max() ?? 0
-        p.oneRadius = cornerSizes(in: bounds).allSatisfy { abs($0.width - $0.height) < 0.01 } && radii.allSatisfy { $0 == 0 || abs($0 - p.radius) < 0.01 }
-            && p.radius <= min(bounds.width, bounds.height) / 2 + 0.01
+        p.oneRadius = cornerSizes(in: box).allSatisfy { abs($0.width - $0.height) < 0.01 } && radii.allSatisfy { $0 == 0 || abs($0 - p.radius) < 0.01 }
+            && p.radius <= min(box.width, box.height) / 2 + 0.01
         p.corners = cornerMask(radii)
         p.partialCorners = p.radius > 0 && radii.contains(0)
         let gradient = style["background_image"] != nil
@@ -350,13 +352,44 @@ extension NodeView {
     /// layer carries only the clip's radius, reduced as CSS reduces it.
     private func applyClipOnly() {
         guard let l = clipBox?.layer ?? layer else { return }
-        let radii = cornerSizes(in: bounds)
-        let clips = (clipsToBounds || clipBox != nil) && !clipsOneAxis
+        let box = ownBox
+        let radii = cornerSizes(in: box)
+        // A frame's holder clips the page it moves, in the node's place (`FrameScaleMac.swift`).
+        // When `clipView` is active (`hasBoxFilter && overflowClips && shadowColor != nil`),
+        // overflow clipping sits on `clipView.layer` so `holder.layer` stays unclipped for outer shadows.
+        let holder = frameHolder
+        let holderClip = holder?.clipView?.layer ?? holder?.layer
+        let clips = (clipsToBounds || clipBox != nil || (holder != nil && overflowClips)) && !clipsOneAxis
         let first = radii[0]
         let circular = radii.allSatisfy { abs($0.width - $0.height) < 0.01 && abs($0.width - first.width) < 0.01 }
-            && first.width <= min(bounds.width, bounds.height) / 2
-        let radius = clips && circular ? first.width : 0
-        if l.cornerRadius != radius { l.cornerRadius = radius }
+            && first.width <= min(box.width, box.height) / 2 + 0.01
+        let shape = CornerShape(style["corner_shape"])
+        let continuous = shape?.isAppleContinuous == true && circular
+        let shaped = shape != nil && !continuous
+        let radius = clips && circular && !shaped ? first.width : 0
+        let curve: CALayerCornerCurve = continuous ? .continuous : .circular
+        let nodeRadius = holder == nil ? radius : 0
+        let nodeCurve: CALayerCornerCurve = holder == nil ? curve : .circular
+        if l.cornerRadius != nodeRadius { l.cornerRadius = nodeRadius }
+        if l.cornerCurve != nodeCurve { l.cornerCurve = nodeCurve }
+        if let holder {
+            if holder.clipView != nil, let hl = holder.layer {
+                if hl.cornerRadius != 0 { hl.cornerRadius = 0 }
+                if hl.cornerCurve != .circular { hl.cornerCurve = .circular }
+                if hl.masksToBounds { hl.masksToBounds = false }
+            }
+            if let clipLayer = holderClip {
+                if clipLayer.cornerRadius != radius { clipLayer.cornerRadius = radius }
+                if clipLayer.cornerCurve != curve { clipLayer.cornerCurve = curve }
+                if clipLayer.masksToBounds != clips { clipLayer.masksToBounds = clips }
+            }
+        }
+        if let stand = backdropStand {
+            let standRadius = circular && !shaped ? first.width : 0
+            if stand.cornerRadius != standRadius { stand.cornerRadius = standRadius }
+            if stand.cornerCurve != curve { stand.cornerCurve = curve }
+            if !stand.masksToBounds { stand.masksToBounds = true }
+        }
     }
 
     /// A `background-image` gradient as a sublayer under everything else the
@@ -372,17 +405,19 @@ extension NodeView {
         let g = boxGradient ?? CAGradientLayer()
         boxGradient = g
         let host = pictureHost ?? layer
+        let box = host === layer ? ownBox : host.bounds
+        let local = CGRect(origin: .zero, size: box.size)
         if g.superlayer !== host { insertBoxSublayer(g) }
-        if g.frame != host.bounds { g.frame = host.bounds }
+        if g.frame != box { g.frame = box }
         let radius = p.radius
         let round = radius > 0 && p.oneRadius && !p.partialCorners
         if g.cornerRadius != (round ? radius : 0) { g.cornerRadius = round ? radius : 0 }
         if round, g.maskedCorners != p.corners { g.maskedCorners = p.corners }
         if g.cornerCurve != p.curve { g.cornerCurve = p.curve }
         if g.masksToBounds != round { g.masksToBounds = round }
-        g.mask = p.partialCorners ? ClipPath.mask(BorderPaint.roundedRect(host.bounds,
-            cornerSizes(in: host.bounds), shape: CornerShape(style["corner_shape"]))) : nil
-        gradient.apply(g, bounds: host.bounds, box: gradientBox, dark: drawsDark, limit: style["dynamic_range_limit"]?.string)
+        g.mask = p.partialCorners ? ClipPath.mask(BorderPaint.roundedRect(local,
+            cornerSizes(in: local), shape: CornerShape(style["corner_shape"]))) : nil
+        gradient.apply(g, bounds: local, box: gradientBox, dark: drawsDark, limit: style["dynamic_range_limit"]?.string)
     }
 
     /// Repeating linear gradients as patterns Core Animation tiles
@@ -407,9 +442,11 @@ extension NodeView {
         if g.cornerCurve != p.curve { g.cornerCurve = p.curve }
         // Each gradient's layer is turned and overhangs the box.
         if !g.masksToBounds { g.masksToBounds = true }
-        g.mask = p.partialCorners ? ClipPath.mask(BorderPaint.roundedRect(host.bounds,
-            cornerSizes(in: host.bounds), shape: CornerShape(style["corner_shape"]))) : nil
-        g.show(layers, bounds: host.bounds, box: gradientBox, dark: drawsDark, scale: pixelScale ?? layer.contentsScale)
+        let box = host === layer ? ownBox : host.bounds
+        let local = CGRect(origin: .zero, size: box.size)
+        g.mask = p.partialCorners ? ClipPath.mask(BorderPaint.roundedRect(local,
+            cornerSizes(in: local), shape: CornerShape(style["corner_shape"]))) : nil
+        g.show(layers, bounds: box, box: gradientBox, dark: drawsDark, scale: pixelScale ?? layer.contentsScale)
     }
 
     /// The viewport in this view's coordinates: a `background-attachment:
@@ -430,10 +467,11 @@ extension NodeView {
         let content = drawnContentBox()
         let rect = RasterGeometry.rect(natural: bitmap.naturalSize, content: content, fit: style["object_fit"]?.string ?? "fill", position: style["object_position"]?.array)
         guard let crop = RasterGeometry.crop(rect, to: content, flipped: layer?.contentsAreFlipped() ?? true) else { return nil }
-        let radii = cornerRadii(in: bounds)
+        let box = ownBox
+        let radii = cornerRadii(in: box)
         let radius = radii.max() ?? 0
-        let oneRadius = cornerSizes(in: bounds).allSatisfy { abs($0.width - $0.height) < 0.01 } && radii.allSatisfy { $0 == 0 || abs($0 - radius) < 0.01 }
-            && radius <= min(bounds.width, bounds.height) / 2 + 0.01
+        let oneRadius = cornerSizes(in: box).allSatisfy { abs($0.width - $0.height) < 0.01 } && radii.allSatisfy { $0 == 0 || abs($0 - radius) < 0.01 }
+            && radius <= min(box.width, box.height) / 2 + 0.01
         // A shape the layer's radius cannot say draws (LLP 1077 D1).
         let shape = CornerShape(style["corner_shape"])
         // The picture fills the content box to within a hundredth of a point:
@@ -444,7 +482,7 @@ extension NodeView {
         // `draw(_:)`, resampled on the CPU each time it came into view.
         let filled = abs(crop.shown.minX - content.minX) < 0.01 && abs(crop.shown.minY - content.minY) < 0.01
             && abs(crop.shown.maxX - content.maxX) < 0.01 && abs(crop.shown.maxY - content.maxY) < 0.01
-        let fits = radius == 0 || (oneRadius && content == bounds && filled && (shape == nil || shape?.isAppleContinuous == true))
+        let fits = radius == 0 || (oneRadius && content == box && filled && (shape == nil || shape?.isAppleContinuous == true))
         return fits ? (filled ? content : crop.shown, crop.unit, radius, cornerMask(radii)) : nil
     }
 

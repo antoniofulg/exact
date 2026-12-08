@@ -1045,7 +1045,7 @@ component Ask
         ),
         (
             "view-for-shadow",
-            "component App\n  derive r = \"alertdialog\"\n  view\n    column\n      for r in [\"dialog\"] key=r\n        dialog id=\"d\" role=r\n          view\n          button commandfor=\"d\" command=\"close\"\n            text \"OK\"\n",
+            "component App\n  derive r = \"alertdialog\"\n  view\n    column\n      for r in [\"dialog\"] key=r\n        box id=\"d\" popover=\"auto\" role=r\n          view\n          button popovertarget=\"d\" popovertargetaction=\"hide\"\n            text \"OK\"\n",
         ),
     ] {
         if let Err(err) = contract::compile(src) {
@@ -1290,15 +1290,16 @@ fn large_nested_match_app_with_many_states_and_actions_lowers_quickly() {
     let specialized_warning = r#"component App
   view
     column
-      Ask(alert=false)
-      Ask(alert=true)
+      Ask(id="c1", alert=false)
+      Ask(id="c2", alert=true)
 component Ask
   props
+    id: string
     alert: bool
   view
-    dialog id="c" role=(alert ? "alertdialog" : "dialog") font-family="serif"
+    dialog id=id role=(alert ? "alertdialog" : "dialog") font-family="serif"
       text "Sure?"
-      button commandfor="c" command="close"
+      button commandfor=id command="close"
         text "OK"
 "#;
     let (compiled, warnings) = contract::compile_warned(specialized_warning);

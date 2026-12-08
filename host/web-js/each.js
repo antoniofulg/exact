@@ -3,7 +3,8 @@
 // row is: an element that joins makes one, which asks, unless the boot makes it from a page that answered it
 // (`keptMember`); one that leaves lets only its own ticket go, once the commit that dropped it stands; the others go
 // on. `r` reads their values as `S[]` in the list's order, pending or failed when any element's is.
-import { res, memo, scope, end, untracked, sig, write, eq, say, stood, restoring, unasked, owner, onEnd, Resources, Mutations, Invocation, Refusal, checkpoint, booting, equal, conforms } from "./rt.js";
+import { res, memo, scope, end, untracked, sig, write, eq, say, stood, restoring, unasked, owner, onEnd, Resources, Mutations, clock, drive, Invocation, Refusal, checkpoint, booting, equal, conforms } from "./rt.js";
+import { Sh } from './pieces.js';
 import { join, forget, drop } from "./overlay.js";
 
 /** The page's answer for an element of list `name` at its arguments `args()`, while the runtime boots (LLP 1048.000
@@ -12,34 +13,45 @@ import { join, forget, drop } from "./overlay.js";
  * makes the elements, so the answer after the last one taken is looked at first, and a scan finds an element the list
  * moved. With no answer it returns `null`, never `undefined`, which would make `res` look the list's name up as a
  * declared resource's. An instance's is the one the page's instance at `path` gave (`keptOwned`, LLP 1035.005.004 D8),
- * as a sibling at equal arguments may have shown another answer or none. */
-function keptMember(name, source, args, type, path) {
+ * as a sibling at equal arguments may have shown another answer or none. An element a source rule settled in a
+ * faulted render, or answered beside one, is found by its key (`fallback`: the driven checkpoint's `memberKeys`), else
+ * one under no key, as `PageAnswers::take` (runner/src/runner/each.rs) finds it. Under its key or path, a row left
+ * asleep or one a source rule settled matches at any arguments, as a declared resource's does, and the arguments then
+ * decide whether its failure stands and whether to ask; any other row matches only at the arguments it answered or
+ * failed at. */
+function keptMember(name, source, args, type, path, fallback = false) {
   const kept = booting() && checkpoint().kept?.get(name);
   if (kept?.source !== source) {
     return null;
   }
-  const candidates = kept.byPath?.get(path);
-  if (path !== undefined && !candidates) return null;
-  let at;
+  const candidates = path !== undefined ? kept.byPath?.get(path) : undefined;
+  if (path !== undefined && !fallback && !candidates) return null;
+  let at, trapped = false;
   try {
     at = args();
   } catch (error) {
     // A sleeping instance reads arguments only to match the page's answer.
     if (!args.gate || args.gate()) throw error;
-    return null;
+    trapped = true;
   }
-  const fits = i => equal(kept.answers[i][0], at) && (!type || conforms(kept.answers[i][1], type));
+  const fits = (i, keyed = false) => {
+    const row = kept.answers[i], fault = row[5];
+    return (fault?.asleep || (keyed && fault) || (!trapped && equal(fault?.fail?.[0] ?? fault?.asked ?? row[0], at))) && (!type || conforms(row[1], type));
+  };
   if (candidates) {
-    const next = kept.next;
-    const i = kept.answers[next]?.[4] === path && fits(next)
+    const next = kept.next, keyed = i => fits(i, true);
+    const i = kept.answers[next]?.[4] === path && keyed(next)
       ? next
-      : candidates.find(i => i >= next && fits(i)) ?? candidates.find(fits);
-    if (i === undefined) return null;
-    kept.next = i + 1;
-    return kept.answers[i];
+      : candidates.find(i => i >= next && keyed(i)) ?? candidates.find(keyed);
+    if (i !== undefined) {
+      if (!fallback) kept.next = i + 1;
+      return kept.answers[i];
+    }
+    if (!fallback) return null;
   }
+  if (trapped) return null;
   for (let k = 0, n = kept.answers.length, i = kept.next % n; k < n; k++, i = (i + 1) % n) {
-    if (kept.answers[i][4] === path && fits(i)) {
+    if (kept.answers[i][4] === undefined && fits(i)) {
       kept.next = i + 1;
       return kept.answers[i];
     }
@@ -80,7 +92,7 @@ export function resEach(name, source, list, key, args, type, elem, zero) {
       // a refused commit's settle asks nothing; the next commit makes the element
       if (!e && restoring()) { unasked(g.n); continue; }
       if (!e) {
-        e = untracked(() => { const item = sig(x), e = { item }; e.s = scope(() => { e.g = res(name, source, () => e.left ? r.ticket?.args ?? r.settled : args(item()), undefined, undefined, elem, zero, false, keptMember(name, source, () => args(x), elem)); }, parent); const r = e.g.r; return e; }); // a leaving element asks nothing more
+        e = untracked(() => { const item = sig(x), e = { item }; e.s = scope(() => { e.g = res(name, source, () => e.left ? r.ticket?.args ?? r.settled : args(item()), undefined, undefined, elem, zero, false, keptMember(name, source, () => args(x), elem, k, true)); }, parent); const r = e.g.r; return e; }); // a leaving element asks nothing more
         e.g.r.family = g.r;
         e.g.r.member = true; // diagnostics key it apart from the other elements (resource-inspection.js `resourceKey`)
         join(e.g.r);
@@ -177,12 +189,14 @@ export function ownMut(g, make, then) {
     }
     const n = m.wait?.length ?? 0;
     if (n) say(`forgot ${n} waiting send${n === 1 ? "" : "s"} (${m.name})`);
-    Object.assign(m, { gone: true, ticket: null, tickets: [], unsent: [], wait: m.queue ? [] : m.wait, stall: null, then: null, due: Infinity, next: Infinity });
+    Object.assign(m, { gone: true, ticket: null, tickets: [], unsent: [], wait: m.queue ? [] : m.wait, stall: null, then: null, reply: undefined, arming: null, running: null, due: Infinity, next: Infinity });
     drop(m);
     const k = Mutations.indexOf(m);
     if (k >= 0) Mutations.splice(k, 1);
     // the agent's `mutationRequests` counts every send made, as the runner's does
     Mutations.retired = (Mutations.retired ?? 0) + m.requests;
+    Sh?.wakeInputs();
+    if (!clock.agent) drive();
   });
   return m;
 }

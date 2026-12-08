@@ -35,6 +35,26 @@ impl RowKeys {
         };
         Ok(("data-listitemkey".into(), Some(key)))
     }
+
+    /// The plan node and its keys occupy separate words. Served keys escape spaces.
+    pub(super) fn control_site(
+        &self,
+        id: ViewId,
+        site: u32,
+        anchors: &Option<Anchors>,
+    ) -> Option<String> {
+        if !self.js_target {
+            return None;
+        }
+        let keys = anchors.as_ref()?.control_keys(id)?;
+        debug_assert!(!keys.is_empty());
+        let mut identity = site.to_string();
+        for (key, dup) in keys {
+            identity.push(' ');
+            identity.push_str(&served_key_text(key, *dup)?);
+        }
+        Some(identity)
+    }
 }
 
 /// The typed key and its zero-based repeat in the form `served-keys.js` reads.
@@ -67,6 +87,6 @@ pub(super) fn served_key_text(key: &Value, duplicate: u32) -> Option<String> {
         Value::Bool(value) => out.push_str(if *value { "b:true" } else { "b:false" }),
         _ => return None,
     }
-    debug_assert!(!out.contains("--") && !out.ends_with('-') && !out.contains(['<', '>']));
+    debug_assert!(!out.contains("--") && !out.ends_with('-') && !out.contains(['<', '>', ' ']));
     Some(out)
 }

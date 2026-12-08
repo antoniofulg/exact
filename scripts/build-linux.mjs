@@ -5,6 +5,7 @@
 // An app outside this checkout is named by EXACT_APP_DIR, as its exact.mjs sets it.
 import { spawnSync } from 'node:child_process';
 import { bakeTarget, bakeWatchEnv, buildBake, cargoEnvironment, carriesWebView, checkUpdateTrustGate, gpuModules, HOST_DEV, linuxBinary, linuxBuild, linuxWebArgs, linuxWebProduct, resolveApp } from './app.mjs';
+import { cargoBakeInputs, cargoLockPaths, lockReadingUnits } from './cargo-dep-info.mjs';
 import { linuxBin } from './app-shells.mjs';
 import { placeLibrary, prepareLibrary } from './package-libraries.mjs';
 import { guardFlags, reportBuilt } from './help.mjs';
@@ -41,7 +42,27 @@ withSlotSync('native-build', { label: `${app.name} (linux)`, worktree: app.dir }
     try {
       delete buildEnv.EXACT_UPDATE_TRUST_GATE;
       checkUpdateTrustGate(app, { kind: 'linux', env: buildEnv });
-      built = spawnSync(cmd, args, { cwd: app.workspace ?? app.dir, env: cargoEnvironment(buildEnv), stdio: 'inherit' });
+      const workspace = app.workspace ?? app.dir;
+      delete buildEnv.EXACT_BAKED;
+      const meta = spawnSync('cargo', ['metadata', '--no-deps', '--offline', '--color', 'never', '--format-version', '1'], { cwd: workspace, env: cargoEnvironment(buildEnv), encoding: 'utf8', maxBuffer: 64 << 20 });
+      const parsedMeta = meta.status === 0 ? JSON.parse(meta.stdout) : null;
+      const pkg = parsedMeta?.packages.find(p => p.name === app.crate('linux')) ?? null;
+      const recordInputs = pkg ? cargoBakeInputs(pkg, bakeTarget('linux'), HOST_DEV, buildEnv) : () => {};
+      const run = () => spawnSync(cmd, [...args, '--message-format=json-render-diagnostics'], { cwd: workspace, env: cargoEnvironment(buildEnv), stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8', maxBuffer: 64 << 20 });
+      built = run();
+      if (built.status === 0) {
+        let messages = (built.stdout ?? '').split('\n').filter(line => line.startsWith('{')).map(JSON.parse);
+        const lockPaths = cargoLockPaths(app.dir, workspace, buildEnv);
+        const hasBuild = Boolean(pkg?.targets.some(t => t.kind.includes('custom-build')));
+        const lockRead = hasBuild ? lockReadingUnits(messages, workspace, parsedMeta, lockPaths, pkg.id) : null;
+        if (hasBuild && (lockRead !== null) !== (buildEnv.EXACT_BAKE_WHOLE_LOCK === '1')) {
+          if (lockRead !== null) buildEnv.EXACT_BAKE_WHOLE_LOCK = '1';
+          else delete buildEnv.EXACT_BAKE_WHOLE_LOCK;
+          built = run();
+          if (built.status === 0) messages = (built.stdout ?? '').split('\n').filter(line => line.startsWith('{')).map(JSON.parse);
+        }
+        if (built.status === 0) recordInputs(messages, { wholeLock: buildEnv.EXACT_BAKE_WHOLE_LOCK === '1', lockReaders: lockRead?.files ?? [], lockReaderPackages: lockRead?.packages ?? [] });
+      }
     } catch (error) { console.error(error.message); built = { status: 1 }; }
   }
   // The iframe's web module (`host/linux/web`), from this checkout, for the host's target and profile; none for a host

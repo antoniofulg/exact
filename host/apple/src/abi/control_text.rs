@@ -18,20 +18,32 @@ impl<D: DataSource> Bridge<D> {
         self.field_chrome = chrome;
     }
     /// The measurer a boot or a reload lays out with: the host's text engine
-    /// and its control measurements, or the monospace reference measurer.
-    pub(super) fn measurer(&mut self, hooks: &Hooks) -> Box<dyn TextMeasurer> {
+    /// and its control measurements, or the monospace reference measurer, plus
+    /// the shared renewed-view set observed by `CallbackMeasurer`.
+    pub(super) fn measurer(
+        &mut self,
+        hooks: &Hooks,
+    ) -> (
+        Box<dyn TextMeasurer>,
+        Rc<std::cell::RefCell<exact_kernel::id::IdSet<exact_kernel::ViewId>>>,
+    ) {
+        let renewed = Rc::new(std::cell::RefCell::new(exact_kernel::id::IdSet::default()));
         let Some(f) = hooks.measure else {
-            return Box::new(MonospaceMeasurer::default());
+            return (Box::new(MonospaceMeasurer::default()), renewed);
         };
         let revision = (self.measure_revision)
             .get_or_insert_with(|| Rc::new(std::cell::Cell::new(0)))
             .clone();
-        Box::new(
-            CallbackMeasurer::of(f, hooks)
-                .with_field_chrome(self.field_chrome)
-                .with_button_measure(self.button_measure)
-                .with_segmented_measure(self.segmented_measure)
-                .with_measure_revision(revision),
+        (
+            Box::new(
+                CallbackMeasurer::of(f, hooks)
+                    .with_field_chrome(self.field_chrome)
+                    .with_button_measure(self.button_measure)
+                    .with_segmented_measure(self.segmented_measure)
+                    .with_measure_revision(revision)
+                    .with_renewed(renewed.clone()),
+            ),
+            renewed,
         )
     }
     /// Install button measurement before boot; absent leaves AppKit unchanged.
@@ -52,13 +64,14 @@ impl<D: DataSource> Bridge<D> {
         if let Some(revision) = &self.measure_revision {
             revision.set(revision.get().wrapping_add(1));
         }
-        let fonts = self.control_text.map(|f| {
-            (
-                crate::control_text::text_styles(f, hooks.ctx),
-                Some(crate::control_text::button_fonts(f, hooks.ctx)),
-                crate::control_text::bar_item_font(f, hooks.ctx),
-            )
-        });
+        let fonts = self
+            .control_text
+            .map(|f| crate::control_text::ControlFonts {
+                styles: crate::control_text::text_styles(f, hooks.ctx),
+                button_fonts: Some(crate::control_text::button_fonts(f, hooks.ctx)),
+                field_fonts: crate::control_text::field_fonts(f, hooks.ctx),
+                bar_item_font: crate::control_text::bar_item_font(f, hooks.ctx),
+            });
         let out = match self.host.as_mut() {
             Some(host) => host.measuring_traits_changed(fonts),
             None => not_booted(),
@@ -257,6 +270,7 @@ pub(super) fn prepare<D: DataSource>(
         let mut env = runner.kernel().env();
         env.control_text_styles = Some(crate::control_text::text_styles(callback, ctx));
         env.button_fonts = Some(crate::control_text::button_fonts(callback, ctx));
+        env.field_fonts = crate::control_text::field_fonts(callback, ctx);
         env.bar_item_font = crate::control_text::bar_item_font(callback, ctx);
         runner
             .kernel_mut()

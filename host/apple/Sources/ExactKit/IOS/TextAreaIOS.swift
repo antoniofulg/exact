@@ -55,163 +55,10 @@ enum ResignTrace {
     }
 }
 
-final class TextField: UITextField {
-    /// Where the surface draws it, inside a placed canvas child (PlacedAccessibilityIOS.swift).
-    override var accessibilityFrame: CGRect {
-        get { placedAccessibilityFrame ?? super.accessibilityFrame }
-        set { super.accessibilityFrame = newValue }
-    }
-    override var accessibilityActivationPoint: CGPoint {
-        get { placedActivationPoint(from: super.accessibilityActivationPoint) ?? super.accessibilityActivationPoint }
-        set { super.accessibilityActivationPoint = newValue }
-    }
-    weak var owner: NodeView?
-    #if os(iOS)
-    override var accessibilityDropPointDescriptors: [UIAccessibilityLocationDescriptor]? {
-        get { owner.flatMap { $0.presenter?.dragIn?.dropPoints(of: $0) } ?? super.accessibilityDropPointDescriptors }
-        set { super.accessibilityDropPointDescriptors = newValue }
-    }
-    #endif
-    // A commit that changes no text sends no editing change: a `direction`
-    // that came while it was marked applies here (LLP 1001 §1).
-    override func unmarkText() {
-        super.unmarkText()
-        owner?.applyFieldDirection()
-    }
-    override func resignFirstResponder() -> Bool {
-        let wasFirst = isFirstResponder
-        let resigned = super.resignFirstResponder()
-        if resigned, wasFirst { ResignTrace.resigned(self, node: owner?.id) }
-        return resigned
-    }
-    override func didMoveToWindow() {
-        super.didMoveToWindow()
-        if window == nil {
-            #if os(iOS)
-            owner?.presenter?.editorDetached(self)
-            #endif
-            ResignTrace.detached(self, node: owner?.id)
-        }
-    }
-    /// The hardware key whose handlers ran in `pressesBegan`: UIKit's own
-    /// Backspace or Return for it does not run them again.
-    var heard: String?
-    override func textRect(forBounds bounds: CGRect) -> CGRect { owner?.nativeEditorRect(in: bounds) ?? super.textRect(forBounds: bounds) }
-    override func editingRect(forBounds bounds: CGRect) -> CGRect { owner?.nativeEditorRect(in: bounds) ?? super.editingRect(forBounds: bounds) }
-    override func placeholderRect(forBounds bounds: CGRect) -> CGRect { owner?.nativeEditorRect(in: bounds) ?? super.placeholderRect(forBounds: bounds) }
-    #if !os(tvOS)
-    /// A search field's clear button sits where `UISearchTextField`'s does.
-    override func clearButtonRect(forBounds bounds: CGRect) -> CGRect { owner?.searchChrome?.clearButtonRect(forBounds: bounds) ?? super.clearButtonRect(forBounds: bounds) }
-    #endif
-    override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        let remaining=owner?.pressedControls(presses,down:true) ?? presses
-        if remaining.isEmpty { return }
-        if owner?.editorKeyDown(remaining) == true { return }
-        heard = remaining.first?.key.map(NodeView.keyName)
-        super.pressesBegan(remaining,with:event)
-    }
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        heard = nil
-        let remaining=owner?.pressedControls(presses,down:false) ?? presses
-        if !remaining.isEmpty {owner?.editorKeyUp(remaining); super.pressesEnded(remaining,with:event)}
-    }
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        heard = nil
-        let remaining=owner?.pressedControls(presses,down:false) ?? presses
-        if !remaining.isEmpty {super.pressesCancelled(remaining,with:event)}
-    }
-    override var textInputMode: UITextInputMode? {
-        if owner?.props["emojiPicker"] == "true",
-           let emoji = UITextInputMode.activeInputModes.first(where: { $0.primaryLanguage == "emoji" }) {
-            return emoji
-        }
-        return super.textInputMode
-    }
-    /// UIKit puts the caret at the end as a field takes the focus, which is
-    /// no selection of the person's; one a script set while it had no focus
-    /// is shown instead (x2apps codeedit #2).
-    override func becomeFirstResponder() -> Bool {
-        if owner?.keepsFocus(from: self) == true { return false } // a prevented pointerdown's touch (LLP 1005 §3)
-        #if !os(tvOS)
-        owner?.presenter?.session?.view?.installKeyboardProbe()
-        #endif
-        let selections = owner?.presenter?.fieldSelections
-        let ok = selections?.quietly { super.becomeFirstResponder() } ?? super.becomeFirstResponder()
-        if ok, let owner { selections?.focused(owner) }
-        return ok
-    }
-    override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
-        owner?.presenter?.supersedePress() // composed text, as typed text
-        owner?.presenter?.heldKey(at: owner) // a key on a held node lets its hold go (HeldState.swift)
-        if let selections = owner?.presenter?.fieldSelections {
-            selections.nativeEdit(owner, replacement: markedText ?? "", marked: true) { super.setMarkedText(markedText, selectedRange: selectedRange) }
-        } else { super.setMarkedText(markedText, selectedRange: selectedRange) }
-    }
-    override func insertText(_ text: String) {
-        owner?.presenter?.supersedePress() // typed text, as a key (PressHandoffIOS)
-        owner?.presenter?.heldKey(at: owner) // a key on a held node lets its hold go (HeldState.swift)
-        if let selections = owner?.presenter?.fieldSelections {
-            selections.nativeEdit(owner, replacement: text, marked: markedTextRange != nil) { super.insertText(text) }
-        } else { super.insertText(text) }
-    }
-    override func deleteBackward() {
-        owner?.presenter?.supersedePress()
-        owner?.presenter?.heldKey(at: owner) // a key on a held node lets its hold go (HeldState.swift)
-        if heard != "Backspace", let owner, !owner.disabled, owner.presenter?.keyDown(at: owner, "Backspace") == true { return }
-        if let selections = owner?.presenter?.fieldSelections {
-            selections.nativeEdit(owner, replacement: "", marked: markedTextRange != nil) { super.deleteBackward() }
-        } else { super.deleteBackward() }
-    }
-    // DOM's clipboard events, before the field's own (Clipboard.swift).
-    override func copy(_ sender: Any?) { NodeView.fieldEdit(owner, #selector(NodeView.copy(_:))) { super.copy(sender) } }
-    override func cut(_ sender: Any?) { NodeView.fieldEdit(owner, #selector(NodeView.cut(_:))) { super.cut(sender) } }
-    #if os(iOS)
-    /// The pasteboard `canPerformAction` and `paste` inspect; nil uses `UIPasteboard.general`.
-    var pasteboard: UIPasteboard?
-    private var forwardingPaste = false
-    override func paste(_ sender: Any?) { performPaste(#selector(paste(_:)), sender: sender) }
-    override func pasteAndMatchStyle(_ sender: Any?) { performPaste(#selector(pasteAndMatchStyle(_:)), sender: sender) }
-    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
-        if let owner, owner.fieldIsEditable {
-            if owner.pastesFiles(action, on: pasteboard) { return true }
-        } else if isEnabled, owner?.pastesDeclaredAttachment(action, on: pasteboard) == true {
-            return false
-        }
-        return super.canPerformAction(action, withSender: sender)
-    }
-    private func performPaste(_ action: Selector, sender: Any?) {
-        // Drop re-entry from an embedder target that redirects the forwarded attachment back to this field.
-        guard !forwardingPaste else { return }
-        if let owner, !owner.fieldIsEditable, owner.clipboardHearer(#selector(NodeView.paste(_:))) != nil {
-            let board = pasteboard ?? .general
-            // `canPerformAction` cannot separate `UIPasteboard.urls = [file]` from a web link
-            // without reading values. Decide at the paste itself, forwarding any attachment up
-            // the responder chain as declining `canPerformAction` would have.
-            let claim = NodeView.pasteClaim(board)
-            if !claim.urls.isEmpty || claim.png != nil {
-                if let target = next?.target(forAction: action, withSender: sender), (target as AnyObject) !== self {
-                    forwardingPaste = true
-                    defer { forwardingPaste = false }
-                    UIApplication.shared.sendAction(action, to: target, from: sender, for: nil)
-                }
-                return
-            }
-            NodeView.fieldEdit(owner, #selector(NodeView.paste(_:)), board: board, files: []) {
-                if super.canPerformAction(#selector(paste(_:)), withSender: sender) { super.paste(sender) }
-            }
-            return
-        }
-        NodeView.fieldEdit(owner, #selector(NodeView.paste(_:)), board: pasteboard) {
-            if super.canPerformAction(#selector(paste(_:)), withSender: sender) { super.paste(sender) }
-        }
-    }
-    #else
-    override func paste(_ sender: Any?) {
-        NodeView.fieldEdit(owner, #selector(NodeView.paste(_:))) {
-            if super.canPerformAction(#selector(paste(_:)), withSender: sender) { super.paste(sender) }
-        }
-    }
-    #endif
+/// Reference box so `UITextView(usingTextLayoutManager:)` leaves zeroed `nil` state.
+final class ScriptedPressSelection {
+    let selection: FieldSelection
+    init(_ selection: FieldSelection) { self.selection = selection }
 }
 
 package final class TextArea: UITextView {
@@ -285,7 +132,9 @@ package final class TextArea: UITextView {
         return owner.presenter?.keyDown(at: owner, name) == true
     }
     /// The Markdown styler when `markup="markdown"` (LLP 1045 D5).
-    package var markup: MarkdownEditing?
+    package var markup: MarkdownEditing? {
+        didSet { (textContainer as? TextAreaContainer)?.markup = markup }
+    }
     /// A plain textarea's painted decorations (LLP 1114.007).
     var decorations: FieldDecorations?
     /// An edit is under way: the selection it moves is the edit's, not the
@@ -293,6 +142,74 @@ package final class TextArea: UITextView {
     var changingText = false
     /// The host is moving the caret across a hidden link destination.
     var placingCaret = false
+    /// A selection the app sets is going in (`NodeView.showSelection`): it
+    /// is no press's, whatever `pressing` says.
+    var settingScriptSelection = false
+    /// The accepted selection (range and direction) the app set during the
+    /// press (a select on focus): the press's end keeps or restores it after
+    /// UIKit places the focusing tap's caret.
+    var scriptedDuringPress: ScriptedPressSelection?
+    /// Whether the press in progress gave this field focus: UIKit's collapsed
+    /// tap caret placement during a focusing press must not clear `scriptedDuringPress`.
+    var focusingPress = false
+    /// Whether `super.becomeFirstResponder()` is running: UIKit may adjust the
+    /// selection before the tap gesture places the caret.
+    var becomingFirstResponder = false
+    /// Whether UIKit has already placed the single collapsed tap caret of a
+    /// focusing press outside `becomeFirstResponder`. A subsequent collapsed
+    /// caret move (e.g., a loupe drag) clears `scriptedDuringPress`.
+    var focusingTapPlacedCaret = false
+    /// Whether `touchesBegan` ran on this text view for the current press (false
+    /// when only `PointerRecognizer` saw the touch, or once typing ended placement).
+    var pressReachedView = false
+    /// Whether a touch/press contact is active on this field (Markdown or plain).
+    private var touchPressing = false
+    /// Whether the press has held a `UITouch`: only then can its touches end
+    /// unseen. A press begun with no touch lasts until it is told it ended.
+    private var pressSawTouch = false
+    /// The window where this field's active press began, kept weakly so a
+    /// press that detaches the field still flushes its window.
+    private weak var pressWindow: UIWindow?
+    var activePressWindow: UIWindow? { pressWindow ?? window }
+    /// The window this field's deferred blur waits on.
+    private(set) weak var deferredBlurWindow: UIWindow?
+    /// Non-modifier hardware keys currently held down on this field.
+    /// Optional so `UITextView(usingTextLayoutManager:)` leaves zeroed `nil` state.
+    private var activeKeyPresses: NSHashTable<UIPress>?
+    /// A hardware key handler (`pressesBegan`/`pressesChanged`) is running.
+    var handlingKeyPress = false
+    /// A touch handler (`touchesBegan`/`Moved`/`Ended`/`Cancelled`) is running.
+    var handlingTouchEvent = false
+    /// The most recent selection move during the active touch came from a
+    /// hardware key rather than touch placement: release preserves it.
+    var keyMovedDuringPress = false
+    var hasActiveKeyPress: Bool {
+        if handlingKeyPress { return true }
+        guard let table = activeKeyPresses else { return false }
+        for press in table.allObjects {
+            if press.phase == .ended || press.phase == .cancelled {
+                table.remove(press)
+                continue
+            }
+            return true
+        }
+        return false
+    }
+    private static func isModifierKey(_ code: UIKeyboardHIDUsage) -> Bool {
+        switch code {
+        case .keyboardLeftControl, .keyboardLeftShift, .keyboardLeftAlt, .keyboardLeftGUI,
+             .keyboardRightControl, .keyboardRightShift, .keyboardRightAlt, .keyboardRightGUI,
+             .keyboardCapsLock, .keyboardLockingCapsLock:
+            return true
+        default:
+            return false
+        }
+    }
+    /// Whether a press-end completion is queued on the main queue: a new tap
+    /// arriving before it runs supersedes the prior press rather than joining it.
+    private var pressEndPending = false
+    /// Blur restyle/reflow is held while an active press runs.
+    private var deferredBlur = false
     /// An input method is marking text: its edit stays the platform's.
     var markingText = false
     /// The Markdown editor's selection as last seen, which a person's next
@@ -331,17 +248,113 @@ package final class TextArea: UITextView {
     package override func setMarkedText(_ markedText: String?, selectedRange: NSRange) {
         owner?.presenter?.supersedePress() // composed text, as typed text
         owner?.presenter?.heldKey(at: owner) // a key on a held node lets its hold go (HeldState.swift)
-        // A composition that starts over a selection holding a hidden link
-        // destination first deletes what the selection shows, as the editor
-        // deletes it, and then composes at the caret.
-        if let markup, !markup.applying, markedTextRange == nil, self.selectedRange.length > 0, let owner,
-           let rewrite = markup.rewrite(self.selectedRange, with: "", caret: nil, in: textStorage) {
-            // The app hears the deletion as its own input first.
-            let fields = owner.presenter?.fieldSelections, range = self.selectedRange
-            let heard = fields.map { fields in fields.withIntent(owner, "deleteByComposition") {
-                fields.shouldEdit(owner, range: range, replacement: "", marked: false)
-            } } ?? true
-            if heard { owner.applyMarkup(rewrite, in: self, markup) }
+        // A composition that starts over a selection holding hidden source
+        // first deletes what the selection shows, as the editor deletes it,
+        // and then composes at the resulting caret; over kept source alone
+        // it composes where text typed there lands (`MarkdownEditing.rewrite`).
+        // The deletion's `input` callback may move the selection over more
+        // hidden source, so the live selection is revalidated before
+        // `super.setMarkedText`.
+        if takesEdits, markup != nil, markedTextRange == nil, let owner {
+            let marked = markedText ?? ""
+            let fields = owner.presenter?.fieldSelections
+            let allowsLimit = { (removed: Int) in
+                assert(removed <= self.textStorage.length)
+                return fields?.replacing.contains(owner.id) == true
+                    || TextInputLimit.allows(length: self.textStorage.length - removed, replacing: 0, with: marked.utf16.count, props: owner.props)
+            }
+            var revalidated = false
+            var completed = false
+            for _ in 0..<8 {
+                let range = self.selectedRange
+                guard takesEdits, owner.textArea === self, markedTextRange == nil,
+                      range.location != NSNotFound, NSMaxRange(range) <= textStorage.length else {
+                    fields?.inputDetails[owner.id] = nil
+                    return
+                }
+                guard let active = self.markup else {
+                    if revalidated, !allowsLimit(range.length) { fields?.inputDetails[owner.id] = nil; return }
+                    completed = true
+                    break
+                }
+                guard !active.applying else {
+                    if revalidated { fields?.inputDetails[owner.id] = nil; return }
+                    completed = true
+                    break
+                }
+                if !revalidated, range.length == 0 { completed = true; break }
+                guard let rewrite = active.rewrite(range, with: marked, selection: range, intent: .replace, in: textStorage) else {
+                    if revalidated, !allowsLimit(range.length) { fields?.inputDetails[owner.id] = nil; return }
+                    completed = true
+                    break
+                }
+                let before = textStorage.string
+                let removed = rewrite.edits.reduce(0) { $0 + $1.range.length }
+                guard allowsLimit(removed) else { fields?.inputDetails[owner.id] = nil; return }
+                if rewrite.edits.contains(where: { $0.range.length > 0 }) {
+                    // The app hears the deletion as its own input first.
+                    let heard = fields.map { fields in fields.withIntent(owner, "deleteByComposition") {
+                        fields.shouldEdit(owner, range: range, replacement: "", marked: false)
+                    } } ?? true
+                    guard heard else { return }
+                    // `beforeinput` may have changed `maxlength`, editability, markup mode, selection, or source UTF-16
+                    // units: the edit is worked out again from the live field.
+                    let liveRange = self.selectedRange
+                    guard takesEdits, owner.textArea === self, markedTextRange == nil,
+                          textStorage.string.utf16.elementsEqual(before.utf16),
+                          liveRange.location != NSNotFound, NSMaxRange(liveRange) <= textStorage.length else {
+                        fields?.inputDetails[owner.id] = nil
+                        return
+                    }
+                    var liveRewrite: MarkupRewrite?
+                    if let active = self.markup {
+                        guard !active.applying else { fields?.inputDetails[owner.id] = nil; return }
+                        liveRewrite = active.rewrite(liveRange, with: marked, selection: liveRange, intent: .replace, in: textStorage)
+                    }
+                    if let liveRewrite, let active = self.markup {
+                        let liveRemoved = liveRewrite.edits.reduce(0) { $0 + $1.range.length }
+                        guard allowsLimit(liveRemoved) else { fields?.inputDetails[owner.id] = nil; return }
+                        if liveRewrite.edits.contains(where: { $0.range.length > 0 }) {
+                            let deletion = MarkupRewrite(edits: liveRewrite.edits.map { ($0.range, "") }, caret: liveRewrite.edits.first?.range.location)
+                            owner.applyMarkup(deletion, in: self, active)
+                            revalidated = true
+                            continue
+                        } else if let place = liveRewrite.edits.first?.range.location {
+                            fields?.inputDetails[owner.id] = nil
+                            placingCaret = true
+                            self.selectedRange = NSRange(location: place, length: 0)
+                            markupSelection = self.selectedRange
+                            markupLength = textStorage.length
+                            placingCaret = false
+                            revalidated = true
+                            continue
+                        } else {
+                            fields?.inputDetails[owner.id] = nil
+                            return
+                        }
+                    } else {
+                        // Markdown turned off, or no hidden source left under the live
+                        // selection: the composition replaces it natively.
+                        fields?.inputDetails[owner.id] = nil
+                        guard allowsLimit(liveRange.length) else { return }
+                        completed = true
+                        break
+                    }
+                } else if let place = rewrite.edits.first?.range.location {
+                    placingCaret = true
+                    self.selectedRange = NSRange(location: place, length: 0)
+                    markupSelection = self.selectedRange
+                    markupLength = textStorage.length
+                    placingCaret = false
+                    revalidated = true
+                    continue
+                } else {
+                    // Empty marked text over kept source alone changes nothing.
+                    fields?.inputDetails[owner.id] = nil
+                    return
+                }
+            }
+            if !completed { fields?.inputDetails[owner.id] = nil; return }
         }
         markingText = true
         defer { markingText = false }
@@ -364,13 +377,26 @@ package final class TextArea: UITextView {
         // text-view delegate before insertion. Handle a plain Return here,
         // the app's `beforeinput` first; the command's own native insertion
         // bypasses through `applying`.
-        if text == "\n", let editor = markup, !editor.applying, markedTextRange == nil, let owner {
-            let line = { if !owner.formatMarkup("newline", selection: self.selectedRange) { super.insertText(text) } }
-            if let selections = owner.presenter?.fieldSelections { selections.nativeEdit(owner, replacement: text, marked: false, line) } else { line() }
+        if text == "\n", takesEdits, let editor = markup, !editor.applying, markedTextRange == nil, let owner {
+            let line = {
+                if !owner.formatMarkup("newline", selection: self.selectedRange),
+                   self.markup == nil, owner.textArea === self, self.takesEdits {
+                    if owner.presenter?.fieldSelections.replacing.contains(owner.id) == true
+                        || TextInputLimit.allows(self.text ?? "", range: self.selectedRange, replacement: text, props: owner.props) {
+                        super.insertText(text)
+                    } else {
+                        owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+                    }
+                }
+            }
+            if let selections = owner.presenter?.fieldSelections {
+                selections.nativeEdit(owner, replacement: text, marked: false, stands: { [weak self, weak owner] in owner?.textArea === self }, line)
+            } else { line() }
             return
         }
+        if performMarkupKeyInput(with: text, intent: .replace) { return }
         if let selections = owner?.presenter?.fieldSelections {
-            selections.nativeEdit(owner, replacement: text, marked: markedTextRange != nil) { if !rewritesSelection(with: text) { super.insertText(text) } }
+            selections.nativeEdit(owner, replacement: text, marked: markedTextRange != nil) { super.insertText(text) }
         } else { super.insertText(text) }
     }
 
@@ -379,23 +405,88 @@ package final class TextArea: UITextView {
         owner?.presenter?.heldKey(at: owner) // a key on a held node lets its hold go, a deletion that changes nothing included (HeldState.swift)
         if softwareKeyPrevented("Backspace") { return }
         crossHidden(backward: true)
+        if performMarkupKeyInput(with: "", intent: .deleteBackward) { return }
         if let selections = owner?.presenter?.fieldSelections {
-            selections.nativeEdit(owner, replacement: "", marked: markedTextRange != nil) { if !rewritesSelection(with: "") { super.deleteBackward() } }
+            selections.nativeEdit(owner, replacement: "", marked: markedTextRange != nil) { super.deleteBackward() }
         } else { super.deleteBackward() }
     }
-    /// The Markdown editor's edit in place of typing or deleting at a
-    /// selection that holds hidden source (LLP 1045 D5); UIKit's key input
-    /// need not ask the delegate first.
-    private func rewritesSelection(with text: String) -> Bool {
-        guard let markup, !markup.applying, markedTextRange == nil, let owner else { return false }
-        // A Backspace at a caret deletes the grapheme before it.
-        var range = selectedRange, caret: Int?
-        if text.isEmpty, range.length == 0, range.location > 0 {
-            caret = range.location
-            range = (self.text as NSString).rangeOfComposedCharacterSequence(at: range.location - 1)
+    /// Directional deletion intent for a UIKit delegate replacement.
+    func deleteIntent(for range: NSRange, replacement text: String) -> MarkupEditIntent {
+        guard text.isEmpty, selectedRange.length == 0, range.length > 0 else { return .replace }
+        if heard == "Delete", range.location == selectedRange.location { return .deleteForward }
+        if NSMaxRange(range) == selectedRange.location { return .deleteBackward }
+        return .replace
+    }
+    /// Handles Markdown `insertText`/`deleteBackward` (LLP 1045 D5), since
+    /// UIKit's key input need not ask the delegate first. Checks `maxlength`
+    /// before `beforeinput`, then recomputes the edit and limit from the live
+    /// selection after `beforeinput` returns so selection moves take effect.
+    private func performMarkupKeyInput(with text: String, intent: MarkupEditIntent) -> Bool {
+        guard takesEdits, let markup, !markup.applying, markedTextRange == nil, let owner else { return false }
+        let targetRange = { () -> NSRange in
+            var range = self.selectedRange
+            // A Backspace at a caret deletes the grapheme before it.
+            if intent == .deleteBackward, text.isEmpty, range.length == 0, range.location > 0 {
+                range = ((self.text ?? "") as NSString).rangeOfComposedCharacterSequence(at: range.location - 1)
+            }
+            return range
         }
-        guard let rewrite = markup.rewrite(range, with: text, caret: caret, in: textStorage) else { return false }
-        owner.applyMarkup(rewrite, in: self, markup)
+        let replacing = { owner.presenter?.fieldSelections.replacing.contains(owner.id) == true }
+        let initialRange = targetRange()
+        if let initial = markup.rewrite(initialRange, with: text, selection: selectedRange, intent: intent, in: textStorage) {
+            guard replacing() || TextInputLimit.allows(length: textStorage.length, rewrite: initial, props: owner.props) else { return true }
+        } else {
+            guard replacing() || TextInputLimit.allows(self.text ?? "", range: initialRange, replacement: text, props: owner.props) else { return true }
+        }
+        let before = textStorage.string
+        let apply = {
+            guard self.takesEdits, owner.textArea === self, self.markedTextRange == nil,
+                  self.textStorage.string.utf16.elementsEqual(before.utf16) else {
+                owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+                return
+            }
+            if let active = self.markup {
+                guard !active.applying else {
+                    owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+                    return
+                }
+                if intent == .deleteBackward, text.isEmpty { self.crossHidden(backward: true) }
+                let liveRange = targetRange()
+                if let rewrite = active.rewrite(liveRange, with: text, selection: self.selectedRange, intent: intent, in: self.textStorage) {
+                    guard replacing() || TextInputLimit.allows(length: self.textStorage.length, rewrite: rewrite, props: owner.props) else {
+                        owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+                        return
+                    }
+                    owner.applyMarkup(rewrite, in: self, active)
+                    return
+                }
+            }
+            let liveRange = targetRange()
+            guard replacing() || TextInputLimit.allows(self.text ?? "", range: liveRange, replacement: text, props: owner.props) else {
+                owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+                return
+            }
+            if intent == .deleteBackward, text.isEmpty {
+                guard liveRange.length > 0 else {
+                    owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+                    return
+                }
+                self.changingText = true
+                defer { self.changingText = false }
+                super.deleteBackward()
+            } else if !text.isEmpty || liveRange.length > 0 {
+                self.changingText = true
+                defer { self.changingText = false }
+                super.insertText(text)
+            } else {
+                owner.presenter?.fieldSelections.inputDetails[owner.id] = nil
+            }
+        }
+        if let selections = owner.presenter?.fieldSelections {
+            selections.nativeEdit(owner, replacement: text, marked: false, stands: { [weak self, weak owner] in owner?.textArea === self }, apply)
+        } else {
+            apply()
+        }
         return true
     }
 
@@ -407,15 +498,32 @@ package final class TextArea: UITextView {
            key.keyCode == .keyboardLeftArrow || key.keyCode == .keyboardRightArrow {
             crossHidden(backward: key.keyCode == .keyboardLeftArrow)
         }
+        let nonModifier = remaining.filter { press in press.key.map { !Self.isModifierKey($0.keyCode) } ?? false }
+        if !nonModifier.isEmpty {
+            if activeKeyPresses == nil { activeKeyPresses = .weakObjects() }
+            for press in nonModifier { activeKeyPresses?.add(press) }
+        }
+        let wasKey = handlingKeyPress
+        if !nonModifier.isEmpty { handlingKeyPress = true }
+        defer { handlingKeyPress = wasKey }
         super.pressesBegan(remaining,with:event)
+    }
+    package override func pressesChanged(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
+        let hasNonModifier = presses.contains { press in press.key.map { !Self.isModifierKey($0.keyCode) } ?? false }
+        let wasKey = handlingKeyPress
+        if hasNonModifier { handlingKeyPress = true }
+        defer { handlingKeyPress = wasKey }
+        super.pressesChanged(presses, with: event)
     }
     package override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         heard = nil
+        for press in presses { activeKeyPresses?.remove(press) }
         let remaining=owner?.pressedControls(presses,down:false) ?? presses
         if !remaining.isEmpty {owner?.editorKeyUp(remaining); super.pressesEnded(remaining,with:event)}
     }
     package override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
         heard = nil
+        for press in presses { activeKeyPresses?.remove(press) }
         let remaining=owner?.pressedControls(presses,down:false) ?? presses
         if !remaining.isEmpty {super.pressesCancelled(remaining,with:event)}
     }
@@ -425,18 +533,380 @@ package final class TextArea: UITextView {
         owner?.presenter?.session?.view?.installKeyboardProbe()
         #endif
         let wasFirst = isFirstResponder
+        let wasDeferredBlur = deferredBlur
+        let focusing = !wasFirst && touchPressing && markup != nil
+        if focusing { focusingPress = true }
+        becomingFirstResponder = true
         let focused = super.becomeFirstResponder()
+        becomingFirstResponder = false
+        if focused, isFirstResponder, wasDeferredBlur {
+            clearDeferredBlur()
+            if !touchPressing { markup?.pressing = false }
+        }
         // Read-only selection has no editing-began delegate callback.
-        if focused, !wasFirst, isFirstResponder, let owner {
+        if !focused || !isFirstResponder {
+            if focusing { focusingPress = false }
+        } else if !wasFirst, let owner {
             owner.presenter?.focus(owner.id)
         }
+        if focused, !wasFirst, markup?.pressing == false { owner?.restyleMarkup() }
         return focused
+    }
+    /// `PointerRecognizer` is about to dispatch `pointerdown` for `touch` on
+    /// this field, before UIKit delivers `touchesBegan` to the text view:
+    /// freeze syntax reveal (on Markdown fields) and hold blur reflow on other
+    /// Markdown fields so a `pointerdown` handler cannot shift text under the
+    /// finger before UIKit places the tap.
+    func earlyPressBegan(_ touch: UITouch) {
+        let newPress = !touchPressing || pressEndPending
+        pressEndPending = false
+        pressGeneration &+= 1
+        if newPress {
+            scriptedDuringPress = nil
+            focusingPress = false
+            focusingTapPlacedCaret = false
+            pressReachedView = false
+            keyMovedDuringPress = false
+        }
+        pressSawTouch = true
+        touchPressing = true
+        if let win = self.window ?? touch.window { pressWindow = win }
+        markup?.pressing = true
+        WindowPresses.shared.addPressingArea(self)
+        if earlyPressTouches == nil { earlyPressTouches = .weakObjects() }
+        earlyPressTouches?.add(touch)
+    }
+    /// `PointerRecognizer` finished or cancelled `touch`: drop it from the
+    /// early-press set and schedule thaw when no live field touch or gesture
+    /// still holds the press (covering touches the view never receives).
+    func earlyPressEnded(_ touch: UITouch) {
+        earlyPressTouches?.remove(touch)
+        guard touchPressing else { return }
+        // Register any active gesture on the departing touch (such as a
+        // selection handle or loupe) when the text view itself never saw it.
+        attachPressGestures(from: [touch])
+        pruneFinishedGestures()
+        if pressHeldBy != nil || hasLiveFieldTouch(excluding: [], event: nil) {
+            pressEndPending = false
+            return
+        }
+        schedulePressEnd()
+    }
+    // A touch on the field is a press (`MarkdownEditing.pressing` and blur
+    // deferral hold) until the turn after its last finger lifts: UIKit's text
+    // interaction places a tap's caret as the touch ends, after the field hears it.
+    package override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let newPress = !touchPressing || pressEndPending
+        pressEndPending = false
+        pressGeneration &+= 1
+        if newPress {
+            scriptedDuringPress = nil
+            focusingPress = false
+            focusingTapPlacedCaret = false
+            keyMovedDuringPress = false
+            pressSawTouch = false
+        } else if !focusingPress {
+            // A `pointerdown` handler's selection on an already-focused field
+            // yields once the text view itself receives the touch.
+            scriptedDuringPress = nil
+        }
+        pressReachedView = true
+        touchPressing = true
+        if let win = self.window ?? touches.first?.window { pressWindow = win }
+        markup?.pressing = true
+        WindowPresses.shared.addPressingArea(self)
+        if pressTouches == nil { pressTouches = .weakObjects() }
+        for touch in touches where touch.view == nil || touch.view?.isDescendant(of: self) == true {
+            pressTouches?.add(touch)
+            pressSawTouch = true
+        }
+        let wasTouch = handlingTouchEvent
+        handlingTouchEvent = true
+        defer { handlingTouchEvent = wasTouch }
+        super.touchesBegan(touches, with: event)
+    }
+    package override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wasTouch = handlingTouchEvent
+        handlingTouchEvent = true
+        defer { handlingTouchEvent = wasTouch }
+        super.touchesMoved(touches, with: event)
+    }
+    package override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wasTouch = handlingTouchEvent
+        handlingTouchEvent = true
+        super.touchesEnded(touches, with: event)
+        handlingTouchEvent = wasTouch
+        touchesLeft(touches, event)
+    }
+    package override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent?) {
+        let wasTouch = handlingTouchEvent
+        handlingTouchEvent = true
+        super.touchesCancelled(touches, with: event)
+        handlingTouchEvent = wasTouch
+        touchesLeft(touches, event)
+    }
+    /// Monotonic counter incremented on every press start so a queued
+    /// press-end from an earlier tap cannot clear a newer press.
+    private var pressGeneration: UInt64 = 0
+    /// Live touches `PointerRecognizer` froze ahead of `touchesBegan`.
+    /// Optional so `UITextView(usingTextLayoutManager:)` leaves zeroed `nil` state.
+    private var earlyPressTouches: NSHashTable<UITouch>?
+    /// Live touches that began on this field and have not yet left it.
+    /// Optional so `UITextView(usingTextLayoutManager:)` (whose factory init
+    /// bypasses Swift stored-property initializers) leaves zeroed `nil` state.
+    private var pressTouches: NSHashTable<UITouch>?
+    /// The gestures that cancelled the press's touches and still track its
+    /// finger, as the loupe's does.
+    private var pressHeldBy: [UIGestureRecognizer]?
+    var hasActivePressGesture: Bool { pressHeldBy != nil }
+    deinit {
+        guard let held = pressHeldBy else { return }
+        for g in held { g.removeTarget(self, action: #selector(pressGestureChanged(_:))) }
+    }
+    private func attachPressGestures(from touches: some Sequence<UITouch>) {
+        var held = pressHeldBy ?? []
+        for touch in touches where touch.view?.isDescendant(of: self) == true {
+            for g in touch.gestureRecognizers ?? [] where g.state == .began || g.state == .changed {
+                if held.contains(where: { $0 === g }) { continue }
+                g.addTarget(self, action: #selector(pressGestureChanged(_:)))
+                held.append(g)
+            }
+        }
+        pressHeldBy = held.isEmpty ? nil : held
+        if pressHeldBy != nil, focusingTapPlacedCaret { scriptedDuringPress = nil }
+    }
+    private func pruneFinishedGestures() {
+        guard var held = pressHeldBy else { return }
+        held.removeAll { g in
+            let active = g.state == .began || g.state == .changed
+            if !active { g.removeTarget(self, action: #selector(pressGestureChanged(_:))) }
+            return !active
+        }
+        pressHeldBy = held.isEmpty ? nil : held
+    }
+    private func heldByWatchedGesture(_ touch: UITouch) -> Bool {
+        guard let held = pressHeldBy else { return false }
+        return (touch.gestureRecognizers ?? []).contains { g in
+            (g.state == .began || g.state == .changed) && held.contains(where: { $0 === g })
+        }
+    }
+    private func hasLiveFieldTouch(excluding ended: Set<UITouch>, event: UIEvent?) -> Bool {
+        for touch in earlyPressTouches?.allObjects ?? [] {
+            let gone = ended.contains(touch) || touch.phase == .ended || touch.phase == .cancelled
+            let outside = touch.view != nil && touch.view?.isDescendant(of: self) == false
+            if gone || outside { earlyPressTouches?.remove(touch); continue }
+            if !heldByWatchedGesture(touch) { return true }
+        }
+        for touch in pressTouches?.allObjects ?? [] {
+            let gone = ended.contains(touch) || touch.phase == .ended || touch.phase == .cancelled
+            let outside = touch.view != nil && touch.view?.isDescendant(of: self) == false
+            if gone || outside { pressTouches?.remove(touch); continue }
+            if !heldByWatchedGesture(touch) { return true }
+        }
+        #if !os(tvOS)
+        if isMultipleTouchEnabled {
+            let others = (event?.allTouches ?? []).subtracting(ended)
+            for touch in others where touch.phase != .ended && touch.phase != .cancelled {
+                if let view = touch.view, view.isDescendant(of: self), !heldByWatchedGesture(touch) { return true }
+            }
+        }
+        #endif
+        return false
+    }
+    /// Whether this field still holds a touch press. A press whose touches all
+    /// ended or went away without telling the field (a menu taking the tap) is
+    /// retired here instead; `restyle` thaws its reveal unless a blur waits on it.
+    func hasLiveTouchPress(restyle: Bool = true) -> Bool {
+        guard touchPressing else { return false }
+        if pressEndPending { return true }
+        pruneFinishedGestures()
+        if pressHeldBy != nil { return true }
+        let detached = pressWindow != nil && window !== pressWindow
+        let deadTouches = pressSawTouch && !hasLiveFieldTouch(excluding: [], event: nil)
+        guard detached || deadTouches else { return true }
+        touchPressing = false
+        pressSawTouch = false
+        pressGeneration &+= 1
+        pressWindow = nil
+        earlyPressTouches?.removeAllObjects()
+        pressTouches?.removeAllObjects()
+        scriptedDuringPress = nil
+        focusingPress = false
+        focusingTapPlacedCaret = false
+        pressReachedView = false
+        keyMovedDuringPress = false
+        WindowPresses.shared.removePressingArea(self)
+        if restyle, !deferredBlur, let markup, markup.pressing {
+            markup.pressing = false
+            owner?.restyleMarkup(selectionMoved: isFirstResponder)
+        }
+        return false
+    }
+    /// `touches` left the field: the press goes on while another finger is
+    /// down on it, or while a gesture that took them goes on.
+    func touchesLeft(_ touches: Set<UITouch>, _ event: UIEvent?) {
+        guard touchPressing else { return }
+        for touch in touches {
+            pressTouches?.remove(touch)
+            earlyPressTouches?.remove(touch)
+        }
+        let others = (event?.allTouches ?? []).subtracting(touches)
+        // Attach active gestures before checking other live fingers, so a
+        // touch cancelled by a gesture while a second finger is down is
+        // watched immediately and ignored when the second finger later lifts.
+        attachPressGestures(from: touches)
+        attachPressGestures(from: others)
+        pruneFinishedGestures()
+        if pressHeldBy != nil || hasLiveFieldTouch(excluding: touches, event: event) {
+            pressEndPending = false
+            return
+        }
+        schedulePressEnd()
+    }
+    /// The window heard a lift this field did not: the press ends if no
+    /// touch on the field or gesture that took one is left.
+    func pressLiftedUnheard() {
+        guard touchPressing else { return }
+        pruneFinishedGestures()
+        guard pressHeldBy == nil, !hasLiveFieldTouch(excluding: [], event: nil) else { return }
+        schedulePressEnd()
+    }
+    @objc func pressGestureChanged(_ g: UIGestureRecognizer) {
+        guard g.state == .ended || g.state == .cancelled || g.state == .failed else { return }
+        g.removeTarget(self, action: #selector(pressGestureChanged(_:)))
+        if var held = pressHeldBy {
+            held.removeAll { $0 === g }
+            pressHeldBy = held.isEmpty ? nil : held
+        }
+        pruneFinishedGestures()
+        guard touchPressing, pressHeldBy == nil, !hasLiveFieldTouch(excluding: [], event: nil) else { return }
+        schedulePressEnd()
+    }
+    private func schedulePressEnd() {
+        guard !pressEndPending else { return }
+        pressEndPending = true
+        let generation = pressGeneration
+        DispatchQueue.main.async { [weak self] in
+            guard let self, pressGeneration == generation else { return }
+            pressEndPending = false
+            guard touchPressing,
+                  pressHeldBy == nil,
+                  !hasLiveFieldTouch(excluding: [], event: nil) else { return }
+            let scripted = scriptedDuringPress?.selection
+            let reachedView = pressReachedView
+            let keyMoved = keyMovedDuringPress
+            scriptedDuringPress = nil
+            focusingPress = false
+            focusingTapPlacedCaret = false
+            pressReachedView = false
+            keyMovedDuringPress = false
+            if let markup, reachedView, isFirstResponder, markedTextRange == nil, !keyMoved {
+                if let scripted, scripted.end <= textStorage.length {
+                    placingCaret = true
+                    markupSelection = scripted.range
+                    markupLength = textStorage.length
+                    if let owner, let fields = owner.presenter?.fieldSelections {
+                        fields.restoreScripted(owner, scripted)
+                    } else if selectedRange != scripted.range {
+                        selectedRange = scripted.range
+                    }
+                    placingCaret = false
+                    markup.bookmark = selectedRange
+                } else {
+                    let live = selectedRange
+                    let placed = markup.place(live, from: nil, in: textStorage, press: true)
+                    if placed != live {
+                        placingCaret = true
+                        markupSelection = placed
+                        selectedRange = placed
+                        placingCaret = false
+                    }
+                }
+            }
+            touchPressing = false
+            pressSawTouch = false
+            let pressWin = activePressWindow
+            pressWindow = nil
+            WindowPresses.shared.removePressingArea(self)
+            if deferredBlur {
+                if !WindowPresses.shared.hasActivePress(in: deferredBlurWindow ?? pressWin ?? window) {
+                    clearDeferredBlur()
+                    markup?.pressing = false
+                    if markup != nil { owner?.restyleMarkup() }
+                }
+            } else {
+                markup?.pressing = false
+                if markup != nil { owner?.restyleMarkup(selectionMoved: true) }
+            }
+            WindowPresses.shared.flushDeferredBlurs(in: pressWin ?? window)
+        }
+    }
+    func flushDeferredBlur() {
+        guard deferredBlur else { return }
+        clearDeferredBlur()
+        guard !isFirstResponder, let markup else { return }
+        pressGeneration &+= 1
+        markup.pressing = false
+        owner?.restyleMarkup()
+    }
+    func clearDeferredBlur() {
+        deferredBlur = false
+        deferredBlurWindow = nil
+        WindowPresses.shared.removeDeferredBlur(self)
     }
     package override func resignFirstResponder() -> Bool {
         let wasFirst = isFirstResponder
         if wasFirst, markedTextRange == nil { markup?.bookmark = selectedRange }
         let resigned = super.resignFirstResponder()
         if resigned, wasFirst { ResignTrace.resigned(self, node: owner?.id) }
+        if resigned, wasFirst {
+            activeKeyPresses?.removeAllObjects()
+            keyMovedDuringPress = false
+            if let markup {
+                scriptedDuringPress = nil
+                focusingPress = false
+                focusingTapPlacedCaret = false
+                pressReachedView = false
+                if hasLiveTouchPress(restyle: false) {
+                    // Keep this field's own active contact registered across
+                    // resignation; `schedulePressEnd()` collapses on release.
+                    deferredBlur = true
+                    deferredBlurWindow = window ?? pressWindow
+                    markup.pressing = true
+                    WindowPresses.shared.addDeferredBlur(self)
+                } else if WindowPresses.shared.hasActivePress(in: window, excluding: self) {
+                    pressEndPending = false
+                    pressGeneration &+= 1
+                    deferredBlur = true
+                    deferredBlurWindow = window
+                    let generation = pressGeneration
+                    markup.pressing = true
+                    WindowPresses.shared.addDeferredBlur(self)
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self, deferredBlur, pressGeneration == generation else { return }
+                        if WindowPresses.shared.hasActivePress(in: deferredBlurWindow ?? window) || hasLiveTouchPress(restyle: false) { return }
+                        flushDeferredBlur()
+                    }
+                } else {
+                    let pressWin = activePressWindow
+                    pressEndPending = false
+                    pressSawTouch = false
+                    pressGeneration &+= 1
+                    pressWindow = nil
+                    earlyPressTouches?.removeAllObjects()
+                    pressTouches?.removeAllObjects()
+                    if let held = pressHeldBy {
+                        for g in held { g.removeTarget(self, action: #selector(pressGestureChanged(_:))) }
+                        pressHeldBy = nil
+                    }
+                    WindowPresses.shared.removePressingArea(self)
+                    clearDeferredBlur()
+                    markup.pressing = false
+                    owner?.restyleMarkup()
+                    WindowPresses.shared.flushDeferredBlurs(in: pressWin ?? window)
+                }
+            }
+        }
         // UITextView's editing delegate omits read-only selection sessions.
         // They still blur in HTML, and the app must be able to remove its
         // transient selection surface after focus moves elsewhere.
@@ -455,6 +925,28 @@ package final class TextArea: UITextView {
     package override func didMoveToWindow() {
         super.didMoveToWindow()
         if window == nil {
+            let leftWindow = pressWindow ?? deferredBlurWindow
+            touchPressing = false
+            pressSawTouch = false
+            pressEndPending = false
+            keyMovedDuringPress = false
+            pressWindow = nil
+            activeKeyPresses?.removeAllObjects()
+            earlyPressTouches?.removeAllObjects()
+            pressTouches?.removeAllObjects()
+            if let held = pressHeldBy {
+                for g in held { g.removeTarget(self, action: #selector(pressGestureChanged(_:))) }
+                pressHeldBy = nil
+            }
+            WindowPresses.shared.removePressingArea(self)
+            flushDeferredBlur()
+            // The press ends with its touches, on a field that never took the focus too.
+            if let markup, markup.pressing {
+                pressGeneration &+= 1
+                markup.pressing = false
+                owner?.restyleMarkup()
+            }
+            WindowPresses.shared.flushDeferredBlurs(in: leftWindow)
             #if os(iOS)
             owner?.presenter?.editorDetached(self)
             #endif
@@ -649,9 +1141,9 @@ extension NodeView {
     #endif
 
     func makeTextArea() {
-        // UIKit defaults to TextKit 2 on our iOS 17 floor. Never access
-        // `layoutManager`: that would irreversibly switch back to TextKit 1.
-        let f = TextArea(frame: .zero)
+        // A container in a TextKit 2 stack makes the view TextKit 2. Never
+        // access `layoutManager`: that would irreversibly switch back to TextKit 1.
+        let f = TextArea(frame: .zero, textContainer: TextAreaContainer.stack())
         f.owner = self
         // A Markdown editor's colours and its atoms' pills are drawn for one
         // appearance: it restyles for another (light or dark, Increase
@@ -685,12 +1177,19 @@ extension NodeView {
         f.pasteDelegate = props["markup"] == "markdown" ? nil : self
         #endif
         if props["markup"] == "markdown" {
-            if f.markup == nil { f.markup = MarkdownLink.installed?.editor() }
+            if f.markup == nil {
+                f.markup = MarkdownLink.installed?.editor()
+                claimEditorReveal()
+            }
         } else if let editor = f.markup, f.markedTextRange == nil {
+            // A contact on the field stays in `pressingAreas` until it ends,
+            // whatever its markup: it holds other fields' deferred blurs.
             let storage = f.textStorage
+            f.clearDeferredBlur()
             editor.detach(storage)
             f.typingAttributes = editor.plainAttributes
             f.markup = nil
+            clearEditorReveal()
             (f as? TextArea)?.applyLineHeight(usedLineHeight, direction: fieldBaseDirection) // the field's own base, which the editor's plain look does not say
             f.atomsChanged()
         }
@@ -785,27 +1284,77 @@ extension NodeView {
         // no position map for those ranges; discard only this view's history.
         f.undoManager?.removeAllActions()
         let selection = f.selectedRange
-        if f.textStorage.length == 0 || edit.range.length == f.textStorage.length {
-            f.text = value
+        let applyEdit = {
+            if f.textStorage.length == 0 || edit.range.length == f.textStorage.length {
+                f.text = value
+            } else {
+                f.textStorage.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.text, attributes: f.typingAttributes))
+            }
+        }
+        if let editor = (f as? TextArea)?.markup {
+            editor.carryingFrozenReveal(through: edit, filtered: filtered, applyEdit)
         } else {
-            f.textStorage.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.text, attributes: f.typingAttributes))
+            applyEdit()
         }
         f.selectedRange = carrySelection(selection, through: edit, filtered: filtered)
         presenter?.fieldSelections.carried(self, direction: direction)
+        // A selection the app set during the press moves with the text, as the live one does.
+        if let area = f as? TextArea, let scripted = area.scriptedDuringPress?.selection {
+            let carried = carrySelection(scripted.range, through: edit, filtered: filtered)
+            area.scriptedDuringPress = ScriptedPressSelection(
+                FieldSelection(start: carried.location, end: NSMaxRange(carried), direction: scripted.direction))
+        }
         (f as? TextArea)?.markup?.bookmark = f.selectedRange
         restyleMarkup()
     }
     package func textView(_ textView: UITextView, shouldChangeTextIn range: NSRange, replacementText text: String) -> Bool {
-        guard TextInputLimit.allows(textView.text ?? "", range: range, replacement: text, props: props),
-              presenter?.fieldSelections.shouldEdit(self, range: range, replacement: text, marked: textView.markedTextRange != nil) ?? true else { return false }
-        guard let f = textView as? TextArea, let editor = f.markup, !editor.applying, f.markedTextRange == nil, !f.markingText else { return true }
-        if let rewrite = editor.rewrite(range, with: text, caret: f.selectedRange.length == 0 ? f.selectedRange.location : nil, in: f.textStorage) {
-            applyMarkup(rewrite, in: f, editor)
-            return false
+        if let f = textView as? TextArea, f.takesEdits, let editor = f.markup, !editor.applying, f.markedTextRange == nil, !f.markingText,
+           range.location != NSNotFound, NSMaxRange(range) <= f.textStorage.length {
+            let replacing = { self.presenter?.fieldSelections.replacing.contains(self.id) == true }
+            let initialIntent = f.deleteIntent(for: range, replacement: text)
+            let initial = editor.rewrite(range, with: text, selection: f.selectedRange, intent: initialIntent, in: f.textStorage)
+            if !replacing() {
+                let allowed = initial.map { TextInputLimit.allows(length: f.textStorage.length, rewrite: $0, props: props) }
+                    ?? TextInputLimit.allows(f.textStorage.string, range: range, replacement: text, props: props)
+                guard allowed else { return false }
+            }
+            let before = f.textStorage.string
+            guard presenter?.fieldSelections.shouldEdit(self, range: range, replacement: text, marked: false, stands: { [weak self, weak f] in self?.textArea === f }) ?? true else { return false }
+            let clearInput = { self.presenter?.fieldSelections.inputDetails[self.id] = nil }
+            // `beforeinput` may have changed `maxlength`, editability, markup mode,
+            // selection, or source UTF-16 units.
+            guard f.takesEdits, textArea === f, f.markedTextRange == nil, !f.markingText,
+                  f.textStorage.string.utf16.elementsEqual(before.utf16) else {
+                clearInput()
+                return false
+            }
+            if let active = f.markup {
+                guard !active.applying else {
+                    clearInput()
+                    return false
+                }
+                let liveIntent = f.deleteIntent(for: range, replacement: text)
+                if let rewrite = active.rewrite(range, with: text, selection: f.selectedRange, intent: liveIntent, in: f.textStorage) {
+                    guard replacing() || TextInputLimit.allows(length: f.textStorage.length, rewrite: rewrite, props: props) else {
+                        clearInput()
+                        return false
+                    }
+                    applyMarkup(rewrite, in: f, active)
+                    return false
+                }
+            }
+            guard replacing() || TextInputLimit.allows(f.textStorage.string, range: range, replacement: text, props: props) else {
+                clearInput()
+                return false
+            }
+            if f.markup != nil {
+                f.changingText = true
+                DispatchQueue.main.async { [weak f] in f?.changingText = false }
+            }
+            return true
         }
-        f.changingText = true
-        DispatchQueue.main.async { [weak f] in f?.changingText = false }
-        return true
+        return TextInputLimit.allows(textView.text ?? "", range: range, replacement: text, props: props)
+            && presenter?.fieldSelections.shouldEdit(self, range: range, replacement: text, marked: textView.markedTextRange != nil) ?? true
     }
     /// The Markdown editor's edit in place of the native one (LLP 1045 D5),
     /// as one undo step through UIKit's own insertion.
@@ -814,8 +1363,20 @@ extension NodeView {
         editor.applying = true
         f.undoManager?.beginUndoGrouping()
         for edit in rewrite.edits.reversed() {
-            f.selectedRange = edit.range
-            if edit.text.isEmpty { f.deleteBackward() } else { f.insertText(edit.text) }
+            let endOffset = NSMaxRange(edit.range)
+            // Keep UIKit's smart insert/delete from eating adjacent hidden syntax
+            // (such as the trailing space of a hidden `# ` or `> ` prefix).
+            let bordersHidden = (edit.range.location > 0 && f.textStorage.attribute(.markupHidden, at: edit.range.location - 1, effectiveRange: nil) != nil)
+                || (endOffset < f.textStorage.length && f.textStorage.attribute(.markupHidden, at: endOffset, effectiveRange: nil) != nil)
+            if bordersHidden,
+               let start = f.position(from: f.beginningOfDocument, offset: edit.range.location),
+               let end = f.position(from: start, offset: edit.range.length),
+               let range = f.textRange(from: start, to: end) {
+                f.replace(range, withText: edit.text)
+            } else {
+                f.selectedRange = edit.range
+                if edit.text.isEmpty { f.deleteBackward() } else { f.insertText(edit.text) }
+            }
         }
         if let caret = rewrite.caret { f.selectedRange = NSRange(location: caret, length: 0) }
         f.undoManager?.endUndoGrouping()
@@ -823,11 +1384,19 @@ extension NodeView {
         f.markupLength = f.textStorage.length
         editor.applying = false
         if !rewrite.edits.isEmpty { textViewDidChange(f) }
+        else { presenter?.fieldSelections.inputDetails[id] = nil }
         #endif
     }
     package func textViewDidChange(_ textView: UITextView) {
         if let editor = (textView as? TextArea)?.markup, editor.applying || editor.styling { return }
+        if let f = textView as? TextArea {
+            f.scriptedDuringPress = nil
+            f.pressReachedView = false
+        }
         textView.setNeedsDisplay()
+        if let f = textView as? TextArea, let editor = f.markup, !editor.pressing {
+            setEditorReveal(f.isFirstResponder ? f.selectedRange : nil)
+        }
         if !disabled { typedText(textView.text ?? "") }
         if textView.markedTextRange == nil, let held = pendingValue { writeValue(held, into: textView, heldFilter: pendingFiltered) }
         configureMarkup()
@@ -863,13 +1432,34 @@ extension NodeView {
             guard !editor.applying, !editor.styling, f.markedTextRange == nil else { return }
             let live = f.selectedRange
             let edited = f.changingText || f.placingCaret || f.markupLength != f.textStorage.length
-            let placed = edited ? live : editor.place(live, from: f.markupSelection, in: f.textStorage)
+            let keyDriven = !f.handlingTouchEvent && f.hasActiveKeyPress
+            let pointerPress = editor.pressing && !f.settingScriptSelection && !keyDriven
+            if !edited, editor.pressing {
+                if keyDriven {
+                    f.keyMovedDuringPress = true
+                    f.scriptedDuringPress = nil
+                } else if pointerPress {
+                    f.keyMovedDuringPress = false
+                    let keepScripted = f.focusingPress && live.length == 0 && !f.hasActivePressGesture
+                        && (f.becomingFirstResponder || !f.focusingTapPlacedCaret)
+                    if keepScripted {
+                        if !f.becomingFirstResponder { f.focusingTapPlacedCaret = true }
+                    } else {
+                        f.scriptedDuringPress = nil
+                    }
+                }
+            }
+            let placed = edited ? live : editor.place(live, from: f.markupSelection, in: f.textStorage, press: pointerPress)
             f.markupSelection = placed
             f.markupLength = f.textStorage.length
-            if placed != live { f.selectedRange = placed }
+            if placed != live {
+                f.placingCaret = true
+                f.selectedRange = placed
+                f.placingCaret = false
+            }
             presenter?.fieldSelections.changed(self)
             if f.isFirstResponder { editor.bookmark = f.selectedRange }
-            restyleMarkup()
+            if !editor.pressing { restyleMarkup(selectionMoved: true) }
             publishMarkupSelection()
             return
         }
@@ -880,7 +1470,7 @@ extension NodeView {
         presenter?.editing = self
         presenter?.fieldSelections.focused(self)
         presenter?.focus(id)
-        presenter?.reveal(self)
+        if let p = presenter, !p.preventingFocusScroll { p.reveal(self) }
         publishMarkupSelection(force: true)
     }
     package func textViewDidEndEditing(_ textView: UITextView) { presenter?.collections.pinsChanged();

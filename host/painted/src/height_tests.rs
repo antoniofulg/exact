@@ -482,7 +482,7 @@ fn viewport_translate_restates_lowered_android_animation_base() {
     assert_eq!(h.dispatch_at(go, exact_runner::Event::Press, 0.), None);
     assert_ne!(h.lowered_mask(key), 0);
     let epoch_before = h.lowered_epoch();
-    let tracks_before = h.layer_tracks(key, &h.presented(id), (40., 40.));
+    let tracks_before = h.layer_tracks(key, &h.presented(id), (40., 40.), &[]);
     assert!(tracks_before.contains(&100.0f32.to_bits()));
 
     assert_eq!(h.resize(400., 600.), None);
@@ -490,7 +490,7 @@ fn viewport_translate_restates_lowered_android_animation_base() {
     assert!(h.lowered_epoch() > epoch_before);
     assert!(h.lowered_changed_after(key, epoch_before));
     assert_eq!(h.presented(id).translate, (0., 300.));
-    let tracks_after = h.layer_tracks(key, &h.presented(id), (40., 40.));
+    let tracks_after = h.layer_tracks(key, &h.presented(id), (40., 40.), &[]);
     assert_ne!(tracks_after, tracks_before);
     assert!(tracks_after.contains(&300.0f32.to_bits()));
 }
@@ -572,7 +572,6 @@ fn viewport_translate_refused_resize_preserves_inflight_content_region_measureme
     use crate::presenter::{PainterChoice, Presenter};
     use exact_runner::viewport::DisplayMode;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
     let _service = test_service();
     let src = r#"shape Viewport
@@ -591,43 +590,7 @@ component App
         text "Preparing content" id="pending" position="absolute"
 "#;
 
-    #[cfg(windows)]
-    struct WakeWaiter(std::sync::Arc<(std::sync::Mutex<u64>, std::sync::Condvar)>);
-    #[cfg(windows)]
-    impl WakeWaiter {
-        fn install() -> Self {
-            let signal =
-                std::sync::Arc::new((std::sync::Mutex::new(0u64), std::sync::Condvar::new()));
-            let cloned = signal.clone();
-            crate::wake::install(Some(std::sync::Arc::new(move || {
-                let mut count = cloned.0.lock().unwrap();
-                *count = count.wrapping_add(1);
-                cloned.1.notify_all();
-            })));
-            Self(signal)
-        }
-        fn generation(&self) -> u64 {
-            *self.0 .0.lock().unwrap()
-        }
-        fn wait(&self, seen: u64, end: Instant, what: &str) {
-            let mut guard = self.0 .0.lock().unwrap();
-            while *guard == seen {
-                let left = end.saturating_duration_since(Instant::now());
-                assert!(!left.is_zero(), "{what}");
-                let (next, _) = self.0 .1.wait_timeout(guard, left).unwrap();
-                guard = next;
-            }
-        }
-    }
-    #[cfg(windows)]
-    impl Drop for WakeWaiter {
-        fn drop(&mut self) {
-            crate::wake::install(None);
-        }
-    }
-    #[cfg(windows)]
-    let waiter = WakeWaiter::install();
-
+    let completion = test_hooks::Completion::new();
     let gate = test_hooks::next_text();
     let (mut p, err) = Presenter::boot_region_with_fixture_fonts(
         &crate::test_plan(src),
@@ -645,43 +608,10 @@ component App
     )
     .unwrap();
     assert!(err.is_none(), "{err:?}");
-    #[cfg(unix)]
-    #[allow(unsafe_code)]
-    fn wait_completion(p: &Presenter<()>, end: Instant, what: &str) {
-        assert!(p.host.content_region().unwrap().refusal().is_none());
-        let left = end.saturating_duration_since(Instant::now());
-        assert!(!left.is_zero(), "{what}");
-        let fd = p.content_region_fd().expect("content region completion fd");
-        let mut pfd = libc::pollfd {
-            fd,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let timeout_ms = left.as_millis().clamp(1, i32::MAX as u128) as i32;
-        let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
-        assert!(
-            ready > 0
-                || (ready < 0
-                    && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted),
-            "{what}: poll returned {ready}"
-        );
-    }
     let _ = p.frame();
-    let end = Instant::now() + Duration::from_secs(30);
-    loop {
-        #[cfg(windows)]
-        let seen = waiter.generation();
-        if p.host.poll_content_region().unwrap() {
-            break;
-        }
-        #[cfg(unix)]
-        wait_completion(&p, end, "catalog initialization watchdog");
-        #[cfg(windows)]
-        {
-            assert!(p.host.content_region().unwrap().refusal().is_none());
-            waiter.wait(seen, end, "catalog initialization watchdog");
-        }
-    }
+    completion.until(&mut p, "catalog initialization watchdog", |p| {
+        p.host.poll_content_region().unwrap()
+    });
     gate.entered();
     let measure_id = {
         let k = p.host.kernel();
@@ -734,22 +664,10 @@ component App
 
     drop(gate);
     let mut polls_with_work = 0usize;
-    let end = Instant::now() + Duration::from_secs(30);
-    while !p.host.content_region().unwrap().receipt().unwrap().current {
-        #[cfg(windows)]
-        let seen = waiter.generation();
-        if p.host.poll_content_region().unwrap() {
-            polls_with_work += 1;
-        } else {
-            #[cfg(unix)]
-            wait_completion(&p, end, "content region completion watchdog");
-            #[cfg(windows)]
-            {
-                assert!(p.host.content_region().unwrap().refusal().is_none());
-                waiter.wait(seen, end, "content region completion watchdog");
-            }
-        }
-    }
+    completion.until(&mut p, "content region completion watchdog", |p| {
+        polls_with_work += usize::from(p.host.poll_content_region().unwrap());
+        p.host.content_region().unwrap().receipt().unwrap().current
+    });
     assert_eq!(
         polls_with_work, 1,
         "region must publish from the single in-flight answer without re-measuring"
@@ -814,4 +732,320 @@ fn viewport_translate_height_drag_panel_em_vh_matches_main_on_resize() {
         p.tick(1500.);
         assert_eq!(p.host.kernel().node(panel_id).unwrap().frame.height, 60.);
     }
+}
+
+#[test]
+fn align_content_end_slack_syncs_on_first_frame_before_anchors_and_timelines() {
+    use exact_runner::{CollectionFeedback, Event};
+
+    let src = r#"keyframes reveal
+  from opacity=0.2
+  to opacity=1
+
+component App
+  state count = 1
+  state compact = false
+  action append
+    count = count + 1
+  action shrink
+    compact = true
+  view
+    column width=300 height=440 display="flex" flex-direction="column"
+      list id="transcript" testId="transcript" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 flex=1 min-height=0
+        for i in range(count) key=i
+          box height=(compact ? 40 : 100) testId=`row-${i}` animation="reveal 1s linear both" animation-timeline="view()" animation-range="entry 0% entry 100%"
+      button press=append testId="append" height=20
+        text "Append"
+      button press=shrink testId="shrink" height=20
+        text "Shrink"
+"#;
+    let mut h = Host::boot(
+        &crate::test_plan(src),
+        Empty,
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        440.,
+    )
+    .unwrap()
+    .0;
+    let id_of = |h: &Host<Empty>, name: &str| {
+        let k = h.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    };
+    let slack_id = |h: &Host<Empty>, list: ViewId| -> Option<ViewId> {
+        let k = h.kernel();
+        k.node(list)?
+            .children()
+            .into_iter()
+            .find(|&v| k.is_collection_slack(v))
+    };
+    let frame_of = |h: &Host<Empty>, name: &str| {
+        let k = h.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().frame
+    };
+    let list = id_of(&h, "transcript");
+    let append = id_of(&h, "append");
+    let shrink = id_of(&h, "shrink");
+    let s0 = h.collections().pop().unwrap();
+    assert!(h
+        .collection_feedback(CollectionFeedback {
+            view: list,
+            revision: s0.revision,
+            scroll_sequence: 1,
+            offset: 0.0,
+            port_main: 400.0,
+            port_cross: 300.0,
+            cross: 300.0,
+            padding: [0.0, 0.0],
+            measurements: vec![],
+            focus_view: None,
+            interaction_view: None,
+        })
+        .unwrap());
+    let initial_slack = slack_id(&h, list).expect("initial slack spacer");
+    assert_eq!(h.kernel().node(initial_slack).unwrap().frame.height, 300.0);
+
+    // 1. Underflow shrink: first frame after append shrinks slack to 200 pt, places row-1
+    // flush at y=300..400, and both scroll_anchors and view() timelines observe the final frames.
+    h.arm_scroll_anchors(&[(list, (0., 310.))], (300., 440.));
+    assert_eq!(h.dispatch_at(append, Event::Press, 10.), None);
+    assert_eq!(h.kernel().node(initial_slack).unwrap().frame.height, 200.0);
+    assert_eq!(
+        h.scroll_anchors.take().get(&list).copied(),
+        Some(-100.0),
+        "scroll_anchors must observe the final slack-adjusted shift (-100, not -32)"
+    );
+    let r1 = frame_of(&h, "row-1");
+    assert_eq!((r1.y, r1.height), (300.0, 100.0));
+    let row1_id = id_of(&h, "row-1");
+    assert!(
+        (h.presented(row1_id).opacity - 1.0).abs() < 0.01,
+        "view() timeline must observe final slack-adjusted frame (got opacity {})",
+        h.presented(row1_id).opacity
+    );
+
+    // 2. Underflow -> overflow: append 3 more tall rows (500 > 400); slack spacer is destroyed,
+    // removed from host.keys, and row-0 starts at y=0.
+    let initial_slack_key = h.kernel().node(initial_slack).unwrap().key;
+    for at in [20., 30., 40.] {
+        assert_eq!(h.dispatch_at(append, Event::Press, at), None);
+    }
+    assert!(slack_id(&h, list).is_none());
+    assert!(!h.keys.contains_key(&initial_slack_key));
+    assert_eq!(
+        h.engine
+            .target(motion_node(initial_slack_key), Property::Opacity),
+        None,
+        "destroyed slack spacer must be retired from the motion engine"
+    );
+    assert_eq!(frame_of(&h, "row-0").y, 0.0);
+
+    // 3. Overflow -> underflow: shrink rows in place (5 * 40 = 200 < 400); slack spacer is
+    // created, registered in host.keys, and row-4 sits flush at y=360..400.
+    assert_eq!(h.dispatch_at(shrink, Event::Press, 50.), None);
+    let created = slack_id(&h, list).expect("slack spacer re-created");
+    let created_key = h.kernel().node(created).unwrap().key;
+    assert_eq!(h.keys.get(&created_key), Some(&created));
+    assert_eq!(h.kernel().node(created).unwrap().frame.height, 200.0);
+    let r4 = frame_of(&h, "row-4");
+    assert_eq!(r4.y + r4.height, 400.0);
+
+    // 4. Overflow again (11 * 40 = 440 > 400): re-created slack spacer is also retired cleanly.
+    for i in 0..6 {
+        assert_eq!(
+            h.dispatch_at(append, Event::Press, 60. + i as f64 * 10.),
+            None
+        );
+    }
+    assert!(slack_id(&h, list).is_none());
+    assert_eq!(
+        h.engine.target(motion_node(created_key), Property::Opacity),
+        None,
+        "re-created slack spacer must also be retired from the motion engine"
+    );
+}
+
+#[test]
+fn nested_align_content_end_list_settles_inner_spacer_before_measuring_enclosing_row() {
+    use exact_runner::{CollectionFeedback, Event};
+
+    let src = r#"component App
+  state innerCount = 1
+  state secondHeight = 100
+  action append100
+    innerCount = 2
+    secondHeight = 100
+  action reset
+    innerCount = 1
+  action append150
+    innerCount = 2
+    secondHeight = 150
+  view
+    column width=300 height=460 display="flex" flex-direction="column"
+      list id="outer" testId="outer" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 flex=1 min-height=0
+        for g in range(1) key=g
+          column testId=`outer-row-${g}`
+            list id="inner" testId="inner" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 min-height=200 max-height=300
+              for i in range(innerCount) key=i
+                box height=(i == 1 ? secondHeight : 100) testId=`inner-row-${i}`
+      button press=append100 testId="append100" height=20
+        text "Append 100"
+      button press=reset testId="reset" height=20
+        text "Reset"
+      button press=append150 testId="append150" height=20
+        text "Append 150"
+"#;
+    let mut h = Host::boot(
+        &crate::test_plan(src),
+        Empty,
+        Box::new(MonospaceMeasurer::default()),
+        300.,
+        460.,
+    )
+    .unwrap()
+    .0;
+    let id_of = |h: &Host<Empty>, name: &str| {
+        let k = h.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    };
+    let slack_id = |h: &Host<Empty>, list: ViewId| -> Option<ViewId> {
+        let k = h.kernel();
+        k.node(list)?
+            .children()
+            .into_iter()
+            .find(|&v| k.is_collection_slack(v))
+    };
+    let send_port = |h: &mut Host<Empty>, view: ViewId, port_main: f64, seq: u64| {
+        let rev = h
+            .collections()
+            .into_iter()
+            .find(|c| c.view == view)
+            .unwrap()
+            .revision;
+        assert!(h
+            .collection_feedback(CollectionFeedback {
+                view,
+                revision: rev,
+                scroll_sequence: seq,
+                offset: 0.0,
+                port_main,
+                port_cross: 300.0,
+                cross: 300.0,
+                padding: [0.0, 0.0],
+                measurements: vec![],
+                focus_view: None,
+                interaction_view: None,
+            })
+            .unwrap());
+    };
+    let outer = id_of(&h, "outer");
+    let inner = id_of(&h, "inner");
+    let append100 = id_of(&h, "append100");
+    let reset = id_of(&h, "reset");
+    let append150 = id_of(&h, "append150");
+    send_port(&mut h, inner, 200.0, 1);
+    send_port(&mut h, outer, 400.0, 1);
+
+    // 1. Inner slack shrinks 68 -> 0 while settled inner height stays 200 pt:
+    // outer row must stay measured at 200 pt and end at 400 (not 332).
+    assert_eq!(h.dispatch_at(append100, Event::Press, 10.), None);
+    assert!(slack_id(&h, inner).is_none());
+    let outer_snap = h
+        .collections()
+        .into_iter()
+        .find(|c| c.view == outer)
+        .unwrap();
+    assert_eq!(outer_snap.rows[0].size, 200.0);
+    let outer_row = h.kernel().node(outer_snap.rows[0].view).unwrap().frame;
+    assert_eq!((outer_row.y, outer_row.height), (200.0, 200.0));
+
+    // 2. Single turn where BOTH inner slack (68 -> 0) and outer slack (200 -> 150) move:
+    // inner grows from 200 to 250 pt (temporarily 300 pt before inner slack settles).
+    assert_eq!(h.dispatch_at(reset, Event::Press, 20.), None);
+    assert!(slack_id(&h, inner).is_some());
+    assert_eq!(h.dispatch_at(append150, Event::Press, 30.), None);
+    assert!(slack_id(&h, inner).is_none());
+    let outer_snap = h
+        .collections()
+        .into_iter()
+        .find(|c| c.view == outer)
+        .unwrap();
+    assert_eq!(outer_snap.rows[0].size, 250.0);
+    let outer_row = h.kernel().node(outer_snap.rows[0].view).unwrap().frame;
+    assert_eq!((outer_row.y, outer_row.height), (150.0, 250.0));
+}
+
+#[test]
+fn receipt_free_resize_creating_slack_spacer_preserves_viewport_translate_restate() {
+    use exact_kernel::ViewportUnit::Vh;
+    use exact_runner::CollectionFeedback;
+
+    let src = r#"component App
+  view
+    column width=400 height=400
+      list id="transcript" testId="transcript" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 width=400 height=300
+        for i in range(1) key=i
+          box height="8em" font-size="10vh" testId=`row-${i}`
+"#;
+    let mut h = Host::boot(
+        &crate::test_plan(src),
+        Empty,
+        Box::new(MonospaceMeasurer::default()),
+        400.,
+        400.,
+    )
+    .unwrap()
+    .0;
+    let list = {
+        let k = h.kernel();
+        k.node_by_key(k.find_by_test_id("transcript")[0])
+            .unwrap()
+            .id
+    };
+    let slack_id = |h: &Host<Empty>| {
+        let k = h.kernel();
+        k.node(list)?
+            .children()
+            .into_iter()
+            .find(|&v| k.is_collection_slack(v))
+    };
+    let s0 = h.collections().pop().unwrap();
+    assert!(h
+        .collection_feedback(CollectionFeedback {
+            view: list,
+            revision: s0.revision,
+            scroll_sequence: 1,
+            offset: 0.0,
+            port_main: 300.0,
+            port_cross: 400.0,
+            cross: 400.0,
+            padding: [0.0, 0.0],
+            measurements: vec![],
+            focus_view: None,
+            interaction_view: None,
+        })
+        .unwrap());
+    // At 400 px tall: 10vh = 40 px, 8em = 320 px > 300 px port -> overflow, no slack spacer.
+    assert!(slack_id(&h).is_none());
+
+    commit_style(&mut h, list, vp_patch(StyleId::Translate, Vh, 50.));
+    commit_style(&mut h, list, vp_patch(StyleId::PressTranslate, Vh, 10.));
+    assert_eq!(h.presented(list).translate, (0., 200.));
+    let gen_before = h.presented_generation;
+
+    // Receipt-free resize at unchanged now_ms: row shrinks to 160 < 300, creating slack spacer
+    // and touching `list`. Restated Translate and PressTranslate on `list` must still present.
+    assert_eq!(h.resize(400., 200.), None);
+    let slack = slack_id(&h).expect("slack spacer created on underflow");
+    assert_eq!(h.kernel().node(slack).unwrap().frame.height, 140.0);
+    assert!(h.kernel().restated_is_empty());
+    assert_eq!(
+        h.presented(list).translate,
+        (0., 100.),
+        "viewport-relative translate on list must present after slack-spacer creation"
+    );
+    assert!(
+        h.presented_generation > gen_before,
+        "viewport-relative PressTranslate on list must bump presented_generation"
+    );
 }

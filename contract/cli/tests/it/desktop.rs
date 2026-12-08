@@ -15,6 +15,8 @@ use std::os::unix::fs::symlink as symlink_dir;
 use std::os::windows::fs::symlink_dir;
 use std::path::{Path, PathBuf};
 
+mod input;
+
 const APP: &str = r#"use loginItemStatus, registerLoginItem, unregisterLoginItem, LoginItemStatus from "@exact/login-item"
 use globalShortcut, checkGlobalShortcut, globalShortcutStatus, globalshortcut, globalshortcutup, GlobalShortcut, GlobalShortcutCheck, GlobalShortcutStatus from "@exact/global-shortcuts"
 use requestAttention from "@exact/dock"
@@ -90,7 +92,10 @@ impl Drop for App {
     }
 }
 
-struct Grants;
+/// The grant lines a test app holds.
+const GRANTED: &str = "device.login-item\ndevice.global-shortcuts\n";
+
+struct Grants(&'static str);
 impl exact_runner::DataSource for Grants {
     fn query(
         &mut self,
@@ -100,16 +105,24 @@ impl exact_runner::DataSource for Grants {
         Err(exact_runner::DataError::UnknownSource(source.into()))
     }
     fn grants(&self) -> &str {
-        "device.login-item\ndevice.global-shortcuts\n"
+        self.0
     }
 }
 
 fn boot(app: &App, target: &str) -> Runner<Source> {
+    boot_granted(app, target, GRANTED)
+}
+
+fn boot_granted(app: &App, target: &str, grants: &'static str) -> Runner<Source> {
+    boot_source(app, target, boxed(Grants(grants)))
+}
+
+fn boot_source(app: &App, target: &str, source: Source) -> Runner<Source> {
     let (plan, _) = contract::compile_path_all(&app.0.join("app.contract"), false)
         .unwrap_or_else(|e| panic!("{e:?}"));
     let mut r = Runner::boot(
         plan,
-        boxed(Grants),
+        source,
         exact_kernel::Kernel::with_monospace(),
         Default::default(),
         "/",

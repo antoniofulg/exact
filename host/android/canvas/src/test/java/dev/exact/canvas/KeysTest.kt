@@ -112,7 +112,7 @@ class KeysTest {
             @JvmStatic @Implementation fun fieldInput(id: Int, generation: Int, kind: Int) {}
             @JvmStatic @Implementation fun fieldFocused(id: Int, generation: Int, focused: Boolean) {}
             @JvmStatic @Implementation fun fieldSelected(id: Int, generation: Int, start: Int, end: Int) {}
-            @JvmStatic @Implementation fun fieldEdited(id: Int, generation: Int, seq: Int, value: String, start: Int, end: Int) {}
+            @JvmStatic @Implementation fun fieldEdited(id: Int, generation: Int, seq: Int, value: String, start: Int, end: Int, composing: Boolean) {}
             @JvmStatic @Implementation fun fieldComposing(id: Int, generation: Int, composing: Boolean, value: String) {}
             @JvmStatic @Implementation fun fieldAction(id: Int, generation: Int, action: Int) {
                 sent += "fieldAction:$action"

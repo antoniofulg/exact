@@ -711,15 +711,20 @@ extension NodeView {
         drewFallbackText = false
         // Nor an extension, reach, or ancestor cover: the next node's is set for it (`setExtension`, `setReach`)
         if boxExtension != nil || extras?.extensionAsked != .zero { setExtension(.zero) }
-        if let extras, extras.reach != .zero || extras.reachGiven || extras.cover != .zero || extras.laidOutOrigin != .zero {
-            let hadOutset = extras.reach != .zero || extras.cover != .zero || extras.laidOutOrigin != .zero
+        if let extras, extras.reach != .zero || extras.reachGiven || extras.cover != .zero || extras.laidOutOrigin != .zero || extras.appliedParentOrigin != .zero {
+            let hadOutset = extras.reach != .zero || extras.cover != .zero || extras.laidOutOrigin != .zero || extras.appliedParentOrigin != .zero
             extras.reach = .zero
             extras.reachGiven = false
             extras.cover = .zero
             extras.laidOutOrigin = .zero
+            extras.appliedParentOrigin = .zero
             if hadOutset, let place = grid { frame = place.drawn }
         }
         if bounds.origin != .zero { bounds.origin = .zero }
+        if let extras {
+            extras.scrollTerms = nil
+            extras.scrollEventQueued = false
+        }
         // Its material goes, whichever ask made it, its children back in the
         // node (LLP 1068 §4.1): the next row's props and style make a new one.
         if materialView != nil {
@@ -737,11 +742,14 @@ extension NodeView {
     /// list's scroll, with its delegate detached while it resets.
     func recycleScroll() {
         guard let sv = scroll else { return }
+        afterScrollAnimation = nil
+        authoredScrollAnimating = false
         presenter?.pinnedRoom.forget(sv, node: self)
         resetScrollSnap()
         dropZoom()
         let delegate = sv.delegate
         sv.delegate = nil
+        ScrollInsetsIOS.release(sv)
         sv.setContentOffset(.zero, animated: false)
         (sv as? ScrollView)?.clampedLeft = nil // the reset is the new list's place, whatever UIKit clamped before
         (sv as? ScrollView)?.forgetEnd() // and its end is none, until the new list's is judged
@@ -756,7 +764,8 @@ extension NodeView {
             e.anchoredScrollTop = nil; e.retainedScrollTop = nil; e.lastScrollEvent = []
             e.readingAnchors.removeAll(); e.activeReadingAnchor = nil; e.scrollAnchor = nil
             e.pendingScrollTop = nil; e.pendingScrollLeft = nil
-            e.afterScrollAnimation = nil; e.lastScrollAsk = 0
+            e.lastScrollAsk = 0
+            e.scrollTerms = nil; e.keyboardInset = 0; e.scrollOrigin = 0
         }
     }
     /// Taken for `newID`: a fresh view's state, before its create ops, and
@@ -768,7 +777,9 @@ extension NodeView {
         id = newID
         incarnation = NodePool.issue()
         scrollEnd?.reset()
-        if let e = extras { e.afterScrollAnimation = nil; e.lastScrollAsk = 0 }
+        afterScrollAnimation = nil
+        authoredScrollAnimating = false
+        if let e = extras { e.lastScrollAsk = 0 }
         #if os(iOS)
         extras?.reportingPinch?.resetForRecycle()
         extras?.reportingIndirectPinch?.resetForRecycle()

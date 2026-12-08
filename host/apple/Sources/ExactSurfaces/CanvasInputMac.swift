@@ -8,7 +8,7 @@ final class CanvasInputHost {
     private var tracking: NSTrackingArea?
     private var inactive: NSObjectProtocol?
     private var resigned: NSObjectProtocol?
-    private var keys: Set<String> = []
+    private var keys: [String: String] = [:]
     private var buttons = 0
     private var modifiers: Set<String> = []
     private var last: NSPoint?
@@ -30,20 +30,34 @@ final class CanvasInputHost {
     }
     /// Whether this canvas hears the pads: once its world reads them.
     private(set) var padsOpened = false
+    var blurPending = false
     func openPads() {
         guard !padsOpened else { return }
         padsOpened = true
         CanvasPads.open().add(self)
     }
-    /// The pads follow the focus here (`CanvasPads.resync`).
-    func focused() { CanvasPads.opened?.resync() }
-    /// And away from here, wherever it went: an editor outside every canvas
-    /// says nothing as it takes the focus.
-    func focusLeft() { CanvasPads.opened?.reconcile() }
+    var hasCanvasFocus: Bool {
+        guard let view, let window = view.window,
+              let owner = NodeView.canvasFocusOwner(for: window.firstResponder, in: view.presenter) else { return false }
+        return owner.inputCanvas === view
+    }
+    private var hasEditableChildFocus: Bool {
+        guard let view, let window = view.window, let responder = window.firstResponder as? NSView else { return false }
+        if let owner = view.presenter?.keyTarget(responder) {
+            return owner.isFormEditor && owner.inputCanvas === view
+        }
+        guard responder is NSTextView || responder is NSTextField || responder is NSDatePicker || responder is NSPopUpButton else { return false }
+        return responder.isDescendant(of: view)
+    }
+    var shouldBlur: Bool {
+        guard let view else { return false }
+        if view.window == nil || hasEditableChildFocus { return true }
+        return !hasCanvasFocus && !hasPointerControls
+    }
     /// Pads go to the canvas with the keyboard focus in the key window, as keys do.
     var padFocus: Bool {
-        guard let view, let window = view.window, window.isKeyWindow, let responder = window.firstResponder as? NSView else { return false }
-        return responder.isDescendant(of: view)
+        guard let view, let window = view.window, window.isKeyWindow else { return false }
+        return hasCanvasFocus
     }
     private func focusIfUnheld() {
         guard let v = view, v.canvases?.wantsInput(v.id) == true, let window = v.window else { return }
@@ -81,12 +95,21 @@ final class CanvasInputHost {
               let words = try? JSONSerialization.jsonObject(with: data) as? [String: String] else { return false }
         return words["pointer-lock"] == "true"
     }
+    func releaseKeyboard() {
+        guard let view else { return }
+        unlock()
+        let heldKeys = keys.sorted { $0.key < $1.key }
+        let heldModifiers = modifiers.sorted()
+        keys.removeAll()
+        modifiers.removeAll()
+        (view.canvases as? CanvasesHost)?.releaseKeyboard(of: view, keys: heldKeys, modifiers: heldModifiers)
+    }
     func blur() {
+        blurPending = false
         guard let view else { return }
         unlock()
         buttons = 0; modifiers.removeAll(); keys.removeAll(); last = nil
-        if let c=view.canvases as? CanvasesHost, let e=c.entries[view.id] {c.cancelControls(e)}
-        view.canvases?.input(view, ["t": "blur"])
+        (view.canvases as? CanvasesHost)?.blurSurface(of: view)
         CanvasPads.opened?.blurred(self)
     }
     func key(_ event: NSEvent, down: Bool, source: NodeView) -> Bool {
@@ -97,24 +120,32 @@ final class CanvasInputHost {
             if down && event.isARepeat { return true }
             if source.controlKey(code, down: down, timestamp: event.timestamp) { return true }
         }
-        if down {
-            guard view.window?.firstResponder === source,
-                  source.forwardsCanvasKey(code, command: !event.modifierFlags.intersection([.command, .control]).isEmpty) else { return false }
-            keys.insert(code)
-        } else if keys.remove(code) == nil { return false }
         // A named key's characters are its function character, so the caret
         // moves; the surface still hears the name (`End`), as the web does.
         let key = KeyCodes.named(code) ? KeyCodes.key(code) : (event.characters.flatMap { $0.isEmpty ? nil : $0 } ?? KeyCodes.key(code))
+        if down {
+            let responder = view.window?.firstResponder
+            let focused = NodeView.canvasFocusOwner(for: responder, in: view.presenter) === source
+            guard focused,
+                  source.forwardsCanvasKey(code, command: !event.modifierFlags.intersection([.command, .control]).isEmpty, responder: responder) else { return false }
+            keys[code] = key
+        } else if keys.removeValue(forKey: code) == nil { return false }
         view.canvases?.input(view, ["t": "key", "code": code, "key": key, "down": down, "repeat": event.isARepeat], timestamp: event.timestamp)
         return !event.modifierFlags.contains(.command)
     }
-    func flags(_ event: NSEvent) -> Bool {
-        guard let view, view.window?.firstResponder === view, let code = KeyCodes.mac[Int(event.keyCode)] else { return false }
+    func flags(_ event: NSEvent, source: NodeView) -> Bool {
+        guard let view, let code = KeyCodes.mac[Int(event.keyCode)] else { return false }
+        let owner = view.presenter?.keyTarget(view.window?.firstResponder)
+        guard owner === source || (owner == nil && source === view) else { return false }
         // NX_DEVICE* masks distinguish releasing one side while the other is held.
         guard let (side, pair, flag) = KeyCodes.sides[code] else { return false }
         let raw = event.modifierFlags.rawValue
         let down = raw & pair != 0 ? raw & side != 0 : event.modifierFlags.contains(flag) && !modifiers.contains(code)
-        if down { modifiers.insert(code) } else if modifiers.remove(code) == nil { return false }
+        if down {
+            guard hasCanvasFocus else { return false }
+            if source !== view && ["ControlLeft", "ControlRight", "MetaLeft", "MetaRight"].contains(code) { return false }
+            modifiers.insert(code)
+        } else if modifiers.remove(code) == nil { return false }
         view.canvases?.input(view, ["t": "key", "code": code, "key": KeyCodes.key(code), "down": down, "repeat": false], timestamp: event.timestamp)
         return !event.modifierFlags.contains(.command)
     }
@@ -144,7 +175,10 @@ final class CanvasInputHost {
         var phase = phase
         if phase == "down" {
             guard locked || fallsThrough(event, view) else { return false }
+            reconcileBlurIfPending()
+            guard self.view === view, view.canvasInput === self, !view.disabled, !view.inert else { return false }
             _ = view.focusSurfacePointer()
+            guard self.view === view, view.canvasInput === self, !view.disabled, !view.inert else { return false }
             // A second button joins the held contact as a move, as the web's chorded buttons do.
             if buttons != 0 { phase = "move" }
             buttons |= bit

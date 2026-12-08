@@ -16,13 +16,19 @@ pub fn on_android(families: &[String]) -> bool {
     families.iter().any(|f| f.starts_with("system"))
 }
 
-pub(super) fn write(app_root: &Path, manifest: &Manifest, out_dir: &Path) -> Result<(), String> {
+pub(super) fn write(
+    app_root: &Path,
+    manifest: &Manifest,
+    out_dir: &Path,
+    known_fold: Option<bool>,
+) -> Result<bool, String> {
     let widgets = manifest.widgets()?;
     let kinds: Vec<&str> = widgets
         .iter()
         .filter(|w| on_android(&w.families))
         .map(|w| w.kind.as_str())
         .collect();
+    let mut link_fold = known_fold.unwrap_or(false);
     let text = if kinds.is_empty() {
         "macro_rules! exact_widgets {\n    ($data:expr) => {};\n}\n".to_owned()
     } else {
@@ -56,15 +62,25 @@ pub(super) fn write(app_root: &Path, manifest: &Manifest, out_dir: &Path) -> Res
                 .map_err(|e| e.to_string())?;
             }
         }
+        if known_fold.is_none() {
+            for kind in &kinds {
+                let bytes = std::fs::read(out_dir.join(format!("plans/{kind}.plan")))
+                    .map_err(|e| format!("widget `{kind}`: {e}"))?;
+                let plan = exact_plan::Plan::decode_snapshot(&bytes, kind)
+                    .map_err(|e| format!("widget `{kind}`: {e:?}"))?;
+                link_fold |= exact_runner::uses(&plan).has(exact_runner::Capability::FoldAccents);
+            }
+        }
         let entries: Vec<String> = kinds
             .iter()
             .map(|k| format!("({k:?}, {:?})", format!("plans/{k}.plan")))
             .collect();
         let separate = super::android_payload();
         format!(
-            "macro_rules! exact_widgets {{\n    ($data:expr) => {{\n        ::exact_painted::widgets_jni!(data = $data, module = {module}, separate = {separate}, entries = [{}]);\n    }};\n}}\n",
+            "macro_rules! exact_widgets {{\n    ($data:expr) => {{\n        ::exact_painted::widgets_jni!(data = $data, module = {module}, separate = {separate}, fold_accents = {link_fold}, entries = [{}]);\n    }};\n}}\n",
             entries.join(", ")
         )
     };
-    super::android_source(&out_dir.join("widgets.rs"), &text)
+    super::android_source(&out_dir.join("widgets.rs"), &text)?;
+    Ok(link_fold)
 }

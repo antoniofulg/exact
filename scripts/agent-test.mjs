@@ -24,11 +24,12 @@ export { unopenedHint } from './agent-compare.mjs';
 import { perfDelta, readBox } from './agent-inspect.mjs';
 import { compareWithFreshBuild } from './agent-rebuild.mjs';
 import { backendClock, backendClockNote, backendHead } from './agent-backend-clock.mjs';
-import { driveStore, faultSpecOf, launchFacts, unsupportedPlatformView } from './agent-launch.mjs';
+import { DRIVEN_NATIVE_HOSTS, driveStore, faultSpecOf, launchFacts, unsupportedPlatformView } from './agent-launch.mjs';
+import { faultPrefixKey } from '../host/web/faults.js';
 import { NO_FAILURES, failureMark, unarranged, churnLines, leadingFaultStep, runFaultStep, evaluateFetchExpectation, listedEntry } from './agent-launch-facts.mjs';
 export { NO_FAILURES, failureMark, unarranged, churnLines, fetchExpectation, listedEntry } from './agent-launch-facts.mjs';
 import { macAppGroup, macSandboxed } from './agent-build.mjs';
-import { resolveApp, webDist as defaultWebDist } from './app.mjs';
+import { resolveApp, scopeAppTarget, webDist as defaultWebDist } from './app.mjs';
 import { moduleDirectory, moduleRoster } from './launch-modules.mjs';
 import { requestServer } from './app-server.mjs';
 import { cleanRemoteStore, collectAppSecretGrants, validateSecretSteps } from './agent-secrets.mjs';
@@ -36,25 +37,13 @@ import { createCookieJar, fetchWithJar, personaJar } from './agent-test-cookies.
 import { formatStatePathError, formatStateValue, needsReveal, readStatePath, resolveStatePath } from './agent-test-state.mjs';
 export { formatStatePathError, resolveStatePath } from './agent-test-state.mjs';
 import {
-  backendFetchPrefixes,
-  backendOriginSource,
-  backendPreflight,
-  faultRequest,
-  fetchOrigins,
-  loopbackOrigins,
-  nativeFetchOrigins,
-  prefixMatchesGrants,
-  resolveFaultPrefix,
+  backendFetchPrefixes, backendOriginSource, backendPreflight, faultRequest, fetchOrigins,
+  hasFetchPrefixSteps, loopbackOrigins, nativeFetchOrigins, prefixMatchesGrants,
+  resolveFaultPrefix, resolveNativeBinary, resolveNativeFaultOrigins,
 } from './agent-origins.mjs';
 export {
-  backendFetchPrefixes,
-  backendOriginSource,
-  backendPreflight,
-  faultRequest,
-  fetchOrigins,
-  loopbackOrigins,
-  nativeFetchOrigins,
-  resolveFaultPrefix,
+  backendFetchPrefixes, backendOriginSource, backendPreflight, faultRequest, fetchOrigins,
+  hasFetchPrefixSteps, loopbackOrigins, nativeFetchOrigins, resolveFaultPrefix, resolveNativeFaultOrigins,
 } from './agent-origins.mjs';
 
 /** The text `expect text` reads (kanban F19, shop F15): the node's own `text`, which is what it draws, else a checkbox's
@@ -706,14 +695,22 @@ export function faultGrants({ host, url, webDist, env = process.env } = {}) {
 
 export async function runTests({ host, browser, file, plan, app, size, env, webDist, device = false, phone, reader, url, seed, locale, formatLocale, timeZone, epoch, platform, failFetch, storage = 'test', touch = 'agent', chrome: bars = 'agent', scale, atEnd, atStep, atLine, atResult, port, running, appServerUrl = running?.url, only, testIndex, replayLaunch, replayShots, ax: launchAx, onMissingCompiler } = {}) {
   const selected = resolveApp(app);
-  // The APK carrier runs at the phone's size (agent-stdio.mjs reads `reader` the same way).
-  const apk = host === 'android' && (reader ?? !!process.env.EXACT_ANDROID_READER);
+  // Where the host keeps its stores and reads its build receipts (a drive's env overrides the driver's).
+  const launched = { ...process.env, ...(env ?? {}) };
+  const isDevice = Boolean(device);
+  const scopedSelected = scopeAppTarget(selected, launched);
+  // Resolve the Android carrier and native binary once for size checks, grant lookup, and every session launch/reload.
+  const androidReader = host === 'android'
+    ? Boolean(launched.EXACT_ANDROID_BIN ? launched.EXACT_ANDROID_BIN.endsWith('.apk') : (reader ?? launched.EXACT_ANDROID_READER))
+    : reader;
+  const nativeBin = host !== 'web' ? resolveNativeBinary(scopedSelected, host, launched, { reader: androidReader, device: isDevice }) : null;
+  const apk = host === 'android' && androidReader;
   if (apk && size) throw new Error('test android: --size does not reach the APK, which runs at the phone\'s size; --headless takes it');
   const explicitWebDist = webDist;
   webDist ??= defaultWebDist(selected);
   if (host === 'web' && !url) await backendPreflight(selected, resolve(webDist));
   // A fetch prefix outside every grant fails nothing (sb4 farm wave 4, lane 070: an origin moved in app.ts only).
-  const granted = faultGrants({ host, url, webDist: url ? explicitWebDist : webDist, env: { ...process.env, ...(env ?? {}) } });
+  const granted = faultGrants({ host, url, webDist: url ? explicitWebDist : webDist, env: launched });
   // The Snapback dev servers the tests share, and each one's head before the first test (`backendHead`).
   const snapback = Object.values(selected.manifest?.typescript?.sources ?? {}).some(p => /(?:^|\/)snapback4\/(?:ts|online)\/?$/.test(p));
   const shared = host === 'web' && !url && snapback ? loopbackOrigins(resolve(webDist)) : [];
@@ -728,9 +725,6 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
   const c = spawnSync(compiler.cmd, [...compiler.pre, 'test', resolve(file), '--app', selected.dir],
     { cwd: ROOT, env: compiler.env, encoding: 'utf8', maxBuffer: 64 << 20 });
   if (c.error || c.status !== 0) throw new Error(c.stderr?.trim() || c.error?.message || 'contract test compiler failed');
-  // Native runs use the origin their build selected (LLP 1142 D13), else the scaffold's declared one, else the grants
-  // app.ts names as the build evaluates them, when no web admission file exists.
-  const appOrigins = host !== 'web' ? nativeFetchOrigins(selected.dir, { ...process.env, ...(env ?? {}) }) : [];
   const authored = JSON.parse(c.stdout), properties = authored.properties.filter(p => p.kind === 'always');
   const unchecked = authored.properties.filter(p => p.kind !== 'always').reduce((n, p) => n + Math.max(1, p.lines.length), 0);
   if (unchecked) console.error(`properties on ${host}: ${unchecked} lines not checked (after, its frames and commands, and never refuses); the driver exposes no commit trace`);
@@ -738,14 +732,18 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
   const scope = testScope(host), inScope = (t) => !t.hosts || t.hosts.includes(scope);
   const tests = authored.tests.map((t, index) => ({ ...t, index }))
     .filter(t => (only == null || t.name.includes(only)) && (testIndex == null || t.index === testIndex));
-  const active = backendFetchPrefixes(tests.filter(inScope), granted.length ? granted : appOrigins, { host });
+  const activeTests = tests.filter(inScope);
+  // Native runs use the origin their build selected (LLP 1142 D13), else the scaffold's declared one, else app.ts's
+  // evaluated grants and any Rust crate grants recorded in the host's built receipt.
+  const nativeFaults = host !== 'web' && hasFetchPrefixSteps(activeTests)
+    ? resolveNativeFaultOrigins(scopedSelected, launched, { host, device: isDevice, reader: androidReader, bin: nativeBin })
+    : { origins: [], backend: null, unavailable: null };
+  const active = backendFetchPrefixes(activeTests, granted.length ? granted : nativeFaults.origins, { host, backend: nativeFaults.backend, unavailable: nativeFaults.unavailable });
   const reseeded = active.filter(t => t.steps.some(s => s.op === 'fresh')).length;
   if (reseeded) console.error(`fresh: reseeding before each of ${reseeded} tests`);
   const results = [], landed = (result) => { results.push(result); atResult?.(result); };
-  // Where the host keeps its stores, as it will see its environment (a drive's env overrides the driver's).
-  const launched = { ...process.env, ...(env ?? {}) };
   const id = selected.id, chrome = host === 'web' && (browser ?? launched.EXACT_WEB_BROWSER ?? 'chrome') === 'chrome';
-  const base = device ? null : chrome ? driveStore(selected, storage, env).base : host === 'web' ? null : storeBase(id, host, launched, launched.HOME || homedir(), (host === 'macos' || host === 'mac') && macSandboxed(selected), host === 'macos' || host === 'mac' ? macAppGroup(selected) : null);
+  const base = isDevice ? null : chrome ? driveStore(selected, storage, env).base : host === 'web' ? null : storeBase(id, host, launched, launched.HOME || homedir(), (host === 'macos' || host === 'mac') && macSandboxed(scopedSelected, launched), host === 'macos' || host === 'mac' ? macAppGroup(scopedSelected, launched) : null);
   // A run's own names where the driver can remove them; a simulator's (one drive at a time: a launch ends the
   // last) reuse one store a test, emptied at launch, so they cannot pile up in its app container.
   // Android's stores are on the device, out of the driver's reach, but a run's names stay its own there too (LLP 1107).
@@ -777,7 +775,7 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
     const media = {}, permissions = {}; // the latest of each, which a `reload` applies again
     let beforeData = false, leading = 0, reset = null, opensAt = null; // `at`'s location, where the app opens (LLP 1153 D5)
     // `fail fetch` / `fail source` lines that lead the steps are armed before the app's first data load (LLP 1103 D3).
-    const armed = new Map(), armedSources = new Map(); // prefix/source -> the line that armed it with a count
+    const armed = new Map(), armedSources = new Map(); // outstanding counted faults
     // Advice beside the verdict, never a failure: a `fail fetch` armed before the app's data first loaded (app farm
     // round 2: six builds read the failed first load as a broken app; a client that must sync once cannot open offline).
     const notes = [], shots = []; // `shots`: the paths of the test's own `screenshot` steps (verify --shots copies them)
@@ -858,7 +856,7 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
     // (every `clock +N`, settle and timer), as the runner reports it; whole milliseconds, which every host takes.
     const first = facts.epoch; // the test's launch date, which a `reload` moves `facts.epoch` on from
     const reached = async () => { const { clock } = await s.op({ op: 'tags' }).catch(() => ({})); return facts.epoch + Math.floor(Number.isFinite(clock) ? clock : s.now); };
-    const launch = (environment) => open({ host, browser, plan, ...facts, env: { ...environment, EXACT_AGENT_EPHEMERAL_PORT: '1' }, app, appServerUrl, webDist, device, phone, reader, url: opensAt ?? url, storage: store, touch: fingers, chrome: bars, scale, port, ax });
+    const launch = (environment) => open({ host, browser, plan, ...facts, env: { ...environment, EXACT_AGENT_EPHEMERAL_PORT: '1' }, app, appServerUrl, webDist, device: isDevice, phone, reader: androidReader, bin: nativeBin, url: opensAt ?? url, storage: store, touch: fingers, chrome: bars, scale, port, ax });
     let s;
     try { s = await launch(fresh); } catch (e) {
       if ((!running && !e.retrySimulator) || e.missingBuild) throw e; // no build: the next test would say the same
@@ -904,7 +902,7 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
       // The fault table as it is now, not as it was at launch (LLP 1103 D3): a cleared or spent fault stays so.
       // A page whose table no fetch or fault request made yet still has its launch's; an unreadable state is an error.
       const now = await s.state().catch((e) => { throw new Error(`reload: could not read the fault table to carry: ${e.message}`); });
-      const failFetch = now.faults ? faultSpecOf(now.faults) : undefined;
+      const failFetch = now.faults ? faultSpecOf(now.faults, { allowHoldSource: DRIVEN_NATIVE_HOSTS.has(host) }) : undefined;
       facts.epoch = await reached();
       if (s.host === 'web') { await s.carrier.reset({ keep: true, failFetch, substitutes, epoch: facts.epoch }); s.now = 0; s.contact = null; resetLogs(s); }
       else {
@@ -916,7 +914,7 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
           environment.EXACT_AGENT_RESTORE_WINDOW = id;
         }
         await s.close();
-        s = await open({ host, browser, plan, ...facts, failFetch: failFetch ?? facts.failFetch, env: environment, app, appServerUrl, webDist, device, phone, reader, url, storage: store, touch: fingers, chrome: bars, scale, port, ax });
+        s = await open({ host, browser, plan, ...facts, failFetch: failFetch ?? facts.failFetch, env: environment, app, appServerUrl, webDist, device: isDevice, phone, reader: androidReader, bin: nativeBin, url, storage: store, touch: fingers, chrome: bars, scale, port, ax });
       }
       s.notes = notes;
       // A module's permission is the runner's, which starts again, as a phone keeps a granted one across a restart.
@@ -984,13 +982,14 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
       if (properties.length && !beforeData && !failures.length) await checkProperties(await s.state(), { op: 'clock', arg: 'data', line: t.line }, -1);
       // A counted fault that matched no fetch fails the test at the line that armed it (LLP 1103 D3).
       // A table the host never made (no fetch consulted it) matched nothing either; an unreadable state is said so.
-      const unfired = async (prefix) => {
-        const line = armed.get(prefix);
-        if (line == null) return;
-        armed.delete(prefix);
+      const unfired = async (requestedPrefix) => {
+        const key = faultPrefixKey(requestedPrefix), st = armed.get(key);
+        if (!st) return;
+        const { prefix, line } = st;
+        armed.delete(key);
         let state;
         try { state = await s.state(); } catch (e) { failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)}: could not read whether it fired: ${e.message}`); return; }
-        const f = (state.faults ?? []).find((e) => (e.family ?? 'fetch') === 'fetch' && e.prefix === prefix && e.method === undefined);
+        const f = (state.faults ?? []).find((e) => (e.family ?? 'fetch') === 'fetch' && e.method === undefined && faultPrefixKey(e.prefix) === key);
         if (!f || f.hits === 0) failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)} times ${f?.times ?? '?'} matched no fetch`);
       };
       const unfiredSource = async (source) => {
@@ -1009,7 +1008,7 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
         if (!armed.size && !armedSources.size) return;
         const faults = (await s.state()).faults ?? [];
         for (const f of faults) {
-          if ((f.family ?? 'fetch') === 'fetch' && f.method === undefined && f.hits > 0) armed.delete(f.prefix);
+          if ((f.family ?? 'fetch') === 'fetch' && f.method === undefined && f.hits > 0) armed.delete(faultPrefixKey(f.prefix));
           if (f.family === 'source' && f.hits > 0) armedSources.delete(f.prefix);
         }
       };
@@ -1180,7 +1179,7 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
           // The window's close button (studio diary R17): a window a `beforeunload` keeps stays and the test goes on;
           // one that closed takes the session, so a step after it fails naming it.
           // Counted faults are checked first: a window that closes takes the table with it.
-          case 'close': for (const prefix of [...armed.keys()]) await unfired(prefix); for (const src of [...armedSources.keys()]) await unfiredSource(src); delivered(await s.closeWindow()); input = st.line; break;
+          case 'close': for (const { prefix } of [...armed.values()]) await unfired(prefix); for (const src of [...armedSources.keys()]) await unfiredSource(src); delivered(await s.closeWindow()); input = st.line; break;
           // The platform's Back (LLP 1116.006 D4): an open dialog's cancel, else the top sheet's dismissal, else the pushed
           // route popped. Nothing to go back from fails the step; a Back the app refuses (a disabled control, closedby="none") is a note.
           case 'back': { const r = await s.back(); delivered(r); if (r?.refused) notes.push(`line ${st.line}: back refused: ${r.refused}`); input = st.line; break; }
@@ -1375,9 +1374,9 @@ export async function runTests({ host, browser, file, plan, app, size, env, webD
         }
       }
       if (closedAt == null && !failures.length) await checkPlatformViews();
-      if (closedAt == null) { for (const prefix of [...armed.keys()]) await unfired(prefix); for (const src of [...armedSources.keys()]) await unfiredSource(src); }
+      if (closedAt == null) { for (const { prefix } of [...armed.values()]) await unfired(prefix); for (const src of [...armedSources.keys()]) await unfiredSource(src); }
       else {
-        for (const [prefix, line] of armed) failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)} matched no fetch before the window closed at line ${closedAt}`);
+        for (const { prefix, line } of armed.values()) failures.push(`${t.name}: line ${line}: fail fetch ${JSON.stringify(prefix)} matched no fetch before the window closed at line ${closedAt}`);
         for (const [src, line] of armedSources) failures.push(`${t.name}: line ${line}: fail source ${JSON.stringify(src)} matched no source call before the window closed at line ${closedAt}`);
       }
       // What failed that the test did not arrange, and the requests it ended with in flight (LLP 1146 D4). Advice only.

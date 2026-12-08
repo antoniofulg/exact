@@ -4,6 +4,10 @@ use exact_kernel::{NodeType, Op, PropId, PropValue, StyleId, StyleProps, ViewId}
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
+fn walk(kernel: &Kernel, hit: NodeKey) -> PanSet {
+    super::walk(kernel, hit).0
+}
+
 fn boot(source: &str) -> Presenter<()> {
     let (mut p, error) = Presenter::boot_with(
         &crate::test_plan(source),
@@ -105,8 +109,8 @@ fn overflow_hidden_does_not_stop_ancestor_touch_action_none() {
     );
     let hit_key = key(&p, "hit");
     let walked = walk(p.host().kernel(), hit_key);
-    assert_eq!(walked.allowed, PanSet::NONE);
-    assert_eq!(walked.axis_kept(), (true, true));
+    assert_eq!(walked, PanSet::NONE);
+    assert_eq!(walked.kept(), PanSet::ALL);
     assert_eq!(main_touch_kept(p.host().kernel(), hit_key), (false, false));
 
     let outer = id(&p, "outer");
@@ -114,10 +118,13 @@ fn overflow_hidden_does_not_stop_ancestor_touch_action_none() {
     let under = p.scrollers_at(200., 100.);
     assert_eq!(
         under.claims,
-        (true, true),
+        PanSet::ALL,
         "ancestor touch-action: none must reach through overflow: hidden"
     );
-    assert_eq!(p.reader_under(200., 100., 1.)[0] & 0b11, 0b11);
+    assert_eq!(
+        p.reader_under(200., 100., 1.)[0] & 0xF,
+        i32::from(PanSet::ALL.bits())
+    );
 
     let drag = p.agent_scroll_drag(&serde_json::json!({
         "id": hit,
@@ -179,8 +186,8 @@ fn overflow_x_auto_y_hidden_keeps_vertical_walk_open_to_ancestor_pan_x() {
     );
     let hit_key = key(&p, "hit");
     let walked = walk(p.host().kernel(), hit_key);
-    assert_eq!(walked.allowed, PanSet::X);
-    assert_eq!(walked.axis_kept(), (false, true));
+    assert_eq!(walked, PanSet::X);
+    assert_eq!(walked.kept(), PanSet::Y);
     assert_eq!(main_touch_kept(p.host().kernel(), hit_key), (false, false));
 
     let outer = id(&p, "outer");
@@ -188,10 +195,13 @@ fn overflow_x_auto_y_hidden_keeps_vertical_walk_open_to_ancestor_pan_x() {
     let under = p.scrollers_at(200., 100.);
     assert_eq!(
         under.claims,
-        (false, true),
+        PanSet::Y,
         "ancestor touch-action: pan-x must still govern Y across overflow-x: auto; overflow-y: hidden"
     );
-    assert_eq!(p.reader_under(200., 100., 1.)[0] & 0b11, 0b10);
+    assert_eq!(
+        p.reader_under(200., 100., 1.)[0] & 0xF,
+        i32::from(PanSet::Y.bits())
+    );
 
     let vertical = p.agent_scroll_drag(&serde_json::json!({
         "id": hit,
@@ -257,8 +267,8 @@ fn walk_mirror_and_boundary_cases() {
         effective_overflow(&p.host().kernel().node(inner).unwrap()),
         (Overflow::Hidden, Overflow::Auto)
     );
-    assert_eq!(walk(p.host().kernel(), key(&p, "hit")).allowed, PanSet::Y);
-    assert_eq!(p.scrollers_at(200., 150.).claims, (true, false));
+    assert_eq!(walk(p.host().kernel(), key(&p, "hit")), PanSet::Y);
+    assert_eq!(p.scrollers_at(200., 150.).claims, PanSet::X);
     let horizontal = p.agent_scroll_drag(&serde_json::json!({
         "id": hit,
         "from": [200, 150],
@@ -301,10 +311,10 @@ fn walk_mirror_and_boundary_cases() {
         (Overflow::Auto, Overflow::Hidden)
     );
     assert_eq!(
-        walk(fitting.host().kernel(), key(&fitting, "hit")).allowed,
+        walk(fitting.host().kernel(), key(&fitting, "hit")),
         PanSet::ALL
     );
-    assert_eq!(fitting.scrollers_at(100., 100.).claims, (false, false));
+    assert_eq!(fitting.scrollers_at(100., 100.).claims, PanSet::NONE);
 
     // `overflow-x: auto` with unset (`visible`) `overflow-y` computes to
     // `(Auto, Auto)` and closes both axes.
@@ -327,13 +337,10 @@ fn walk_mirror_and_boundary_cases() {
         (Overflow::Auto, Overflow::Auto)
     );
     assert_eq!(
-        walk(computed_both.host().kernel(), key(&computed_both, "hit")).allowed,
+        walk(computed_both.host().kernel(), key(&computed_both, "hit")),
         PanSet::ALL
     );
-    assert_eq!(
-        computed_both.scrollers_at(100., 100.).claims,
-        (false, false)
-    );
+    assert_eq!(computed_both.scrollers_at(100., 100.).claims, PanSet::NONE);
 
     // Closing node's own `touch-action` is intersected before its axis closes,
     // while the non-scrolling `hidden` axis continues to ancestors.
@@ -346,8 +353,8 @@ fn walk_mirror_and_boundary_cases() {
 "#,
     );
     let hit_key = key(&closing, "hit");
-    assert_eq!(walk(closing.host().kernel(), hit_key).allowed, PanSet::NONE);
-    assert_eq!(closing.scrollers_at(100., 100.).claims, (true, true));
+    assert_eq!(walk(closing.host().kernel(), hit_key), PanSet::NONE);
+    assert_eq!(closing.scrollers_at(100., 100.).claims, PanSet::ALL);
 
     let closing_only = boot(
         r#"component App
@@ -358,7 +365,7 @@ fn walk_mirror_and_boundary_cases() {
 "#,
     );
     assert_eq!(
-        walk(closing_only.host().kernel(), key(&closing_only, "hit")).allowed,
+        walk(closing_only.host().kernel(), key(&closing_only, "hit")),
         PanSet::RIGHT.union(PanSet::UP)
     );
 
@@ -379,12 +386,12 @@ fn walk_mirror_and_boundary_cases() {
         (Overflow::Clip, Overflow::Clip)
     );
     let hit_key = key(&clipped, "hit");
-    assert_eq!(walk(clipped.host().kernel(), hit_key).allowed, PanSet::NONE);
+    assert_eq!(walk(clipped.host().kernel(), hit_key), PanSet::NONE);
     assert_eq!(
         main_touch_kept(clipped.host().kernel(), hit_key),
         (true, true)
     );
-    assert_eq!(clipped.scrollers_at(100., 100.).claims, (true, true));
+    assert_eq!(clipped.scrollers_at(100., 100.).claims, PanSet::ALL);
 
     // `overflow: hidden` with `touch-action: auto` everywhere refuses neither axis.
     let mut hidden_auto = boot(
@@ -407,16 +414,15 @@ fn walk_mirror_and_boundary_cases() {
         (Overflow::Hidden, Overflow::Hidden)
     );
     assert_eq!(
-        walk(hidden_auto.host().kernel(), key(&hidden_auto, "hit")).allowed,
+        walk(hidden_auto.host().kernel(), key(&hidden_auto, "hit")),
         PanSet::ALL
     );
-    assert_eq!(hidden_auto.scrollers_at(100., 100.).claims, (false, false));
-    assert_eq!(hidden_auto.reader_under(100., 100., 1.)[0] & 0b11, 0b00);
+    assert_eq!(hidden_auto.scrollers_at(100., 100.).claims, PanSet::NONE);
+    assert_eq!(hidden_auto.reader_under(100., 100., 1.)[0] & 0xF, 0);
 
-    // Directional intersection along open axes: `walk` computes the four-direction
-    // `PanSet` (`pan-left` inside `pan-right` intersects to `NONE`), while the
-    // two-bit wire still collapses each node's keyword to its axis on coinciding
-    // walk boundaries (`0b10`), matching `main`.
+    // Directional intersection along open axes carries all four direction bits
+    // through `scrollers_at` and `reader_under` (`pan-left` inside `pan-right`
+    // intersects to `NONE`, claiming `ALL`).
     let mut directional = boot(
         r#"component App
   view
@@ -430,27 +436,42 @@ fn walk_mirror_and_boundary_cases() {
         box testId="cancel-y" touch-action="pan-up" width=400 height=100
 "#,
     );
+    let partial = walk(directional.host().kernel(), key(&directional, "partial"));
+    assert_eq!(partial, PanSet::RIGHT.union(PanSet::UP));
     assert_eq!(
-        walk(directional.host().kernel(), key(&directional, "partial")).allowed,
-        PanSet::RIGHT.union(PanSet::UP)
+        directional.scrollers_at(200., 50.).claims,
+        PanSet::LEFT.union(PanSet::DOWN)
     );
     assert_eq!(
-        walk(directional.host().kernel(), key(&directional, "single")).allowed,
+        directional.reader_under(200., 50., 1.)[0] & 0xF,
+        i32::from(PanSet::LEFT.union(PanSet::DOWN).bits())
+    );
+    assert_eq!(
+        walk(directional.host().kernel(), key(&directional, "single")),
         PanSet::RIGHT
     );
-    assert_eq!(directional.reader_under(200., 150., 1.)[0] & 0b11, 0b10);
+    assert_eq!(
+        directional.scrollers_at(200., 150.).claims,
+        PanSet::LEFT.union(PanSet::Y)
+    );
+    assert_eq!(
+        directional.reader_under(200., 150., 1.)[0] & 0xF,
+        i32::from(PanSet::LEFT.union(PanSet::Y).bits())
+    );
     let cancel = walk(directional.host().kernel(), key(&directional, "cancel"));
-    assert_eq!(cancel.allowed, PanSet::NONE);
-    assert_eq!(cancel.allowed.kept_axes(), (true, true));
-    assert_eq!(cancel.axis_kept(), (false, true));
-    assert_eq!(directional.scrollers_at(200., 250.).claims, (false, true));
-    assert_eq!(directional.reader_under(200., 250., 1.)[0] & 0b11, 0b10);
+    assert_eq!(cancel, PanSet::NONE);
+    assert_eq!(directional.scrollers_at(200., 250.).claims, PanSet::ALL);
+    assert_eq!(
+        directional.reader_under(200., 250., 1.)[0] & 0xF,
+        i32::from(PanSet::ALL.bits())
+    );
     let cancel_y = walk(directional.host().kernel(), key(&directional, "cancel-y"));
-    assert_eq!(cancel_y.allowed, PanSet::NONE);
-    assert_eq!(cancel_y.allowed.kept_axes(), (true, true));
-    assert_eq!(cancel_y.axis_kept(), (true, false));
-    assert_eq!(directional.scrollers_at(200., 350.).claims, (true, false));
-    assert_eq!(directional.reader_under(200., 350., 1.)[0] & 0b11, 0b01);
+    assert_eq!(cancel_y, PanSet::NONE);
+    assert_eq!(directional.scrollers_at(200., 350.).claims, PanSet::ALL);
+    assert_eq!(
+        directional.reader_under(200., 350., 1.)[0] & 0xF,
+        i32::from(PanSet::ALL.bits())
+    );
 
     // One-sided: a missing/destroyed NodeKey keeps every direction for the page.
     let mut kernel = Kernel::with_monospace();
@@ -470,8 +491,8 @@ fn walk_mirror_and_boundary_cases() {
     let stale = kernel.node(1).unwrap().key;
     kernel.apply(0, 2, &[Op::DestroyView { id: 1 }]).unwrap();
     let missing = walk(&kernel, stale);
-    assert_eq!(missing.allowed, PanSet::NONE);
-    assert_eq!(missing.axis_kept(), (true, true));
+    assert_eq!(missing, PanSet::NONE);
+    assert_eq!(missing.kept(), PanSet::ALL);
 }
 
 #[test]
@@ -541,15 +562,9 @@ fn all_34_authored_touch_actions_match_table_and_main_gives() {
         assert_eq!(actual, expected, "gives({})", action.name());
         let ref_axes = main_gives(action);
         assert_eq!(
-            actual.axes(),
+            (actual.intersects(PanSet::X), actual.intersects(PanSet::Y)),
             ref_axes,
-            "axes collapse for {}",
-            action.name()
-        );
-        assert_eq!(
-            actual.kept_axes(),
-            (!ref_axes.0, !ref_axes.1),
-            "kept_axes collapse for {}",
+            "axis projection for {}",
             action.name()
         );
     }
@@ -648,25 +663,8 @@ fn expected_pan_set(path: &[((Overflow, Overflow), TouchAction)]) -> PanSet {
     allowed_x.union(allowed_y)
 }
 
-/// Independent oracle for per-node axis intersection along each axis's
-/// inclusive prefix ending at the first node whose effective overflow on that
-/// axis is `auto` or `scroll`.
-fn expected_axis_kept(path: &[((Overflow, Overflow), TouchAction)]) -> (bool, bool) {
-    let x_end = path
-        .iter()
-        .position(|&((ox, _), _)| scrolls(ox))
-        .map_or(path.len(), |i| i + 1);
-    let y_end = path
-        .iter()
-        .position(|&((_, oy), _)| scrolls(oy))
-        .map_or(path.len(), |i| i + 1);
-    let x_kept = path[..x_end].iter().any(|&(_, a)| !main_gives(a).0);
-    let y_kept = path[..y_end].iter().any(|&(_, a)| !main_gives(a).1);
-    (x_kept, y_kept)
-}
-
 #[test]
-fn walk_differential_against_main_on_random_trees() {
+fn walk_differential_against_oracle_on_random_trees() {
     const OVERFLOWS: [Option<Overflow>; 6] = [
         None,
         Some(Overflow::Visible),
@@ -678,8 +676,7 @@ fn walk_differential_against_main_on_random_trees() {
 
     let mut rng = Rng(0x2414_D1FF_5EED_A11Eu64);
     let mut agreements = 0usize;
-    let mut clean_agreements = 0usize;
-    let mut opposite_dir_preserved = 0usize;
+    let mut opposite_dir_cancellations = 0usize;
     let mut shape1_diffs = 0usize;
     let mut shape2_diffs = 0usize;
 
@@ -711,8 +708,11 @@ fn walk_differential_against_main_on_random_trees() {
         }
 
         let (kernel, leaf_key) = build_chain(&specs);
-        let got_walk = walk(&kernel, leaf_key);
-        let got = got_walk.axis_kept();
+        let got_allowed = walk(&kernel, leaf_key);
+        let got_full_axis_kept = (
+            !got_allowed.intersects(PanSet::X),
+            !got_allowed.intersects(PanSet::Y),
+        );
         let reference = main_touch_kept(&kernel, leaf_key);
 
         // Walk path leaf-to-root, recording effective overflow and touch-action.
@@ -723,55 +723,34 @@ fn walk_differential_against_main_on_random_trees() {
             at = node.parent.and_then(|id| kernel.node(id));
         }
 
-        // Exact per-axis inclusive ancestor intersection must hold for both
-        // the four-direction `PanSet` and the per-node axis collapse.
+        // Exact four-direction per-axis inclusive ancestor intersection.
         assert_eq!(
-            got_walk.allowed,
+            got_allowed,
             expected_pan_set(&path),
             "case {case}: four-direction walk disagreed with oracle: path={path:?}"
         );
-        assert_eq!(
-            got,
-            expected_axis_kept(&path),
-            "case {case}: axis walk disagreed with oracle: path={path:?}"
-        );
 
-        // One-sided monotonicity: the per-axis walk visits a superset of main's
-        // nodes, so main keeping an axis implies the new walk keeps it.
+        // Monotonicity: any whole axis `origin/main` kept is still kept here.
         assert!(
-            (!reference.0 || got.0) && (!reference.1 || got.1),
-            "case {case}: monotonicity violated: got={got:?} ({got_walk:?}) ref={reference:?} path={path:?}"
+            (!reference.0 || got_full_axis_kept.0) && (!reference.1 || got_full_axis_kept.1),
+            "case {case}: monotonicity violated: got={got_allowed:?} ref={reference:?} path={path:?}"
         );
 
-        let has_hidden_or_single_axis = path.iter().any(|&((ox, oy), _)| {
-            ox == Overflow::Hidden || oy == Overflow::Hidden || (scrolls(ox) != scrolls(oy))
-        });
-
-        if got == reference {
+        if got_full_axis_kept == reference {
             agreements += 1;
-            if !has_hidden_or_single_axis {
-                clean_agreements += 1;
-                if got_walk.allowed.kept_axes() != got {
-                    opposite_dir_preserved += 1;
-                }
-            }
             continue;
         }
-        assert!(
-            has_hidden_or_single_axis,
-            "case {case}: clean path disagreed with main: got={got:?} ({got_walk:?}) ref={reference:?} path={path:?}"
-        );
-
-        // Find where main's walk stopped (first non-visible, non-clip box).
         let main_stop = path.iter().position(|&((ox, oy), _)| {
             !matches!(ox, Overflow::Visible | Overflow::Clip)
                 || !matches!(oy, Overflow::Visible | Overflow::Clip)
         });
         let prefix_len = main_stop.map_or(path.len(), |i| i + 1);
-
-        for (axis_idx, (got_axis, ref_axis)) in [(got.0, reference.0), (got.1, reference.1)]
-            .into_iter()
-            .enumerate()
+        for (axis_idx, (got_axis, ref_axis)) in [
+            (got_full_axis_kept.0, reference.0),
+            (got_full_axis_kept.1, reference.1),
+        ]
+        .into_iter()
+        .enumerate()
         {
             if got_axis == ref_axis {
                 continue;
@@ -780,29 +759,22 @@ fn walk_differential_against_main_on_random_trees() {
                 .iter()
                 .position(|&((ox, oy), _)| scrolls(if axis_idx == 0 { ox } else { oy }))
                 .map_or(path.len(), |i| i + 1);
+            let axis_mask = if axis_idx == 0 { PanSet::X } else { PanSet::Y };
+            let prefix_cancelled = !path[..prefix_len]
+                .iter()
+                .fold(axis_mask, |acc, &(_, a)| acc.intersect(gives(a)))
+                .intersects(axis_mask);
+            if prefix_cancelled {
+                opposite_dir_cancellations += 1;
+                continue;
+            }
             assert!(
                 axis_end > prefix_len,
                 "case {case}: axis {axis_idx} did not continue past main_stop={main_stop:?}: path={path:?}"
             );
-            let axis_refused = |action: TouchAction| {
-                let (x, y) = main_gives(action);
-                if axis_idx == 0 {
-                    !x
-                } else {
-                    !y
-                }
-            };
-            assert!(
-                path[prefix_len..axis_end]
-                    .iter()
-                    .any(|&(_, a)| axis_refused(a)),
-                "case {case}: ancestors past main_stop={main_stop:?} did not refuse axis {axis_idx}: path={path:?}"
-            );
             let stop_overflow = main_stop.map(|i| path[i].0);
             match stop_overflow {
-                Some((Overflow::Hidden, Overflow::Hidden)) => {
-                    shape1_diffs += 1;
-                }
+                Some((Overflow::Hidden, Overflow::Hidden)) => shape1_diffs += 1,
                 Some((ox, oy))
                     if (axis_idx == 1 && scrolls(ox) && oy == Overflow::Hidden)
                         || (axis_idx == 0 && ox == Overflow::Hidden && scrolls(oy)) =>
@@ -810,18 +782,160 @@ fn walk_differential_against_main_on_random_trees() {
                     shape2_diffs += 1;
                 }
                 other => panic!(
-                    "case {case}: unclassified walk diff on axis {axis_idx} (main_stop={main_stop:?}, stop_overflow={other:?}): got={got:?} ({got_walk:?}) ref={reference:?} path={path:?}"
+                    "case {case}: unclassified walk diff on axis {axis_idx} (main_stop={main_stop:?}, stop_overflow={other:?}): got={got_allowed:?} ref={reference:?} path={path:?}"
                 ),
             }
         }
     }
 
     assert!(agreements > 0, "expected agreements");
-    assert!(clean_agreements > 0, "expected clean-path agreements");
     assert!(
-        opposite_dir_preserved > 0,
-        "expected clean-path opposite-direction cases agreeing with main while PanSet cancels"
+        opposite_dir_cancellations > 0,
+        "expected opposite-direction intersections (e.g. pan-left inside pan-right)"
     );
-    assert!(shape1_diffs > 0, "expected Step 1 shape 1 differences");
-    assert!(shape2_diffs > 0, "expected Step 1 shape 2 differences");
+    assert!(shape1_diffs > 0, "expected hidden-box walk continuation");
+    assert!(
+        shape2_diffs > 0,
+        "expected single-axis auto/hidden walk continuation"
+    );
+}
+
+#[test]
+fn directional_touch_action_gates_signed_deltas_once_at_slop_crossing() {
+    // Pointer Events physical directions: pan-left allows dx>0, pan-right allows dx<0,
+    // pan-up allows dy>0, pan-down allows dy<0. A forbidden direction keeps the contact
+    // for the page; a permitted direction lets the platform scroll take it; reversing
+    // mid-drag after crossing slop keeps the initial verdict.
+    let cases: &[(&str, (f32, f32), bool)] = &[
+        ("pan-right pan-y", (80., 0.), true), // dx>0 = pan-left (forbidden -> kept)
+        ("pan-right pan-y", (-80., 0.), false), // dx<0 = pan-right (permitted -> scrolls)
+        ("pan-left pan-y", (-80., 0.), true), // dx<0 = pan-right (forbidden -> kept)
+        ("pan-left pan-y", (80., 0.), false), // dx>0 = pan-left (permitted -> scrolls)
+        ("pan-x pan-up", (0., -80.), true),   // dy<0 = pan-down (forbidden -> kept)
+        ("pan-x pan-up", (0., 80.), false),   // dy>0 = pan-up (permitted -> scrolls)
+        ("pan-x pan-down", (0., 80.), true),  // dy>0 = pan-up (forbidden -> kept)
+        ("pan-x pan-down", (0., -80.), false), // dy<0 = pan-down (permitted -> scrolls)
+    ];
+    for &(action, (dx, dy), kept) in cases {
+        let mut p = boot(&format!(
+            r#"component App
+  view
+    column width=400 height=400
+      box touch-action="{action}" width=400 height=400
+"#
+        ));
+        p.set_pointer_kind(PointerKind::Touch);
+        p.pointer_down(200., 200., 1.).unwrap();
+        p.pointer_move(200. + dx, 200. + dy, 2.).unwrap();
+        assert_eq!(
+            p.contact_position().is_some(),
+            kept,
+            "{action} delta ({dx}, {dy})"
+        );
+        if kept {
+            // Reversing past the origin mid-drag does not revoke ownership.
+            p.pointer_move(200. - dx, 200. - dy, 3.).unwrap();
+            assert!(
+                p.contact_position().is_some(),
+                "{action} reversed ({dx}, {dy})"
+            );
+        }
+    }
+}
+
+#[test]
+fn directional_touch_action_is_physical_in_rtl_and_gates_nested_scrollers_and_mixed_yields() {
+    use crate::presenter::scrollers::UNDER_YIELD_SHIFT;
+
+    // Physical directions do not mirror in RTL: `pan-right` allows finger-left (dx < 0)
+    // and keeps finger-right (dx > 0) for Exact.
+    let mut rtl = boot(
+        r#"component App
+  view
+    scroll testId="strip" direction="rtl" overflow-x="auto" overflow-y="hidden" width=400 height=120
+      row width=1000 height=120 flex-shrink=0
+        box testId="card" touch-action="pan-right pan-y" width=1000 height=120 flex-shrink=0
+"#,
+    );
+    let strip = id(&rtl, "strip");
+    let card = id(&rtl, "card");
+    assert_eq!(rtl.scrollers_at(200., 60.).claims, PanSet::LEFT);
+    assert_eq!(
+        rtl.reader_under(200., 60., 1.)[0],
+        i32::from(PanSet::LEFT.bits()) | (i32::from(PanSet::LEFT.bits()) << UNDER_YIELD_SHIFT)
+    );
+    // Finger right (dx > 0 = pan-left, forbidden) is refused by agent_scroll_drag.
+    assert!(rtl
+        .agent_scroll_drag(&serde_json::json!({
+            "id": card, "from": [200, 60], "scrollDrag": [100, 0], "ms": 100
+        }))
+        .unwrap_err()
+        .contains("gesture owns this axis"));
+    // Scroll first into negative RTL range via scroll_to so dx < 0 (finger left = pan-right) moves toward 0.
+    rtl.scroll_to(strip, (-200., 0.)).unwrap();
+    settle(&mut rtl);
+    assert!(rtl
+        .agent_scroll_drag(&serde_json::json!({
+            "id": card, "from": [200, 60], "scrollDrag": [-100, 0], "ms": 100
+        }))
+        .is_ok());
+    assert!(rtl.scroll_of(strip).0 > -200.);
+
+    // Nested horizontal+vertical scrollers with directional `touch-action`: inner `pan-left pan-y`
+    // permits finger-right (dx > 0) and vertical scrolling while keeping finger-left (dx < 0).
+    let mut nested = boot(
+        r#"component App
+  view
+    scroll testId="outer" overflow-x="auto" overflow-y="auto" width=400 height=400
+      column width=1000 height=1000
+        box testId="inner" touch-action="pan-left pan-y" width=1000 height=400
+"#,
+    );
+    let outer = id(&nested, "outer");
+    let inner = id(&nested, "inner");
+    nested.scroll_to(outer, (200., 200.)).unwrap();
+    settle(&mut nested);
+    assert_eq!(nested.scrollers_at(200., 100.).claims, PanSet::RIGHT);
+    assert!(nested
+        .agent_scroll_drag(&serde_json::json!({
+            "id": inner, "from": [200, 100], "scrollDrag": [-80, 0], "ms": 100
+        }))
+        .unwrap_err()
+        .contains("gesture owns this axis"));
+    assert!(nested
+        .agent_scroll_drag(&serde_json::json!({
+            "id": inner, "from": [200, 100], "scrollDrag": [80, 0], "ms": 100
+        }))
+        .is_ok());
+    assert!(nested.scroll_of(outer).0 < 200.);
+    assert!(nested
+        .agent_scroll_drag(&serde_json::json!({
+            "id": inner, "from": [200, 100], "scrollDrag": [0, -80], "ms": 100
+        }))
+        .is_ok());
+    assert!(nested.scroll_of(outer).1 > 200.);
+
+    // Mixed hard + soft on the same axis: exclusive `swipe-follow="left"` with
+    // `touch-action="pan-left pan-y"` (hard RIGHT) inside an ancestor `pan` with
+    // `touch-action="pan-y"` (soft X) claims both X directions while marking only LEFT yieldable.
+    let mut mixed = boot(
+        r#"component App
+  state n = 0
+  action drag(x: number, y: number)
+    n = n + x
+  action archive
+    n = n + 1
+  view
+    column pan=drag touch-action="pan-y" width=400 height=400
+      column swipe=archive swipe-follow="left" touch-action="pan-left pan-y" width=400 height=120
+        test-view width=400 height=120
+"#,
+    );
+    let under = mixed.scrollers_at(200., 60.);
+    assert_eq!(under.claims, PanSet::X);
+    assert_eq!(under.hard_claims, PanSet::RIGHT);
+    assert_eq!(
+        mixed.reader_under(200., 60., 1.)[0],
+        i32::from(PanSet::X.bits()) | (i32::from(PanSet::LEFT.bits()) << UNDER_YIELD_SHIFT)
+    );
 }

@@ -62,6 +62,109 @@ pub(super) fn part(
     (w > 0 && h > 0 && part * 8 <= whole * 7).then_some((x, y, (w, h)))
 }
 
+/// The shares `[from, to]` of a picture's width and of its height that show.
+pub(super) type Spans = [[f64; 2]; 2];
+
+/// What of a picture drawn at `drawn` in a box of `size` points, clipped to
+/// its content box `content` (both in the box's points), shows where the
+/// box's fractions `shown` (`[left, top, right, bottom]`,
+/// `order::shown_part`) show; `None` when none of it does.
+pub(super) fn shown_span(
+    (bw, bh): (f32, f32),
+    content: (f32, f32, f32, f32),
+    drawn: (f32, f32, f32, f32),
+    shown: [f32; 4],
+) -> Option<Spans> {
+    // One axis: the box's fractions `[a, b]` of `side` within the content
+    // from `from` for `len`, as shares of the picture drawn from `at` for
+    // `size`. Snap sub-thousandth-point f32 rounding (such as `nw * (w / nw)`)
+    // to the picture's edges so an unclipped box yields `[0., 1.]`.
+    let span = |[a, b]: [f32; 2], side: f32, (from, len): (f32, f32), (at, size): (f32, f32)| {
+        let eps = 1e-4_f32.max(size * 1e-6);
+        let f = |v: f32| {
+            if v <= at + eps {
+                0.
+            } else if v >= at + size - eps {
+                1.
+            } else {
+                f64::from(((v - at) / size).clamp(0., 1.))
+            }
+        };
+        let [a, b] = [f((side * a).max(from)), f((side * b).min(from + len))];
+        (size > 0. && b > a).then_some([a, b])
+    };
+    Some([
+        span(
+            [shown[0], shown[2]],
+            bw,
+            (content.0, content.2),
+            (drawn.0, drawn.2),
+        )?,
+        span(
+            [shown[1], shown[3]],
+            bh,
+            (content.1, content.3),
+            (drawn.1, drawn.3),
+        )?,
+    ])
+}
+
+/// What shows on one axis of `n` pixels, widened by `margin` of it each side
+/// and by the two pixels bilinear sampling reads past it, unrounded.
+fn reach([a, b]: [f64; 2], n: u32, margin: f64) -> (f64, f64) {
+    let (pad, n) = ((b - a) * margin, f64::from(n));
+    ((n * (a - pad) - 2.).max(0.), (n * (b + pad) + 2.).min(n))
+}
+
+/// The pixels of a decode at `full` that `spans` reach with `margin`: where
+/// they start and their size; `None` when that is the whole decode.
+pub(super) fn shown_in(
+    [sx, sy]: Spans,
+    full: PixelSize,
+    margin: f64,
+) -> Option<(u32, u32, (u32, u32))> {
+    let axis = |s, n| {
+        let (a, b) = reach(s, n, margin);
+        (a.floor() as u32, (b.ceil() - a.floor()) as u32)
+    };
+    let ((x, w), (y, h)) = (axis(sx, full.width), axis(sy, full.height));
+    (w > 0 && h > 0 && (w, h) != (full.width, full.height)).then_some((x, y, (w, h)))
+}
+
+/// The stored pixel an EXIF `orientation` (1 to 8) turns into pixel (`x`,
+/// `y`) of the upright picture, `w` by `h` (TIFF 6.0, `Orientation`).
+#[cfg(any(not(any(target_os = "android", target_os = "macos")), test))]
+#[inline]
+pub(super) fn map_oriented(orientation: u8, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {
+    match orientation {
+        2 => (w - 1 - x, y),
+        3 => (w - 1 - x, h - 1 - y),
+        4 => (x, h - 1 - y),
+        5 => (y, x),
+        6 => (y, w - 1 - x),
+        7 => (h - 1 - y, w - 1 - x),
+        8 => (h - 1 - y, x),
+        _ => (x, y),
+    }
+}
+
+/// The rectangle of the stored pixels `orientation` turns into the part
+/// (`x`, `y`, `pixels`) of an upright picture of `full` size: where it
+/// starts and its size. Each orientation maps a rectangle onto one, so its
+/// opposite corners bound it.
+#[cfg(any(windows, test))]
+pub(super) fn stored_part(
+    orientation: u8,
+    (x, y, (w, h)): (u32, u32, (u32, u32)),
+    full: PixelSize,
+) -> (u32, u32, (u32, u32)) {
+    assert!(w > 0 && h > 0 && x + w <= full.width && y + h <= full.height);
+    let at = |x, y| map_oriented(orientation, x, y, full.width, full.height);
+    let (a, b) = (at(x, y), at(x + w - 1, y + h - 1));
+    let size = (a.0.abs_diff(b.0) + 1, a.1.abs_diff(b.1) + 1);
+    (a.0.min(b.0), a.1.min(b.1), size)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +333,54 @@ mod tests {
             part((0, 300), size(400, 300), (10.0, 10.0), ObjectFit::Cover),
             None
         );
+    }
+
+    #[test]
+    fn shown_keeps_the_part_of_the_picture_that_shows() {
+        // A picture contained in a box that is all content.
+        let at = |n: (u32, u32), (w, h): (f32, f32), p, m| {
+            let (nw, nh) = (n.0 as f32, n.1 as f32);
+            let s = (w / nw).min(h / nh);
+            let drawn = ((w - nw * s) / 2., (h - nh * s) / 2., nw * s, nh * s);
+            shown_in(
+                shown_span((w, h), (0., 0., w, h), drawn, p)?,
+                size(n.0, n.1),
+                m,
+            )
+        };
+        let (a, b, c, d) = ((2600, 1600), (5200., 3200.), (1000, 1000), (2000., 1000.));
+        let shows = |x, y, w, h| Some((x, y, (w, h)));
+        assert!(at(a, b, [0.25, 0.25, 0.75, 0.75], 0.25) == shows(323, 198, 1954, 1204));
+        assert!(at(a, b, [0., 0., 0.5, 0.5], 0.25) == shows(0, 0, 1627, 1002));
+        assert!(at(a, b, [0.1, 0.1, 0.9, 0.9], 0.25).is_none());
+        assert!(at(a, b, [0.1, 0.1, 0.9, 0.9], 0.) == shows(258, 158, 2084, 1284));
+        assert!(at(c, d, [0.25, 0., 0.5, 0.5], 0.) == shows(0, 0, 502, 502));
+        assert_eq!(at(c, d, [0., 0., 0.2, 1.], 0.25), None);
+    }
+
+    #[test]
+    fn a_turned_pictures_part_is_cut_from_the_stored_pixels_it_is_turned_from() {
+        // A 7 by 5 upright picture, stored 5 by 7 when it turns a quarter.
+        let full = size(7, 5);
+        for orientation in 1..=8u8 {
+            let stored = if orientation >= 5 { (5, 7) } else { (7, 5) };
+            for part in [
+                (0, 0, (7, 5)),
+                (2, 1, (3, 2)),
+                (6, 4, (1, 1)),
+                (0, 3, (4, 2)),
+            ] {
+                let (sx, sy, (sw, sh)) = stored_part(orientation, part, full);
+                assert!(sx + sw <= stored.0 && sy + sh <= stored.1, "{orientation}");
+                // The part's pixels are the stored rectangle's, one for one.
+                let (x, y, (w, h)) = part;
+                assert_eq!(sw * sh, w * h, "{orientation} {part:?}");
+                for (px, py) in (y..y + h).flat_map(|py| (x..x + w).map(move |px| (px, py))) {
+                    let (qx, qy) = map_oriented(orientation, px, py, 7, 5);
+                    assert!((sx..sx + sw).contains(&qx) && (sy..sy + sh).contains(&qy));
+                }
+            }
+        }
+        assert_eq!(stored_part(6, (2, 1, (3, 2)), full), (1, 2, (2, 3)));
     }
 }

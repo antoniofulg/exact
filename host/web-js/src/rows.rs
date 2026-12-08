@@ -8,7 +8,7 @@ use exact_web::host::template::Parts;
 use std::fmt::Write as _;
 
 #[path = "text_style.rs"]
-mod text_style;
+pub(super) mod text_style;
 
 /// JS reader for a bound `rotate` value's non-default axis (matches `exact_motion::rotation::parse`):
 /// validates the angle and f32-rounded axis, omitting invalid values and CSS's default `+z` axis.
@@ -292,17 +292,21 @@ impl Em<'_> {
         // would inherit it (the runner refuses it as an invalid value).
         // (Asked only where one varies: a map's name stays as it was.)
         let container = self.answers.varying && !self.sites.of_node(i).is_empty();
-        let measured = if crate::measures::row(id) {
-            self.answers.map(id, attribute, container)
-        } else {
-            None
-        };
-        let measure = measured.map(|m| {
+        let control_size_font = id == StyleId::FontSize
+            && matches!(parts.tag.as_str(), "input" | "select")
+            && exact_web::css::control_size::has_control_size(plan, NodesId(i));
+        let measured = crate::measures::row(id)
+            .then(|| self.answers.map(id, attribute, container))
+            .flatten();
+        let measure_map = measured.map(|m| {
             let bases = !crate::base_scale::named(plan).is_empty();
             let name = crate::measures::map_name(id, attribute, container, bases);
-            let map = self.uses.constant(&name, || m.to_string());
-            format!("()=>{map}(({f})())")
+            self.uses.constant(&name, || m.to_string())
         });
+        let measure = (!control_size_font)
+            .then_some(measure_map.as_ref())
+            .flatten()
+            .map(|map| format!("()=>{map}(({f})())"));
         let f = measure.as_deref().unwrap_or(f);
         let length = style::length_value(id, f, &mut self.uses);
         // The binding's own value, with the lengths it names read: a keyword is still itself.
@@ -484,7 +488,8 @@ impl Em<'_> {
             StyleId::PressTranslate => {
                 let press = self.uses.rt("pressFeedback");
                 let _ = write!(self.out, "{press}();");
-                style::press_translation_writes()
+                let pp = self.uses.rt("pressTranslateParts");
+                style::press_translation_writes(&pp)
             }
             // @ref LLP 1077 D8 — rotation keeps its axis beside the angle, each as css.rs writes it: `none` is the
             // zero angle the kernel holds for it, and the z axis, CSS's own, is left unsaid. Each translation's
@@ -627,7 +632,30 @@ impl Em<'_> {
             }
             StyleId::FontSize if parts.tag != "img" => {
                 let styles = self.answers.styles();
-                let writes = text_style::font_size(plan, row, parts, styles, &mut |map| self.uses.share('m', map));
+                let mut writes = text_style::font_size(
+                    plan,
+                    row,
+                    parts,
+                    styles,
+                    control_size_font,
+                    &mut |map| self.uses.share('m', map),
+                );
+                if control_size_font {
+                    let table = self
+                        .uses
+                        .constant("$textStyles", || style::TEXT_STYLE_TABLE.clone());
+                    let val = measure_map
+                        .as_ref()
+                        .map_or("v".to_string(), |tm| format!("{tm}(v)"));
+                    for (name, _, map) in &mut writes {
+                        if name == "font-size" {
+                            *map = Some(format!("v=>$controlFontSize({e},v,{val},{table})"));
+                        } else if let Some(tm) = &measure_map {
+                            let inner = map.take().unwrap_or_else(|| "v=>v".into());
+                            *map = Some(format!("v=>({inner})({tm}(v))"));
+                        }
+                    }
+                }
                 for (name, _, _) in writes.iter().filter(|(name, _, _)| name.starts_with("--exact-style-")) {
                     let shell = name.ends_with("-line-height") && text_style::shell_leading(parts);
                     self.nodes.bind(i, b.id, name, shell);
@@ -655,6 +683,7 @@ impl Em<'_> {
             // Animate the authored transform bases under the press factors
             StyleId::Translate if shift => {
                 let tp = self.uses.rt("translateParts");
+                let tv = self.uses.rt("translateValue");
                 ["x", "y", "z"]
                     .iter()
                     .enumerate()
@@ -665,12 +694,16 @@ impl Em<'_> {
                             Some(format!("v=>{tp}(v)?.[{i}]??'0px'")),
                         )
                     })
-                    .chain(one("translate", None))
+                    .chain(one("translate", Some(format!("v=>{tv}(v)"))))
                     .chain(one(
                         "--exact-base-translated",
                         Some(format!("v=>{tp}(v)?'1':null")),
                     ))
                     .collect()
+            }
+            StyleId::Translate => {
+                let tv = self.uses.rt("translateValue");
+                one("translate", Some(format!("v=>{tv}(v)")))
             }
             StyleId::Scale if press => {
                 let sa = self.uses.rt("scaleAxis");
@@ -907,6 +940,11 @@ impl Em<'_> {
         });
         let f = clear.as_deref().unwrap_or(f);
         let clear_css = style::clear_css(id, press, has_press);
+        let clear_css = if control_size_font {
+            exact_web::css::control_size::clamp_font_size(&clear_css)
+        } else {
+            clear_css
+        };
         // The row's one declaration, of the binding's value as given or as the colour map leaves it.
         if let [(name, _, map)] = &writes[..] {
             if f == given && *map == cm && *name == exact_web::css::property_name(id) {
@@ -1203,8 +1241,8 @@ impl Em<'_> {
         props: &exact_kernel::SortedMap<String, String>,
     ) {
         // Clear stale attributes for literal `""` values stripped by `omits_empty`
-        // or omitted set-position props when adoption reuses a served element from another branch.
-        let mut omitted = self.set_positions.clone();
+        // or omitted ARIA positions and counts when adoption reuses a served element from another branch.
+        let mut omitted = self.aria_numbers.clone();
         for b in self
             .plan
             .node(NodesId(i))
@@ -1223,7 +1261,7 @@ impl Em<'_> {
                 .flatten()
                 .filter(|v| v.as_str() == Some(""))
                 .and_then(|_| style::prop_name(node_type, prop).ok())
-                .filter(|name| exact_web::host::template::omits_empty(prop, name));
+                .filter(|_| exact_web::host::template::omits_empty(prop, node_type));
             if let Some(slot) = omitted.iter_mut().find(|(p, _)| *p == prop) {
                 slot.1 = entry;
             } else if entry.is_some() {
@@ -1430,66 +1468,10 @@ pub(super) fn image_hints(
     (repeated, false)
 }
 
-/// Whether `src` begins with a scheme a package may serve: a lowercase word
-/// that is neither a web scheme nor a host's own (LLP 1133.019 D11 item 1;
-/// the bake's `HOST_SCHEMES`).
-fn package_scheme(src: &str) -> bool {
-    let Some((scheme, _)) = src.split_once(':') else {
-        return false;
-    };
-    scheme.starts_with(|c: char| c.is_ascii_lowercase())
-        && scheme
-            .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-        && ![
-            "http", "https", "data", "blob", "app", "doc", "symbol", "asset", "file", "about",
-        ]
-        .contains(&scheme)
-}
-
-/// A frame's literal `data:` source (refused alone, shown in an opaque
-/// sandbox) with no literal `sandbox`: a bound one decides it, so it is no
-/// attribute (the frame shows about:blank) and rt.js `P` writes it
-/// (`element_extras`), keeping it to decide again as the sandbox changes.
-fn sandboxed_source<'a>(
-    element: &str,
-    props: &'a exact_kernel::SortedMap<String, String>,
-) -> Option<&'a String> {
-    use exact_web::host::document::{frame_navigable, navigable};
-    props.get("src").filter(|v| {
-        element == "iframe"
-            && !props.contains_key("sandbox")
-            && !navigable(v)
-            && frame_navigable(v, Some(""))
-    })
-}
-
-/// Props that belong to native hosts alone and carry no DOM representation on the web
-/// (system bars, LLP 1105 D7; UIKit glass/menus/tips, LLP 1035.006.000 D4; Apple webview
-/// gestures/magnification; warm OTA delivery hold).
-pub(crate) fn native_only_prop(id: u16) -> bool {
-    matches!(
-        PropId::from_wire(id),
-        Some(
-            PropId::AppleMagnification
-                | PropId::AppleAllowsMagnification
-                | PropId::AppleAllowsBackForwardNavigationGestures
-                | PropId::AppleInactiveSchedulingPolicy
-                | PropId::StatusBarStyle
-                | PropId::StatusBarAnimation
-                | PropId::SystemBarsHidden
-                | PropId::GlassInteractive
-                | PropId::MenuOrder
-                | PropId::KeepsMenuPresented
-                | PropId::Arrangement
-                | PropId::Tip
-                | PropId::TipMessage
-                | PropId::TipImage
-                | PropId::TipDone
-                | PropId::DeliveryHold
-        )
-    )
-}
+#[path = "rows_props.rs"]
+mod rows_props;
+pub(crate) use rows_props::native_only_prop;
+use rows_props::{package_scheme, sandboxed_source};
 
 #[cfg(test)]
 #[path = "rows_tests.rs"]

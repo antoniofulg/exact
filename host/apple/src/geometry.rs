@@ -38,10 +38,18 @@ pub(crate) struct InlineGeometry {
 impl exact_runner::geometry::InlineGeometry for InlineGeometry {
     fn scroll_metrics(
         &self,
-        _: &exact_kernel::Kernel,
+        kernel: &exact_kernel::Kernel,
         view: u32,
         _: (f64, f64),
     ) -> Option<[f64; 6]> {
+        let node = kernel.node(view)?;
+        // Apple answers for mounted textareas until its follow-up slice lands
+        // (LLP 1051.000 D1, #2785).
+        if node.node_type != exact_kernel::NodeType::TextInput
+            || node.props.str(exact_kernel::PropId::SemanticTag) != Some("textarea")
+        {
+            return None;
+        }
         let mut out = [0.; 6];
         (self.metrics?(self.ctx, view, out.as_mut_ptr()) != 0).then_some(out)
     }
@@ -79,5 +87,73 @@ impl exact_runner::geometry::InlineGeometry for InlineGeometry {
             provisional: false,
             unavailable: r.available == 0,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use exact_kernel::{Kernel, NodeType, Op, PropId};
+    use exact_runner::geometry::InlineGeometry as _;
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    extern "C" fn unused_inline(_: *mut c_void, _: u32) -> InlineFrame {
+        InlineFrame::default()
+    }
+
+    extern "C" fn read_metrics(_: *mut c_void, _: u32, _: *mut f64) -> u32 {
+        CALLS.with(|c| c.set(c.get() + 1));
+        1
+    }
+
+    #[test]
+    fn apple_scroll_metrics_stays_textarea_only_without_calling_ffi_for_other_views() {
+        let mut kernel = Kernel::with_monospace();
+        kernel
+            .apply(
+                0,
+                1,
+                &[
+                    Op::CreateView {
+                        id: 1,
+                        node_type: NodeType::ScrollView,
+                    },
+                    Op::CreateView {
+                        id: 2,
+                        node_type: NodeType::TextInput,
+                    },
+                    Op::CreateView {
+                        id: 3,
+                        node_type: NodeType::TextInput,
+                    },
+                    Op::SetProp {
+                        id: 3,
+                        prop: PropId::SemanticTag,
+                        value: "textarea".into(),
+                    },
+                    Op::SetChildren {
+                        id: 1,
+                        children: vec![2, 3],
+                    },
+                    Op::AttachRoot { id: 1 },
+                ],
+            )
+            .unwrap();
+        CALLS.with(|c| c.set(0));
+        let geom = InlineGeometry {
+            read: unused_inline,
+            range: None,
+            metrics: Some(read_metrics),
+            ctx: std::ptr::null_mut(),
+        };
+        assert_eq!(geom.scroll_metrics(&kernel, 1, (0., 0.)), None);
+        assert_eq!(geom.scroll_metrics(&kernel, 2, (0., 0.)), None);
+        assert_eq!(CALLS.with(Cell::get), 0);
+        assert_eq!(geom.scroll_metrics(&kernel, 3, (0., 0.)), Some([0.; 6]));
+        assert_eq!(CALLS.with(Cell::get), 1);
     }
 }

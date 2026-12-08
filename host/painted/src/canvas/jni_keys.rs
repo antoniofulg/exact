@@ -1,8 +1,8 @@
 //! The reader's keys and system Back (`canvas/keys.rs`): what `canvas_jni!`
 //! defines beside its own, over the same `HOST`.
 
-/// `Native.key`, `Native.namedKey`, `Native.back`, `Native.backProgress`, `Native.open` and `Native.share`, expanded inside
-/// `canvas_jni!`'s module, whose `with`, `string` and `flag` they use.
+/// `Native.key`, `Native.namedKey`, `Native.back`, `Native.backProgress`, `Native.open`, `Native.pushLocation`,
+/// `Native.visit` and `Native.share`, expanded inside `canvas_jni!`'s module, whose `with`, `string` and `flag` they use.
 #[macro_export]
 #[doc(hidden)]
 macro_rules! canvas_jni_keys {
@@ -141,6 +141,33 @@ macro_rules! canvas_jni_keys {
         ) {
             let href = string(env, href);
             with(|h| h.open(&href));
+        }
+
+        /// The location a push's tap opens as it is, `""` for none
+        /// (`CanvasHost::push_location`). On the thread that holds the host:
+        /// `""` on any other.
+        #[no_mangle]
+        pub unsafe extern "system" fn Java_dev_exact_canvas_Native_pushLocation(
+            env: *mut JNIEnv,
+            _class: jclass,
+            navigate: jstring,
+        ) -> jstring {
+            let navigate = string(env, navigate);
+            let location = with(|h| h.push_location(&navigate)).unwrap_or_default();
+            $crate::canvas::field::java(env, &location)
+        }
+
+        /// The visit the stream just handed to the reader shows, or null when
+        /// that is what the reader was last told (`CanvasHost::visit`).
+        #[no_mangle]
+        pub unsafe extern "system" fn Java_dev_exact_canvas_Native_visit(
+            env: *mut JNIEnv,
+            _class: jclass,
+        ) -> jstring {
+            match with(|h| h.visit()).flatten() {
+                Some(visit) => $crate::canvas::field::java(env, &visit),
+                None => std::ptr::null_mut(),
+            }
         }
 
         /// A share given to the running app (`CanvasHost::share`).

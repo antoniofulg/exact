@@ -59,6 +59,9 @@ component App
         )
         .unwrap();
         assert!(error.is_none(), "{error:?}");
+        // Sampled, whatever painter `EXACT_PAINTER` boots: a lowered
+        // consumer's presented opacity is its layer's base.
+        p.host.pin_lowering(false);
         p.frame();
         let id = |p: &Presenter<()>, name: &str| {
             let k = p.host.kernel();

@@ -66,44 +66,283 @@ extension Agent {
     }
 }
 
+/// UIKit's large title view, hosted either inside the navigation bar or at the top edge of the scroller it follows
+/// (iOS 26 and later). No public API names it, so agent code matches it by class in those two places only.
+private func isLargeTitleView(_ view: UIView) -> Bool {
+    String(describing: Swift.type(of: view)) == "_UINavigationBarLargeTitleView"
+}
+
 #if os(iOS)
-extension UINavigationBar {
-    /// UIKit can wrap the inline label in a control sized to its text. Bar
-    /// buttons handle control events even when another view covers them.
-    package func drawnTitleLabel(_ title: String) -> UILabel? {
-        guard !title.isEmpty, let item = topItem, item.title == title, item.titleView == nil, let window else { return nil }
-        let items = (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
-        let custom = items.compactMap(\.customView)
-        let itemFrames = items.filter { !$0.isHidden }.compactMap { $0.frame(in: self) }
-        func sameBox(_ a: CGRect, _ b: CGRect) -> Bool {
-            a.insetBy(dx: -0.5, dy: -0.5).contains(b) && b.insetBy(dx: -0.5, dy: -0.5).contains(a)
+/// A control a bar shows (an item's button, a search field, a segmented control): its words may be the title's, but it
+/// is no title. Bar buttons handle control events even when another view covers them.
+private func isBarControl(_ view: UIView) -> Bool {
+    view is UIButton || view is UISearchBar || view is UITextField || view is UISegmentedControl
+        || (view as? UIControl)?.allControlEvents.isEmpty == false
+}
+
+/// A title lookup that would read more than `limit` views of `place` to settle which label shows the title.
+package struct TitleLookupLimit: Error {
+    /// A bar's views, or the scroller's own subviews (its content view, or a list's shown cells, and UIKit's few) and
+    /// its large title view's.
+    package static let limit = 512
+    /// Where the lookup stopped: the navigation bar, or the scroller it follows.
+    package let place: String
+}
+
+/// Each view in `roots` and under them that shows in `space` (not hidden, not transparent, in sight through `visible`
+/// and every view that clips it) with its frame and the area it shows through, until `visit` returns false. A view in
+/// `skipped`, a bar control, and what they hold are passed over. `read` views of `place` were read already to choose
+/// `roots`; a failure where the walk would read more than `TitleLookupLimit.limit` in all. A view is queued only while
+/// the views left to read cover the whole queue.
+private func walkShown(_ roots: [UIView], read: Int = 0, of place: String, in space: UIView, visible: CGRect, skipping skipped: [UIView],
+                       _ visit: (_ view: UIView, _ frame: CGRect, _ clip: CGRect) -> Bool) -> Result<Void, TitleLookupLimit> {
+    precondition(read >= 0 && read <= TitleLookupLimit.limit, "the views read to choose the roots are within the limit")
+    var unread = TitleLookupLimit.limit - read
+    guard roots.count <= unread else { return .failure(TitleLookupLimit(place: place)) }
+    var pending = roots.map { (view: $0, clip: visible) }
+    while let (view, clip) = pending.popLast() {
+        assert(pending.count < unread, "every queued view is within the views left to read")
+        unread -= 1
+        guard !view.isHidden, view.alpha > 0.01, !skipped.contains(view), !isBarControl(view) else { continue }
+        let frame = view.convert(view.bounds, to: space)
+        let port = view.clipsToBounds ? clip.intersection(frame) : clip
+        guard !port.isEmpty else { continue }
+        guard visit(view, frame, clip) else { return .success(()) }
+        let children = view.subviews
+        guard pending.count + children.count <= unread else { return .failure(TitleLookupLimit(place: place)) }
+        pending += children.map { ($0, port) }
+    }
+    return .success(())
+}
+
+/// Whether `a` and `b` occupy the same box within half a point (Liquid Glass can draw title copies at one frame).
+private func sameBox(_ a: CGRect, _ b: CGRect) -> Bool {
+    a.insetBy(dx: -0.5, dy: -0.5).contains(b) && b.insetBy(dx: -0.5, dy: -0.5).contains(a)
+}
+
+/// Whether `view` is an accessibility element with no `accessibilityElementsHidden` ancestor below `stop`.
+private func isAccessibilityExposed(_ view: UIView, upTo stop: UIView) -> Bool {
+    guard view.isAccessibilityElement else { return false }
+    return sequence(first: view, next: \.superview)
+        .prefix(while: { $0 !== stop })
+        .allSatisfy { !$0.accessibilityElementsHidden }
+}
+
+/// Orders same-frame title labels with accessibility-exposed ones first so single-view callers (`layout`,
+/// `drawnTitleLabel`) pick an exposed representative while `tree --ax` keeps every same-frame candidate.
+private func prioritizingExposed(_ labels: [UILabel], upTo stop: UIView) -> [UILabel] {
+    guard labels.count > 1 else { return labels }
+    let exposed = labels.filter { isAccessibilityExposed($0, upTo: stop) }
+    if exposed.isEmpty || exposed.count == labels.count { return labels }
+    return exposed + labels.filter { !isAccessibilityExposed($0, upTo: stop) }
+}
+
+/// Labels matching a candidate title text at one visual box (`sameBox`), recorded once during a bounded `walkShown`
+/// pass so title-vs-subtitle disambiguation never re-walks `superview.subviews` or re-reads `UILabel.text`.
+private struct TitleBox {
+    let text: String
+    let frame: CGRect
+    var parents: Set<ObjectIdentifier>
+    var labels: [UILabel]
+}
+
+/// Collects matching title and subtitle labels into at most two distinct `(text, frame)` boxes during one bounded
+/// walk, then drops a generated plain subtitle box below its title box in the same non-root container.
+private struct TitleCollector {
+    private var boxes: [TitleBox] = []
+    private(set) var ambiguous = false
+
+    /// Records `label` (already verified visible and matching a target text). Returns `false` once a third distinct
+    /// `(text, frame)` box proves the lookup ambiguous.
+    mutating func add(_ label: UILabel, text: String, frame: CGRect, in space: UIView) -> Bool {
+        let parent = label.superview.flatMap { $0 === space ? nil : ObjectIdentifier($0) }
+        if let index = boxes.firstIndex(where: { $0.text == text && sameBox($0.frame, frame) }) {
+            boxes[index].labels.append(label)
+            if let parent { boxes[index].parents.insert(parent) }
+            return true
         }
+        guard boxes.count < 2 else { ambiguous = true; return false }
+        boxes.append(TitleBox(text: text, frame: frame, parents: parent.map { [$0] } ?? [], labels: [label]))
+        return true
+    }
+
+    /// Resolves the unique title box, removing UIKit's generated plain subtitle sitting strictly below and horizontally
+    /// overlapping its title in a shared non-root container.
+    func resolve(in space: UIView, subtitlePairs pairs: [(title: String, subtitle: String)]) -> [UILabel]? {
+        guard !ambiguous, !boxes.isEmpty else { return nil }
+        if boxes.count == 1 { return prioritizingExposed(boxes[0].labels, upTo: space) }
+        assert(boxes.count == 2, "at most two distinct boxes are kept before ambiguity stops the walk")
+        let a = boxes[0], b = boxes[1]
+        func isSubtitle(_ sub: TitleBox, below title: TitleBox) -> Bool {
+            guard pairs.contains(where: { $0.title == title.text && $0.subtitle == sub.text }),
+                  !title.parents.isDisjoint(with: sub.parents),
+                  !sameBox(title.frame, sub.frame) else { return false }
+            return title.frame.minY < sub.frame.minY && title.frame.maxY < sub.frame.maxY
+                && title.frame.maxX > sub.frame.minX && sub.frame.maxX > title.frame.minX
+        }
+        if isSubtitle(b, below: a) { return prioritizingExposed(a.labels, upTo: space) }
+        if isSubtitle(a, below: b) { return prioritizingExposed(b.labels, upTo: space) }
+        return nil
+    }
+}
+
+extension UINavigationItem {
+    /// The views that show beside the title and are none of it: the title view, which UIKit shows inline in the
+    /// title's place, and the views shown under the title (a search scope's segments, say), which UIKit mounts in the
+    /// bar or beside a large title.
+    fileprivate var besideTitle: [UIView] {
+        var views = [titleView].compactMap { $0 }
+        if #available(iOS 26.0, *) { views += [subtitleView, largeSubtitleView].compactMap { $0 } }
+        return views
+    }
+
+    /// The text UIKit renders for the inline title when `titleView` is nil (iOS 26+: `attributedTitle` overrides
+    /// `title`).
+    fileprivate var drawnInlineTitleText: String? {
+        guard titleView == nil else { return nil }
+        if #available(iOS 26.0, *), let attributed = attributedTitle { return String(attributed.characters) }
+        return title
+    }
+
+    /// The text UIKit renders for the large title (iOS 26+: `largeTitle` overrides `attributedTitle` and `title`;
+    /// `attributedTitle` is ignored while `titleView` is non-nil).
+    fileprivate var drawnLargeTitleText: String? {
+        if #available(iOS 26.0, *) {
+            if let large = largeTitle { return large }
+            if titleView == nil, let attributed = attributedTitle { return String(attributed.characters) }
+        }
+        return title
+    }
+
+    /// The text UIKit renders for a plain inline subtitle below the inline title (iOS 26+), or nil when suppressed
+    /// by `titleView` or `subtitleView`.
+    fileprivate var plainInlineSubtitleText: String? {
+        guard #available(iOS 26.0, *), titleView == nil, subtitleView == nil else { return nil }
+        if let attributed = attributedSubtitle { return String(attributed.characters) }
+        return subtitle
+    }
+
+    /// The text UIKit renders for a plain large subtitle below the large title (iOS 26+), or nil when suppressed by
+    /// `largeSubtitleView`. Follows `UINavigationItem`'s precedence: `largeAttributedSubtitle`, `largeSubtitle`,
+    /// `attributedSubtitle`, then `subtitle`.
+    fileprivate var plainLargeSubtitleText: String? {
+        guard #available(iOS 26.0, *), largeSubtitleView == nil else { return nil }
+        if let attributed = largeAttributedSubtitle { return String(attributed.characters) }
+        if let large = largeSubtitle { return large }
+        if let attributed = attributedSubtitle { return String(attributed.characters) }
+        return subtitle
+    }
+}
+
+extension UINavigationBar {
+    /// All shown labels that display the top item's title at one place in the bar, inline or large: in sight, outside
+    /// every item's frame, inside a heading or a control of its own size (UIKit can wrap the inline label in a control
+    /// sized to its text). Labels inside UIKit's large title view match only the effective large title
+    /// (`largeTitle ?? attributedTitle ?? title`); labels outside it match the effective inline title
+    /// (`attributedTitle ?? title`), or `largeTitle` as well in a vertical bar (which renders `largeTitle` in its title
+    /// control). Same-frame copies (Liquid Glass) are all kept, accessibility-exposed ones first. When UIKit draws a
+    /// plain subtitle below the title (iOS 26+), that subtitle sibling is dropped from the collected candidates before
+    /// checking ambiguity. Not searched: inline bars with a `titleView`, the items' own views, the item's title view
+    /// and subtitle views, and controls. Nil where no such label shows, or two do in different places; a failure where
+    /// settling it would read more than `TitleLookupLimit.limit` of the bar's views.
+    package func drawnTitleLabels(_ title: String) -> Result<[UILabel], TitleLookupLimit>? {
+        guard !title.isEmpty, let item = topItem, item.title == title, let window else { return nil }
+        let canShowLarge = prefersLargeTitles && item.largeTitleDisplayMode != .never
+        let inlineTitle = item.drawnInlineTitleText.flatMap { $0.isEmpty ? nil : $0 }
+        let largeTitle = canShowLarge ? item.drawnLargeTitleText.flatMap { $0.isEmpty ? nil : $0 } : nil
+        guard inlineTitle != nil || largeTitle != nil else { return nil }
+        let items = (item.leftBarButtonItems ?? []) + (item.rightBarButtonItems ?? [])
+        let skipped = items.compactMap(\.customView) + item.besideTitle
+        let itemFrames = items.filter { !$0.isHidden }.compactMap { $0.frame(in: self) }
+        var subtitlePairs: [(title: String, subtitle: String)] = []
+        if let largeTitle, let sub = item.plainLargeSubtitleText { subtitlePairs.append((largeTitle, sub)) }
+        if let inlineTitle, let sub = item.plainInlineSubtitleText { subtitlePairs.append((inlineTitle, sub)) }
         var visible = bounds.intersection(convert(window.bounds, from: window))
         var ancestor = superview
         while let view = ancestor {
             if view.clipsToBounds { visible = visible.intersection(convert(view.bounds, from: view)) }
             ancestor = view.superview
         }
-        var found: UILabel?, pending = subviews.map { (view: $0, clip: visible) }
-        while let (view, clip) = pending.popLast() {
-            guard !view.isHidden, view.alpha > 0.01, !custom.contains(view),
-                  !(view is UIButton || view is UISearchBar || view is UITextField || view is UISegmentedControl) else { continue }
-            if let control = view as? UIControl, !control.allControlEvents.isEmpty { continue }
-            let frame = view.convert(view.bounds, to: self)
-            let port = view.clipsToBounds ? clip.intersection(frame) : clip
-            guard !port.isEmpty else { continue }
-            if let label = view as? UILabel, label.text == title, !clip.intersection(frame).isEmpty {
-                let middle = CGPoint(x: frame.midX, y: frame.midY)
-                let owners = sequence(first: view, next: \.superview).prefix { $0 !== self }
-                guard !itemFrames.contains(where: { $0.contains(middle) }),
-                      owners.contains(where: { $0.accessibilityTraits.contains(.header) ||
-                          $0 is UIControl && sameBox($0.convert($0.bounds, to: self), frame) }) else { continue }
-                if let found, !sameBox(found.convert(found.bounds, to: self), frame) { return nil }
-                found = label
-            }
-            pending += view.subviews.map { ($0, port) }
+        let verticalBar = traitCollection.placesVerticalBar
+        var collector = TitleCollector()
+        let walk = walkShown(subviews, of: "the navigation bar", in: self, visible: visible, skipping: skipped) { view, frame, clip in
+            guard let label = view as? UILabel, let text = label.text,
+                  text == inlineTitle || text == largeTitle,
+                  !clip.intersection(frame).isEmpty else { return true }
+            let middle = CGPoint(x: frame.midX, y: frame.midY)
+            let owners = sequence(first: view, next: \.superview).prefix { $0 !== self }
+            let inLarge = owners.contains(where: isLargeTitleView)
+            let matchesTitle = inLarge ? text == largeTitle : (text == inlineTitle || (verticalBar && text == largeTitle))
+            guard matchesTitle,
+                  !itemFrames.contains(where: { $0.contains(middle) }),
+                  owners.contains(where: { $0.accessibilityTraits.contains(.header) ||
+                      $0 is UIControl && sameBox($0.convert($0.bounds, to: self), frame) }) else { return true }
+            return collector.add(label, text: text, frame: frame, in: self)
         }
-        return found
+        if case .failure(let limit) = walk { return .failure(limit) }
+        return collector.resolve(in: self, subtitlePairs: subtitlePairs).map { .success($0) }
+    }
+
+    /// One representative label for `drawnTitleLabels`, preferring an accessibility-exposed label.
+    package func drawnTitleLabel(_ title: String) -> Result<UILabel, TitleLookupLimit>? {
+        drawnTitleLabels(title)?.map { $0[0] }
+    }
+
+    /// The large title label(s) where UIKit hangs them in `scroll`, the scroller the bar follows (a route's, iOS 26
+    /// and later): at one place in UIKit's large title view there, saying the top item's effective large title
+    /// (`largeTitle ?? title`) as a heading, with some of their area in sight through every view that clips them. When
+    /// UIKit draws a plain large subtitle with the same text, that subtitle sibling below the title is dropped from the
+    /// collected candidates before checking ambiguity. Not searched: before iOS 26 (where UIKit keeps large titles in
+    /// the bar), the scroller's content, the item's subtitle views, and controls. Nil where no such label shows, or two
+    /// do in different places; a failure where settling it would read more than `TitleLookupLimit.limit` views.
+    package func drawnLargeTitleLabels(_ title: String, in scroll: UIScrollView) -> Result<[UILabel], TitleLookupLimit>? {
+        guard #available(iOS 26.0, *), !title.isEmpty, prefersLargeTitles, let item = topItem, item.title == title,
+              item.largeTitleDisplayMode != .never, let largeTitle = item.drawnLargeTitleText, !largeTitle.isEmpty,
+              let window = scroll.window, RouteGeometry.shownBar(scroll) != nil else { return nil }
+        var visible = scroll.convert(window.bounds, from: window)
+        for view in sequence(first: scroll as UIView, next: \.superview) where view.clipsToBounds {
+            visible = visible.intersection(scroll.convert(view.bounds, from: view))
+        }
+        // Each of the scroller's subviews is read once for its class.
+        let place = "the scroller the navigation bar follows", roots = scroll.subviews
+        guard roots.count <= TitleLookupLimit.limit else { return .failure(TitleLookupLimit(place: place)) }
+        let subtitlePairs = item.plainLargeSubtitleText.map { [(title: largeTitle, subtitle: $0)] } ?? []
+        var collector = TitleCollector()
+        let walk = walkShown(roots.filter(isLargeTitleView), read: roots.count, of: place, in: scroll, visible: visible,
+                             skipping: item.besideTitle) { view, frame, clip in
+            guard let label = view as? UILabel, let text = label.text, text == largeTitle,
+                  !clip.intersection(frame).isEmpty,
+                  sequence(first: view, next: \.superview).prefix(while: { $0 !== scroll }).contains(where: { $0.accessibilityTraits.contains(.header) }) else { return true }
+            return collector.add(label, text: text, frame: frame, in: scroll)
+        }
+        if case .failure(let limit) = walk { return .failure(limit) }
+        return collector.resolve(in: scroll, subtitlePairs: subtitlePairs).map { .success($0) }
+    }
+
+    /// Whether `control` is UIKit's inline title wrapper rather than a Back button: it handles no bar-control events
+    /// and holds a shown label saying `title` sized to `control`'s own box or marked as a heading. Bounded to
+    /// `control`'s own subtree so a crowded bar elsewhere cannot defeat the check; returns `.failure` when `control`
+    /// itself holds more than `TitleLookupLimit.limit` views and cannot be settled.
+    private func isInlineTitleControl(_ control: UIControl, title: String?, box: CGRect) -> Result<Bool, TitleLookupLimit> {
+        precondition(!isBarControl(control), "bar controls are settled before walking for an inline title")
+        guard let title, !title.isEmpty else { return .success(false) }
+        var matched = false
+        let walk = walkShown(control.subviews, of: "a navigation bar control", in: self,
+                             visible: control.clipsToBounds ? box : bounds, skipping: []) { view, frame, clip in
+            guard let label = view as? UILabel, label.text == title, !clip.intersection(frame).isEmpty else { return true }
+            let owners = sequence(first: view, next: \.superview).prefix { $0 !== control }
+            if sameBox(box, frame) || owners.contains(where: { $0.accessibilityTraits.contains(.header) }) {
+                matched = true
+                return false
+            }
+            return true
+        }
+        switch walk {
+        case .success: return .success(matched)
+        case .failure(let limit):
+            assert(!matched, "a matched title stops walkShown with success")
+            return .failure(limit)
+        }
     }
 
     /// UIKit projects Back's effective item into the rail. In a horizontal bar its default
@@ -126,7 +365,9 @@ extension UINavigationBar {
     /// Horizontal-bar fallback for locating UIKit's default Back control without reading
     /// `_effectiveBackBarButtonItem`. Excludes UIKit's inline title control (which two
     /// trailing buttons can shift into the leading half on iOS 27), header-trait controls,
-    /// custom item views, and projected non-Back item controls.
+    /// custom item views, and projected non-Back item controls. Prefers a unique positively
+    /// identified bar control over an unclassified non-bar control whose inline-title check
+    /// hit `TitleLookupLimit`.
     package func drawnBackControlPublicFallback() -> UIControl? {
         guard backItem != nil, let item = topItem, !item.hidesBackButton,
               item.leftBarButtonItems?.isEmpty != false || item.leftItemsSupplementBackButton,
@@ -140,15 +381,11 @@ extension UINavigationBar {
         #else
         let otherControls: [UIView] = []
         #endif
-        let titleControl: UIControl? = item.title.flatMap(drawnTitleLabel).flatMap { label in
-            sequence(first: label as UIView, next: \.superview)
-                .prefix { $0 !== self }
-                .first { $0 is UIControl } as? UIControl
-        }
-        var back: UIControl?, pending = subviews
+        let inlineTitle = item.drawnInlineTitleText
+        var barBack: UIControl?, otherBack: UIControl?, indeterminate = false, pending = subviews
         while let view = pending.popLast() {
             guard !view.isHidden, view.alpha > 0.01, view.isUserInteractionEnabled,
-                  view !== item.titleView, view !== titleControl,
+                  view !== item.titleView,
                   !custom.contains(view), !otherControls.contains(where: { $0 === view }),
                   !view.accessibilityTraits.contains(.header),
                   !(view is UISearchBar || view is UITextField || view is UISegmentedControl) else { continue }
@@ -156,11 +393,23 @@ extension UINavigationBar {
             let box = control.convert(control.bounds, to: self), mid = CGPoint(x: box.midX, y: box.midY)
             guard bounds.contains(mid), (rtl ? mid.x > bounds.midX : mid.x < bounds.midX),
                   !otherFrames.contains(where: { $0.contains(mid) }),
+                  item.titleView?.isDescendant(of: control) != true,
                   hitTest(mid, with: nil)?.isDescendant(of: control) == true else { continue }
-            if back != nil { return nil }
-            back = control
+            if isBarControl(control) {
+                if barBack != nil || otherBack != nil { return nil }
+                barBack = control
+                continue
+            }
+            switch isInlineTitleControl(control, title: inlineTitle, box: box) {
+            case .success(true): continue
+            case .success(false):
+                if barBack != nil || otherBack != nil { return nil }
+                otherBack = control
+            case .failure:
+                indeterminate = true
+            }
         }
-        return back
+        return barBack ?? (indeterminate ? nil : otherBack)
     }
 }
 #endif
@@ -504,10 +753,7 @@ extension Presenter {
             let kinds = sub.subviews.map { String(describing: Swift.type(of: $0)) }
             if String(describing: Swift.type(of: sub)) == "_UITouchPassthroughView",
                kinds.contains(where: { $0 == "ScrollEdgeEffectView" || $0 == "BackdropView" }) { return ("edge-effect", owner?.id) }
-            // A navigation bar's large title, which UIKit hangs in the
-            // scroller the bar follows at its top edge (iOS 26 and later).
-            if String(describing: Swift.type(of: sub)) == "_UINavigationBarLargeTitleView",
-               Agent.bar(following: scroll)?.navigationController != nil { return ("large-title", owner?.id) }
+            if isLargeTitleView(sub), Agent.bar(following: scroll)?.navigationController != nil { return ("large-title", owner?.id) }
         }
         return nil
     }

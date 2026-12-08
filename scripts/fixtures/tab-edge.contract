@@ -295,11 +295,11 @@ component TabEdge
                           button press=open testId=`${e.name}-${r}`
                             text `Row ${r}`
                   if e.name == "scrolls"
-                    dialog id="confirm" role="alertdialog" aria-label="Open a row?" testId="confirm"
+                    dialog id=`confirm-${e.id}` role="alertdialog" aria-label="Open a row?" testId="confirm"
                       text "The first row opens."
-                      button commandfor="confirm" command="close"
+                      button commandfor=`confirm-${e.id}` command="close"
                         text "Cancel"
-                      button press=open commandfor="confirm" command="close"
+                      button press=open commandfor=`confirm-${e.id}` command="close"
                         text "Open"
               // A button beside the grid tab's routes, in its panel
               if fab and t.name == "grid"

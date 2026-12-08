@@ -543,7 +543,7 @@ fn replayed(p: &mut Presenter<()>, size: (f32, f32)) -> tiny_skia::Pixmap {
             hidden: &|_| false,
             roots: &roots,
             presented: &|id| host.presented(id),
-            scaled_presented: host.scaled_presented(),
+            transformed_presented: host.transformed_presented(),
             paths: &|_| None,
             filters: &|_| None,
             clips: &|_| None,

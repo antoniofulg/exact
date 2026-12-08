@@ -5,10 +5,131 @@
 #if os(macOS)
 import AppKit
 
+private final class CapturedFont {
+    let font: NSFont?
+    init(_ font: NSFont?) { self.font = font }
+}
+private let pristineControlSizes = NSMapTable<NSControl, NSNumber>.weakToStrongObjects()
+private let pristineControlFonts = NSMapTable<NSControl, CapturedFont>.weakToStrongObjects()
+
+extension NSControl.ControlSize {
+    /// Maps Contract `-exact-control-size` names to AppKit control sizes.
+    package static func exact(_ name: String?) -> NSControl.ControlSize? {
+        switch name {
+        case "mini": .mini
+        case "small": .small
+        case "medium": .regular
+        case "large": .large
+        default: nil
+        }
+    }
+    /// Maps wire codes (`0` mini, `1` small, `2` medium, `3` large) to AppKit control sizes.
+    package static func exact(code: UInt8) -> NSControl.ControlSize {
+        switch code {
+        case 0: .mini
+        case 1: .small
+        case 3: .large
+        default: .regular
+        }
+    }
+    /// Inspection name for AppKit's `controlSize`.
+    package var exactName: String {
+        if #available(macOS 26.0, *), self == .extraLarge { return "extraLarge" }
+        return switch self {
+        case .mini: "mini"
+        case .small: "small"
+        case .large: "large"
+        default: "regular"
+        }
+    }
+}
+
 extension NSControl {
     /// The node whose box holds this control.
     package var ownerNode: NodeView? { sequence(first: self as NSView, next: \.superview).lazy.compactMap { $0 as? NodeView }.first }
     package var ariaUnavailableFromNode: Bool { ownerNode?.ariaUnavailable ?? false }
+
+    /// Applies an authored `-exact-control-size`, recording the control's
+    /// pristine size on first override and restoring it when cleared (`nil`).
+    /// Returns whether `controlSize` changed.
+    @discardableResult
+    package func applyExactControlSize(_ name: String?) -> Bool {
+        let before = controlSize
+        if let next = NSControl.ControlSize.exact(name) {
+            if pristineControlSizes.object(forKey: self) == nil {
+                pristineControlSizes.setObject(NSNumber(value: before.rawValue), forKey: self)
+            }
+            if before != next { controlSize = next }
+        } else if let pristine = pristineControlSizes.object(forKey: self) {
+            pristineControlSizes.removeObject(forKey: self)
+            if let restored = NSControl.ControlSize(rawValue: pristine.uintValue), before != restored {
+                controlSize = restored
+            }
+        }
+        return controlSize != before
+    }
+
+    /// Sets `font` to `target` when non-nil, capturing the control's pristine
+    /// `NSFont?` (including `nil`) on first override, and restores that captured
+    /// font when `target` is `nil`. Returns whether `font` changed.
+    private func applyCapturedFont(_ target: NSFont?) -> Bool {
+        let before = font
+        if let target {
+            if pristineControlFonts.object(forKey: self) == nil {
+                pristineControlFonts.setObject(CapturedFont(before), forKey: self)
+            }
+            if font != target { font = target }
+        } else if let pristine = pristineControlFonts.object(forKey: self) {
+            pristineControlFonts.removeObject(forKey: self)
+            if font != pristine.font { font = pristine.font }
+        }
+        return font != before
+    }
+
+    /// Updates a control's font for `-exact-control-size` alone (used by lent
+    /// toolbar and alert fields whose authored typography is AppKit's),
+    /// capturing the pristine `NSFont?` on first override and restoring it on
+    /// clear. Returns whether `font` changed.
+    @discardableResult
+    package func applyExactControlSizeFont(_ authoredSize: String?) -> Bool {
+        let target = NSControl.ControlSize.exact(authoredSize) != nil
+            ? NSFont.systemFont(ofSize: NSFont.systemFontSize(for: controlSize))
+            : nil
+        return applyCapturedFont(target)
+    }
+
+    /// Updates a control's font for `-exact-control-size` and authored
+    /// typography (`font-size`, `font-weight`, `font-family`, `font-style`),
+    /// capturing the pristine `NSFont?` on first override and restoring it when
+    /// neither is authored. Returns whether `font` changed.
+    @discardableResult
+    package func applyExactControlFont(owner: NodeView, authoredSize: String?) -> Bool {
+        let sizeFont = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: controlSize))
+        let hasSize = owner.wrote("font_size") && owner.style["font_size"]?.number != nil
+        let hasWeight = owner.wrote("font_weight") && owner.style["font_weight"]?.number != nil
+        let hasFamily = owner.wrote("font_family") && owner.style["font_family"]?.number != nil
+        let hasSlant = owner.wrote("font_style") && owner.style["font_style"]?.string != nil
+        let authoredFont: NSFont?
+        if hasSize || hasWeight || hasFamily || hasSlant {
+            if let fromEngine = owner.authoredTitleFont(over: sizeFont) {
+                authoredFont = fromEngine
+            } else {
+                let points = hasSize ? owner.number("font_size", sizeFont.pointSize) : sizeFont.pointSize
+                let weight = hasWeight ? min(1000, Int(owner.number("font_weight", 400))) : TextEngine.controlWeight(sizeFont)
+                var fallback = TextEngine.cssWeight(weight, size: points) {
+                    NSFont.systemFont(ofSize: points, weight: TextEngine.namedWeight($0))
+                }
+                if hasSlant, owner.style["font_style"]?.string == "italic" {
+                    fallback = NSFontManager.shared.convert(fallback, toHaveTrait: .italicFontMask)
+                }
+                authoredFont = fallback
+            }
+        } else {
+            authoredFont = nil
+        }
+        let target = authoredFont ?? (NSControl.ControlSize.exact(authoredSize) != nil ? sizeFont : nil)
+        return applyCapturedFont(target)
+    }
 }
 
 package final class ControlHost: NSObject {
@@ -16,8 +137,16 @@ package final class ControlHost: NSObject {
     package var controls: [UInt32: NSControl] = [:]
     /// Which control each node shows (`ControlKinds`), to remake it when that changes.
     package var kinds: [UInt32: String] = [:]
-    /// The size last reported per control, so each is published once.
-    private var reported: [UInt32: CGSize] = [:]
+    private struct ReportedControlSize: Equatable {
+        let size: CGSize
+        let kind: String
+        let controlSize: NSControl.ControlSize
+        let fontSize: Double?
+    }
+    /// The size, kind, controlSize and computed fontSize last reported per control,
+    /// so each is published once while kernel mark-key changes with equal geometry
+    /// still re-report.
+    private var reported: [UInt32: ReportedControlSize] = [:]
     /// Sizes measured and not yet reported (`reportMeasured`).
     private var measured: [(UInt32, CGSize?)] = []
     /// A select's menu as last built, so a batch that leaves it alone does not rebuild it.
@@ -186,9 +315,17 @@ package final class ControlHost: NSObject {
                                        width: width, height: natural.height)
             }
             // Buttons already received their fitting answer before publication (D11).
-            if !(control is NativeButtonMac), reported[owner.id] != natural {
-                reported[owner.id] = natural
-                sizes.append((owner.id, natural))
+            if !(control is NativeButtonMac) {
+                let report = ReportedControlSize(
+                    size: natural,
+                    kind: kinds[owner.id] ?? "",
+                    controlSize: NSControl.ControlSize.exact(owner.style["control_size"]?.string) ?? .regular,
+                    fontSize: owner.style["font_size"]?.number
+                )
+                if reported[owner.id] != report {
+                    reported[owner.id] = report
+                    sizes.append((owner.id, natural))
+                }
             }
         }
         if !sizes.isEmpty {

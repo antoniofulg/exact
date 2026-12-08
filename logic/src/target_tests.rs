@@ -163,6 +163,55 @@ fn drive(data: &mut impl DataSource) {
             )))
         );
     }
+    let ka_target = Target::Resource(2);
+    let Answer::Later(ka_req) = data
+        .answer_for(ka_target, &mut store, "keepalive", &args)
+        .unwrap()
+    else {
+        panic!("expected keepalive request");
+    };
+    assert!(ka_req.keepalive);
+    assert_eq!(ka_req.timeout_ms, Some(5_000));
+    assert_eq!(ka_req.body.len(), exact_runner::MAX_KEEPALIVE_BYTES);
+    assert_eq!(ka_req.keepalive_refusal(), None);
+    let ka_reply = Outcome::Response(exact_runner::Response {
+        status: 200,
+        headers: vec![],
+        body: b"saved".to_vec(),
+    });
+    assert_eq!(
+        data.parse_for(ka_target, &mut store, "keepalive", &args, ka_reply)
+            .unwrap(),
+        Answer::Now(Value::str(&format!(
+            "{}:{}:keepalive:saved",
+            ka_target.text(),
+            2 * targets.len() + 3
+        )))
+    );
+    let over_target = Target::Resource(3);
+    let Answer::Later(over_req) = data
+        .answer_for(over_target, &mut store, "keepaliveOver", &args)
+        .unwrap()
+    else {
+        panic!("expected keepaliveOver request");
+    };
+    assert!(over_req.keepalive);
+    assert_eq!(over_req.body.len(), exact_runner::MAX_KEEPALIVE_BYTES + 1);
+    let why = over_req.keepalive_refusal().unwrap();
+    assert_eq!(why, "keepalive: request body exceeds 64 KiB");
+    let refused = Outcome::Failed {
+        kind: exact_runner::FailureKind::Refused,
+        message: why.into(),
+    };
+    assert_eq!(
+        data.parse_for(over_target, &mut store, "keepaliveOver", &args, refused)
+            .unwrap(),
+        Answer::Now(Value::str(&format!(
+            "{}:{}:refused:{why}",
+            over_target.text(),
+            2 * targets.len() + 4
+        )))
+    );
 }
 
 struct Local {

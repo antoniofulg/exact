@@ -77,6 +77,7 @@ pub fn method_fix(name: &str) -> String {
         "now" => NOW_REFUSED.into(),
         // @ref LLP 1116.016 §5 — Exact's function, as `sum` is.
         "sortBy" => "write `sortBy(xs, x => key)`: Exact's own function, not a method of the list (a method is TypeScript's, and TypeScript has no `sortBy`)".into(),
+        "foldAccents" => "write `foldAccents(s)`: Exact's own function, not a method of the string (a method is TypeScript's, and TypeScript has no `foldAccents`)".into(),
         _ => match refusal(name) {
             Some(why) => why,
             None => match nearest_method(name) {
@@ -163,6 +164,7 @@ pub fn refusal(name: &str) -> Option<String> {
         ),
         // @ref LLP 1116.016 D5 — each edit means what the refused form did, or says what differs.
         "localeCompare" => "Contract has no locale order (it would differ by device): `a < b` compares by UTF-16 code unit, as TypeScript's `<` does; an order for people to read is the data source's".into(),
+        "normalize" => "`normalize` is not in Contract: for accent-insensitive matching, write `foldAccents(s)` (NFD with nonspacing marks removed, Hangul syllables left as written); compute other normalization in the data source".into(),
         "floor" | "ceil" | "round" | "sin" | "cos" | "cbrt" => format!(
             "write `{name}(n)`: `Math.{name}(n)`, written as a function"
         ),

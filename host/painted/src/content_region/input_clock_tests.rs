@@ -212,3 +212,91 @@ fn retained_release_revalidates_the_original_hit_path() {
         "invalidated paths delivered: {delivered:?}"
     );
 }
+
+#[test]
+fn retained_press_dispatches_contact_mouse_event_and_refuses_uncaptured_mouse_param() {
+    let _service = crate::content_region::test_service();
+    // 1) In a regular (non-content-region) virtualized list, a `press=` action taking `MouseEvent`
+    // receives full contact detail, device and point.
+    let with_event = actions::source()
+        .replace(
+            "  action replyTo(id: string)\n    replying = id",
+            "  action replyTo(id: string)\n    replying = id\n  action replyPress(id: string, e: MouseEvent)\n    replying = `${replying}${id}:${e.detail}:${e.pointerType}@${round(e.clientX)},${round(e.clientY)};`",
+        )
+        .replace("button press=replyTo(m.id)", "button press=replyPress(m.id)");
+    let mut ordinary = actions::boot(&with_event, false, actions::Rows::default());
+    let reply = actions::id(&ordinary, "reply-message-0");
+    let at = actions::point(&mut ordinary, reply);
+    let (x, y) = (at.0.round(), at.1.round());
+    ordinary.set_pointer_kind(PointerKind::Mouse);
+    ordinary.pointer_down_with_clicks(x, y, 10., 2).unwrap();
+    ordinary.pointer_up(x, y, 20.).unwrap();
+    ordinary.set_pointer_kind(PointerKind::Touch);
+    ordinary.pointer_down(x, y, 30.).unwrap();
+    ordinary.pointer_up(x, y, 40.).unwrap();
+    ordinary.set_pointer_kind(PointerKind::Pen);
+    ordinary.pointer_down(x, y, 50.).unwrap();
+    ordinary.pointer_up(x, y, 60.).unwrap();
+    let expected =
+        format!("message-0:2:mouse@{x},{y};message-0:1:touch@{x},{y};message-0:1:pen@{x},{y};",);
+    assert_eq!(actions::selected(&ordinary), Value::str(&expected));
+
+    // 2) Inside a content_region, `ActionBinding` admits only closed scalar actions, so a
+    // `press=` action declaring `MouseEvent` is refused rather than downgraded to bare `Event::Press`.
+    let mut refused = actions::boot(&with_event, true, actions::Rows::default());
+    let reply = actions::id(&refused, "reply-message-0");
+    let key = refused.host.kernel().node(reply).unwrap().key;
+    assert!(refused.brush.region_blocks_action(reply));
+    assert!(refused.retained_down(key).is_none());
+    let at = actions::point(&mut refused, reply);
+    refused.set_pointer_kind(PointerKind::Mouse);
+    refused
+        .pointer_down_with_clicks(at.0, at.1, 10., 2)
+        .unwrap();
+    refused.pointer_up(at.0, at.1, 20.).unwrap();
+    assert_eq!(actions::selected(&refused), Value::str(""));
+    drop(refused);
+
+    // 3) A qualified scalar retained press action runs through `retained_press` (mouse) and
+    // `retained_press_target` (touch/pen) with `Event::PressWith(MouseEvent)` while blocked.
+    let mut p = actions::boot(&actions::source(), true, actions::Rows::default());
+    let reply = actions::id(&p, "reply-message-0");
+    let at = actions::point(&mut p, reply);
+    let (x, y) = (at.0.round(), at.1.round());
+    let _gate = actions::block_body(&mut p, 100.);
+    assert!(p.brush.region_blocks_action(reply));
+    for (kind, clicks, t) in [
+        (PointerKind::Mouse, 2, 110.),
+        (PointerKind::Touch, 1, 130.),
+        (PointerKind::Pen, 1, 150.),
+    ] {
+        actions::action(&mut p, "outside", t - 5.);
+        assert_eq!(actions::selected(&p), Value::str("outside"));
+        p.set_pointer_kind(kind);
+        p.pointer_down_with_clicks(x, y, t, clicks).unwrap();
+        p.pointer_up(x, y, t + 5.).unwrap();
+        assert_eq!(actions::selected(&p), Value::str("message-0"), "{kind:?}");
+    }
+    let key = p.host.kernel().node(reply).unwrap().key;
+    let binding = p
+        .host
+        .runner()
+        .capture_action_binding(key, EventKind::Press)
+        .unwrap();
+    assert_eq!(
+        p.host.dispatch_retained(key, &binding, Event::Cancel, None),
+        Ok(false)
+    );
+    let mouse = exact_runner::MouseEvent {
+        client_x: f64::from(x),
+        client_y: f64::from(y),
+        held: Default::default(),
+        detail: 2,
+        pointer_type: "mouse",
+    };
+    assert_eq!(
+        p.host
+            .dispatch_retained(key, &binding, Event::PressWith(mouse), None),
+        Ok(true)
+    );
+}

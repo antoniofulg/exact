@@ -1,130 +1,23 @@
 //! Resource and derive settlement, split from the runner's commit shell.
 
+#[path = "settlement_work.rs"]
+mod work;
+pub(super) use work::{
+    InputStatus, Progress, RequestEffect, Settled, SettledCheckpoint, SettledHistory, Work,
+};
+
 use super::{
-    resources::{zero, Enqueue},
+    advance::kept::Kept,
+    each::{EachReuse, FamilyMode, SettledFamily},
+    resources::Enqueue,
     DataError, DataSource, ResourceState, Runner, RunnerError, Target,
 };
 use crate::held::Held;
-use crate::request::{Answer, Request};
-use crate::vm::{self, Env, Trap};
-use exact_plan::{ResourcesRow, Value};
-
-/// What the published derives were computed against: an input equal to
-/// its value here has not changed since the last successful settlement.
-#[derive(Clone)]
-pub(super) struct Settled {
-    slots: Vec<Value>,
-    now_ms: f64,
-    pending_res: Vec<bool>,
-    current_res: Vec<bool>,
-    failed_res: Vec<Option<crate::failure::Failure>>,
-    pending_mut: Vec<bool>,
-    failed_mut: Vec<Option<crate::failure::Failure>>,
-    store_readers: Vec<bool>,
-    pub(super) store_revision: u64,
-    pub(super) resource_args: Vec<Vec<Value>>,
-}
-
-/// Which derives and resources this pass has settled, and which of them
-/// differ from what was published last — in value or in store provenance,
-/// which travels on even when the value does not change.
-struct Progress<'a> {
-    derives: &'a [Option<Value>],
-    derive_changed: &'a [bool],
-    resources: &'a [bool],
-    resource_changed: &'a [bool],
-    pending_res: &'a [bool],
-    current_res: &'a [bool],
-    // Lazily cached slot equivalence against `settled`: 0 = unknown, 1 = same, 2 = changed
-    slot_unchanged: &'a [std::cell::Cell<u8>],
-}
-
-enum RequestEffect {
-    None,
-    Answered,
-    Later {
-        args: Vec<Value>,
-        requests: Vec<Request>,
-        mode: Enqueue,
-    },
-    /// Refused by a turn over its budget: held to be asked again
-    /// (`overrun.rs`), as an ask in flight.
-    Wait {
-        args: Vec<Value>,
-        reasks: usize,
-        forced: bool,
-        why: String,
-    },
-}
+use crate::request::Answer;
+use crate::vm::{self, Trap};
+use exact_plan::Value;
 
 impl<D: DataSource> Runner<D> {
-    /// What a resource shows while its source hasn't answered and nothing
-    /// is kept (LLP 1048.003 D6): its declared placeholder row's value this
-    /// pass, or a list's or an option's empty value.
-    fn placeholder(
-        &self,
-        i: usize,
-        row: &ResourcesRow,
-        resources: &[Option<Held>],
-    ) -> Option<Value> {
-        match row.placeholder {
-            Some(p) => resources[p.0 as usize]
-                .as_ref()
-                .map(|h| h.get(&self.plan).clone()),
-            // @ref LLP 1054.000.002 D1/D3 — a declared `else empty(…)`, or
-            // the type's zero.
-            None if row.placeholder_value.len > 0 => {
-                Value::from_bytes(self.plan.bytes(row.placeholder_value)).ok()
-            }
-            // A declared `else source()` row must answer now: no zero hides
-            // one that answers later (its owner is refused, by name).
-            None if self.is_placeholder_row(i) => None,
-            None => zero(&self.plan, row.ty),
-        }
-    }
-
-    /// A store reader whose build-time answer, the bake's empty store's,
-    /// is passed over for its declared placeholder: before its source is
-    /// ready, at a launch whose store held granted secrets the bake never
-    /// saw (LLP 1027 D4, approved 2026-10-10). Without an `else` it stands.
-    fn secrets_unseen(&self, i: usize, row: &ResourcesRow, resources: &[Option<Held>]) -> bool {
-        !self.source_ready(self.plan.str(row.source))
-            && self.resources[i].store_reader
-            && row.placeholder.map_or(row.placeholder_value.len > 0, |p| {
-                resources[p.0 as usize].is_some()
-            })
-            && self.store.opened_with_secrets()
-    }
-
-    /// Whether resource `i` is another's `else` row (LLP 1048.003 D6).
-    pub(super) fn is_placeholder_row(&self, i: usize) -> bool {
-        self.resource_rows()
-            .any(|r| r.placeholder.is_some_and(|p| p.0 as usize == i))
-    }
-
-    /// A resource whose source answers later with nothing to show: no
-    /// answer kept for its arguments and no placeholder (LLP 1048.003 D6).
-    fn unanswerable(&self, i: usize) -> RunnerError {
-        let name = self.plan.str(self.resource_row(i).name);
-        let owner = self
-            .resource_rows()
-            .find(|r| r.placeholder.is_some_and(|p| p.0 as usize == i));
-        let (resource, message) = match owner {
-            Some(owner) => (
-                self.plan.str(owner.name),
-                "its placeholder answers later; a placeholder answers now".to_string(),
-            ),
-            None => (
-                name,
-                format!("answers later, with nothing kept for these arguments: declare a placeholder, `resource {name} = … else source()`"),
-            ),
-        };
-        RunnerError::Data {
-            resource: resource.to_string(),
-            error: DataError::Unavailable(message),
-        }
-    }
-
     pub(super) fn check_shape(&self, i: usize, value: &Value) -> Result<(), RunnerError> {
         let row = self.resource_row(i);
         #[cfg(test)]
@@ -140,7 +33,15 @@ impl<D: DataSource> Runner<D> {
     /// all settle or a cycle refuses the commit. At boot a resource can take a
     /// compiled answer whose arguments match (LLP 1038 D5).
     pub(super) fn settle(&mut self, boot: bool) -> Result<(), RunnerError> {
-        self.settle_with_read(boot, None, &[])
+        self.settle_with_flags(boot, None, &[], false)
+    }
+
+    pub(super) fn settle_with_mutations_unsynced(
+        &mut self,
+        boot: bool,
+        mutations_unsynced: bool,
+    ) -> Result<(), RunnerError> {
+        self.settle_with_flags(boot, None, &[], mutations_unsynced)
     }
 
     pub(super) fn settle_with_read(
@@ -149,144 +50,102 @@ impl<D: DataSource> Runner<D> {
         ordinary: Option<usize>,
         waiting: &[usize],
     ) -> Result<(), RunnerError> {
+        self.settle_with_flags(boot, ordinary, waiting, false)
+    }
+
+    fn settle_with_flags(
+        &mut self,
+        boot: bool,
+        ordinary: Option<usize>,
+        waiting: &[usize],
+        mutations_unsynced: bool,
+    ) -> Result<(), RunnerError> {
         debug_assert!(waiting.is_sorted());
-        let mut effects = Vec::new();
-        let result = self.settle_pass(boot, ordinary, waiting, &mut effects);
+        let declared = self.plan.resources.len();
+        // LLP 1016: what an action asked to re-request, the requests this
+        // pass hands the host, and the pending flags as they will be —
+        // published with the rest only when the pass succeeds.
+        let force = std::mem::take(&mut self.refresh_next);
+        self.prune_live_children();
+        let dirty_runtime = self.collect_dirty_runtime(declared, &force, ordinary, waiting);
+        let can_be_sparse = !boot
+            && !self.full
+            && self.resources.len() > declared
+            && self.writes.records.is_empty()
+            && waiting.is_empty()
+            && self.settled.as_ref().is_some_and(|base| {
+                self.resources.len() >= base.pending_res().len()
+                    && !base.had_writes
+                    && std::rc::Rc::ptr_eq(&base.uploads, &self.uploads.marks)
+            });
+        #[cfg(debug_assertions)]
+        debug_assert!(
+            self.live_children_in_sync(),
+            "processes.live diverged from pending child tickets"
+        );
+        let mut work = if can_be_sparse {
+            Work::new_sparse(declared, &self.resources, &dirty_runtime, |r| {
+                self.work_state(r)
+            })
+        } else {
+            Work::new_dense(declared, &self.resources, |r| self.work_state(r))
+        };
+        let result = self.settle_pass(
+            boot,
+            ordinary,
+            waiting,
+            mutations_unsynced,
+            force,
+            &dirty_runtime,
+            &mut work,
+        );
         if result.is_err() {
             // A refused pass hands nothing out: the `Later` answers it
             // collected are dropped, and their sources forget the calls
             // (LLP 1027.002 D3, the cleanup of rolled-back calls).
-            for effect in &mut effects {
-                self.replace_effect(effect, RequestEffect::None);
-            }
+            work.discard_effects(self);
         }
         result
     }
 
-    /// Set the effect, discarding any replaced `Later` requests the host never received.
-    fn replace_effect(&mut self, effect: &mut RequestEffect, next: RequestEffect) {
-        if let RequestEffect::Later { requests, .. } = std::mem::replace(effect, next) {
-            for request in &requests {
-                self.discard_request(request);
-            }
-        }
-    }
-
-    /// Whether every input `reads` names has settled in this pass to the
-    /// value it had when the published values were computed.
-    fn unchanged(&self, reads: &crate::instance::DepReads, now: &Progress<'_>) -> bool {
-        use crate::instance::Input;
-        let Some(base) = self
-            .settled
-            .as_ref()
-            .filter(|_| !self.full && !reads.opaque)
-        else {
-            return false;
-        };
-        self.sites.deps().inputs(reads).all(|input| match input {
-            Input::Slot(k) => match now.slot_unchanged[k].get() {
-                1 => true,
-                2 => false,
-                _ => {
-                    let same = crate::compare::equivalent(&base.slots[k], &self.slots[k]);
-                    now.slot_unchanged[k].set(if same { 1 } else { 2 });
-                    same
-                }
-            },
-            Input::Derive(j) => now.derives[j].is_some() && !now.derive_changed[j],
-            Input::Resource(r) => {
-                now.resources[r]
-                    && !now.resource_changed[r]
-                    && base.store_readers[r] == self.resources[r].store_reader
-            }
-            // `current(x)` reads this input too (LLP 1161.001).
-            Input::PendingResource(r) => {
-                now.resources[r]
-                    && base.pending_res[r] == now.pending_res[r]
-                    && base.current_res.get(r) == now.current_res.get(r)
-            }
-            Input::FailedResource(r) => {
-                now.resources[r]
-                    && base.failed_res[r]
-                        == crate::failure::state(
-                            crate::vm::Column::rows(&self.resources, |row| &row.failed_args),
-                            crate::vm::Column::rows(&self.resources, |row| &row.failed_why),
-                            r,
-                        )
-            }
-            Input::PendingMutation(m) => {
-                base.pending_mut[m] == self.pending_mut[m]
-                    && base.failed_mut[m] == self.failed_mut[m]
-            }
-            Input::Clock => base.now_ms.to_bits() == self.now_ms.to_bits(),
-        })
-    }
-
+    #[allow(clippy::too_many_arguments)]
     fn settle_pass(
         &mut self,
         boot: bool,
         ordinary: Option<usize>,
         waiting: &[usize],
-        effects: &mut Vec<RequestEffect>,
+        mutations_unsynced: bool,
+        mut force: Vec<usize>,
+        dirty_runtime: &[usize],
+        work: &mut Work,
     ) -> Result<(), RunnerError> {
-        // Store provenance as the derives below will see it.
-        let store_readers =
-            crate::vm::Column::rows(&self.resources, |row| &row.store_reader).to_vec();
-        // LLP 1016: what an action asked to re-request, the requests this
-        // pass hands the host, and the pending flags as they will be —
-        // published with the rest only when the pass succeeds.
-        let mut force = std::mem::take(&mut self.refresh_next);
+        let deferred_reply = self.deferred_reply.take();
+        let declared = self.plan.resources.len();
+        // Store provenance as the derives below will see it (declared rows only).
+        let store_readers: Vec<bool> = self.resources[..declared]
+            .iter()
+            .map(|row| row.store_reader)
+            .collect();
         // A later store pass must keep the first ask's refresh policy and overrun streak.
         let mut refreshing = force.clone();
-        // Work on a copy of the committed resource states; publish only when
-        // the whole pass succeeds, so a failure leaves every cache as it was.
-        let mut states: Vec<Option<ResourceState>> =
-            self.resources.iter().map(|row| row.state.clone()).collect();
-        effects.clear();
-        effects.resize_with(states.len(), || RequestEffect::None);
-        // Which resources took their compiled value in this settlement: each
-        // source is told once it is published (LLP 1027 D11).
-        let mut adopted = vec![false; states.len()];
-        let mut invalidated = vec![false; states.len()];
         let mut retired = super::writes::Retired::new();
         let mut passes = 0;
+        let mut keep_order = 0usize;
         let mut limit = None;
         let slot_unchanged = vec![std::cell::Cell::new(0u8); self.slots.len()];
         let mut scratch = vm::Scratch::default();
         loop {
             passes += 1;
+            let rev_at_pass_start = self.store.revision();
             // Over a list (`each.rs`), read anew in each pass: each family's
             // members in its list's order, and the members no element keys.
-            let mut lists = std::collections::BTreeMap::<usize, (Vec<usize>, _)>::new();
+            let mut lists = std::collections::BTreeMap::<usize, FamilyMode>::new();
+            let mut settled_families: Vec<Option<SettledFamily>> = vec![None; declared];
             let mut leaving = Vec::new();
-            let mut resource_args = vec![Vec::new(); states.len()];
-            // What `current(x)` reads in this pass, set as each resource settles.
-            let mut current_res = vec![false; states.len()];
+            work.reset_pass(&self.resources);
             let mut derives: Vec<Option<Value>> = vec![None; self.plan.derives.len()];
             let mut derive_store_dependent = vec![false; self.plan.derives.len()];
-            let mut resources: Vec<Option<Held>> = vec![None; self.resources.len()];
-            let mut pending_res =
-                crate::vm::Column::rows(&self.resources, |row| &row.pending).to_vec();
-            let mut awaiting =
-                crate::vm::Column::rows(&self.resources, |row| &row.awaiting).to_vec();
-            for (i, effect) in effects.iter().enumerate() {
-                match effect {
-                    RequestEffect::None => {}
-                    RequestEffect::Answered => {
-                        pending_res[i] = false;
-                        awaiting[i] = false;
-                    }
-                    // Asked in an earlier pass: no longer a stand-in
-                    // waiting for its source, as that pass recorded.
-                    RequestEffect::Later { .. } | RequestEffect::Wait { .. } => {
-                        pending_res[i] = true;
-                        awaiting[i] = false;
-                    }
-                }
-            }
-            let mut settled_res = vec![false; states.len()];
             let mut derive_changed = vec![false; self.plan.derives.len()];
-            let mut resource_changed = vec![false; states.len()];
             loop {
                 let mut progress = false;
                 let mut all = true;
@@ -298,10 +157,10 @@ impl<D: DataSource> Runner<D> {
                     let now = Progress {
                         derives: &derives,
                         derive_changed: &derive_changed,
-                        resources: &settled_res,
-                        resource_changed: &resource_changed,
-                        pending_res: &pending_res,
-                        current_res: &current_res,
+                        resources: &work.settled_res[..declared],
+                        resource_changed: &work.resource_changed[..declared],
+                        pending_res: &work.pending_res[..declared],
+                        current_res: &work.current_res[..declared],
                         slot_unchanged: &slot_unchanged,
                     };
                     if self.derives[i].is_some()
@@ -315,36 +174,8 @@ impl<D: DataSource> Runner<D> {
                     let code = self.plan.derives[i].body;
                     self.derives_evaluated += 1;
                     let result = {
-                        let env = Env {
-                            plan: &self.plan,
-                            strings: &self.strings,
-                            router: self.router.as_deref(),
-                            traversal: None,
-                            lists: self.links.lists,
-                            format: self.links.format,
-                            geometry: None,
-                            slots: &self.slots,
-                            derives: &derives,
-                            resources: (&resources).into(),
-                            params: &[],
-                            frames: &[],
-                            now_ms: self.now_ms,
-                            pending_resources: (&pending_res).into(),
-                            current_resources: (&current_res).into(),
-                            failed_resources: crate::vm::Column::rows(&self.resources, |row| {
-                                &row.failed_args
-                            }),
-                            failed_why: crate::vm::Column::rows(&self.resources, |row| {
-                                &row.failed_why
-                            }),
-                            pending_mutations: &self.pending_mut,
-                            failed_mutations: &self.failed_mut,
-                            store_dependent_derives: &derive_store_dependent,
-                            store_dependent_resources: crate::vm::Column::rows(
-                                &self.resources,
-                                |row| &row.store_reader,
-                            ),
-                        };
+                        let env =
+                            self.settle_env(declared, &derives, &derive_store_dependent, work, &[]);
                         vm::eval_reusing(self.plan.code(code), &env, &[], &mut scratch)
                     };
                     match result {
@@ -384,21 +215,57 @@ impl<D: DataSource> Runner<D> {
                         }
                     }
                 }
-                for i in 0..self.resources.len() {
-                    if settled_res[i] {
+                let sweep_row_limit = self.resources.len();
+                let mut families_checked = false;
+                let mut cursor = 0usize;
+                let mut next_runtime_row = declared;
+                loop {
+                    if cursor == declared && !families_checked {
+                        families_checked = true;
+                        if self.resolve_incremental_families(
+                            rev_at_pass_start,
+                            &mut lists,
+                            &derives,
+                            &derive_store_dependent,
+                            &derive_changed,
+                            &slot_unchanged,
+                            work,
+                            &mut scratch,
+                        ) {
+                            progress = true;
+                        }
+                    }
+                    let (i, slot) = if cursor < declared {
+                        let row = cursor;
+                        cursor += 1;
+                        (row, row)
+                    } else {
+                        let pairs = work.runtime_pairs();
+                        let pos = pairs.partition_point(|&(r, _)| r < next_runtime_row);
+                        if pos >= pairs.len() || pairs[pos].0 >= sweep_row_limit {
+                            break;
+                        }
+                        let pair = pairs[pos];
+                        next_runtime_row = pair.0 + 1;
+                        pair
+                    };
+                    if work.settled_res[slot] {
                         continue;
                     }
                     // @ref LLP 1035.005.004 D2 — what an instance owns
                     // settles in its own row (`owned.rs`).
                     if self.settles_to_nothing(i) {
+                        self.reconciling.retain(|r| *r != i);
                         if self.owned_row(i).is_some() || self.plan.resources[i].owner.is_some() {
-                            states[i] = None;
+                            work.states[slot] = None;
                             self.resources[i].store_reader = false;
+                            self.resources[i].fact_reader = false;
+                            self.resources[i].ask_fact_reader = false;
                             self.resources[i].secret_reads = crate::StoreReadSet::None;
                             self.resources[i].reads_known = false;
                         }
-                        settled_res[i] = true;
-                        current_res[i] = false;
+                        work.settled_res[slot] = true;
+                        work.current_res[slot] = false;
                         progress = true;
                         continue;
                     }
@@ -407,111 +274,164 @@ impl<D: DataSource> Runner<D> {
                     if let Some((family, gone)) = self.member(i).map(|m| (m.family, m.gone)) {
                         let listed = match lists.get(&family) {
                             _ if gone => false,
-                            None => {
+                            None
+                            | Some(FamilyMode::Incremental {
+                                members_ready: false,
+                                ..
+                            }) => {
                                 all = false;
                                 continue;
                             }
-                            Some((order, rows)) => super::each::has_member(order, rows, i),
+                            Some(FamilyMode::Incremental {
+                                dirty,
+                                members_ready: true,
+                            }) => dirty.binary_search(&i).is_ok(),
+                            Some(FamilyMode::Full { order, rows, .. }) => {
+                                super::each::has_member(order, rows, i)
+                            }
                         };
                         if !listed {
+                            self.reconciling.retain(|r| *r != i);
                             // One let go earlier holds nothing, whatever a reply to
                             // its child's ticket brought. One only unlisted keeps its
                             // answer and request: a later pass may list it.
                             if gone {
-                                states[i] = None;
+                                work.states[slot] = None;
                                 self.resources[i].store_reader = false;
+                                self.resources[i].fact_reader = false;
+                                self.resources[i].ask_fact_reader = false;
                                 self.resources[i].secret_reads = crate::StoreReadSet::None;
                                 self.resources[i].reads_known = false;
                             }
-                            settled_res[i] = true;
+                            work.settled_res[slot] = true;
                             progress = true;
                             continue;
                         }
                     }
                     if self.is_family(i) {
-                        if let Some((order, _)) = lists.get(&i) {
-                            if order.iter().any(|&m| !settled_res[m]) {
-                                all = false;
-                                continue;
-                            }
-                            let order = order.clone();
-                            let (value, pending) = self.gather(i, &order, &resources, &pending_res);
-                            pending_res[i] = pending;
-                            let fresh = Held::new(value);
-                            let shown = match &self.resources[i].value {
-                                Some(old) if Held::equivalent(old, &fresh) => old.clone(),
-                                _ => fresh,
+                        debug_assert_eq!(slot, i);
+                        if let Some(mode) = lists.get(&i) {
+                            let next_family = match mode {
+                                FamilyMode::Incremental {
+                                    dirty,
+                                    members_ready,
+                                } => {
+                                    if !*members_ready
+                                        || dirty.iter().any(|&m| {
+                                            !work.settled_res[work.slot(m).expect("dirty active")]
+                                        })
+                                    {
+                                        all = false;
+                                        continue;
+                                    }
+                                    let dirty = dirty.clone();
+                                    let next = self.gather_incremental(i, &dirty, work);
+                                    work.pending_res[i] = next.pending_count > 0;
+                                    let all_current = next.non_current_count == 0;
+                                    work.current_res[i] =
+                                        self.settle_list_current(i, &next.order, all_current);
+                                    next
+                                }
+                                FamilyMode::Full {
+                                    order,
+                                    each_reads,
+                                    gate_reads,
+                                    arg_reads,
+                                    ..
+                                } => {
+                                    if order.iter().any(|&m| {
+                                        !work.settled_res[work.slot(m).expect("listed active")]
+                                    }) {
+                                        all = false;
+                                        continue;
+                                    }
+                                    let order = order.clone();
+                                    let each_reads = std::rc::Rc::clone(each_reads);
+                                    let gate_reads = std::rc::Rc::new(gate_reads.clone());
+                                    let arg_reads = std::rc::Rc::new(arg_reads.clone());
+                                    #[cfg(debug_assertions)]
+                                    self.verify_family_observed_reads(i, &gate_reads, &arg_reads);
+                                    let (shown, answer, pending) =
+                                        self.gather_from_work(i, &order, work);
+                                    work.pending_res[i] = pending;
+                                    let all_current = order.iter().all(|&m| {
+                                        work.current_res[work.slot(m).expect("listed active")]
+                                    });
+                                    work.current_res[i] =
+                                        self.settle_list_current(i, &order, all_current);
+                                    SettledFamily::from_full(
+                                        order,
+                                        work,
+                                        &self.resources,
+                                        &self.store,
+                                        each_reads,
+                                        gate_reads,
+                                        arg_reads,
+                                        shown,
+                                        answer,
+                                    )
+                                }
                             };
-                            resource_changed[i] = !matches!(
-                                &self.resources[i].value,
-                                Some(old) if Held::same(old, &shown)
-                            );
-                            let answer = Value::list(
-                                order
-                                    .iter()
-                                    .map(|&m| {
-                                        states[m]
-                                            .as_ref()
-                                            .expect("settled")
-                                            .value
-                                            .get(&self.plan)
-                                            .clone()
-                                    })
-                                    .collect(),
-                            );
-                            resources[i] = Some(shown);
-                            states[i] = Some(ResourceState {
-                                inspection_generation: 0,
-                                args: Vec::new(),
-                                value: Held::new(answer),
-                                store_revision: self.store.revision(),
-                                placeholder: false,
-                                kept_seed: false,
-                                from_page: false,
-                                origin: 0,
-                                answered_for: None,
-                                asleep: false,
-                                slept: false,
-                            });
-                            settled_res[i] = true;
-                            // A family is current when every listed member is (LLP 1161.001).
-                            let all = order.iter().all(|&m| current_res[m]);
-                            current_res[i] = self.settle_list_current(i, &order, all);
+                            self.commit_family_slot(i, next_family, work, &mut settled_families);
                             progress = true;
                             continue;
                         }
-                        let elements = {
-                            let env = Env {
-                                plan: &self.plan,
-                                strings: &self.strings,
-                                router: self.router.as_deref(),
-                                traversal: None,
-                                lists: self.links.lists,
-                                format: self.links.format,
-                                geometry: None,
-                                slots: &self.slots,
-                                derives: &derives,
-                                resources: (&resources).into(),
-                                params: &[],
-                                frames: &[],
-                                now_ms: self.now_ms,
-                                pending_resources: (&pending_res).into(),
-                                current_resources: (&current_res).into(),
-                                failed_resources: crate::vm::Column::rows(&self.resources, |row| {
-                                    &row.failed_args
-                                }),
-                                failed_why: crate::vm::Column::rows(&self.resources, |row| {
-                                    &row.failed_why
-                                }),
-                                pending_mutations: &self.pending_mut,
-                                failed_mutations: &self.failed_mut,
-                                store_dependent_derives: &derive_store_dependent,
-                                store_dependent_resources: crate::vm::Column::rows(
-                                    &self.resources,
-                                    |row| &row.store_reader,
-                                ),
-                            };
-                            match self.elements(i, &env) {
+                        let now = Progress {
+                            derives: &derives,
+                            derive_changed: &derive_changed,
+                            resources: &work.settled_res[..declared],
+                            resource_changed: &work.resource_changed[..declared],
+                            pending_res: &work.pending_res[..declared],
+                            current_res: &work.current_res[..declared],
+                            slot_unchanged: &slot_unchanged,
+                        };
+                        match self.family_each_reuse(
+                            i,
+                            work.is_sparse(),
+                            passes,
+                            &force,
+                            &refreshing,
+                            ordinary,
+                            waiting,
+                            &now,
+                        ) {
+                            EachReuse::Reuse => {
+                                let dirty: Vec<usize> = {
+                                    let prev = self.settled.as_ref().expect("checked").families[i]
+                                        .as_ref()
+                                        .expect("checked");
+                                    dirty_runtime
+                                        .iter()
+                                        .copied()
+                                        .filter(|m| prev.positions.contains_key(m))
+                                        .collect()
+                                };
+                                lists.insert(
+                                    i,
+                                    FamilyMode::Incremental {
+                                        dirty,
+                                        members_ready: false,
+                                    },
+                                );
+                                all = false;
+                                progress = true;
+                                continue;
+                            }
+                            EachReuse::Wait => {
+                                all = false;
+                                continue;
+                            }
+                            EachReuse::Recompute => {}
+                        }
+                        let (elements, each_reads) = {
+                            let env = self.settle_env(
+                                declared,
+                                &derives,
+                                &derive_store_dependent,
+                                work,
+                                &[],
+                            );
+                            match self.elements(i, &env, &mut scratch) {
                                 Ok(elements) => elements,
                                 Err(RunnerError::Trap(Trap::Pending { .. })) => {
                                     all = false;
@@ -521,29 +441,22 @@ impl<D: DataSource> Runner<D> {
                             }
                         };
                         let (order, rows, gone, added) = self.join(i, elements);
-                        let n = self.resources.len();
-                        states.resize(n, None);
-                        effects.resize_with(n, || RequestEffect::None);
-                        adopted.resize(n, false);
-                        invalidated.resize(n, false);
-                        resource_args.resize(n, Vec::new());
-                        resources.resize(n, None);
-                        pending_res.resize(n, false);
-                        awaiting.resize(n, false);
-                        settled_res.resize(n, false);
-                        resource_changed.resize(n, false);
-                        current_res.resize(n, false);
+                        for &m in &order {
+                            self.ensure_work(work, m);
+                        }
                         // A row a new member took may have settled empty in
                         // this pass already, while it was a left element's.
                         for m in added {
-                            states[m] = None;
-                            invalidated[m] = false;
-                            resources[m] = None;
-                            pending_res[m] = false;
-                            awaiting[m] = false;
-                            settled_res[m] = false;
-                            resource_changed[m] = false;
+                            let m_slot = self.ensure_work(work, m);
+                            work.states[m_slot] = None;
+                            work.invalidated[m_slot] = false;
+                            work.resources[m_slot] = None;
+                            work.pending_res[m_slot] = false;
+                            work.awaiting[m_slot] = false;
+                            work.settled_res[m_slot] = false;
+                            work.resource_changed[m_slot] = false;
                         }
+                        work.sort_runtime_order();
                         // Refresh each element once; marked in-flight members keep an equal
                         // request's ticket and bypass cache only when the request changes.
                         if force.contains(&i) {
@@ -557,12 +470,37 @@ impl<D: DataSource> Runner<D> {
                             }
                         }
                         leaving.extend(gone);
-                        lists.insert(i, (order, rows));
+                        lists.insert(
+                            i,
+                            FamilyMode::Full {
+                                order,
+                                rows,
+                                each_reads: std::rc::Rc::new(each_reads),
+                                gate_reads: Default::default(),
+                                arg_reads: vec![
+                                    Default::default();
+                                    self.resource_row(i).args.len as usize
+                                ],
+                            },
+                        );
                         all = false;
                         progress = true;
                         continue;
                     }
+                    let rev_before = self.store.revision();
                     let row = self.resource_row(i).clone();
+                    // The placeholder can land while its resource still waits on the same ask.
+                    if row
+                        .placeholder
+                        .is_some_and(|p| !work.settled_res[p.0 as usize])
+                    {
+                        all = false;
+                        continue;
+                    }
+                    let updated_placeholder = row
+                        .placeholder
+                        .filter(|p| work.resource_changed[p.0 as usize])
+                        .and_then(|_| self.placeholder(i, &row, &work.resources[..declared]));
                     let ready = self.source_ready(self.plan.str(row.source));
                     // @ref LLP 1161.002 D2 — a closed gate asks nothing.
                     // An instance's request has the gate its frames read.
@@ -570,45 +508,29 @@ impl<D: DataSource> Runner<D> {
                     // A launch instance's request takes the bake's answer as
                     // the root's does at boot; a later instance's asks (D8).
                     let launch = self.owned_row(i).map_or(boot, |o| o.launch);
+                    let full_member_family = self
+                        .member(i)
+                        .map(|m| m.family)
+                        .filter(|fam| matches!(lists.get(fam), Some(FamilyMode::Full { .. })));
+                    let mut gate_obs = None;
                     let open = match row.gate.iter().next() {
                         _ if want.is_some() => want.as_ref().is_some_and(|w| w.open),
                         None => true,
                         Some(gate) => {
                             let code = self.plan.arg(gate).expr;
-                            let result = {
-                                let env = Env {
-                                    plan: &self.plan,
-                                    strings: &self.strings,
-                                    router: self.router.as_deref(),
-                                    traversal: None,
-                                    lists: self.links.lists,
-                                    format: self.links.format,
-                                    geometry: None,
-                                    slots: &self.slots,
-                                    derives: &derives,
-                                    resources: (&resources).into(),
-                                    params: &[],
-                                    frames: &[],
-                                    now_ms: self.now_ms,
-                                    pending_resources: (&pending_res).into(),
-                                    current_resources: (&current_res).into(),
-                                    failed_resources: crate::vm::Column::rows(
-                                        &self.resources,
-                                        |row| &row.failed_args,
-                                    ),
-                                    failed_why: crate::vm::Column::rows(&self.resources, |row| {
-                                        &row.failed_why
-                                    }),
-                                    pending_mutations: &self.pending_mut,
-                                    failed_mutations: &self.failed_mut,
-                                    store_dependent_derives: &derive_store_dependent,
-                                    store_dependent_resources: crate::vm::Column::rows(
-                                        &self.resources,
-                                        |row| &row.store_reader,
-                                    ),
-                                };
-                                vm::eval_reusing(self.plan.code(code), &env, &[], &mut scratch)
+                            let observe = full_member_family
+                                .is_some_and(|f| !self.sites.deps().resource_gate[f].is_constant());
+                            let (result, obs) = {
+                                let env = self.settle_env(
+                                    declared,
+                                    &derives,
+                                    &derive_store_dependent,
+                                    work,
+                                    &[],
+                                );
+                                self.eval_settle_expr(code, &env, &mut scratch, observe, false)
                             };
+                            gate_obs = obs;
                             match result {
                                 Ok(o) => o.value == Value::Bool(true),
                                 Err(Trap::Pending { .. }) => {
@@ -642,10 +564,9 @@ impl<D: DataSource> Runner<D> {
                         } else {
                             RequestEffect::Answered
                         };
-                        self.replace_effect(&mut effects[i], idle);
-                        pending_res[i] = upload;
-                        self.resources[i].failed_args = None;
-                        awaiting[i] = false;
+                        self.replace_effect(&mut work.effects[slot], idle);
+                        work.pending_res[slot] = upload;
+                        work.awaiting[slot] = false;
                         if let Some(waiting) = &mut self.resources[i].waiting {
                             waiting.slept = true;
                         }
@@ -653,15 +574,28 @@ impl<D: DataSource> Runner<D> {
                         // arguments it wants, while the boot holds the page's
                         // answers, as a declared resource does (LLP
                         // 1035.005.004 D8). Its ask is dropped: a closed gate
-                        // asks nothing.
+                        // asks nothing. One a host's held geometry brings back
+                        // sleeps on its held state.
                         let paged = (want.as_ref())
-                            .filter(|_| states[i].is_none())
-                            .and_then(|w| self.seed_member(i, &w.args, &mut Vec::new()));
+                            .filter(|_| work.states[slot].is_none())
+                            .and_then(|w| self.seed_member(i, &w.args, None));
+                        self.clear_failed(i);
                         self.forget_deferred(i);
-                        let state = match states[i].take().or(paged) {
-                            Some(s) => s.sleeping(),
+                        let kept = work.states[slot]
+                            .take()
+                            .or(paged)
+                            .or_else(|| self.held_state(i));
+                        let state = match kept {
+                            Some(mut s) => {
+                                if let Some(v) = updated_placeholder.filter(|_| s.placeholder) {
+                                    s.value = Held::new(v);
+                                }
+                                s.sleeping()
+                            }
                             None => {
-                                let Some(v) = self.placeholder(i, &row, &resources) else {
+                                let Some(v) =
+                                    self.placeholder(i, &row, &work.resources[..declared])
+                                else {
                                     all = false;
                                     continue;
                                 };
@@ -682,21 +616,33 @@ impl<D: DataSource> Runner<D> {
                         };
                         let args = state.answered_args().to_vec();
                         let shown = self.shown(i, &args, &state.value, state.origin, &mut retired);
-                        resource_changed[i] = !matches!(
+                        work.resource_changed[slot] = !matches!(
                             &self.resources[i].value,
                             Some(old) if Held::same(old, &shown)
                         );
-                        resources[i] = Some(shown);
-                        resource_args[i] = state.args.clone();
-                        states[i] = Some(state);
-                        settled_res[i] = true;
-                        current_res[i] = false;
+                        work.resources[slot] = Some(shown);
+                        work.resource_args[slot] = state.args.clone();
+                        work.states[slot] = Some(state);
+                        if let Some(fam) = full_member_family {
+                            super::each::merge_member_reads(
+                                &mut lists,
+                                fam,
+                                gate_obs.as_ref(),
+                                None,
+                            );
+                        }
+                        work.settled_res[slot] = true;
+                        work.current_res[slot] = false;
+                        #[cfg(test)]
+                        if self.member(i).is_some() {
+                            super::each::count_member_settled();
+                        }
                         progress = true;
                         continue;
                     }
                     // Waking asks again, forced: no request is kept across
                     // idleness (LLP 1161.002 D3).
-                    let waking = states[i].as_ref().is_some_and(|s| s.asleep);
+                    let waking = work.states[slot].as_ref().is_some_and(|s| s.asleep);
                     if waking && !force.contains(&i) {
                         debug_assert!(passes > 1 || waiting.binary_search(&i).is_err());
                         force.push(i);
@@ -707,10 +653,10 @@ impl<D: DataSource> Runner<D> {
                     let now = Progress {
                         derives: &derives,
                         derive_changed: &derive_changed,
-                        resources: &settled_res,
-                        resource_changed: &resource_changed,
-                        pending_res: &pending_res,
-                        current_res: &current_res,
+                        resources: &work.settled_res[..declared],
+                        resource_changed: &work.resource_changed[..declared],
+                        pending_res: &work.pending_res[..declared],
+                        current_res: &work.current_res[..declared],
                         slot_unchanged: &slot_unchanged,
                     };
                     let kept_args = self
@@ -718,50 +664,35 @@ impl<D: DataSource> Runner<D> {
                         .as_ref()
                         .filter(|_| self.member(i).is_none() && want.is_none() && !waking)
                         .filter(|_| self.unchanged(&self.sites.deps().resource_args[i], &now))
-                        .map(|s| s.resource_args[i].clone())
+                        .and_then(|s| s.resource_args(i).map(<[Value]>::to_vec))
                         // A `late` row the last settlement left alone, before
                         // its slots existed, kept no arguments to reuse.
                         .filter(|a| a.len() == row.args.len as usize);
                     let evaluated = kept_args.is_none() && want.is_none();
+                    let mut arg_obs =
+                        full_member_family.map(|_| Vec::with_capacity(row.args.len as usize));
                     for (k, a) in row.args.iter().filter(|_| evaluated).enumerate() {
                         let code = self.plan.arg(a).expr;
-                        let result = {
-                            let env = Env {
-                                plan: &self.plan,
-                                strings: &self.strings,
-                                router: self.router.as_deref(),
-                                traversal: None,
-                                lists: self.links.lists,
-                                format: self.links.format,
-                                geometry: None,
-                                slots: &self.slots,
-                                derives: &derives,
-                                resources: (&resources).into(),
-                                params: self.member_params(i),
-                                frames: &[],
-                                now_ms: self.now_ms,
-                                pending_resources: (&pending_res).into(),
-                                current_resources: (&current_res).into(),
-                                failed_resources: crate::vm::Column::rows(&self.resources, |row| {
-                                    &row.failed_args
-                                }),
-                                failed_why: crate::vm::Column::rows(&self.resources, |row| {
-                                    &row.failed_why
-                                }),
-                                pending_mutations: &self.pending_mut,
-                                failed_mutations: &self.failed_mut,
-                                store_dependent_derives: &derive_store_dependent,
-                                store_dependent_resources: crate::vm::Column::rows(
-                                    &self.resources,
-                                    |row| &row.store_reader,
-                                ),
-                            };
-                            vm::eval_reusing(self.plan.code(code), &env, &[], &mut scratch)
+                        let observe = full_member_family.is_some_and(|f| {
+                            !self.sites.deps().resource_family_args[f][k].is_constant()
+                        });
+                        let (result, obs) = {
+                            let env = self.settle_env(
+                                declared,
+                                &derives,
+                                &derive_store_dependent,
+                                work,
+                                self.member_params(i),
+                            );
+                            self.eval_settle_expr(code, &env, &mut scratch, observe, true)
                         };
                         match result {
                             Ok(o) => {
                                 store_dependent |= o.store_dependent;
                                 args.push(o.value);
+                                if let Some(obs_vec) = &mut arg_obs {
+                                    obs_vec.push(obs);
+                                }
                             }
                             Err(Trap::Pending { .. }) => {
                                 pending = true;
@@ -782,11 +713,13 @@ impl<D: DataSource> Runner<D> {
                         all = false;
                         continue;
                     }
-                    // @ref LLP 1048.003 D6 — a placeholder row settles first,
-                    // so a source that answers later has something to show.
-                    if row.placeholder.is_some_and(|p| !settled_res[p.0 as usize]) {
-                        all = false;
-                        continue;
+                    if let Some(fam) = full_member_family {
+                        super::each::merge_member_reads(
+                            &mut lists,
+                            fam,
+                            gate_obs.as_ref(),
+                            arg_obs.as_deref(),
+                        );
                     }
                     if let Some(kept) = kept_args {
                         args = kept;
@@ -794,13 +727,19 @@ impl<D: DataSource> Runner<D> {
                     if let Some(want) = want {
                         args = want.args;
                     }
-                    resource_args[i] = args.clone();
+                    work.resource_args[slot] = args.clone();
                     // @ref LLP 1048.000 D6 — give an element that a boot from
                     // a page makes the page's answer at its arguments, and
                     // what it read, to which its arguments' provenance below
-                    // adds, as to a declared resource's.
-                    if states[i].is_none() {
-                        states[i] = self.seed_member(i, &args, &mut force);
+                    // adds, as to a declared resource's; and one a host's held
+                    // geometry brings back its held state (`measured.rs`).
+                    if work.states[slot].is_none() {
+                        let seeded = self.seed_member(i, &args, Some(&mut force));
+                        work.states[slot] = seeded.or_else(|| self.held_state(i));
+                        if self.resources[i].awaiting {
+                            work.awaiting[slot] = true;
+                            work.pending_res[slot] = true;
+                        }
                     }
                     // Store provenance follows the values used to form a
                     // resource query, including through derives. Such a
@@ -838,7 +777,7 @@ impl<D: DataSource> Runner<D> {
                             .as_ref()
                             .is_some_and(|f| !failed_for(f))
                     {
-                        self.resources[i].failed_args = None;
+                        self.clear_failed(i);
                     }
                     let failed = self.resources[i]
                         .failed_args
@@ -846,29 +785,41 @@ impl<D: DataSource> Runner<D> {
                         .is_some_and(failed_for);
                     // The mark lets these arguments share the pending upload.
                     if let Some(super::UploadEnd::Sent(t)) = &mark {
+                        work.sent_upload[slot] = true;
                         self.keep_upload_context(i, *t, &args);
                     }
                     // @ref LLP 1027.005 D3/D4 — only a persisted boot seed, or an entry waiting
                     // for its identity, ignores context, and only for known, equal identifying
                     // arguments (`kept_wait`). A refused commit restores `states` and the row.
-                    let kept = self.admit_kept(i, &args, valid_args, ready, &mut states);
-                    let (kept_seed, hold, kept_slept) = (kept.kept_seed, kept.hold, kept.slept);
-                    if kept.admitted_early {
-                        pending_res[i] = false;
-                        awaiting[i] = false;
-                    }
+                    let (kept_seed, hold, kept_slept) = if i < declared {
+                        let kept = self.admit_kept(
+                            i,
+                            &args,
+                            valid_args,
+                            ready,
+                            &mut work.states[..declared],
+                        );
+                        if kept.admitted_early {
+                            work.pending_res[slot] = false;
+                            work.awaiting[slot] = false;
+                        }
+                        (kept.kept_seed, kept.hold, kept.slept)
+                    } else {
+                        debug_assert!(!work.states[slot].as_ref().is_some_and(|s| s.kept_seed));
+                        debug_assert!(self.resources[i].waiting.is_none());
+                        (false, false, false)
+                    };
                     // The value may still answer older arguments while a
                     // request is in flight. Reuse follows the current ask;
                     // the standing value keeps its own provenance.
-                    let asked_args = match &effects[i] {
-                        RequestEffect::Later { args, .. } | RequestEffect::Wait { args, .. } => {
-                            Some(args)
-                        }
+                    let asked_args = match &work.effects[slot] {
+                        RequestEffect::Later { args, .. }
+                        | RequestEffect::Wait { args, .. }
+                        | RequestEffect::Keep { args, .. } => Some(args),
                         RequestEffect::Answered => None,
                         RequestEffect::None => self
                             .pending
-                            .iter()
-                            .find(|p| p.target == Target::Resource(i))
+                            .first_for_target(Target::Resource(i))
                             .map(|p| &p.args),
                     };
                     // A store-reading resource is reusable while none of the
@@ -877,7 +828,7 @@ impl<D: DataSource> Runner<D> {
                     // Host facts always come from this candidate, never a baked
                     // or carried delivery answer (LLP 1030 D7).
                     let upload = mark.is_some() || self.uploading(i);
-                    let reuse = states[i]
+                    let reuse = work.states[slot]
                         .as_ref()
                         .filter(|_| valid_args || failed)
                         .filter(|_| !hold)
@@ -885,24 +836,27 @@ impl<D: DataSource> Runner<D> {
                             kept_seed
                                 || failed
                                 || (asked_args.unwrap_or(&s.args) == &args
-                                && !exact_plan::runner_owned_source(self.plan.str(row.source))
+                                && (!exact_plan::runner_owned_source(self.plan.str(row.source))
+                                    || ((self.origins.booting || self.projecting_tabs)
+                                        && s.from_page))
                                 && (upload
                                     || !forced
                                         && (!self.store_stale(i, s.store_revision)
                                             || self.asks_again_after_reply(i)))
                                 // @ref LLP 1054.000.002 D4 — a placeholder stands
                                 // in only while its answer is on the way.
-                                && (!s.placeholder || pending_res[i] || awaiting[i]))
+                                && (!s.placeholder || work.pending_res[slot] || work.awaiting[slot]))
                         })
                         // A compiled answer a launch holding secrets passes
                         // over (LLP 1027 D4) is never reused, failed or not,
                         // even one that came to read the store at equal
                         // arguments.
                         .filter(|s| {
-                            !(s.value.is_compiled() && self.secrets_unseen(i, &row, &resources))
+                            !(s.value.is_compiled()
+                                && self.secrets_unseen(i, &row, &work.resources[..declared]))
                         })
                         .or_else(|| {
-                            states[i]
+                            work.states[slot]
                                 .as_ref()
                                 .filter(|_| self.resources[i].landing_read)
                         })
@@ -912,7 +866,7 @@ impl<D: DataSource> Runner<D> {
                     // 1133.007 D13).
                     let reuse = match reuse {
                         Some(v) => Some(v),
-                        None => (states[i].as_ref())
+                        None => (work.states[slot].as_ref())
                             .filter(|_| valid_args && ready)
                             .map(|state| state.value.clone())
                             .filter(|_| self.keeps_resource(i, &args, forced))
@@ -923,34 +877,49 @@ impl<D: DataSource> Runner<D> {
                         force.retain(|f| *f != i);
                     }
                     let mut value_args = if reuse.is_some() {
-                        states[i].as_ref().expect("reused").args.clone()
+                        work.states[slot].as_ref().expect("reused").args.clone()
                     } else {
                         args.clone()
                     };
                     // When the standing answer was asked; a fresh one's is now.
-                    let mut origin = states[i].as_ref().map_or(0, |s| s.origin);
-                    let mut generation = states[i].as_ref().map_or(0, |s| s.inspection_generation);
+                    let mut origin = work.states[slot].as_ref().map_or(0, |s| s.origin);
+                    let mut generation = work.states[slot]
+                        .as_ref()
+                        .map_or(0, |s| s.inspection_generation);
                     let mut answered_for = if reuse.is_some() {
-                        states[i].as_ref().expect("reused").answered_for.clone()
+                        work.states[slot]
+                            .as_ref()
+                            .expect("reused")
+                            .answered_for
+                            .clone()
                     } else {
                         None
                     };
                     // Whether what shows is a stand-in, not an answer (D4).
-                    let mut placeholder =
-                        reuse.is_some() && states[i].as_ref().is_some_and(|s| s.placeholder);
+                    let mut placeholder = reuse.is_some()
+                        && work.states[slot].as_ref().is_some_and(|s| s.placeholder);
                     // A reused answer already passed this immutable plan's shape check.
                     let reused = reuse.is_some();
                     let mut checked = false;
-                    let compiled = std::mem::replace(&mut adopted[i], false);
+                    let compiled = std::mem::replace(&mut work.adopted[slot], false);
+                    let mut fault_page = !hold
+                        && self.resources[i].fault_row
+                        && work.states[slot].as_ref().is_some_and(|s| s.from_page);
                     let value = match reuse {
-                        Some(v) => v,
+                        Some(v) => {
+                            self.reconciling.retain(|r| *r != i);
+                            updated_placeholder
+                                .filter(|_| placeholder)
+                                .map_or(v, Held::new)
+                        }
                         None if valid_args
                             && (launch || !ready && self.owned_row(i).is_none())
-                            && !(hold && ready && states[i].is_some())
+                            && !(hold && ready && work.states[slot].is_some())
+                            && !fault_page
                             && !self.answers_unready(self.plan.str(row.source))
                             && !self.declines_compiled(self.plan.str(row.source))
                             && row.initial.len > 0
-                            && !self.secrets_unseen(i, &row, &resources)
+                            && !self.secrets_unseen(i, &row, &work.resources[..declared])
                             && (!ready
                                 || (!forced
                                     && Value::from_bytes(self.plan.bytes(row.initial_args))
@@ -959,6 +928,7 @@ impl<D: DataSource> Runner<D> {
                                     && (!self.resources[i].store_reader
                                         || self.resources[i].stale))) =>
                         {
+                            self.reconciling.retain(|r| *r != i);
                             // Keep deferred placeholders until activation, even
                             // when timers or a deep launch change arguments after
                             // boot (LLP 1038 D5, LLP 1027 D4). The bake's answer
@@ -976,7 +946,7 @@ impl<D: DataSource> Runner<D> {
                                 self.resources[i].stale = true;
                                 self.note_deferred(i, &args);
                             }
-                            adopted[i] = true;
+                            work.adopted[slot] = true;
                             origin = 0;
                             generation = 0;
                             if let Ok(Value::List(baked)) =
@@ -988,7 +958,7 @@ impl<D: DataSource> Runner<D> {
                             // a launch restored changed them), it is a stand-in
                             // like a placeholder: pending until `data_ready`
                             // asks the source (LLP 1048.003 D6, 2026-10-27).
-                            awaiting[i] = answered_for.is_some() && self.resources[i].stale;
+                            work.awaiting[slot] = answered_for.is_some() && self.resources[i].stale;
                             Held::compiled(
                                 Value::from_bytes(self.plan.bytes(row.initial))
                                     .map_err(RunnerError::Plan)?,
@@ -1001,39 +971,73 @@ impl<D: DataSource> Runner<D> {
                         // 1027 D4): the placeholder shows, pending;
                         // `data_ready` asks.
                         None if valid_args
-                            && !ready
-                            && !self.answers_unready(self.plan.str(row.source))
-                            && self.placeholder(i, &row, &resources).is_some() =>
+                            && (deferred_reply
+                                .as_ref()
+                                .is_some_and(|(r, a, _)| *r == i && *a == args)
+                                || ((!ready
+                                    && !self.answers_unready(self.plan.str(row.source)))
+                                    || (self.projecting && work.awaiting[slot]))
+                                    && (fault_page
+                                        || self
+                                            .placeholder(i, &row, &work.resources[..declared])
+                                            .is_some())) =>
                         {
+                            self.reconciling.retain(|r| *r != i);
+                            let (kept, ph, va, af) = self
+                                .stand_in(
+                                    i,
+                                    &args,
+                                    work.states[slot].as_ref(),
+                                    &work.resources[..declared],
+                                    fault_page,
+                                    false,
+                                )
+                                .or_else(|| {
+                                    deferred_reply
+                                        .as_ref()
+                                        .filter(|(r, a, fact)| {
+                                            *r == i
+                                                && *a == args
+                                                && *fact
+                                                && self.is_placeholder_row(i)
+                                        })
+                                        .and_then(|_| super::zero(&self.plan, row.ty))
+                                        .map(|v| (Held::new(v), true, args.clone(), None))
+                                })
+                                .ok_or_else(|| self.unanswerable(i))?;
                             self.resources[i].stale = true;
                             self.note_deferred(i, &args);
-                            pending_res[i] = true;
-                            awaiting[i] = true;
-                            placeholder = true;
+                            work.pending_res[slot] = true;
+                            work.awaiting[slot] = true;
+                            (placeholder, value_args, answered_for) = (ph, va, af);
                             origin = 0;
                             generation = 0;
-                            Held::new(self.placeholder(i, &row, &resources).expect("checked"))
+                            kept
                         }
                         None => {
                             if forced || hold {
-                                invalidated[i] = true;
+                                work.invalidated[slot] = true;
                             }
-                            awaiting[i] = false;
+                            work.awaiting[slot] = false;
                             // A resource that consults the store is the device's,
                             // not the build's: bake gives it no compiled value
                             // (LLP 1018 D4).
                             let obs_before = self.store.observations();
+                            let facts_before = self.store.fact_reads();
                             // Asked again in a later pass: an earlier
                             // `Later` answer was never handed out.
-                            self.replace_effect(&mut effects[i], RequestEffect::None);
-                            pending_res[i] = self.resources[i].pending;
+                            self.replace_effect(&mut work.effects[slot], RequestEffect::None);
+                            work.pending_res[slot] = self.resources[i].pending;
                             self.store.take_topics();
                             self.store.take_secret_reads();
+                            self.resources[i].ask_fact_reader = false;
                             let reconciling = self.reconciling.contains(&i);
                             self.reconciling.retain(|r| *r != i);
                             self.inspect_request(i);
                             // An upload's arguments answer as it ended (D10).
                             let ledger = self.ledger_answer(i, mark.as_ref());
+                            let held = ledger.is_none()
+                                && self.faults.source_held(self.plan.str(row.source));
                             self.note_activation_ask(i, &args);
                             let asked = match ledger.unwrap_or_else(|| self.query_caused(i, &args))
                             {
@@ -1067,27 +1071,25 @@ impl<D: DataSource> Runner<D> {
                                         && !exact_plan::runner_owned_source(
                                             self.plan.str(row.source),
                                         )
-                                        && states[i].is_some() =>
+                                        && work.states[slot].is_some() =>
                                 {
-                                    self.refuse_held_at_once(i)?;
-                                    let failure = crate::failure::Failure::of(&e);
-                                    self.count_failure(i);
-                                    self.source_alert(
-                                        super::lines::failed_now(
-                                            self.plan.str(row.name),
-                                            &failure.message,
-                                        ),
-                                        failure.is_overrun(),
-                                    );
-                                    self.resources[i].failed_args = Some(args.clone());
-                                    self.resources[i].failed_why = Some(failure);
+                                    let (eff, pend) = self.settle_failure(
+                                        i,
+                                        &args,
+                                        crate::failure::Failure::of(&e),
+                                        held && valid_args,
+                                        &mut keep_order,
+                                    )?;
                                     force.retain(|forced| *forced != i);
-                                    // Its newest ask is answered, by a failure: no
-                                    // answer is on the way (LLP 1054.000.002 D4)
-                                    effects[i] = RequestEffect::Answered;
-                                    awaiting[i] = false;
-                                    pending_res[i] = false;
-                                    let state = states[i].clone().expect("checked");
+                                    work.effects[slot] = eff;
+                                    work.awaiting[slot] = false;
+                                    work.pending_res[slot] = pend;
+                                    // The failed ask woke it and read this store, as an
+                                    // answer's state records below.
+                                    let state = work.states[slot].as_mut().expect("checked");
+                                    (state.store_revision, state.asleep) =
+                                        (self.store.revision(), false);
+                                    let state = state.clone();
                                     let shown = self.shown(
                                         i,
                                         state.answered_args(),
@@ -1095,7 +1097,7 @@ impl<D: DataSource> Runner<D> {
                                         state.origin,
                                         &mut retired,
                                     );
-                                    resource_changed[i] = !matches!(
+                                    work.resource_changed[slot] = !matches!(
                                         &self.resources[i].value,
                                         Some(old) if Held::same(old, &shown)
                                     );
@@ -1111,44 +1113,70 @@ impl<D: DataSource> Runner<D> {
                                     // A failed ask that read the store makes a store
                                     // reader too, so a reply's write asks it again
                                     // (LLP 1146 §2.3).
-                                    self.note_reads(i, obs_before);
-                                    resources[i] = Some(shown);
-                                    settled_res[i] = true;
-                                    current_res[i] =
-                                        self.is_current(i, states[i].as_ref(), &resource_args[i]);
+                                    self.note_reads(i, obs_before, facts_before);
+                                    work.resources[slot] = Some(shown);
+                                    work.settled_res[slot] = true;
+                                    work.current_res[slot] = self.is_current(
+                                        i,
+                                        work.states[slot].as_ref(),
+                                        &work.resource_args[slot],
+                                    );
+                                    #[cfg(test)]
+                                    if self.member(i).is_some() {
+                                        super::each::count_member_settled();
+                                    }
+                                    if work.is_sparse()
+                                        && i >= declared
+                                        && self.store.revision() != rev_before
+                                    {
+                                        self.promote_store_reader_families(
+                                            i, rev_before, &mut lists, work,
+                                        );
+                                    }
                                     progress = true;
                                     continue;
                                 }
                                 answer => answer,
                             };
                             force.retain(|forced| *forced != i);
-                            self.note_reads(i, obs_before);
+                            self.note_reads(i, obs_before, facts_before);
                             // What a fresh answer watches replaces what the
                             // last one did; its reply's parse may add more.
                             self.resources[i].watching = self.store.take_topics();
                             match answer {
                                 Err(RunnerError::Data {
                                     resource,
-                                    error: DataError::DeferredAtBake { message, warning },
+                                    error:
+                                        DataError::DeferredAtBake {
+                                            message: m,
+                                            warning: w,
+                                            fact,
+                                        },
                                 }) => {
-                                    if warning {
+                                    debug_assert!(!(w && fact));
+                                    if w {
                                         let warning = format!(
-                                            "warning [deferred-at-bake] resource `{resource}`: {message}; \
+                                            "warning [deferred-at-bake] resource `{resource}`: {m}; \
                                              keeping its placeholder until launch, where this option is refused"
                                         );
                                         if !self.bake_warnings.contains(&warning) {
                                             self.bake_warnings.push(warning);
                                         }
                                     }
-                                    // A bake has no request to dispatch: activation
-                                    // asks this source again, including refused options.
-                                    let Some(value) = self.placeholder(i, &row, &resources) else {
-                                        return Err(self.unanswerable(i));
-                                    };
+                                    // Activation asks again; a fact-deferred `else` row uses its zero.
+                                    let value = self
+                                        .placeholder(i, &row, &work.resources[..declared])
+                                        .or_else(|| {
+                                            (fact && self.is_placeholder_row(i))
+                                                .then(|| super::zero(&self.plan, row.ty))
+                                                .flatten()
+                                        })
+                                        .ok_or_else(|| self.unanswerable(i))?;
                                     self.resources[i].stale = true;
                                     self.note_deferred(i, &args);
-                                    pending_res[i] = true;
-                                    awaiting[i] = true;
+                                    fault_page = false;
+                                    work.pending_res[slot] = true;
+                                    work.awaiting[slot] = true;
                                     placeholder = true;
                                     origin = 0;
                                     generation = 0;
@@ -1160,29 +1188,24 @@ impl<D: DataSource> Runner<D> {
                                     resource,
                                     error: DataError::Failed(code, why, reason),
                                 }) => {
-                                    let kept = if let Some(state) = &states[i] {
-                                        placeholder = state.placeholder;
-                                        value_args = state.args.clone();
-                                        answered_for = state.answered_for.clone();
-                                        Some(state.value.clone())
-                                    } else {
-                                        placeholder = true;
-                                        self.placeholder(i, &row, &resources).map(Held::new)
-                                    };
-                                    let Some(kept) = kept else {
+                                    let Some((kept, ph, va, af)) = self.stand_in(
+                                        i,
+                                        &args,
+                                        work.states[slot].as_ref(),
+                                        &work.resources[..declared],
+                                        true,
+                                        false,
+                                    ) else {
                                         return Err(RunnerError::Data {
                                             resource,
                                             error: DataError::Failed(code, why, reason),
                                         });
                                     };
-                                    self.refuse_held_at_once(i)?;
-                                    effects[i] = RequestEffect::Answered;
-                                    pending_res[i] = false;
-                                    self.count_failure(i);
-                                    self.alert(super::lines::failed_now(&resource, &why));
-                                    self.resources[i].failed_args = Some(args.clone());
-                                    self.resources[i].failed_why =
-                                        Some(crate::failure::Failure::source(code, why, reason));
+                                    (placeholder, value_args, answered_for) = (ph, va, af);
+                                    let failure =
+                                        crate::failure::Failure::source(code, why, reason);
+                                    (work.effects[slot], work.pending_res[slot]) = self
+                                        .settle_failure(i, &args, failure, held, &mut keep_order)?;
                                     kept
                                 }
                                 // A turn over its budget (`overrun.rs`): the
@@ -1193,114 +1216,128 @@ impl<D: DataSource> Runner<D> {
                                 Err(e)
                                     if super::overrun::is_overrun(&e)
                                         && !self.streaming(i)
-                                        && (states[i].is_some()
-                                            || self.placeholder(i, &row, &resources).is_some()) =>
+                                        && (work.states[slot].is_some()
+                                            || self
+                                                .placeholder(i, &row, &work.resources[..declared])
+                                                .is_some()) =>
                                 {
                                     let why = crate::failure::Failure::of(&e);
-                                    let kept = if let Some(state) = &states[i] {
-                                        placeholder = state.placeholder;
-                                        value_args = state.args.clone();
-                                        answered_for = state.answered_for.clone();
-                                        state.value.clone()
-                                    } else {
-                                        placeholder = true;
-                                        Held::new(
-                                            self.placeholder(i, &row, &resources).expect("checked"),
+                                    let (kept, ph, va, af) = self
+                                        .stand_in(
+                                            i,
+                                            &args,
+                                            work.states[slot].as_ref(),
+                                            &work.resources[..declared],
+                                            true,
+                                            false,
                                         )
-                                    };
+                                        .expect("checked");
+                                    (placeholder, value_args, answered_for) = (ph, va, af);
                                     let reasks =
                                         self.overrun_reasks(Target::Resource(i), &args, refreshed);
                                     if super::overrun::reask_after(reasks).is_some() {
-                                        effects[i] = RequestEffect::Wait {
+                                        work.effects[slot] = RequestEffect::Wait {
                                             args: args.clone(),
                                             reasks,
                                             forced: refreshed,
                                             why: why.message,
                                         };
-                                        pending_res[i] = true;
+                                        work.pending_res[slot] = true;
                                     } else {
-                                        self.refuse_held_at_once(i)?;
-                                        effects[i] = RequestEffect::Answered;
-                                        pending_res[i] = false;
-                                        self.count_failure(i);
-                                        self.source_alert(
-                                            super::lines::failed_now(
-                                                self.plan.str(row.name),
-                                                &why.message,
-                                            ),
-                                            why.is_overrun(),
-                                        );
-                                        self.resources[i].failed_args = Some(args.clone());
-                                        self.resources[i].failed_why = Some(why);
+                                        (work.effects[slot], work.pending_res[slot]) = self
+                                            .settle_failure(i, &args, why, held, &mut keep_order)?;
                                     }
                                     kept
                                 }
                                 Err(error) => return Err(error),
+                                // An upload's ended answer asks no source: not held (LLP 1103 D5a).
+                                Ok(Answer::Now(v)) if held => {
+                                    let Some((kept, ph, va, af)) = self.stand_in(
+                                        i,
+                                        &args,
+                                        work.states[slot].as_ref(),
+                                        &work.resources[..declared],
+                                        true,
+                                        true,
+                                    ) else {
+                                        self.refuse_held_at_once(i)?;
+                                        unreachable!()
+                                    };
+                                    let cursor = self.sample_cursor(i, None);
+                                    work.effects[slot] = self.keep_now(
+                                        i,
+                                        &args,
+                                        Kept::Value(Held::new(v), cursor),
+                                        &mut keep_order,
+                                    )?;
+                                    (placeholder, value_args, answered_for) = (ph, va, af);
+                                    checked = false;
+                                    work.pending_res[slot] = true;
+                                    kept
+                                }
                                 Ok(Answer::Now(v)) => {
-                                    self.refuse_held_at_once(i)?;
                                     generation = self.inspected_request(i);
-                                    if pending_res[i] || self.streaming(i) {
+                                    if work.pending_res[slot] || self.streaming(i) {
                                         // Newer arguments answered now: the older
                                         // request's reply is no longer wanted.
-                                        effects[i] = RequestEffect::Answered;
-                                        pending_res[i] = false;
+                                        work.effects[slot] = RequestEffect::Answered;
+                                        work.pending_res[slot] = false;
                                     }
-                                    self.revalidated(i, states[i].as_ref(), &v);
+                                    self.revalidated(i, work.states[slot].as_ref(), &v);
                                     self.resources[i].stale = false;
+                                    self.resources[i].fact_reader =
+                                        self.resources[i].ask_fact_reader;
+                                    self.resources[i].replay_unsafe = false;
                                     self.note_answered(i);
                                     self.keep_answer(i, &args, &v);
                                     origin = self.writes.tick();
                                     Held::new(v)
                                 }
                                 Ok(Answer::Later(request)) => {
+                                    let source_turn = request.immediate_source_turn();
+                                    if self.is_placeholder_row(i) && !source_turn {
+                                        self.discard_request(&request);
+                                        for request in self.data.more_for(Target::Resource(i)) {
+                                            self.discard_request(&request);
+                                        }
+                                        return Err(self.unanswerable(i));
+                                    }
                                     let requests = self
                                         .requests_for(Target::Resource(i), request)
                                         .map_err(|error| RunnerError::Data {
                                             resource: self.target_name(Target::Resource(i)),
                                             error,
                                         })?;
-                                    // The host will run it. Meanwhile the resource
-                                    // keeps the value it had — its last answer, or
-                                    // its compiled boot value (LLP 1016 D3).
-                                    placeholder = states[i].as_ref().is_some_and(|s| s.placeholder);
-                                    if let Some(state) = &states[i] {
-                                        value_args = state.args.clone();
-                                        answered_for = state.answered_for.clone();
-                                    }
-                                    let kept =
-                                        states[i].as_ref().map(|s| s.value.clone()).or_else(|| {
-                                            (!self.declines_compiled(self.plan.str(row.source))
-                                                && row.initial.len > 0
-                                                && Value::from_bytes(
-                                                    self.plan.bytes(row.initial_args),
-                                                )
-                                                .ok()
-                                                    == Some(Value::list(args.clone())))
-                                            .then(|| {
-                                                Value::from_bytes(self.plan.bytes(row.initial))
-                                                    .ok()
-                                                    .map(|v| Held::compiled(v, row.initial))
-                                            })
-                                            .flatten()
-                                        });
-                                    // @ref LLP 1048.003 D6 — nothing kept for these
-                                    // arguments: the placeholder shows, pending.
-                                    let kept = kept.or_else(|| {
-                                        placeholder = true;
-                                        self.placeholder(i, &row, &resources).map(Held::new)
-                                    });
-                                    let Some(kept) = kept else {
-                                        return Err(self.unanswerable(i));
-                                    };
+                                    let (kept, ph, va, af) = self
+                                        .stand_in(
+                                            i,
+                                            &args,
+                                            work.states[slot].as_ref(),
+                                            &work.resources[..declared],
+                                            true,
+                                            true,
+                                        )
+                                        .or_else(|| {
+                                            source_turn
+                                                .then(|| super::zero(&self.plan, row.ty))
+                                                .flatten()
+                                                .map(|v| (Held::new(v), true, args.clone(), None))
+                                        })
+                                        .ok_or_else(|| self.unanswerable(i))?;
+                                    (placeholder, value_args, answered_for) = (ph, va, af);
                                     let mode = if !refreshed {
                                         Enqueue::Ordinary
                                     } else if !forced
-                                        && !invalidated[i]
+                                        && !work.invalidated[slot]
                                         && waiting.binary_search(&i).is_ok()
                                     {
-                                        let secrets = self.secrets_unseen(i, &row, &resources);
+                                        let secrets = self.secrets_unseen(
+                                            i,
+                                            &row,
+                                            &work.resources[..declared],
+                                        );
                                         if self.waiting_invalidated(i, &row, secrets) {
-                                            invalidated[i] = true;
+                                            work.invalidated[slot] = true;
                                             Enqueue::Forced
                                         } else {
                                             Enqueue::Waiting
@@ -1308,19 +1345,19 @@ impl<D: DataSource> Runner<D> {
                                     } else {
                                         Enqueue::Forced
                                     };
-                                    effects[i] = RequestEffect::Later {
+                                    work.effects[slot] = RequestEffect::Later {
                                         args: args.clone(),
                                         requests,
                                         mode,
                                     };
-                                    pending_res[i] = true;
+                                    work.pending_res[slot] = true;
                                     kept
                                 }
                             }
                         }
                     };
                     let value = if reused {
-                        adopted[i] = compiled;
+                        work.adopted[slot] = compiled;
                         value
                     } else {
                         if !checked {
@@ -1331,7 +1368,7 @@ impl<D: DataSource> Runner<D> {
                         // kept seed equal to the compiled fallback is still a
                         // fallback to an identity that reads it, kept.rs), or
                         // give a placeholder one (`secrets_unseen`).
-                        match &states[i] {
+                        match &work.states[slot] {
                             Some(s)
                                 if Held::equivalent(&s.value, &value)
                                     && (s.value.is_compiled() || !value.is_compiled())
@@ -1351,24 +1388,29 @@ impl<D: DataSource> Runner<D> {
                         origin,
                         &mut retired,
                     );
-                    resource_changed[i] = !matches!(
+                    work.resource_changed[slot] = !matches!(
                         &self.resources[i].value,
                         Some(old) if Held::same(old, &shown)
                     );
-                    resources[i] = Some(shown);
+                    work.resources[slot] = Some(shown);
                     // A value kept across idleness stays no answer until a
                     // fresh one, asked since, replaces it (LLP 1161.001 D1).
-                    let was = states[i]
+                    let was = work.states[slot]
                         .as_ref()
                         .map_or((kept_slept, 0), |s| (s.slept, s.origin));
                     let slept = was.0 && was.1 == origin && !placeholder;
-                    // The page's answer stands while its origin does, as no stand-in
-                    let from_page = states[i]
-                        .as_ref()
-                        .is_some_and(|s| s.from_page && s.origin == origin)
-                        && !placeholder
-                        && !value.is_compiled();
-                    states[i] = Some(ResourceState {
+                    // The page's answer (or a fault row's placeholder) stands while
+                    // its origin does, as no fresh stand-in.
+                    let from_page = work.states[slot].as_ref().is_some_and(|s| {
+                        s.from_page
+                            && s.origin == origin
+                            && (!placeholder || (s.placeholder && fault_page))
+                    }) && !value.is_compiled();
+                    let fallback = !reused
+                        && (work.adopted[slot]
+                            || work.states[slot].is_none() && value.is_compiled());
+                    self.finish_settled_fault(i, placeholder || fallback);
+                    work.states[slot] = Some(ResourceState {
                         inspection_generation: generation,
                         args: value_args,
                         value,
@@ -1382,11 +1424,19 @@ impl<D: DataSource> Runner<D> {
                         slept,
                     });
                     self.inspected_success(i, generation);
-                    settled_res[i] = true;
-                    current_res[i] = self.is_current(i, states[i].as_ref(), &resource_args[i]);
+                    work.settled_res[slot] = true;
+                    work.current_res[slot] =
+                        self.is_current(i, work.states[slot].as_ref(), &work.resource_args[slot]);
+                    #[cfg(test)]
+                    if self.member(i).is_some() {
+                        super::each::count_member_settled();
+                    }
+                    if work.is_sparse() && i >= declared && self.store.revision() != rev_before {
+                        self.promote_store_reader_families(i, rev_before, &mut lists, work);
+                    }
                     progress = true;
                 }
-                if all && settled_res.iter().all(|s| *s) {
+                if all && work.all_settled() {
                     break;
                 }
                 if !progress {
@@ -1400,17 +1450,14 @@ impl<D: DataSource> Runner<D> {
             // the writer's state already carries the new revision, so it
             // does not refresh itself, and only live readers can ask again
             // (LLP 1161.002 D2).
-            let stale_store_reader = states.iter().enumerate().any(|(i, state)| {
-                resources[i].is_some()
-                    && !self.asks_again_after_reply(i)
-                    && state.as_ref().is_some_and(|state| {
-                        !state.asleep && self.store_stale(i, state.store_revision)
-                    })
-            });
-            if stale_store_reader {
+            if self.has_stale_store_reader(work, revision, rev_at_pass_start, &leaving) {
                 // Bounded by the first pass's rows, so passes that each add rows end.
                 if passes >= *limit.get_or_insert(self.resources.len() + 1) {
                     return Err(RunnerError::Cycle);
+                }
+                if work.is_sparse() {
+                    work.ensure_all_with(&self.resources, |r| self.work_state(r));
+                    work.sort_runtime_order();
                 }
                 continue;
             }
@@ -1419,68 +1466,23 @@ impl<D: DataSource> Runner<D> {
             // none; what a pass asked of it is never handed out.
             force.retain(|i| !lists.contains_key(i) && !leaving.contains(i));
             for &m in &leaving {
-                self.replace_effect(&mut effects[m], RequestEffect::None);
-                states[m] = None;
+                if let Some(slot) = work.slot(m) {
+                    self.replace_effect(&mut work.effects[slot], RequestEffect::None);
+                    work.states[slot] = None;
+                }
             }
-            self.settled = Some(Settled {
-                slots: self.slots.clone(),
-                now_ms: self.now_ms,
-                pending_res,
-                current_res: current_res.clone(),
-                failed_res: crate::failure::states(
-                    crate::vm::Column::rows(&self.resources, |row| &row.failed_args),
-                    crate::vm::Column::rows(&self.resources, |row| &row.failed_why),
-                ),
-                pending_mut: self.pending_mut.clone(),
-                failed_mut: self.failed_mut.clone(),
+            self.publish_settlement(
+                work,
+                derives,
+                derive_store_dependent,
                 store_readers,
-                store_revision: revision,
-                resource_args,
-            });
-            self.derive_store_dependent = derive_store_dependent;
-            self.derives = derives;
-            for (((row, value), state), awaiting) in self
-                .resources
-                .iter_mut()
-                .zip(resources)
-                .zip(states)
-                .zip(awaiting)
-            {
-                row.value = value;
-                row.state = state;
-                row.awaiting = awaiting;
-            }
-            self.adopt(&adopted);
-            self.let_go_members(&leaving);
-            self.retire_writes(&retired, &leaving);
-            for (i, effect) in effects.iter().enumerate() {
-                if matches!(effect, RequestEffect::Answered) {
-                    self.forget(Target::Resource(i));
-                }
-            }
-            for (i, effect) in std::mem::take(effects).into_iter().enumerate() {
-                let source = self.plan.str(self.resource_row(i).source).to_string();
-                match effect {
-                    RequestEffect::Later {
-                        args,
-                        requests,
-                        mode,
-                    } => self.enqueue_requests(Target::Resource(i), source, args, requests, mode),
-                    RequestEffect::Wait {
-                        args,
-                        reasks,
-                        forced,
-                        why,
-                    } => self.hold_reask(i, source, args, reasks, forced, &why),
-                    RequestEffect::None | RequestEffect::Answered => {}
-                }
-            }
-            // The flags follow the tickets and what awaits its source.
-            self.sync_pending_flags();
-            // A forced resource not asked in this settlement (an argument
-            // still pending, a source not ready) is forced at the next one
-            // that can ask it (LLP 1054.000.000 D2).
-            self.refresh_next = force;
+                revision,
+                settled_families,
+                &leaving,
+                &retired,
+                force,
+                mutations_unsynced,
+            );
             return Ok(());
         }
     }

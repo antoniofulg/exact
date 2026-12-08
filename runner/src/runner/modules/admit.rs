@@ -165,6 +165,10 @@ impl<D: DataSource> Runner<D> {
         if let Some((err, why)) = self.undeclared_refusal(row, args) {
             return Err((err, why, false));
         }
+        if let Some(why) = self.registration_malformed(row, args) {
+            let err = json!({ "error": "TypeError", "message": why });
+            return Err((err, why.to_owned(), false));
+        }
         if let Err(why) = self.admit(row, args, cause) {
             let person = why.starts_with("person-required");
             let err = if person {
@@ -240,8 +244,26 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Admission (module doc) and then what answers: a refusal or the
-    /// substitute's answer, a ticket, or the implementation.
+    /// substitute's answer, a ticket, or the implementation. A read of a
+    /// registration source joins or leaves its registration by what was
+    /// decided, on every route (`declared/desktop.rs`).
     pub(super) fn admitted(
+        &mut self,
+        row: &ModulesRow,
+        args: &Json,
+        cause: Cause,
+        send: bool,
+        timeout: Option<f64>,
+    ) -> Decision {
+        let decision = self.decided(row, args, cause, send, timeout);
+        if self.registers(row) {
+            self.registration_decided(row, args, cause, &decision);
+        }
+        decision
+    }
+
+    /// [`Self::admitted`]'s decision.
+    fn decided(
         &mut self,
         row: &ModulesRow,
         args: &Json,
@@ -291,8 +313,13 @@ impl<D: DataSource> Runner<D> {
         if let Some(kinds) = self.listed_kinds(row) {
             return self.decide_listed(row, cause, kinds);
         }
-        if self.route(row) != Route::Substitute && self.substitute(row)["shortcut"] == "register" {
-            self.note_shortcut_site(row, args, cause);
+        if self.registers(row) && !self.registration_room(row, args) {
+            self.log(format!(
+                "{}: refused, too many open registrations",
+                self.key(row)
+            ));
+            let message = "too many open registrations";
+            return Decision::Now(json!({ "error": "QuotaExceededError", "message": message }));
         }
         let decision = match self.route(row) {
             Route::Real => return Decision::Forward,
@@ -311,14 +338,14 @@ impl<D: DataSource> Runner<D> {
             // A login item's registration and a global shortcut's (LLP
             // 1133.025 §11, `declared/desktop.rs`).
             Route::Substitute if self.desktop_form(row) => {
-                if !send && self.substitute(row)["shortcut"] == "register" {
+                if self.registers(row) {
                     self.note_registration_reader(row, args);
                 }
-                Decision::Now(self.desktop_answer(row, args, cause))
+                Decision::Now(self.desktop_answer(row, args))
             }
             // A host that names its target after boot: what the first read
             // registered goes with the answer it no longer has.
-            Route::Substitute if self.substitute(row)["shortcut"] == "register" => {
+            Route::Substitute if self.registers(row) => {
                 self.shortcut_released(row, None);
                 self.decide_timed(row, send, timeout, args)
             }
@@ -613,6 +640,32 @@ impl<D: DataSource> Runner<D> {
         out
     }
 
+    /// What grant lines a call of `row` (its settings `sub`) with `args`
+    /// needs (D6, D7): its list, or the line of each argument it was given,
+    /// by that argument. A listed row with no lines of its own takes its
+    /// interface's. An empty list needs no line (a picker's, LLP 1133.018
+    /// D4). Each is a line or a list of alternatives; a value grant's
+    /// object (`ceremony.rs`) is checked there.
+    pub(in crate::runner::modules) fn named_grants<'a>(
+        &self,
+        row: &ModulesRow,
+        sub: &'a Json,
+        args: &Json,
+    ) -> Vec<(Option<&'a str>, &'a Json)> {
+        let row_grants = match &sub["nameGrants"] {
+            Json::Null if self.listed_kinds(row).is_some() => &sub["grants"],
+            other => other,
+        };
+        match row_grants {
+            Json::Object(by_argument) => (by_argument.iter())
+                .filter(|(argument, _)| given(args, argument))
+                .map(|(argument, line)| (Some(argument.as_str()), line))
+                .collect(),
+            Json::Array(lines) if !lines.is_empty() => vec![(None, row_grants)],
+            _ => Vec::new(),
+        }
+    }
+
     /// The checks before any decision: why the call is refused, if it is.
     pub(super) fn admit(&self, row: &ModulesRow, args: &Json, cause: Cause) -> Result<(), String> {
         let origin = cause.origin();
@@ -637,23 +690,13 @@ impl<D: DataSource> Runner<D> {
                 .join(" or "),
             other => other.as_str().unwrap_or_default().to_owned(),
         };
-        let row_grants = match &sub["nameGrants"] {
-            Json::Null if self.listed_kinds(row).is_some() => &sub["grants"],
-            other => other,
-        };
-        match row_grants {
-            Json::Object(by_argument) => {
-                for (argument, line) in by_argument {
-                    if given(args, argument) && !granted(line) {
-                        return Err(format!("grant-missing ({argument}= needs {})", named(line)));
-                    }
-                }
+        for (argument, line) in self.named_grants(row, &sub, args) {
+            if !granted(line) {
+                return Err(match argument {
+                    Some(argument) => format!("grant-missing ({argument}= needs {})", named(line)),
+                    None => format!("grant-missing ({})", named(line)),
+                });
             }
-            // An empty list needs no line (a picker's, LLP 1133.018 D4).
-            line @ Json::Array(l) if !l.is_empty() && !granted(line) => {
-                return Err(format!("grant-missing ({})", named(line)));
-            }
-            _ => {}
         }
         // A name any of several lines admits asks the permission of one the
         // app declares, or is let through as a read of the app's own item

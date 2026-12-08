@@ -171,6 +171,17 @@ pub(crate) fn table_of(arena: &NodeArena, slot: u32) -> Option<u32> {
     Some(table)
 }
 
+/// Whether `slot` lays out in a non-scrollport table formatting context
+/// (`table` without an authored `display`, or a row group, row or cell placed
+/// by a table or anonymous table; `caption` and blockified parts are `false`).
+pub(crate) fn is_table_box(arena: &NodeArena, slot: u32) -> bool {
+    match Part::of(arena, slot) {
+        Some(Part::Table) => lays_out(arena, slot),
+        Some(Part::Group | Part::Row | Part::Cell) => table_of(arena, slot).is_some(),
+        Some(Part::Caption) | None => false,
+    }
+}
+
 /// The UA sheet's layout for `slot`, over its authored rows in `s`; the
 /// grid placement is `layout/table.rs`'s, which only the table's tree knows.
 pub(crate) fn apply(arena: &NodeArena, slot: u32, s: &mut taffy::style::Style) {

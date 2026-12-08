@@ -337,10 +337,10 @@ final class FieldClipboardIOSTests: XCTestCase {
         // `mintDocument` reuses `doc:/1/` for the same file URL, while each pasted image writes
         // to a fresh folder and mints the next sequential handle (`doc:/2/`, `doc:/3/`).
         for (label, directParent, expectedPrefix, seed) in [
-            ("file URL", false, "1\ndoc:/1/", { UIPasteboard.general.items = []; UIPasteboard.general.urls = [file] }),
-            ("file URL via setObjects", true, "1\ndoc:/1/", { UIPasteboard.general.items = []; UIPasteboard.general.setObjects([file as NSURL]) }),
-            ("image", true, "1\ndoc:/2/", { UIPasteboard.general.items = []; UIPasteboard.general.image = image }),
-            ("image and text", true, "1\ndoc:/3/", { UIPasteboard.general.items = [["public.png": png, "public.utf8-plain-text": Data("hi".utf8)]] }),
+            ("file URL", false, #"[["doc:/1/"#, { UIPasteboard.general.items = []; UIPasteboard.general.urls = [file] }),
+            ("file URL via setObjects", true, #"[["doc:/1/"#, { UIPasteboard.general.items = []; UIPasteboard.general.setObjects([file as NSURL]) }),
+            ("image", true, #"[["doc:/2/"#, { UIPasteboard.general.items = []; UIPasteboard.general.image = image }),
+            ("image and text", true, #"[["doc:/3/"#, { UIPasteboard.general.items = [["public.png": png, "public.utf8-plain-text": Data("hi".utf8)]] }),
         ] {
             seed()
             sessionHeard = []
@@ -385,7 +385,7 @@ final class FieldClipboardIOSTests: XCTestCase {
         XCTAssertEqual(sessionHeard.count, 1, "parent receives file when both field and parent listen: \(sessionHeard)")
         XCTAssertEqual(sessionHeard.first?.0, 9101)
         XCTAssertEqual(sessionHeard.first?.1, 57)
-        XCTAssertTrue(sessionHeard.first?.2.hasPrefix("1\ndoc:/1/") == true, "reused handle for \(file.lastPathComponent): \(sessionHeard)")
+        XCTAssertTrue(sessionHeard.first?.2.hasPrefix(#"[["doc:/1/"#) == true, "reused handle for \(file.lastPathComponent): \(sessionHeard)")
 
         // Read-only TextArea declines all pastes in `canPerformAction`, so UIKit routes directly to parent.
         XCTAssertTrue(sessionArea.becomeFirstResponder())
@@ -399,7 +399,7 @@ final class FieldClipboardIOSTests: XCTestCase {
         XCTAssertEqual(sessionHeard.count, 1)
         XCTAssertEqual(sessionHeard.first?.0, 9101)
         XCTAssertEqual(sessionHeard.first?.1, 57)
-        XCTAssertTrue(sessionHeard.first?.2.hasPrefix("1\ndoc:/1/") == true)
+        XCTAssertTrue(sessionHeard.first?.2.hasPrefix(#"[["doc:/1/"#) == true)
 
         // When only the read-only field listens (no ancestor listener), a web link still reaches
         // the field, while files and images dispatch no event and mint zero `doc:` handles.
@@ -480,7 +480,7 @@ final class FieldClipboardIOSTests: XCTestCase {
         XCTAssertEqual(sessionHeard.count, 1, "iOS driver file paste reaches read-only input: \(sessionHeard)")
         XCTAssertEqual(sessionHeard.first?.0, 9103)
         XCTAssertEqual(sessionHeard.first?.1, 57)
-        XCTAssertTrue(sessionHeard.first?.2.hasPrefix("1\ndoc:/1/") == true, "iOS driver file handle: \(sessionHeard)")
+        XCTAssertTrue(sessionHeard.first?.2.hasPrefix(#"[["doc:/1/"#) == true, "iOS driver file handle: \(sessionHeard)")
         XCTAssertEqual(sessionField.text, "hello")
 
         // Disabled field with no ancestor listener also refuses attachments without minting handles.
@@ -513,7 +513,7 @@ final class FieldClipboardIOSTests: XCTestCase {
         XCTAssertEqual(sessionHeard.count, 1)
         XCTAssertEqual(sessionHeard.first?.0, 9101)
         XCTAssertEqual(sessionHeard.first?.1, 57, "a pasted file arrives as ClipboardEvent.files")
-        XCTAssertTrue(sessionHeard.first?.2.hasPrefix("1\ndoc:/4/") == true, "first fresh handle after rejected pastes: \(sessionHeard)")
+        XCTAssertTrue(sessionHeard.first?.2.hasPrefix(#"[["doc:/4/"#) == true, "first fresh handle after rejected pastes: \(sessionHeard)")
 
         UIPasteboard.general.items = []
         UIPasteboard.general.image = image
@@ -525,7 +525,7 @@ final class FieldClipboardIOSTests: XCTestCase {
         XCTAssertEqual(sessionHeard.count, 1)
         XCTAssertEqual(sessionHeard.first?.0, 9101)
         XCTAssertEqual(sessionHeard.first?.1, 57, "a pasted image arrives as ClipboardEvent.files")
-        XCTAssertTrue(sessionHeard.first?.2.hasPrefix("1\ndoc:/5/") == true, "next sequential handle: \(sessionHeard)")
+        XCTAssertTrue(sessionHeard.first?.2.hasPrefix(#"[["doc:/5/"#) == true, "next sequential handle: \(sessionHeard)")
         _ = sessionWindow
     }
 

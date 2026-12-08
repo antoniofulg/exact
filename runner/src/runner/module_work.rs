@@ -124,21 +124,16 @@ impl<D: DataSource> Runner<D> {
     /// the answer without it (`data_timers.rs`). A module's send in it is
     /// not cancelled: as a browser's `Promise.race`, the loser runs on.
     pub(super) fn keep_running(&mut self, ticket: u64, token: u64, fetch: Option<u64>) {
-        let completion = self
+        let (completion, module) = self
             .pending
-            .iter()
-            .find(|p| p.ticket == ticket)
-            .and_then(|p| p.completion.clone());
+            .get(ticket)
+            .map_or((None, None), |p| (p.completion.clone(), p.module.clone()));
         if let Some(reply) = &completion {
             reply.retain();
         }
         let authority = Authority {
             completion,
-            module: self
-                .pending
-                .iter()
-                .find(|p| p.ticket == ticket)
-                .and_then(|p| p.module.clone()),
+            module,
             cause: self.ticket_cause(ticket),
         };
         self.module_work.tickets.insert(ticket, (token, authority));
@@ -375,9 +370,10 @@ impl<D: DataSource> Runner<D> {
     /// topic's reader waits for its reply too, but another write asks it
     /// again at once.
     pub(super) fn asks_again_after_reply(&self, i: usize) -> bool {
-        self.pending.iter().any(|p| {
-            p.target == Target::Resource(i)
-                && p.module_again.is_some_and(|rev| !self.store_stale(i, rev))
+        self.pending.for_target(Target::Resource(i)).any(|p| {
+            #[cfg(test)]
+            super::each::count_asks_again_scan();
+            p.module_again.is_some_and(|rev| !self.store_stale(i, rev))
         })
     }
 
@@ -401,20 +397,18 @@ impl<D: DataSource> Runner<D> {
                 .collect();
             for i in readers {
                 let mut again = Vec::new();
-                for p in self.pending.iter_mut() {
-                    if p.target == Target::Resource(i)
-                        && p.stream.is_none()
-                        && !p.long_poll
-                        && !p.held
-                    {
+                self.pending.for_target_mut(Target::Resource(i), |p| {
+                    if p.stream.is_none() && !p.long_poll && !p.held {
                         p.ask_again.refresh = true;
                         p.ask_again.untraced |= untraced;
                         p.module_again = Some(revision);
                         again.push(p.ticket);
                     }
-                }
+                });
                 if again.is_empty() {
                     now.push(i);
+                } else {
+                    self.mark_member_dirty(i);
                 }
                 // Its next ask reads what this work wrote (LLP 1133.023 D7a).
                 for ticket in again {

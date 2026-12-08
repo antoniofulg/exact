@@ -21,6 +21,10 @@ pub struct RunnerLinks {
     /// `formatDate` and `formatNumber` (LLP 1054.000.003 D8):
     /// [`crate::formatting`].
     pub format: FormatLink,
+    /// `foldAccents` (LLP 1017.003 §Refused):
+    /// [`crate::fold_accents_bounded`].
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fold_accents: Option<crate::AccentFold>,
     /// `frame` and `measure` (LLP 1051.000 D3/D4): the kernel's answers
     /// natively ([`crate::geometry::KERNEL`]), the page's on the web.
     pub geometry: GeometryLink,
@@ -56,17 +60,27 @@ pub type SurfaceAnswer = Option<
 >;
 
 impl RunnerLinks {
-    /// Every capability.
-    pub const ALL: RunnerLinks = RunnerLinks {
+    /// Every native capability other than `fold_accents`, which painted hosts
+    /// supply from their baked capability set without referencing [`Self::ALL`].
+    pub const NATIVE: RunnerLinks = RunnerLinks {
         surface_answer: Some(crate::surface_record::answer),
         router: Some(router::routing),
         lists: Some(&crate::instance::LISTS),
         canvas: Some(canvas2d::engine),
         format: Some(crate::format::formatting),
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: Some(&crate::geometry::KERNEL),
         grants: Some(&crate::grants::LINKED),
         keyframes: Some(crate::bridge::KeyframesTable::resolve),
         text_axes: Some(exact_motion::Engine::new),
+    };
+
+    /// Every capability.
+    pub const ALL: RunnerLinks = RunnerLinks {
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: Some(crate::fold_accents_bounded),
+        ..Self::NATIVE
     };
 
     /// The core alone.
@@ -76,6 +90,8 @@ impl RunnerLinks {
         lists: None,
         canvas: None,
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         grants: None,
         keyframes: None,

@@ -145,7 +145,9 @@ impl Fold {
 /// segments <cols>x<rows> [gap <points>]` (LLP 1078 D7): the viewport split
 /// evenly, the gap centred on each divider, as `[x, y, w, h]` row-major —
 /// none for 1 × 1. Refused by name: a zero count, a negative or non-finite
-/// gap, a gap wider than the viewport (the dividers leave no room).
+/// gap, a gap wider than the viewport (the dividers leave no room), more
+/// segments than the kernel's largest grid holds (it counts each axis in a
+/// byte, which its host checks).
 pub fn even_segments(
     width: f64,
     height: f64,
@@ -159,7 +161,7 @@ pub fn even_segments(
     if !gap.is_finite() || gap < 0.0 {
         return Err(format!("segments: gap {gap} is not a non-negative length"));
     }
-    if cols * rows == 1 {
+    if cols == 1 && rows == 1 {
         return Ok(Vec::new());
     }
     let span = |total: f64, n: u32| -> Result<f64, String> {
@@ -172,6 +174,10 @@ pub fn even_segments(
         Ok((total - bands) / f64::from(n))
     };
     let (w, h) = (span(width, cols)?, span(height, rows)?);
+    let most = u64::from(u8::MAX) * u64::from(u8::MAX);
+    if u64::from(cols) * u64::from(rows) > most {
+        return Err(format!("segments: {cols}x{rows} is past the kernel's grid"));
+    }
     let mut out = Vec::with_capacity((cols * rows) as usize);
     for y in 0..rows {
         for x in 0..cols {
@@ -818,6 +824,12 @@ mod tests {
         assert!(even_segments(100.0, 100.0, 1, 0, 0.0).is_err());
         assert!(even_segments(100.0, 100.0, 2, 1, 100.0).is_err());
         assert!(even_segments(100.0, 100.0, 2, 1, -1.0).is_err());
+        assert!(even_segments(300.0, 300.0, 100_000, 100_000, 0.0).is_err());
+        assert!(even_segments(300.0, 300.0, 256, 256, 0.0).is_err());
+        assert_eq!(
+            even_segments(300.0, 300.0, 255, 255, 0.0).unwrap().len(),
+            65025
+        );
         assert!(even_segments(100.0, 100.0, 2, 1, f64::NAN).is_err());
     }
 

@@ -28,10 +28,15 @@ fn entry_refresh_answers_without_mutating_the_preview() {
         }
         fn answer(
             &mut self,
-            _: &mut Store,
+            store: &mut Store,
             source: &str,
             args: &[Value],
         ) -> Result<Answer, DataError> {
+            // The refresh's fresh store carried no web callback, so its `authCallback()` picked the browser's page.
+            assert_eq!(
+                store.web_callback(),
+                Some("https://app.example/oauth/callback")
+            );
             if self.0 == 4 {
                 return Ok(Answer::Later(exact_runner::Request::get(
                     "https://example.invalid/timeline",
@@ -85,13 +90,11 @@ fn entry_refresh_answers_without_mutating_the_preview() {
             158.0,
             158.0,
         );
-        let before = bridge
-            .host
-            .as_ref()
-            .unwrap()
-            .runner()
-            .slot("snapshot_props")
-            .cloned();
+        let host = bridge.host.as_mut().unwrap();
+        let mut delivery = host.runner().delivery().clone();
+        delivery.web_callback = Some("https://app.example/oauth/callback".into());
+        host.runner_mut().set_delivery(delivery).unwrap();
+        let before = host.runner().slot("snapshot_props").cloned();
         let picker_roots = crate::picker::roots();
         let n = bridge.refresh_entry(Timeline(response, app_id.clone()), 1000.0, 0);
         let result: serde_json::Value =

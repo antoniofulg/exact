@@ -1091,3 +1091,70 @@ fn content_region_activate_statement_reaches_bound_package() {
         );
     }
 }
+
+#[derive(Default)]
+struct DeferredBatteryData;
+impl DataSource for DeferredBatteryData {
+    fn ready(&self) -> bool {
+        false
+    }
+    fn query(
+        &mut self,
+        name: &str,
+        _: &[exact_runner::Value],
+    ) -> Result<exact_runner::Value, exact_runner::DataError> {
+        Err(exact_runner::DataError::UnknownSource(name.into()))
+    }
+}
+
+#[test]
+fn desktop_empty_roster_paints_unbound_battery_substitute_before_data_ready() {
+    use exact_kernel::NodeType;
+    use exact_plan::{builder::PlanBuilder, TypeKind, Value};
+    let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+    let number = b.primitive(TypeKind::Number);
+    let boolean = b.primitive(TypeKind::Bool);
+    let battery_ty = b.record(
+        "BatteryManager",
+        &[("level", number), ("charging", boolean)],
+    );
+    let src = b.source("getBattery", &[], battery_ty);
+    b.module(
+        src,
+        ("device", "@exact/device"),
+        "getBattery",
+        false,
+        false,
+        "never",
+        "",
+        &json!({ "default": { "level": 1, "charging": true } }).to_string(),
+    );
+    let res = b.resource("battery", "getBattery", &[], battery_ty, None);
+    b.set_resource_placeholder_value(
+        res,
+        &Value::record(vec![Value::Number(-1.0), Value::Bool(false)]),
+    );
+    b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+    let plan = b.finish().unwrap().encode();
+
+    let mut config = crate::app::Config::from_env(&plan, "{}");
+    config.packages = Vec::new();
+    let (p, error) = crate::app::boot_presenter_with_painter::<DeferredBatteryData>(
+        &mut config,
+        (400., 800.),
+        crate::presenter::PainterBoot::cpu(),
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let state: Json = serde_json::from_str(&exact_runner::agent::handle(
+        p.host().runner(),
+        r#"{"op":"state"}"#,
+    ))
+    .unwrap();
+    assert_eq!(state["resources"]["battery"]["level"], 1.0, "{state}");
+    assert_eq!(state["resources"]["battery"]["charging"], true, "{state}");
+    assert!(!p.host().runner().has_pending());
+    // An empty roster binds nothing, so no package handler answers a native call.
+    let slot = p.host().runner().native_slot();
+    assert!(slot.handler().is_none() && slot.extension_handler().is_none());
+}

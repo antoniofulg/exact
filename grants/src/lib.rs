@@ -648,6 +648,50 @@ pub fn origin_of(url: &str) -> Result<Origin, String> {
     origin(url, false)
 }
 
+/// Normalize an HTTP(S)/WS(S) URL's scheme and authority through WHATWG URL origin
+/// parsing (lowercased scheme/host, compressed IPv6, default port omitted), returning
+/// `(canonical_origin, rest)` while preserving the raw case-sensitive path/query/fragment.
+pub fn split_canonical_net_url(input: &str) -> Option<(String, &str)> {
+    let (scheme, after) = input.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http")
+        && !scheme.eq_ignore_ascii_case("https")
+        && !scheme.eq_ignore_ascii_case("ws")
+        && !scheme.eq_ignore_ascii_case("wss")
+    {
+        return None;
+    }
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    if authority.is_empty()
+        || authority.ends_with(':')
+        || authority.contains('@')
+        || authority
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b == b'\\')
+    {
+        return None;
+    }
+    let origin = origin_of(&input[..scheme.len() + 3 + end]).ok()?;
+    let is_default = matches!(
+        (origin.scheme.as_str(), origin.port),
+        ("http" | "ws", 80) | ("https" | "wss", 443)
+    );
+    let canonical = if is_default {
+        format!("{}://{}", origin.scheme, origin.host)
+    } else {
+        format!("{}://{}:{}", origin.scheme, origin.host, origin.port)
+    };
+    Some((canonical, &after[end..]))
+}
+
+/// Identity of a network fault prefix. Relative and incomplete prefixes keep
+/// their literal spelling when there is no canonical origin.
+pub fn same_fault_prefix(a: &str, b: &str) -> bool {
+    a == b
+        || split_canonical_net_url(a)
+            .is_some_and(|left| split_canonical_net_url(b).is_some_and(|right| left == right))
+}
+
 /// The suffix origin of `scheme://*.suffix[:port]` (Exact patch 1): `*` is
 /// the whole leftmost label and appears nowhere else, the suffix is a domain
 /// of two labels or more (`*.com` would be every site), and nothing follows

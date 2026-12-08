@@ -38,10 +38,13 @@ package struct OwnerUpdateWire: Equatable {
         }
     }
 
-    /// A window's width and height and its corner radii, top left, top right, bottom right, bottom left.
+    /// An enclosing corner container's origin, size (in window coordinates), and corner radii,
+    /// top left, top right, bottom right, bottom left.
     package struct Corners: Equatable {
-        package var size: CGSize, radii: [CGFloat]
-        package init(size: CGSize, radii: [CGFloat]) { (self.size, self.radii) = (size, radii) }
+        package var origin: CGPoint, size: CGSize, radii: [CGFloat]
+        package init(origin: CGPoint = .zero, size: CGSize, radii: [CGFloat]) {
+            (self.origin, self.size, self.radii) = (origin, size, radii)
+        }
     }
 
     package enum Keyboard: Equatable {
@@ -78,6 +81,30 @@ package struct OwnerUpdateWire: Equatable {
         }
     }
 
+    /// UIKit's `UITrackingLayoutGuide` near/away edge state for a keyboard (D6, D7).
+    package struct KeyboardTracking: Equatable {
+        package var near: [Bool], away: [Bool]
+        package init(near: [Bool], away: [Bool]) { (self.near, self.away) = (near, away) }
+    }
+
+    /// Native insets and guides of one scroller in its own coordinates (D6, D14).
+    package struct ScrollGeometry: Equatable {
+        package var adjustedContentInset: Edges, frameLayoutGuide: CGRect, contentLayoutGuide: CGRect
+        package init(adjustedContentInset: Edges, frameLayoutGuide: CGRect, contentLayoutGuide: CGRect) {
+            (self.adjustedContentInset, self.frameLayoutGuide, self.contentLayoutGuide) = (adjustedContentInset, frameLayoutGuide, contentLayoutGuide)
+        }
+    }
+
+    package struct ScrollFact: Equatable {
+        package var view: UInt32, geometry: ScrollGeometry
+        package init(view: UInt32, geometry: ScrollGeometry) { (self.view, self.geometry) = (view, geometry) }
+    }
+
+    package struct ConsumedBand: Equatable {
+        package var view: UInt32, edges: Edges
+        package init(view: UInt32, edges: Edges) { (self.view, self.edges) = (view, edges) }
+    }
+
     package var band: Edges?
     package var contributions: [Contribution] = []
     /// The owner's containment ancestry, its own controller or view first, each with the kernel's `Kind::bit`s.
@@ -100,6 +127,12 @@ package struct OwnerUpdateWire: Equatable {
     package var holdsEditor = false
     /// The owner view's bounds that `keyboard` was converted into, where reported (LLP 1123 D2, D7).
     package var bounds: CGSize?
+    /// `UITrackingLayoutGuide` near/away edge state for this owner's keyboard (D6, D7).
+    package var keyboardTracking: KeyboardTracking?
+    /// Native insets and guides of scrollers inside this owner (D6, D14).
+    package var scrollFacts: [ScrollFact] = []
+    /// Side safe-area depth consumed by native list layouts inside this owner (D9, D14, D15).
+    package var consumedBands: [ConsumedBand] = []
 
     package init() {}
 
@@ -107,7 +140,8 @@ package struct OwnerUpdateWire: Equatable {
         a.band == b.band && a.contributions == b.contributions && a.margins == b.margins && a.keyboard == b.keyboard
             && a.segments == b.segments && a.barRegions == b.barRegions && a.chrome == b.chrome && a.windowMap == b.windowMap
             && a.configuration == b.configuration && a.regions == b.regions && a.paired == b.paired && a.holdsEditor == b.holdsEditor
-            && a.bounds == b.bounds
+            && a.bounds == b.bounds && a.keyboardTracking == b.keyboardTracking && a.scrollFacts == b.scrollFacts
+            && a.consumedBands == b.consumedBands
             && a.chain.map(\.target) == b.chain.map(\.target) && a.chain.map(\.kinds) == b.chain.map(\.kinds)
             && a.relations.map(\.relation) == b.relations.map(\.relation) && a.relations.map(\.target) == b.relations.map(\.target)
     }
@@ -134,13 +168,7 @@ package struct OwnerUpdateWire: Equatable {
             w.edges(c.effect)
         }
         w.targets(chain: chain, relations: relations)
-        w.optional(margins) { w, m in
-            w.edges(m.root)
-            w.edges(m.plain)
-            w.optional(m.minimum) { $0.edges($1) }
-            w.optional(m.readableWidth) { $0.f32($1) }
-            w.optional(m.corners) { w, c in ([c.size.width, c.size.height] + c.radii).forEach { w.f32($0) } }
-        }
+        w.margins(margins)
         w.keyboard(keyboard)
         w.optional(segments) { w, fold in
             w.u8(fold.cols)
@@ -150,19 +178,18 @@ package struct OwnerUpdateWire: Equatable {
         for region in barRegions {
             w.optional(region) { w, r in [r.distance, r.start, r.end].forEach { w.f32($0) } }
         }
-        w.optional(chrome) { w, c in
-            w.optional(c.verticalBarEdge) { $0.u8(UInt8($1)) }
-            w.optional(c.sidebarAvailable) { $0.u8($1 ? 1 : 0) }
-            w.optional(c.auxiliaryTopLeft) { $0.rect($1) }
-            w.optional(c.auxiliaryTopRight) { $0.rect($1) }
-            w.optional(c.overscan) { $0.u8(UInt8($1)) }
-        }
+        w.chrome(chrome)
         w.windowMap(windowMap)
         w.optional(configuration) { $0.u64($1) }
         w.regions(regions)
         w.optional(paired) { w, field in w.optional(field) { $0.rect($1) } }
         w.u8(holdsEditor ? 1 : 0)
         w.optional(bounds) { w, s in w.f32(s.width); w.f32(s.height) }
+        if keyboardTracking != nil || !scrollFacts.isEmpty || !consumedBands.isEmpty {
+            w.keyboardTracking(keyboardTracking)
+            w.scrollFacts(scrollFacts)
+            w.consumedBands(consumedBands)
+        }
         return w.out
     }
 
@@ -201,19 +228,26 @@ package struct SessionUpdateWire: Equatable {
     /// The session's margins (LLP 1123 D13, "The session's margins"): the view's safe-area inset on each edge D1's
     /// fitting sets the page's area in by.
     package var margins: OwnerUpdateWire.Edges = .zero
+    package var chrome: OwnerUpdateWire.Chrome?
+    package var ownerMargins: OwnerUpdateWire.Margins?
+    package var keyboardTracking: OwnerUpdateWire.KeyboardTracking?
+    package var scrollFacts: [OwnerUpdateWire.ScrollFact] = []
 
     package init() {}
 
     package static func == (a: Self, b: Self) -> Bool {
         a.band == b.band && a.keyboard == b.keyboard && a.keyboardPolicy == b.keyboardPolicy && a.windowMap == b.windowMap
             && a.configuration == b.configuration && a.regions == b.regions && a.margins == b.margins
+            && a.chrome == b.chrome && a.ownerMargins == b.ownerMargins && a.keyboardTracking == b.keyboardTracking
+            && a.scrollFacts == b.scrollFacts
             && a.chain.map(\.target) == b.chain.map(\.target) && a.chain.map(\.kinds) == b.chain.map(\.kinds)
             && a.relations.map(\.relation) == b.relations.map(\.relation) && a.relations.map(\.target) == b.relations.map(\.target)
     }
 
     /// The kernel's encoding: the band, top, right, bottom, left; the targets and the keyboard as an owner update's;
     /// the policy, a byte, 0 for none and else 1 more than its index; the window map, the configuration and the
-    /// reserved regions as an owner update's; the margins, top, right, bottom, left.
+    /// reserved regions as an owner update's; the margins, top, right, bottom, left; then optional trailing chrome,
+    /// owner margins, keyboard tracking, and scroll facts when any is populated.
     package func encode() -> Data {
         var w = WireOut()
         w.edges(band)
@@ -224,6 +258,12 @@ package struct SessionUpdateWire: Equatable {
         w.optional(configuration) { $0.u64($1) }
         w.regions(regions)
         w.edges(margins)
+        if chrome != nil || ownerMargins != nil || keyboardTracking != nil || !scrollFacts.isEmpty {
+            w.chrome(chrome)
+            w.margins(ownerMargins)
+            w.keyboardTracking(keyboardTracking)
+            w.scrollFacts(scrollFacts)
+        }
         return w.out
     }
 }
@@ -268,6 +308,56 @@ struct WireOut {
     }
     /// Its six terms in `CGAffineTransform`'s order, after a presence byte.
     mutating func windowMap(_ map: CGAffineTransform?) { optional(map) { w, m in [m.a, m.b, m.c, m.d, m.tx, m.ty].forEach { w.f32($0) } } }
+    mutating func margins(_ m: OwnerUpdateWire.Margins?) {
+        optional(m) { w, m in
+            w.edges(m.root)
+            w.edges(m.plain)
+            w.optional(m.minimum) { $0.edges($1) }
+            w.optional(m.readableWidth) { $0.f32($1) }
+            if let c = m.corners {
+                if c.origin == .zero {
+                    w.u8(1)
+                    ([c.size.width, c.size.height] + c.radii).forEach { w.f32($0) }
+                } else {
+                    w.u8(2)
+                    ([c.origin.x, c.origin.y, c.size.width, c.size.height] + c.radii).forEach { w.f32($0) }
+                }
+            } else {
+                w.u8(0)
+            }
+        }
+    }
+    mutating func chrome(_ c: OwnerUpdateWire.Chrome?) {
+        optional(c) { w, c in
+            w.optional(c.verticalBarEdge) { $0.u8(UInt8($1)) }
+            w.optional(c.sidebarAvailable) { $0.u8($1 ? 1 : 0) }
+            w.optional(c.auxiliaryTopLeft) { $0.rect($1) }
+            w.optional(c.auxiliaryTopRight) { $0.rect($1) }
+            w.optional(c.overscan) { $0.u8(UInt8($1)) }
+        }
+    }
+    mutating func keyboardTracking(_ t: OwnerUpdateWire.KeyboardTracking?) {
+        optional(t) { w, t in
+            for b in t.near { w.u8(b ? 1 : 0) }
+            for b in t.away { w.u8(b ? 1 : 0) }
+        }
+    }
+    mutating func scrollFacts(_ facts: [OwnerUpdateWire.ScrollFact]) {
+        u32(UInt32(facts.count))
+        for f in facts {
+            u32(f.view)
+            edges(f.geometry.adjustedContentInset)
+            rect(f.geometry.frameLayoutGuide)
+            rect(f.geometry.contentLayoutGuide)
+        }
+    }
+    mutating func consumedBands(_ bands: [OwnerUpdateWire.ConsumedBand]) {
+        u32(UInt32(bands.count))
+        for b in bands {
+            u32(b.view)
+            edges(b.edges)
+        }
+    }
     /// After a presence byte and their count, each its identity, kind, frame, margins and an active byte.
     mutating func regions(_ regions: [OwnerUpdateWire.Region]?) {
         optional(regions) { w, regions in

@@ -319,12 +319,23 @@ package final class KeyboardGeometryCoordinatorIOS: NSObject {
     package func readGuideOverlap(for session: ExactSession, refit: Bool) -> Double {
         #if DEBUG
         if let override = guideOverlapOverrideForTests?(session) {
+            if refit, let view = session.view, view.window != nil {
+                if !session.presenter.applying && !Owner.shared.isServingMain {
+                    view.fitKeyboardGuide()
+                } else {
+                    view.fit(layoutOwner: false)
+                }
+            }
             return KeyboardGeometryState.normalize(override)
         }
         #endif
         guard let view = session.view, view.window != nil else { return 0 }
-        if refit, !view.fitting, !session.presenter.applying, !Owner.shared.isServingMain {
-            view.fitKeyboardGuide()
+        if refit {
+            if !session.presenter.applying && !Owner.shared.isServingMain {
+                view.fitKeyboardGuide()
+            } else {
+                view.fit(layoutOwner: false)
+            }
         }
         guard hasKeys(session), view.hasKeyboardGuide else { return 0 }
         let guide = view.keyboardGuideFrame

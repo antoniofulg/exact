@@ -285,6 +285,29 @@ final class RootEdits: NSResponder, NSMenuItemValidation {
 }
 #endif
 
+extension Presenter {
+    /// A `drop` (kind 38, LLP 1094.001 D1) with its line at node `id`, handed to `onDrop`: now or, while a batch
+    /// is being applied, after it if the node survives it, as the presenter's other events are. `settled` hears
+    /// once whether the runner took it: false when the node is gone, nothing hears drops, or the session could not
+    /// deliver it (`ExactSession.deliverDrop`), so the drag ends with the taker's `dragleave`.
+    package func drop(_ id: UInt32, _ line: String, settled: @escaping (Bool) -> Void) {
+        #if os(macOS)
+        guard !resetting, textHost(id) != nil, let onDrop else { return settled(false) }
+        guard applying else { return settled(onDrop(id, line)) }
+        waiting.append((id, { [weak self] in settled(self?.onDrop?(id, line) == true) }, { settled(false) }))
+        #else
+        guard textHost(id) != nil, let onDrop else { return settled(false) }
+        guard applying else { navigation.finishBootOwner(); return settled(onDrop(id, line)) }
+        // The person's act it is sent in, which it lands as part of, or which its dropping releases (`send`)
+        let act = session?.carryAct()
+        waiting.append((id, { [weak self] in
+            let deliver = { settled(self?.onDrop?(id, line) == true) }
+            self?.session?.resumeAct(act, deliver) ?? deliver()
+        }, { [weak self] in self?.session?.releaseAct(act); settled(false) }))
+        #endif
+    }
+}
+
 extension NodeView {
     /// The field's or text area's selection replaced with `text`, as its
     /// editor's paste would, so its `input` follows.

@@ -290,20 +290,20 @@ impl Em<'_> {
             // Typed as a root slot is: its initializer and every write
             // conform, or the runner refuses (SlotType).
             let ty = serde_json::to_string(&type_code(plan, slot.ty)).unwrap();
+            let state = self.uses.rt("state");
             if let Some(panel) = carry {
                 let quoted = serde_json::to_string(plan.str(slot.name)).unwrap();
                 let declared = type_json(plan, slot.ty);
                 let k = scope.operand(k.to_string());
                 let _ = write!(
                     decl,
-                    "{name}[{k}]=$devSig({quoted}+\"@\"+{panel},{init},{ty},{declared});"
+                    "{name}[{k}]=$devSig({quoted}+\"@\"+{panel},()=>{init},{ty},{declared},false,{state});"
                 );
                 continue;
             }
-            let sig = self.uses.rt("sig");
             let slot_name = string_name(plan, slot, scope);
             let k = scope.operand(k.to_string());
-            let _ = write!(decl, "{name}[{k}]={sig}({init},{ty}{slot_name});");
+            let _ = write!(decl, "{name}[{k}]={state}(()=>{init},{ty}{slot_name});");
         }
         // Asked after the instance's state is initialized (D2).
         let path = scope.path.clone().unwrap_or_else(|| "\"\"".into());
@@ -314,6 +314,7 @@ impl Em<'_> {
                 name,
                 &path,
                 scope,
+                self.baked,
                 &mut self.uses,
             )?);
         }

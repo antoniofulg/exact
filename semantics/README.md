@@ -515,9 +515,9 @@ source sites. Lean and JS compare the complete steps before a list refusal
 (LLP 1151 D2, D5). `--types` also runs the Lean checker on the program.
 `--prove <Module>` regenerates
 `Apps/<Module>.lean` and builds `Apps/Proofs/<Module>.lean` (the next
-section). `contract verify` runs `cargo run -p contract-difftest --
-verify` in the checkout it was built from. Warm on a small app it takes
-a few seconds.
+section). `contract verify` runs `cargo run --profile verify -p
+contract-difftest -- verify` in the checkout it was built from. The first
+run builds `target/verify` cold; warm on a small app it takes a few seconds.
 
 An unsupported first difference remains `OUTSIDE` when an oracle reply
 is missing later in the script: the unsupported input can leave the two
@@ -1301,10 +1301,11 @@ What it does not carry:
 ## A child's tasks (LLP 1035.005.004 D6)
 
 Expansion lifts each task with its owning arm and its action's captured props.
-In a program with a computed `after` delay, the components `pruningComponents`
-selects pass each lifted action only the props it or its callees read, as
-`use_node.rs` `computed_delay_components` does: one that declares such a delay,
-every `slot` component, and every one whose view uses a selected one. A delay's
+For a component instance whose own view or rendered `slot` fill encloses a
+non-root computed `after` delay (`selfComputedDelayComponents` and per-instance
+fill tracking, matching `use_node.rs`), each lifted action takes only the props
+and curried action-prop arguments it or its callees read. Unrelated `slot`
+instances keep every capture unchanged. A delay's
 prop is then read when its task arms, not when its action fires. A child's
 delay reads only names the child declares and the app's locale and format
 slots. As written, it must be a number in the child's own scope, and each
@@ -1386,10 +1387,11 @@ closed, held or failed, whose placeholder is no answer) is unsupported, and a
 step where a read no longer holds its boot answer carries `# outside: a
 module's answer moved`, from which a first difference is `OUTSIDE`, a poll
 the trace leaves out included. `sendMIDI` and
-`requestMIDIAccess` are in, as commands. `toLowerCase` and `toUpperCase`
-(LLP 1088 D2) are typed but left out: their mappings are Unicode's case
-tables, which the semantics does not carry, and the generator writes
-neither. The corpus checks them against the values Bun gives
+`requestMIDIAccess` are in, as commands. `toLowerCase`, `toUpperCase`
+(LLP 1088 D2) and `foldAccents` (LLP 1017.003 §Refused) are typed but left
+out: their mappings are Unicode's tables, which the semantics does not carry,
+and the generator writes none of them. The corpus checks `toLowerCase` and
+`toUpperCase` against the values Bun gives
 (`corpus/typescript/lowercase.contract`, `uppercase.contract`), the runner
 and the web runtime agreeing. Routes are in
 (`Contract/Route.lean`, the `exact_route` crate and the runner's plan

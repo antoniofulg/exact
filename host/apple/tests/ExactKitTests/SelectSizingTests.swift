@@ -135,5 +135,181 @@ final class SelectSizingTests: XCTestCase {
         XCTAssertEqual(control.accessibilityValue, "Until I stop")
     }
     #endif
+
+    /// LLP 1069.011.001 D8 (#3641): `-exact-control-size` updates `NSPopUpButton`
+    /// on macOS and `UIButton.Configuration.buttonSize` on iOS even when the
+    /// select's menu is unchanged, preserving selection and restoring on clear.
+    func testSelectControlSizeUpdatesWithoutChangingOptionsAndRestoresDefault() throws {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let p = Presenter()
+        let menu = SelectMenu(options: [.init(value: "off", label: "Off", disabled: false),
+                                        .init(value: "stop", label: "Until I stop", disabled: false)], chosen: 1)
+        p.selectOptions = { _ in menu }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "control", "props": ["type": "select"], "handlers": ["change"]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 200.0, "h": 40.0],
+            ["op": "roots", "ids": [1]],
+        ]))
+        let node = try XCTUnwrap(p.views[1]), control = try XCTUnwrap(p.controls.controls[1])
+        func natural() -> CGSize {
+            #if os(macOS)
+            return p.controls.naturalSize(control)
+            #else
+            return p.controls.naturalSize(control, node)
+            #endif
+        }
+        func setSize(_ name: String?, fieldSizing: String? = nil, fontSize: Double? = nil) {
+            var style: [String: Any] = [:]
+            var written: [String] = []
+            if let name { style["control_size"] = name; written.append("control_size") }
+            if let fieldSizing { style["field_sizing"] = fieldSizing; written.append("field_sizing") }
+            if let fontSize { style["font_size"] = fontSize; written.append("font_size") }
+            if !written.isEmpty { style["written"] = written }
+            p.apply(wireBatch([["op": "style", "id": 1, "style": style]]))
+        }
+
+        let baseline = natural()
+        #if os(macOS)
+        let popup = try XCTUnwrap(control as? NSPopUpButton)
+        setSize("mini")
+        let mini = natural()
+        XCTAssertEqual(popup.controlSize, .mini)
+        XCTAssertEqual(popup.titleOfSelectedItem, "Until I stop")
+        XCTAssertEqual(p.controls.observation(node)?["controlSize"] as? String, "mini")
+
+        setSize("large")
+        let large = natural()
+        XCTAssertEqual(popup.controlSize, .large)
+        XCTAssertEqual(popup.titleOfSelectedItem, "Until I stop")
+        XCTAssertLessThan(mini.height, baseline.height)
+        XCTAssertGreaterThan(large.height, baseline.height)
+        XCTAssertLessThan(mini.width, large.width)
+
+        // field-sizing: content probe also respects controlSize and font.
+        setSize("mini", fieldSizing: "content")
+        let miniContent = natural()
+        setSize("large", fieldSizing: "content")
+        let largeContent = natural()
+        XCTAssertLessThan(miniContent.width, largeContent.width)
+
+        // Authored font-size wins over the control-size system font while
+        // keeping controlSize on the chrome, and clearing restores cleanly.
+        setSize("small")
+        let smallDefaultWidth = natural().width
+        XCTAssertEqual(popup.controlSize, .small)
+        XCTAssertEqual(popup.font?.pointSize, NSFont.systemFontSize(for: .small))
+
+        setSize("small", fontSize: 20)
+        XCTAssertEqual(popup.controlSize, .small)
+        XCTAssertEqual(popup.font?.pointSize, 20)
+        XCTAssertGreaterThan(natural().width, smallDefaultWidth)
+
+        // Clearing font-size while keeping control_size restores the small system font.
+        setSize("small")
+        XCTAssertEqual(popup.controlSize, .small)
+        XCTAssertEqual(popup.font?.pointSize, NSFont.systemFontSize(for: .small))
+
+        setSize(nil)
+        XCTAssertEqual(popup.controlSize, .regular)
+        XCTAssertEqual(popup.font?.pointSize, NSFont.systemFontSize(for: .regular))
+        XCTAssertEqual(natural(), baseline)
+
+        // ControlsMac re-reports a mark when its control_size, font_size, or kind
+        // changes even when naturalSize stays equal, so kernel mark_reports migrates keys.
+        let pm = Presenter()
+        var markReports: [(UInt32, CGSize?)] = []
+        pm.onIntrinsic = { markReports.append(contentsOf: $0) }
+        pm.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "checkbox"],
+             "style": ["font_size": 30.0]],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 30.0, "h": 30.0],
+            ["op": "roots", "ids": [2]],
+        ]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1)
+        markReports.removeAll()
+        // Switching from unsized (30pt parent font) to "medium" (13pt AppKit font)
+        // keeps .regular and the same AppKit size, but changes the kernel mark key.
+        pm.apply(wireBatch([["op": "style", "id": 2, "style": ["control_size": "medium", "font_size": 13.0, "written": ["control_size"]]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1, "computed font_size change re-reports even when controlSize and AppKit size match")
+        markReports.removeAll()
+        pm.apply(wireBatch([["op": "style", "id": 2, "style": ["control_size": "large", "font_size": 13.0, "written": ["control_size"]]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1, "control_size key change re-reports even if AppKit size matches")
+        markReports.removeAll()
+        pm.apply(wireBatch([["op": "style", "id": 2, "style": ["control_size": "large", "font_size": 13.0, "written": ["control_size"]]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 0, "unchanged control_size, font_size and geometry suppresses redundant report")
+        pm.apply(wireBatch([["op": "props", "id": 2, "set": ["type": "radio"]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1, "kind change re-reports even if checkbox and radio share geometry")
+        #else
+        let button = try XCTUnwrap(control as? UIButton)
+        // A native hatch's buttonSize on an unsized select holds across style passes,
+        // is captured on first authored override, and is restored on clear.
+        var hatchConfig = try XCTUnwrap(button.configuration)
+        hatchConfig.buttonSize = .large
+        button.configuration = hatchConfig
+        setSize(nil, fieldSizing: "content")
+        XCTAssertEqual(button.configuration?.buttonSize, .large, "unsized pass leaves hatch buttonSize intact")
+        setSize("small")
+        XCTAssertEqual(button.configuration?.buttonSize, .small)
+        setSize(nil)
+        XCTAssertEqual(button.configuration?.buttonSize, .large, "clearing authored size restores hatch buttonSize")
+        hatchConfig = try XCTUnwrap(button.configuration)
+        hatchConfig.buttonSize = UIButton.Configuration.plain().buttonSize
+        button.configuration = hatchConfig
+
+        setSize("mini")
+        let mini = natural()
+        XCTAssertEqual(button.configuration?.buttonSize, .mini)
+        XCTAssertEqual(button.currentTitle, "Until I stop")
+        XCTAssertEqual(p.controls.observation(node)?["buttonSize"] as? String, "mini")
+
+        setSize("small")
+        XCTAssertEqual(button.configuration?.buttonSize, .small)
+        XCTAssertEqual(p.controls.observation(node)?["buttonSize"] as? String, "small")
+
+        setSize("large")
+        let large = natural()
+        XCTAssertEqual(button.configuration?.buttonSize, .large)
+        XCTAssertEqual(button.currentTitle, "Until I stop")
+        XCTAssertEqual(p.controls.observation(node)?["buttonSize"] as? String, "large")
+        XCTAssertLessThan(mini.height, large.height)
+
+        setSize(nil)
+        XCTAssertEqual(button.configuration?.buttonSize, UIButton.Configuration.plain().buttonSize)
+        XCTAssertEqual(natural(), baseline)
+
+        // On iOS, changing a checkbox's kind to radio re-reports even though both
+        // measure 22x22, while changing -exact-control-size on a UIKit mark stays
+        // quiet because Column::Ios shares one mark key across control sizes.
+        let pm = Presenter()
+        var markReports: [(UInt32, CGSize?)] = []
+        pm.onIntrinsic = { markReports.append(contentsOf: $0) }
+        pm.apply(wireBatch([
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "checkbox"],
+             "style": ["control_size": "small", "written": ["control_size"]]],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 30.0, "h": 30.0],
+            ["op": "roots", "ids": [2]],
+        ]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1)
+        markReports.removeAll()
+        pm.apply(wireBatch([["op": "style", "id": 2, "style": ["control_size": "large", "written": ["control_size"]]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 0, "UIKit mark size is independent of control_size")
+        pm.apply(wireBatch([["op": "style", "id": 2, "style": ["control_size": "large", "font_size": 17.0, "written": ["control_size"]]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1, "computed font_size change re-reports so kernel mark_reports migrates keys")
+        markReports.removeAll()
+        pm.apply(wireBatch([["op": "props", "id": 2, "set": ["type": "radio"]]]))
+        pm.controls.reportMeasured()
+        XCTAssertEqual(markReports.count, 1, "kind change re-reports even when checkbox and radio share 22x22")
+        #endif
+    }
 }
 #endif

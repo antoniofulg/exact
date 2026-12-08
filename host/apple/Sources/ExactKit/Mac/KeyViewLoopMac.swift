@@ -352,6 +352,7 @@ final class InlineKeyView: NSView {
     override func becomeFirstResponder() -> Bool {
         guard acceptsFirstResponder, super.becomeFirstResponder() else { return false }
         owner?.presenter?.collections.pinsChanged()
+        owner?.inputCanvas?.canvasInput?.focused()
         owner?.presenter?.focus(id)
         noteFocusRingMaskChanged()
         return true
@@ -359,6 +360,7 @@ final class InlineKeyView: NSView {
     override func resignFirstResponder() -> Bool {
         guard super.resignFirstResponder() else { return false }
         owner?.presenter?.collections.pinsChanged()
+        owner?.inputCanvas?.canvasInput?.focusLeft()
         owner?.presenter?.blur(id)
         noteFocusRingMaskChanged()
         return true

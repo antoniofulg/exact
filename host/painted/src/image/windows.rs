@@ -181,16 +181,31 @@ fn decode_in(
             8 => WICBitmapTransformRotate270,
             _ => WICBitmapTransformRotate0,
         };
-        let source = if transform == WICBitmapTransformRotate0 {
-            scaled
+        let part = (
+            plan.crop.x,
+            plan.crop.y,
+            (plan.pixels.width, plan.pixels.height),
+        );
+        let (x, y, (width, height)) =
+            super::super::crop::stored_part(plan.header.orientation, part, full);
+        let (source, x, y) = if transform == WICBitmapTransformRotate0 {
+            (scaled, x, y)
         } else {
+            // A flip or rotation reads what it turns out of order: the part
+            // alone, cut from the stored pixels and kept, is turned.
+            let kept = factory
+                .CreateBitmapFromSourceRect(&scaled, x, y, width, height)
+                .map_err(|_| Refusal::DecodeFailed)?;
+            if cancelled() {
+                return Err(Refusal::Stale);
+            }
             let oriented = factory
                 .CreateBitmapFlipRotator()
                 .map_err(|_| Refusal::DecodeFailed)?;
             oriented
-                .Initialize(&scaled, transform)
+                .Initialize(&kept, transform)
                 .map_err(|_| Refusal::DecodeFailed)?;
-            oriented.cast().map_err(|_| Refusal::DecodeFailed)?
+            (oriented.cast().map_err(|_| Refusal::DecodeFailed)?, 0, 0)
         };
         if cancelled() {
             return Err(Refusal::Stale);
@@ -198,8 +213,8 @@ fn decode_in(
         let mut pixels =
             Pixmap::new(plan.pixels.width, plan.pixels.height).ok_or(Refusal::InvalidDimensions)?;
         let rect = WICRect {
-            X: plan.crop.x as i32,
-            Y: plan.crop.y as i32,
+            X: x as i32,
+            Y: y as i32,
             Width: plan.pixels.width as i32,
             Height: plan.pixels.height as i32,
         };

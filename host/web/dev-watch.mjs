@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { within } from '../../scripts/paths.mjs';
 
 import { readBuilds } from '../../scripts/app.mjs';
+import { stringifyExactJson } from '../../scripts/deploy-signing.mjs';
 
 /** The receipts a dev loop admits native clients by. A dev loop bakes the web into
  * its own EXACT_BAKE_OUTPUT, and every native build, `dev`'s launches included
@@ -47,7 +48,7 @@ export function cacheBuildInputs(validate) {
   return {
     pending(build) {
       const key = build.compat.target + '/' + build.compat.id;
-      const identity = JSON.stringify([build.binary, build.settings, build.optionalInputs]);
+      const identity = stringifyExactJson([build.binary, build.settings, build.optionalInputs]);
       let record = records.get(key);
       if (record?.identity !== identity) {
         const resources = nativeResourceInputs(build);

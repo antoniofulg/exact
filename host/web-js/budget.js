@@ -388,3 +388,33 @@ function cased(s, map, pc) {
 }
 export const x_toLowerCase = (s, pc) => cased(s, t => t.toLowerCase(), pc);
 export const x_toUpperCase = (s, pc) => cased(s, t => t.toUpperCase(), pc);
+/** `foldAccents(s)` (LLP 1017.003 §Refused): NFD without nonspacing marks, Hangul syllables kept, bounded as `cased`. */
+export const x_foldAccents = (s, pc) => /[^\x00-\x7f]/.test(s) ? cased(s, foldAccents, pc) : str(s, pc);
+// Mn less U+1734 and U+1171E, which Unicode 14 and 16 made Mc, matching the native runners' Unicode 17.
+const MN = /(?!\u1734|\u{1171e})\p{Mn}/gu;
+const foldAccents = s => s.toWellFormed().replace(/[^\uac00-\ud7a3]+/g, run =>
+  /\p{M}{32}/u.test(run) ? foldLong(run) : run.normalize("NFD").replace(MN, ""));
+// ICU's `normalize` orders long mark runs quadratically, so 32+ marks decompose per scalar and sort stably by class.
+const memo = (map, k, make) => { let v = map.get(k); if (v === undefined && (v = make(), map.size < 4096)) map.set(k, v); return v; };
+let decompositions, orders;
+const foldLong = run => {
+  const byClass = (a, b) => memo(orders ??= new Map(), a + b, () =>
+    (a + b).normalize("NFD") !== a + b ? 1 : (b + a).normalize("NFD") !== b + a ? -1 : 0);
+  const decomposed = c => memo(decompositions ??= new Map(), c, () => {
+    const parts = [];
+    for (const d of c.normalize("NFD")) {
+      const kept = d.replace(MN, "");
+      const mark = ("\u0315" + d).normalize("NFD") !== "\u0315" + d || (d + "\u0334").normalize("NFD") !== d + "\u0334";
+      if (!mark || kept) parts.push([mark, kept]);
+    }
+    return parts;
+  });
+  return run.replace(/[^\x00-\x7f]+/g, scalars => {
+    let out = "", marks = [];
+    for (const c of scalars) for (const [mark, kept] of decomposed(c)) {
+      if (mark) marks.push(kept);
+      else { if (marks.length) { out += marks.sort(byClass).join(""); marks.length = 0; } out += kept; }
+    }
+    return marks.length ? out + marks.sort(byClass).join("") : out;
+  });
+};

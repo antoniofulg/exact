@@ -1,4 +1,4 @@
-# A button outside the app: controls
+# Recipe: a button outside the app: controls
 
 A control is a button the system draws outside the app: in Control Center,
 on the Lock Screen or the Action button (iOS and iPadOS 18 and later), or as

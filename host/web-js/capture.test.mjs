@@ -1,13 +1,24 @@
-import { beforeAll, expect, test } from 'bun:test';
-import { readFileSync } from 'node:fs';
+import { beforeAll, describe, expect, test } from 'bun:test';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { createServer } from 'node:http';
+import { pathToFileURL } from 'node:url';
 import { drivable } from '../../scripts/coverage.mjs';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { decodePng } from '../../scripts/png.mjs';
+import { generationOf, withGenerationBase } from '../web/generations.mjs';
+import { buildFileCards, serveBuildTree } from '../web/serve.mjs';
+import { writeLinkHref } from '../web/navigation/urls.js';
+import { createDocument } from './dom.js';
 import { renderedPages, warmRustRenderer } from './rendered-pages.mjs';
 import { canonical, documentPath } from './route-pattern.js';
 
-beforeAll(warmRustRenderer, 1_800_000);
+let rustWarmed;
+const warmRust = () => (rustWarmed ??= warmRustRenderer());
+const rustTest = (name, fn, timeout) => describe('rust renderer', () => {
+  beforeAll(warmRust, 1_800_000);
+  test(name, fn, timeout);
+});
 
 const source = `routes nav
   home "/" render=build activate=interaction
@@ -35,7 +46,7 @@ component App
 // or repeated slash, a query or a base, a page waits, and its first press loads the runtime from the asset base and is
 // replayed. On a path whose characters the engines escape differently, the script still agrees with the runtime's
 // comparison (page-checkpoint.js `read`).
-test('a rendered page waits at its own path and starts at once when served at another path', async () => {
+rustTest('a rendered page waits at its own path and starts at once when served at another path', async () => {
   const engines = await drivable(['chromium', 'firefox', 'webkit']);
   if (!engines.length) return;
   const drive = async (renderer, base, dist, pages, odd) => {
@@ -275,7 +286,7 @@ async function shortcutInputReady(page) {
   await page.evaluate(() => globalThis.__exactPressFeedback());
 }
 
-test('a declared shortcut pressed first wakes the page and presses its button once', async () => {
+rustTest('a declared shortcut pressed first wakes the page and presses its button once', async () => {
   const engines = await drivable(['chromium', 'firefox', 'webkit']);
   for (const renderer of ['js', 'rust']) await renderedPages(withShortcuts, async (_, html, dist) => {
     const server = serveShortcutPage(html(''), dist);
@@ -444,7 +455,7 @@ test('the capture script wakes the page for every key the shortcut rule acts on'
   });
 }, 120_000);
 
-test('after a failed load only the next act runs and the earlier edit is kept', async () => {
+rustTest('after a failed load only the next act runs and the earlier edit is kept', async () => {
   const engines = await drivable(['chromium', 'firefox', 'webkit']);
   if (!engines.length) return;
   const fixture = withShortcuts.replace('  action add\n', `  state retryCount = 0
@@ -596,6 +607,593 @@ test('shortcut replay checks the event and its target and uses each key once', a
       expect(await open.textContent()).toBe('Count 2');
       expect(await page.evaluate(() => self.clicks)).toEqual([['add', false, false], ['open', true, false]]);
     } finally { await browser.close(); server.stop(true); }
+  });
+}, 120_000);
+
+const pageLinks = `routes nav
+  home "/" render=build activate=interaction
+  about "/about" render=build activate=interaction
+  idle "/idle" render=build activate=idle
+  other "/other" render=build activate=interaction
+  odd "/odd/a|b" render=build activate=interaction
+
+component App
+  action goOther
+    nav = go(nav, "/other#sec")
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=\`\${top(nav).id}\` navigate=follow
+      for e in stack(nav) key=e.id
+        column navigationKey=\`\${e.id}\`
+          row position="sticky" top=0 background-color="white" gap=12 padding=8
+            link href="#help" testId="frag"
+              text "Help"
+            link href="?tab=b" testId="query"
+              text "Tab B"
+            link href=" #help" testId="space-frag"
+              text "Space help"
+            button press=goOther testId="go-other"
+              text "Go Other"
+          column height=2000
+          text "Help section" id="help" testId="help"
+          column height=1000
+          text "Other section" id="sec"
+`;
+
+// LLP 1007 §4 and 1048.007 D1: a fragment click stays in the waiting document
+// even when the file base or the build's address differs from the reader's URL.
+test('a rendered page refreshes fragment and query links at parse before its runtime runs', async () => {
+  const engines = await drivable(['chromium', 'firefox', 'webkit']);
+  if (!engines.length) return;
+  const genId = 'a'.repeat(32);
+  const deployments = [
+    { name: 'root', base: '/', generation: false },
+    { name: 'mount', base: '/app/', generation: false },
+    { name: 'generation', base: '/', generation: true },
+  ];
+  for (const { name, base, generation } of deployments) {
+    const prefix = base.slice(0, -1), assetPrefix = generation ? `${base}.exact/gen/${genId}/` : base;
+    await renderedPages(pageLinks, async (_, html, dist) => {
+      const pageOf = route => {
+        const raw = html(route);
+        return generation ? withGenerationBase(raw, genId, base) : raw;
+      };
+      const entryFile = JSON.parse(readFileSync(resolve(dist, 'routes.json'), 'utf8')).files['app.js'];
+      writeFileSync(resolve(dist, '.exact-build.json'), JSON.stringify({ exactBuild: 1, target: 'js', files: buildFileCards(dist) }));
+      let docHits = 0, holdEntry = null, holdDefer = null, holdBlock = null;
+      const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+        const { pathname, searchParams } = new URL(req.url);
+        if (pathname === '/defer.js') {
+          if (holdDefer) await holdDefer;
+          return new Response('self.deferRan = true;', { headers: { 'Content-Type': 'text/javascript' } });
+        }
+        if (pathname === '/block.js') {
+          if (holdBlock) await holdBlock;
+          return new Response('self.blockRan = true;', { headers: { 'Content-Type': 'text/javascript' } });
+        }
+        if (pathname === assetPrefix + entryFile && holdEntry) await holdEntry;
+        if (pathname === prefix || pathname === base) { docHits++; return new Response(pageOf(''), { headers: { 'Content-Type': 'text/html' } }); }
+        if (pathname === prefix + '/about' || pathname === prefix + '/about/') {
+          docHits++;
+          let body = pageOf('about');
+          if (searchParams.has('defer')) body = body.replace('<div id="exact-root"', '<script defer src="/defer.js"></script><div id="exact-root"');
+          if (searchParams.has('block')) body = body.replace('<script type="application/vnd.exact.checkpoint"', '<a id="late-block" href="/about#late" data-exact-href="#late">Late</a><script src="/block.js"></script><script type="application/vnd.exact.checkpoint"');
+          if (searchParams.has('strip')) body = body.replaceAll(`${prefix}/about#help`, `${prefix}/about?strip=1#help`).replace('<div id="exact-root"', `<script>history.replaceState(null,"","${prefix}/about");</script><div id="exact-root"`);
+          return new Response(body, { headers: { 'Content-Type': 'text/html' } });
+        }
+        if (pathname === prefix + '/idle' || pathname === prefix + '/idle/') { docHits++; return new Response(pageOf('idle'), { headers: { 'Content-Type': 'text/html' } }); }
+        if (pathname === prefix + '/odd/a%7Cb' || pathname === prefix + '/odd/a|b') { docHits++; return new Response(pageOf('odd/a%7Cb'), { headers: { 'Content-Type': 'text/html' } }); }
+        if (pathname.startsWith(assetPrefix)) {
+          const file = Bun.file(resolve(dist, pathname.slice(assetPrefix.length)));
+          if (await file.exists()) return new Response(file);
+        }
+        return new Response(null, { status: 404 });
+      } });
+      try {
+        for (const engine of engines) {
+          const browser = await suiteBrowser(engine);
+          try {
+            // One-sidedness: at the rendered address with an empty query, capture.js writes no href attribute.
+            const spyPage = await browser.newPage();
+            await spyPage.addInitScript(() => {
+              self.hrefWrites = [];
+              const orig = Element.prototype.setAttribute;
+              Element.prototype.setAttribute = function (k, v) {
+                if (k === 'href' && this.localName === 'a' && this.hasAttribute('data-exact-href')) self.hrefWrites.push([this.dataset.testid, v]);
+                return orig.call(this, k, v);
+              };
+            });
+            for (const rendered of base === '/' ? ['/about'] : ['/app/about', '/app/']) {
+              await spyPage.goto(server.url.origin + rendered, { waitUntil: 'domcontentloaded' });
+              const [writes, fragHref, queryHref] = await spyPage.evaluate(() => [
+                self.hrefWrites,
+                document.querySelector('[data-testid="frag"]').getAttribute('href'),
+                document.querySelector('[data-testid="query"]').getAttribute('href'),
+              ]);
+              expect(writes, `${name}/${engine} ${rendered}`).toEqual([]);
+              expect([fragHref, queryHref], `${name}/${engine} ${rendered}`).toEqual([rendered + '#help', rendered + '?tab=b']);
+            }
+            if (base === '/app/') {
+              // Slashless mount root serves home rendered at /app/; capture.js refreshes /app/#help to /app#help.
+              await spyPage.goto(server.url.origin + '/app', { waitUntil: 'domcontentloaded' });
+              const [fragHref, queryHref] = await spyPage.evaluate(() => [
+                document.querySelector('[data-testid="frag"]').getAttribute('href'),
+                document.querySelector('[data-testid="query"]').getAttribute('href'),
+              ]);
+              expect([fragHref, queryHref], `${name}/${engine} /app`).toEqual(['/app#help', '/app?tab=b']);
+            }
+            await spyPage.close();
+
+            // Before the runtime loads (`activate=idle` with app.js held) and on a waiting page (`activate=interaction`):
+            // at `/about?utm=x`, `/about/`, and `/about?`, clicking `#help`
+            // loads no document, does not wake a waiting page, sets `:target`, and Back restores the address.
+            const cases = [
+              { url: `${prefix}/idle?utm=x`, path: `${prefix}/idle`, query: '?utm=x', idle: true },
+              { url: `${prefix}/idle/`, path: `${prefix}/idle/`, query: '', idle: true },
+              { url: `${prefix}/about?utm=x`, path: `${prefix}/about`, query: '?utm=x', idle: false },
+              { url: `${prefix}/about/`, path: `${prefix}/about/`, query: '', idle: false },
+              { url: `${prefix}/about?`, path: `${prefix}/about`, query: '?', idle: false },
+            ];
+            for (const c of cases) {
+              const at = `${name}/${engine} ${c.url}`;
+              let releaseEntry;
+              holdEntry = c.idle ? new Promise(r => { releaseEntry = r; }) : null;
+              const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+              try {
+                const entryAsked = [];
+                page.on('request', req => { if (new URL(req.url()).pathname === assetPrefix + entryFile) entryAsked.push(req.url()); });
+                docHits = 0;
+                await page.goto(server.url.origin + c.url, { waitUntil: 'domcontentloaded' });
+                const pathQuery = c.path + c.query;
+                const read = await page.evaluate(() => {
+                  const get = id => { const a = document.querySelector(`[data-testid="${id}"]`); return [a.getAttribute('href'), a.href]; };
+                  return { ready: self.exact?.ready === true, frag: get('frag'), query: get('query'), space: get('space-frag') };
+                });
+                expect(read.ready, at).toBe(false);
+                expect(read.frag, at).toEqual([pathQuery + '#help', server.url.origin + pathQuery + '#help']);
+                expect(read.query, at).toEqual([c.path + '?tab=b', server.url.origin + c.path + '?tab=b']);
+                expect(read.space, at).toEqual([pathQuery + '#help', server.url.origin + pathQuery + '#help']);
+                const hitsBefore = docHits;
+                await page.evaluate(() => { self.sameDoc = true; });
+                await page.getByTestId('frag').click();
+                await page.waitForFunction(() => location.hash === '#help', null, { timeout: 5000 });
+                const afterClick = await page.evaluate(() => ({
+                  sameDoc: self.sameDoc === true,
+                  ready: self.exact?.ready === true,
+                  target: document.querySelector('#help')?.matches(':target') === true,
+                  url: location.href,
+                }));
+                expect(afterClick, at).toEqual({
+                  sameDoc: true,
+                  ready: false,
+                  target: true,
+                  url: server.url.origin + pathQuery + '#help',
+                });
+                expect(docHits, at).toBe(hitsBefore);
+                if (!c.idle) expect(entryAsked, at).toEqual([]);
+                await page.goBack();
+                await page.waitForFunction(() => location.hash === '', null, { timeout: 5000 });
+                expect(await page.evaluate(() => [self.sameDoc === true, location.href]), at).toEqual([true, server.url.origin + pathQuery]);
+              } finally {
+                holdEntry = null;
+                releaseEntry?.();
+                await page.close();
+              }
+            }
+
+            if (name !== 'generation') {
+              const site = createServer((req, res) => serveBuildTree(dist, req, res));
+              await new Promise(resolve => site.listen(0, '127.0.0.1', resolve));
+              const address = `http://127.0.0.1:${site.address().port}${prefix}/about?utm=x`;
+              const noJs = await browser.newPage({ javaScriptEnabled: false, viewport: { width: 800, height: 600 } });
+              const documents = [];
+              noJs.on('request', req => { if (req.isNavigationRequest()) documents.push(req.url()); });
+              try {
+                await noJs.goto(address);
+                expect(await noJs.getByTestId('frag').getAttribute('href')).toBe(`${prefix}/about?utm=x#help`);
+                expect(await noJs.getByTestId('query').getAttribute('href')).toBe(`${prefix}/about?tab=b`);
+                const fileRoot = `${base}.exact/gen/${generationOf(dist)}/`;
+                expect(await noJs.locator('base').getAttribute('href')).toBe(fileRoot);
+                const pinned = await fetch(new URL(fileRoot + entryFile, address));
+                expect(pinned.ok && await pinned.text() === readFileSync(resolve(dist, entryFile), 'utf8')).toBe(true);
+                await noJs.getByTestId('frag').click();
+                await noJs.waitForURL(address + '#help', { timeout: 5000 });
+                expect(documents).toEqual([address]);
+                expect(await noJs.evaluate(() => document.querySelector('#help')?.matches(':target'))).toBe(true);
+              } finally { await noJs.close(); site.close(); }
+            }
+
+            if (name === 'root') {
+              // Refresh at `interactive` before deferred head scripts run.
+              let releaseDefer;
+              holdDefer = new Promise(r => { releaseDefer = r; });
+              const defPage = await browser.newPage({ viewport: { width: 800, height: 600 } });
+              try {
+                docHits = 0;
+                await defPage.goto(server.url.origin + '/about?defer=1&utm=x', { waitUntil: 'commit' });
+                await defPage.waitForFunction(() => document.readyState === 'interactive' && !!document.querySelector('[data-testid="frag"]'), null, { timeout: 5000 });
+                expect(await defPage.getByTestId('frag').getAttribute('href'), `${engine} interactive before defer`).toBe('/about?defer=1&utm=x#help');
+                await defPage.evaluate(() => { self.sameDoc = true; });
+                await defPage.getByTestId('frag').click();
+                await defPage.waitForFunction(() => location.hash === '#help', null, { timeout: 5000 });
+                expect(await defPage.evaluate(() => [self.sameDoc, location.pathname + location.search + location.hash, document.readyState, !!self.deferRan]), `${engine} defer click`)
+                  .toEqual([true, '/about?defer=1&utm=x#help', 'interactive', false]);
+                expect(docHits, `${engine} defer docHits`).toBe(1);
+                releaseDefer();
+                await defPage.waitForLoadState('load');
+              } finally { holdDefer = null; releaseDefer?.(); await defPage.close(); }
+
+              // While the HTML parser is still `loading` (blocked on a later synchronous script), native link actions
+              // such as middle-clicking (`auxclick`), right-clicking (`contextmenu`), and focusing a visible link still
+              // open or read the current page's query-preserving address.
+              let releaseBlock;
+              holdBlock = new Promise(r => { releaseBlock = r; });
+              const blkPage = await browser.newPage({ viewport: { width: 800, height: 600 } });
+              try {
+                await blkPage.goto(server.url.origin + '/about?block=1&utm=x', { waitUntil: 'commit' });
+                await blkPage.locator('#late-block').waitFor({ state: 'attached', timeout: 5000 });
+                expect(await blkPage.evaluate(() => [document.readyState, !!self.blockRan]), `${engine} blocked parser loading`).toEqual(['loading', false]);
+                const [auxTab] = await Promise.all([
+                  blkPage.context().waitForEvent('page'),
+                  blkPage.getByTestId('frag').click({ button: 'middle' }),
+                ]);
+                try {
+                  await auxTab.waitForLoadState('commit');
+                  expect(new URL(auxTab.url()).pathname + new URL(auxTab.url()).search + new URL(auxTab.url()).hash, `${engine} loading middle-click`)
+                    .toBe('/about?block=1&utm=x#help');
+                } finally { await auxTab.close(); }
+                // Even for an anchor appended after first paint while still `loading`, `auxclick`, `contextmenu`, and `focusin` refresh it.
+                const lateActions = await blkPage.evaluate(() => {
+                  const make = (id, ev) => {
+                    const a = document.createElement('a');
+                    a.id = id;
+                    a.setAttribute('href', '/about#late');
+                    a.setAttribute('data-exact-href', '#late');
+                    a.textContent = id;
+                    document.body.appendChild(a);
+                    ev(a);
+                    return a.getAttribute('href');
+                  };
+                  return [
+                    document.readyState,
+                    make('late-ctx', a => a.dispatchEvent(new MouseEvent('contextmenu', { bubbles: true, cancelable: true }))),
+                    make('late-aux', a => a.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }))),
+                    make('late-foc', a => a.focus()),
+                  ];
+                });
+                expect(lateActions, `${engine} post-paint loading actions`).toEqual([
+                  'loading',
+                  '/about?block=1&utm=x#late',
+                  '/about?block=1&utm=x#late',
+                  '/about?block=1&utm=x#late',
+                ]);
+                // Clicking a focusable element inside an open shadow root wrapped by a post-paint `#help` link
+                // while parsing is paused still resolves along `composedPath()` and stays in the same document.
+                docHits = 0;
+                await blkPage.evaluate(() => {
+                  self.sameDoc = true;
+                  if (!customElements.get('exact-link-child')) customElements.define('exact-link-child', class extends HTMLElement {
+                    constructor() { super(); this.attachShadow({ mode: 'open' }).innerHTML = '<span id="inner" tabindex="0">Shadow Help</span>'; }
+                  });
+                  const a = document.createElement('a');
+                  a.id = 'late-shadow';
+                  a.setAttribute('href', '/about#help');
+                  a.setAttribute('data-exact-href', '#help');
+                  a.appendChild(document.createElement('exact-link-child'));
+                  document.getElementById('exact-root').prepend(a);
+                });
+                await blkPage.locator('#late-shadow exact-link-child >> #inner').click();
+                await blkPage.waitForFunction(() => location.hash === '#help', null, { timeout: 5000 });
+                expect(await blkPage.evaluate(() => [self.sameDoc, document.readyState, location.pathname + location.search + location.hash]), `${engine} post-paint loading shadow click`)
+                  .toEqual([true, 'loading', '/about?block=1&utm=x#help']);
+                expect(docHits, `${engine} shadow click loads no second document`).toBe(0);
+                releaseBlock();
+                await blkPage.waitForLoadState('load');
+              } finally { holdBlock = null; releaseBlock?.(); await blkPage.close(); }
+
+              // Head script stripping a server-rendered query, waiting-page replaceState/pushState/popstate, and percent-encoded paths (`/odd/a%7Cb`).
+              const dyn = await browser.newPage({ viewport: { width: 800, height: 600 } });
+              try {
+                await dyn.goto(server.url.origin + '/about?strip=1', { waitUntil: 'domcontentloaded' });
+                expect(await dyn.getByTestId('frag').getAttribute('href'), `${engine} head-stripped query`).toBe('/about#help');
+                await dyn.goto(server.url.origin + '/about?utm=x', { waitUntil: 'domcontentloaded' });
+                await dyn.evaluate(() => history.replaceState(null, '', '/about'));
+                expect(await dyn.getByTestId('frag').getAttribute('href'), `${engine} waiting replaceState`).toBe('/about#help');
+                await dyn.evaluate(() => history.pushState(null, '', '/about?step=2'));
+                expect(await dyn.getByTestId('frag').getAttribute('href'), `${engine} waiting pushState`).toBe('/about?step=2#help');
+                await dyn.goBack();
+                await dyn.waitForFunction(() => location.search === '', null, { timeout: 5000 });
+                expect(await dyn.getByTestId('frag').getAttribute('href'), `${engine} waiting popstate`).toBe('/about#help');
+                await dyn.evaluate(() => {
+                  const link = document.querySelector('[data-testid="frag"]');
+                  link.remove();
+                  history.replaceState(null, '', '/about?next=1');
+                  document.getElementById('exact-root').append(link);
+                  self.sameDoc = true;
+                  link.click();
+                });
+                await dyn.waitForFunction(() => location.search === '?next=1' && location.hash === '#help', null, { timeout: 5000 });
+                expect(await dyn.evaluate(() => self.sameDoc), `${engine} reinserted fragment link`).toBe(true);
+                docHits = 0;
+                await dyn.goto(server.url.origin + '/odd/a%7Cb', { waitUntil: 'domcontentloaded' });
+                expect(await dyn.getByTestId('frag').getAttribute('href'), `${engine} encoded path href`).toBe('/odd/a%7Cb#help');
+                await dyn.evaluate(() => { self.sameDoc = true; });
+                await dyn.getByTestId('frag').click();
+                await dyn.waitForFunction(() => location.hash === '#help', null, { timeout: 5000 });
+                expect([await dyn.evaluate(() => self.sameDoc === true), docHits], `${engine} encoded path same-doc`).toEqual([true, 1]);
+              } finally { await dyn.close(); }
+            }
+          } finally { await browser.close(); }
+        }
+      } finally { server.stop(true); }
+    }, {}, base === '/' ? {} : { host: { web: { base } } });
+  }
+}, 300_000);
+
+// Cross-check capture.js's inline link rule against runtime `writeLinkHref` (host/web/navigation/urls.js) on edge
+// cases: paths beginning `//`, empty queries, non-`/` pathnames (`about:srcdoc`), opaque origins, whitespace, non-HTML
+// SVG anchors, and non-page references.
+test('capture.js matches writeLinkHref on double-slash paths, srcdoc, opaque origins and non-HTML anchors', async () => {
+  const engines = await drivable(['chromium', 'firefox', 'webkit']);
+  if (!engines.length) return;
+  const captureSource = readFileSync(resolve(import.meta.dir, 'capture.js'), 'utf8');
+  const runtimeResult = (loc, authored) => {
+    const prev = Object.getOwnPropertyDescriptor(globalThis, 'location');
+    Object.defineProperty(globalThis, 'location', { configurable: true, value: typeof loc === 'string' ? new URL(loc) : loc });
+    try {
+      const a = createDocument().createElement('a');
+      writeLinkHref(a, authored, authored);
+      return a.getAttribute('href');
+    } finally {
+      if (prev) Object.defineProperty(globalThis, 'location', prev);
+      else delete globalThis.location;
+    }
+  };
+  const body = `<!doctype html><meta charset="utf-8"><base href="/"><script>${captureSource}</script>
+    <a id="frag" href="/about#help" data-exact-href="#help">Frag</a>
+    <a id="query" href="/about?tab=b" data-exact-href="?tab=b">Query</a>
+    <a id="ws" href="/about#help" data-exact-href=" &#9;#he&#10;lp&#13; ">WS</a>
+    <a id="other" href="/old" data-exact-href="/other">Other</a>
+    <svg><a id="svg" href="#old" data-exact-href="#help"></a></svg>
+    <script type="application/vnd.exact.checkpoint" data-path="/about" data-activate="interaction" data-entry="app.js">{}</script>`;
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+    const { pathname } = new URL(req.url);
+    if (pathname === '/urls.js') return new Response(Bun.file(resolve(import.meta.dir, '../web/navigation/urls.js')), {
+      headers: { 'Access-Control-Allow-Origin': '*' },
+    });
+    if (pathname === '/host') {
+      return new Response(`<!doctype html>
+        <iframe id="srcdoc"></iframe>
+        <iframe id="opaque" sandbox="allow-scripts" src="/about?utm=x"></iframe>`, { headers: { 'Content-Type': 'text/html' } });
+    }
+    return new Response(body, { headers: { 'Content-Type': 'text/html' } });
+  } });
+  try {
+    for (const engine of engines) {
+      const browser = await suiteBrowser(engine);
+      try {
+        const page = await browser.newPage();
+        for (const path of ['//about?utm=x', '//about/', '/about?']) {
+          const full = server.url.origin + path;
+          await page.goto(full, { waitUntil: 'domcontentloaded' });
+          const got = await page.evaluate(() => ({
+            frag: document.getElementById('frag').getAttribute('href'),
+            query: document.getElementById('query').getAttribute('href'),
+            ws: document.getElementById('ws').getAttribute('href'),
+            other: document.getElementById('other').getAttribute('href'),
+            svg: document.getElementById('svg').getAttribute('href'),
+          }));
+          expect(got, `${engine} ${path}`).toEqual({
+            frag: runtimeResult(full, '#help'),
+            query: runtimeResult(full, '?tab=b'),
+            ws: runtimeResult(full, ' \t#he\nlp\r '),
+            other: '/old',
+            svg: '#old',
+          });
+        }
+        // Non-`/` pathname (`about:srcdoc`) and opaque `location.origin` (`file://`): keep authored verbatim;
+        // a sandboxed HTTP iframe still has an HTTP `location.origin` and resolves against its path and query.
+        await page.goto(server.url.origin + '/host');
+        await page.evaluate(html => { document.getElementById('srcdoc').srcdoc = html; }, body);
+        await page.waitForFunction(() => document.getElementById('srcdoc').contentDocument?.getElementById('ws')?.getAttribute('href') === ' \t#he\nlp\r ', null, { timeout: 5000 });
+        const srcdocGot = await page.evaluate(() => {
+          const doc = document.getElementById('srcdoc').contentDocument;
+          return [doc.getElementById('frag').getAttribute('href'), doc.getElementById('ws').getAttribute('href'), doc.getElementById('svg').getAttribute('href')];
+        });
+        expect(srcdocGot, `${engine} srcdoc`).toEqual([runtimeResult('about:srcdoc', '#help'), runtimeResult('about:srcdoc', ' \t#he\nlp\r '), '#old']);
+        const opaqueFrame = page.frames().find(f => f.url().endsWith('/about?utm=x'));
+        await opaqueFrame.waitForLoadState('domcontentloaded');
+        expect([
+          await opaqueFrame.locator('#frag').getAttribute('href'),
+          await opaqueFrame.locator('#ws').getAttribute('href'),
+          await opaqueFrame.locator('#svg').getAttribute('href'),
+        ], `${engine} sandboxed http`).toEqual([runtimeResult(server.url.origin + '/about?utm=x', '#help'), runtimeResult(server.url.origin + '/about?utm=x', ' \t#he\nlp\r '), '#old']);
+        await opaqueFrame.evaluate(() => history.replaceState(null, '', '/about?updated=1'));
+        expect(await opaqueFrame.locator('#frag').getAttribute('href'), `${engine} sandboxed history`)
+          .toBe('/about?updated=1#help');
+        await opaqueFrame.evaluate(async () => {
+          self.exact.taps();
+          const { writeLinkHref } = await import('/urls.js');
+          writeLinkHref(document.querySelector('#frag'), '#help');
+          history.replaceState(null, '', '/about?live=1');
+        });
+        expect(await opaqueFrame.locator('#frag').getAttribute('href'), `${engine} sandboxed runtime history`)
+          .toBe('/about?live=1#help');
+        const fileDir = mkdtempSync(resolve(import.meta.dir, '../../target/capture-file-'));
+        try {
+          const filePath = resolve(fileDir, 'about.html');
+          writeFileSync(filePath, body);
+          const fileUrl = pathToFileURL(filePath).href;
+          await page.goto(fileUrl, { waitUntil: 'domcontentloaded' });
+          const fileGot = await page.evaluate(() => ({
+            loc: { pathname: location.pathname, search: location.search, href: location.href, origin: location.origin },
+            frag: document.getElementById('frag').getAttribute('href'),
+            ws: document.getElementById('ws').getAttribute('href'),
+            svg: document.getElementById('svg').getAttribute('href'),
+          }));
+          expect([fileGot.loc.pathname.startsWith('/'), fileGot.frag, fileGot.ws, fileGot.svg], `${engine} file:// (${fileGot.loc.origin})`)
+            .toEqual([true, runtimeResult(fileGot.loc, '#help'), runtimeResult(fileGot.loc, ' \t#he\nlp\r '), '#old']);
+        } finally { rmSync(fileDir, { recursive: true, force: true }); }
+        // `data:` document: opaque `location.origin === "null"` in every engine.
+        await page.goto(`data:text/html;charset=utf-8,${encodeURIComponent(body)}`, { waitUntil: 'domcontentloaded' });
+        const dataGot = await page.evaluate(() => ({
+          loc: { pathname: location.pathname, search: location.search, href: location.href, origin: location.origin },
+          frag: document.getElementById('frag').getAttribute('href'),
+          ws: document.getElementById('ws').getAttribute('href'),
+          svg: document.getElementById('svg').getAttribute('href'),
+        }));
+        expect([dataGot.loc.origin, dataGot.frag, dataGot.ws, dataGot.svg], `${engine} data:`)
+          .toEqual(['null', runtimeResult(dataGot.loc, '#help'), runtimeResult(dataGot.loc, ' \t#he\nlp\r '), '#old']);
+        await page.close();
+      } finally { await browser.close(); }
+    }
+  } finally { server.stop(true); }
+}, 120_000);
+
+test('wasm capture keeps native link actions current during parsing and preserves opaque URLs', async () => {
+  const capture = readFileSync(resolve(import.meta.dir, '../web/capture.js'), 'utf8');
+  const glue = readFileSync(resolve(import.meta.dir, '../web/document-glue.js'), 'utf8');
+  const start = `<!doctype html><base href="/"><script>${capture}</script>`;
+  const content = `<div id="exact-root"><a id="fragment" href="/about#help" data-exact-href="#help">Help</a>
+    <a id="query" href="/about?tab=b" data-exact-href="?tab=b">Tab</a><p id="help">Help section</p></div>`;
+  const srcdoc = start + content + `<script type="application/vnd.exact.checkpoint" data-activate="interaction">{}</script>
+    <script type="module" src="/document-glue.js"></script>`;
+  for (const engine of await drivable(['chromium', 'firefox', 'webkit'])) {
+    const browser = await suiteBrowser(engine);
+    const parser = Promise.withResolvers();
+    const finish = Promise.withResolvers();
+    let visits = 0;
+    const site = Bun.serve({ hostname: '127.0.0.1', port: 0, idleTimeout: 0, async fetch(req) {
+      const url = new URL(req.url);
+      if (url.pathname === '/document-glue.js') return new Response(glue, { headers: { 'Content-Type': 'text/javascript' } });
+      if (url.pathname === '/parser.js') { await parser.promise; return new Response(''); }
+      if (url.pathname === '/finish.js') { await finish.promise; return new Response(''); }
+      if (url.pathname !== '/about') return new Response(null, { status: 404 });
+      const page = ++visits === 1 ? start + `<script>new PerformanceObserver(() => self.painted = true)
+        .observe({type:"paint",buffered:true})</script><p>Reading</p><script src="/parser.js"></script>`
+        + content + '<script src="/finish.js"></script>' : start + content;
+      return new Response(page, { headers: { 'Content-Type': 'text/html' } });
+    } });
+    try {
+      const page = await browser.newPage();
+      await page.addInitScript(() => {
+        Object.defineProperty(window, 'navigation', { value: undefined });
+        Object.preventExtensions(history);
+      });
+      const address = site.url.origin + '/about?utm=x';
+      await page.goto(address, { waitUntil: 'commit' });
+      await page.waitForFunction(() => self.painted);
+      parser.resolve();
+      const fragment = page.locator('#fragment');
+      await fragment.waitFor();
+      expect(await fragment.getAttribute('href'), engine).toBe('/about#help');
+      const middleAddress = await fragment.evaluate(link => {
+        let href;
+        link.addEventListener('auxclick', event => { href = link.href; event.preventDefault(); }, { once: true });
+        link.dispatchEvent(new MouseEvent('auxclick', { bubbles: true, cancelable: true, button: 1 }));
+        return href;
+      });
+      expect(middleAddress, engine).toBe(address + '#help');
+      await fragment.evaluate(link => link.addEventListener('click', () => history.replaceState(null, '', '/about?utm=x&step=2')));
+      await fragment.click();
+      await page.waitForURL(address + '&step=2#help', { waitUntil: 'commit' });
+      expect(visits, engine).toBe(1);
+      finish.resolve();
+      await page.evaluate(html => { const frame = document.createElement('iframe'); frame.srcdoc = html; document.body.append(frame); }, srcdoc);
+      await page.waitForFunction(() => document.querySelector('iframe').contentWindow.exact?.documentPage);
+      expect(await page.frameLocator('iframe').locator('#query').getAttribute('href'), engine).toBe('?tab=b');
+    } finally { parser.resolve(); finish.resolve(); await browser.close(); site.stop(true); }
+  }
+}, 60_000);
+
+// A head script or page module that wraps `history.pushState`/`history.replaceState` after `capture.js` keeps
+// capture's inner wrapper in the chain after `exact.taps()` hands off: post-handoff calls must forward straight to
+// the saved browser method without touching cleared capture state or re-running `capture.js`'s link refresh.
+test('head scripts keep history dispatch and property ownership before and after handoff', async () => {
+  const engines = await drivable(['chromium', 'firefox', 'webkit']);
+  if (!engines.length) return;
+  await renderedPages(pageLinks, async (_, html, dist) => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+      const { pathname, searchParams } = new URL(req.url);
+      if (pathname === '/about') {
+        const body = html('about').replace('<div id="exact-root"', `<script>
+          self.wrapCalls = []; self.wrapErrors = []; self.capFns = {};
+          const owner = ${searchParams.has("prototype")} ? History.prototype : history;
+          for (const k of ['pushState', 'replaceState']) {
+            const orig = owner[k];
+            self.capFns[k] = orig;
+            owner[k] = function (...a) {
+              try { const r = orig.apply(this, a); self.wrapCalls.push([k, location.pathname + location.search]); return r; }
+              catch (e) { self.wrapErrors.push([k, String(e)]); throw e; }
+            };
+          }
+          Object.preventExtensions(history);
+        </script><div id="exact-root"`);
+        return new Response(body, { headers: { 'Content-Type': 'text/html' } });
+      }
+      const file = Bun.file(resolve(dist, pathname.slice(1)));
+      return await file.exists() ? new Response(file) : new Response(null, { status: 404 });
+    } });
+    try {
+      for (const engine of engines) {
+        const browser = await suiteBrowser(engine);
+        try {
+          for (const [noNav, prototype] of [[false, false], [true, false], [false, true], [true, true]]) {
+            const page = await browser.newPage({ viewport: { width: 800, height: 600 } });
+            if (noNav) await page.addInitScript(() => Object.defineProperty(window, 'navigation', { value: undefined, configurable: true }));
+            await page.goto(server.url.origin + (prototype ? '/about?prototype=1' : '/about'));
+            await page.evaluate(() => history.replaceState(null, '', '/about?pre=1'));
+            expect(await page.getByTestId('frag').getAttribute('href'), `${engine} noNav=${noNav} pre-wake href`).toBe('/about?pre=1#help');
+            const ownMethods = () => page.evaluate(() => ['pushState', 'replaceState'].map(method => Object.hasOwn(history, method)));
+            expect(await ownMethods()).toEqual([!prototype, !prototype]);
+            // Wake via in-app navigation (`go("/other#sec")`): router boot replaceState and navigation pushState succeed.
+            await page.getByTestId('go-other').click();
+            await page.waitForFunction(() => location.pathname === '/other' && location.hash === '#sec' && !!self.exact?.ready, null, { timeout: 5000 });
+            await page.evaluate(() => new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok))));
+            const afterWake = await page.evaluate(() => ({
+              path: location.pathname,
+              hash: location.hash,
+              errors: self.wrapErrors,
+              calls: self.wrapCalls,
+            }));
+            expect(afterWake.errors, `${engine} noNav=${noNav} zero wrapper errors`).toEqual([]);
+            expect([afterWake.path, afterWake.hash], `${engine} noNav=${noNav} real history navigation`).toEqual(['/other', '#sec']);
+            expect(afterWake.calls.some(([k, p]) => k === 'replaceState' && p === '/other'), `${engine} noNav=${noNav} router boot replaceState ran`).toBe(true);
+            await page.evaluate(() => history.pushState(history.state, '', '/other?wrapped=1'));
+            expect(await page.evaluate(() => self.wrapCalls.at(-1))).toEqual(['pushState', '/other?wrapped=1']);
+            expect(await ownMethods()).toEqual([!prototype, !prototype]);
+            // A retained capture wrapper still forwards after handoff. Only the live
+            // Navigation API listener can see a call through the retained reference.
+            const afterHandoff = await page.evaluate(() => {
+              let scans = 0;
+              const qsa = Document.prototype.querySelectorAll;
+              document.querySelectorAll = function (sel) {
+                if (sel === 'a[data-exact-href]') scans++;
+                return qsa.call(this, sel);
+              };
+              const a = document.createElement('a');
+              a.setAttribute('data-exact-href', '#help');
+              a.setAttribute('href', '/sentinel#help');
+              document.body.appendChild(a);
+              try {
+                self.capFns.replaceState.call(history, null, '', '/other?after=1');
+                self.capFns.pushState.call(history, null, '', '/other?after=2');
+                return [!!self.navigation, scans, a.getAttribute('href'), location.pathname + location.search, self.wrapErrors];
+              } finally { document.querySelectorAll = qsa; }
+            });
+            const [hasNav, ...got] = afterHandoff;
+            expect(got, `${engine} noNav=${noNav} post-handoff link scans`).toEqual([
+              hasNav ? 2 : 0,
+              hasNav ? '/other?after=2#help' : '/sentinel#help',
+              '/other?after=2',
+              [],
+            ]);
+            await page.close();
+          }
+        } finally { await browser.close(); }
+      }
+    } finally { server.stop(true); }
   });
 }, 120_000);
 

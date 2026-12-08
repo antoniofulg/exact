@@ -45,15 +45,16 @@ impl Pictures {
         self.wants_repeat = false;
     }
 
-    /// `ops` unless they repeat what the reader shows; `rebased`: the reader is to read them on a new basis.
+    /// `ops` unless they repeat what the reader shows; with `kept` even then: the reader is to read them on a new basis,
+    /// or as a new visit's.
     fn stream<'a>(
         &mut self,
         dedup: &'a mut StreamDedup,
         ops: Vec<u32>,
         groups: &[(exact_kernel::ViewId, (f32, f32))],
-        rebased: bool,
+        kept: bool,
     ) -> Option<&'a mut [u32]> {
-        let keep = rebased || (self.painted.is_some() && self.wants_repeat);
+        let keep = kept || (self.painted.is_some() && self.wants_repeat);
         let stream = dedup.emit(ops, groups, keep);
         if stream.is_none() {
             self.painted = None;
@@ -325,17 +326,24 @@ pub(super) struct Delivered {
     /// The scale the last delivered paint was recorded at, which a `SHIFT` after it is in too, as a new scale paints
     /// before any `SHIFT` ([`super::CanvasHost::shift`]); `None` before the first since boot or adoption.
     pub(super) scale: Option<f32>,
+    /// The visit the last delivered stream shows ([`super::stream::Stream::visit`]).
+    pub(super) visit: Option<std::sync::Arc<str>>,
 }
 
 #[cfg(any(target_os = "android", test))]
 impl Delivered {
-    /// Record a delivered stream's logical group offsets and, for paint recordings, its painted pixel basis and scale.
+    /// Record a delivered stream's logical group offsets, its visit and, for paint recordings, its painted pixel basis
+    /// and scale.
     pub(super) fn accept(
         &mut self,
         groups: super::stream::GroupOffsets,
         painted_basis: Option<super::stream::PaintedBasis>,
+        visit: Option<std::sync::Arc<str>>,
     ) {
         self.groups = groups;
+        if visit.is_some() {
+            self.visit = visit;
+        }
         if let Some((drawn, scale)) = painted_basis {
             debug_assert!(scale.is_finite() && scale > 0.0);
             self.drawn = drawn;
@@ -358,12 +366,16 @@ pub(super) fn deliver<'a>(
         ops,
         groups,
         painted_basis,
+        visit,
     } = stream;
     let rebased = painted_basis
         .as_ref()
         .is_some_and(|(drawn, scale)| delivered.scale != Some(*scale) || delivered.drawn != *drawn);
-    let out = pictures.stream(dedup, ops, &groups, rebased)?;
-    delivered.accept(groups, painted_basis);
+    // A navigation that draws what the reader shows is still handed over: the reader learns the visit of each frame it
+    // draws from the stream that brings it (LLP 1133.004 §9 P5).
+    let revisited = visit.is_some() && visit != delivered.visit;
+    let out = pictures.stream(dedup, ops, &groups, rebased || revisited)?;
+    delivered.accept(groups, painted_basis, visit);
     Some(out)
 }
 
@@ -803,6 +815,7 @@ mod tests {
             ops: draw.clone(),
             groups: groups.clone(),
             painted_basis: Some((vec![(1, (0., drawn))], scale)),
+            visit: None,
         };
         let mut pictures = super::Pictures::default();
         let mut delivered = super::Delivered::default();
@@ -819,6 +832,55 @@ mod tests {
         assert!(!deliver(paint(20., 3.)), "a repeat");
         assert_eq!(delivered.scale, Some(3.));
         assert_eq!(delivered.drawn, vec![(1, (0., 20.))]);
+    }
+
+    /// A navigation whose frame draws what the reader shows is handed over
+    /// all the same, with its visit, which a push in front is compared with
+    /// once the reader draws it; a repeat at the same visit is not (LLP
+    /// 1133.004 §9 P5).
+    #[test]
+    fn a_navigation_that_draws_what_the_reader_shows_is_delivered_with_its_visit() {
+        let source = "routes nav\n  home \"/\"\n  chat \"/conversations/:id\"\ncomponent App\n  action follow(url: string)\n    nav = go(nav, url)\n  view\n    main navigationKey=\"chat\" navigationBack=\"back\" navigate=follow\n      text \"Conversation\"\n";
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (400., 300.),
+            1.,
+            std::path::PathBuf::new(),
+            crate::presenter::PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.agent = false;
+        p.reset_drawing(Box::new(crate::canvas::Recorder::new()));
+        let mut pictures = Pictures::default();
+        let mut delivered = super::Delivered::default();
+        let mut dedup = super::StreamDedup::new();
+        let mut paint = |p: &mut Presenter<()>| {
+            let frame = p.display_frame().expect("frame");
+            p.display_complete(&frame);
+            let stream = crate::canvas::stream::take_finished().expect("canvas op stream");
+            let (ops, visit) = (stream.ops.clone(), stream.visit.clone());
+            let handed =
+                super::deliver(&mut pictures, &mut delivered, &mut dedup, stream).is_some();
+            (ops, visit.as_deref().map(str::to_owned), handed)
+        };
+        let c1 = Some("/conversations/c1".to_owned());
+        assert_eq!(p.open_location("/conversations/c1", 0.), None);
+        let (_, visit, handed) = paint(&mut p);
+        assert_eq!((visit, handed), (c1.clone(), true));
+        p.repaint();
+        let (shown, visit, handed) = paint(&mut p);
+        assert_eq!((visit, handed), (c1, false), "a repeat");
+
+        assert_eq!(p.open_location("/conversations/c2", 10.), None);
+        let (ops, visit, handed) = paint(&mut p);
+        assert_eq!(ops, shown, "c2 draws what c1 drew");
+        assert_eq!(
+            (visit, handed),
+            (Some("/conversations/c2".to_owned()), true)
+        );
+        assert_eq!(delivered.visit.as_deref(), Some("/conversations/c2"));
     }
 
     #[test]

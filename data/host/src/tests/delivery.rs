@@ -85,3 +85,85 @@ fn a_kept_replys_delivery_dispatches_the_childs_continuation() {
     ));
     assert_eq!(dispatched.borrow().as_slice(), [1, 40]);
 }
+
+/// Answers one request and settles any refusal `parse` is given as its words.
+struct Ruled(Request);
+
+impl DataSource for Ruled {
+    fn app_id(&self) -> &str {
+        "com.exact.storage-ruled"
+    }
+    fn grants(&self) -> &str {
+        GRANTS
+    }
+    fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+        Ok(Value::Unit)
+    }
+    fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+        Ok(Answer::Later(self.0.clone()))
+    }
+    fn parse(
+        &mut self,
+        _: &mut Store,
+        _: &str,
+        _: &[Value],
+        outcome: Outcome,
+    ) -> Result<Answer, DataError> {
+        let Outcome::Failed {
+            kind: FailureKind::Refused,
+            message,
+        } = outcome
+        else {
+            panic!("expected Refused outcome in parse, got {outcome:?}");
+        };
+        Ok(Answer::Now(Value::str(&format!("refused:{message}"))))
+    }
+}
+
+/// LLP 1016 D4: a request the deadline or keepalive rule refuses reaches admission as asked,
+/// deadline first, and its refusal reaches `parse`; storage is not run or made a continuation.
+#[test]
+fn a_request_the_deadline_or_keepalive_rule_refuses_settles_refused_in_parse() {
+    let read = || storage::request("fs.readFile", json!({"path": "app:/data/note"}));
+    for (asked, why) in [
+        (read().keepalive(), "keepalive: only HTTP takes keepalive"),
+        (read().timeout(5_000), "only HTTP takes a timeout"),
+        (
+            read().timeout(5_000).keepalive(),
+            "only HTTP takes a timeout",
+        ),
+        (
+            Request::get("https://x.test/a").timeout(0).keepalive(),
+            "a request timeout must be 1 to 3600000 ms",
+        ),
+    ] {
+        let paths = Paths::new();
+        let mut host = Storage::new(Ruled(asked.clone()));
+        let dirs = paths.directories();
+        host.configure_storage(dirs.data, dirs.cache, dirs.temporary)
+            .unwrap();
+        host.activate().unwrap();
+        let mut store = Store::default();
+        let Answer::Later(request) = host.answer(&mut store, "op", &[]).unwrap() else {
+            panic!("{why}: expected the request to cross to host admission");
+        };
+        assert_eq!(store.reads(), 0, "{why}");
+        assert_eq!(request, asked, "{why}");
+        assert_eq!(
+            request.timeout_refusal().or(request.keepalive_refusal()),
+            Some(why)
+        );
+        let settled = host
+            .parse(
+                &mut store,
+                "op",
+                &[],
+                Outcome::Failed {
+                    kind: FailureKind::Refused,
+                    message: why.into(),
+                },
+            )
+            .unwrap();
+        assert_eq!(settled, Answer::Now(Value::str(&format!("refused:{why}"))));
+    }
+}

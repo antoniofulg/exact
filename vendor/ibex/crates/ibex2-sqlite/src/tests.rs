@@ -775,3 +775,173 @@ fn a_large_foreign_key_check_failure_names_three_rows_and_counts_the_rest() {
         [[Value::Integer(MAX_ROWS as i64 + 1)]]
     );
 }
+
+#[test]
+fn cached_validation_preserves_single_statement_schema_and_authorizer_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+    db.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, val TEXT)", &[])
+        .unwrap();
+
+    // Internal PRAGMA schema_version from DDL above must never populate the statement cache.
+    for sql in ["PRAGMA schema_version", "PRAGMA schema_version;"] {
+        assert!(db.execute(sql, &[]).is_err(), "{sql}");
+        assert!(db.query(sql, &[]).is_err(), "{sql}");
+    }
+
+    // Empty, comment-only, and multi-statement SQL must be rejected on every entry point.
+    for empty in ["", "   ", "-- comment", "/* comment */", ";", "-- comment;"] {
+        for err in [
+            format!("{:?}", db.prepare(empty).err().unwrap()),
+            format!("{:?}", db.execute(empty, &[]).unwrap_err()),
+            format!("{:?}", db.query(empty, &[]).unwrap_err()),
+        ] {
+            assert!(err.contains("expected one SQL statement"), "{empty}: {err}");
+        }
+    }
+    for multi in [
+        "SELECT 1; SELECT 2",
+        "SELECT 1; SELECT 2;",
+        "INSERT INTO items VALUES (1, 'a'); INSERT INTO items VALUES (2, 'b')",
+        "SELECT 1; -- trailing\nSELECT 2",
+    ] {
+        assert!(db.prepare(multi).is_err(), "{multi}");
+        assert!(db.execute(multi, &[]).is_err(), "{multi}");
+        assert!(db.query(multi, &[]).is_err(), "{multi}");
+    }
+
+    // Single statements with trailing semicolons, comments, or semicolons inside literals work
+    // on both first execution and cached repeats.
+    for _ in 0..3 {
+        assert_eq!(
+            db.query("SELECT 1;", &[]).unwrap().rows,
+            vec![vec![Value::Integer(1)]]
+        );
+        assert_eq!(
+            db.query("SELECT 1; ", &[]).unwrap().rows,
+            vec![vec![Value::Integer(1)]]
+        );
+        assert_eq!(
+            db.query("SELECT 1; -- ok", &[]).unwrap().rows,
+            vec![vec![Value::Integer(1)]]
+        );
+    }
+    for i in 1..=3i64 {
+        let r = db
+            .execute(
+                "INSERT INTO items VALUES (?1, 'a;b');",
+                &[Value::Integer(i)],
+            )
+            .unwrap();
+        assert_eq!((r.changes, r.changed), (1, true));
+    }
+    // Cached DML reports changed=false when 0 rows move and changed=true when rows move.
+    let miss = db
+        .execute(
+            "UPDATE items SET val = ?1 WHERE id = ?2",
+            &[Value::Text("x".into()), Value::Integer(999)],
+        )
+        .unwrap();
+    assert_eq!((miss.changes, miss.changed), (0, false));
+    let hit = db
+        .execute(
+            "UPDATE items SET val = ?1 WHERE id = ?2",
+            &[Value::Text("x".into()), Value::Integer(1)],
+        )
+        .unwrap();
+    assert_eq!((hit.changes, hit.changed), (1, true));
+
+    // Evicting the validation cache (> MAX_VALIDATED_SQL distinct statements) keeps DDL
+    // schema-change detection accurate after the cache resets.
+    for i in 0..(MAX_VALIDATED_SQL + 16) {
+        let sql = format!("SELECT {i}");
+        assert_eq!(
+            db.query(&sql, &[]).unwrap().rows[0][0],
+            Value::Integer(i as i64)
+        );
+    }
+    let created = db
+        .execute("CREATE TABLE IF NOT EXISTS extra (id INTEGER)", &[])
+        .unwrap();
+    assert_eq!((created.changes, created.changed), (0, true));
+    let unchanged = db
+        .execute("CREATE TABLE IF NOT EXISTS extra (id INTEGER)", &[])
+        .unwrap();
+    assert_eq!((unchanged.changes, unchanged.changed), (0, false));
+    let dropped = db.execute("DROP TABLE extra", &[]).unwrap();
+    assert_eq!((dropped.changes, dropped.changed), (0, true));
+}
+
+#[test]
+fn noop_ddl_whitespace_variants_and_nul_bytes_stay_accurate() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open(&dir);
+
+    // No-op DROP TABLE IF EXISTS prepares with zero authorizer callbacks; once
+    // the table exists, running it again must still report changed = true.
+    let r0 = db.execute("DROP TABLE IF EXISTS ghost", &[]).unwrap();
+    assert_eq!((r0.changes, r0.changed), (0, false));
+    db.execute("CREATE TABLE ghost (id INTEGER)", &[]).unwrap();
+    let r1 = db.execute("DROP TABLE IF EXISTS ghost", &[]).unwrap();
+    assert_eq!((r1.changes, r1.changed), (0, true));
+
+    // Same for CREATE INDEX IF NOT EXISTS prepared while the index already exists.
+    db.execute("CREATE TABLE idx_t (x INTEGER)", &[]).unwrap();
+    db.execute("CREATE INDEX idx_x ON idx_t (x)", &[]).unwrap();
+    let idx0 = db
+        .execute("CREATE INDEX IF NOT EXISTS idx_x ON idx_t (x)", &[])
+        .unwrap();
+    assert_eq!((idx0.changes, idx0.changed), (0, false));
+    db.execute("DROP INDEX idx_x", &[]).unwrap();
+    let idx1 = db
+        .execute("CREATE INDEX IF NOT EXISTS idx_x ON idx_t (x)", &[])
+        .unwrap();
+    assert_eq!((idx1.changes, idx1.changed), (0, true));
+
+    // Leading/trailing whitespace variants share the same trimmed cache key as
+    // rusqlite::Connection::prepare_cached and must not lose schema tracking.
+    let ws0 = db
+        .execute("CREATE TABLE IF NOT EXISTS ws (id INTEGER)", &[])
+        .unwrap();
+    assert_eq!((ws0.changes, ws0.changed), (0, true));
+    let ws1 = db
+        .execute(" CREATE TABLE IF NOT EXISTS ws (id INTEGER)", &[])
+        .unwrap();
+    assert_eq!((ws1.changes, ws1.changed), (0, false));
+    db.execute("DROP TABLE ws", &[]).unwrap();
+    let ws2 = db
+        .execute(" CREATE TABLE IF NOT EXISTS ws (id INTEGER)", &[])
+        .unwrap();
+    assert_eq!((ws2.changes, ws2.changed), (0, true));
+
+    // Embedded NUL bytes must be rejected upfront on every entry point.
+    for bad in ["SELECT 1\0; SELECT 2", "INSERT INTO idx_t VALUES (1)\0"] {
+        assert!(db.prepare(bad).is_err(), "{bad:?}");
+        assert!(db.execute(bad, &[]).is_err(), "{bad:?}");
+        assert!(db.query(bad, &[]).is_err(), "{bad:?}");
+    }
+
+    // UTF-8 BOM-only or BOM+comment SQL must be rejected rather than slipping past `trim()`.
+    for empty in ["\u{feff}", "\u{feff}   ", "\u{feff}-- comment"] {
+        for err in [
+            format!("{:?}", db.prepare(empty).err().unwrap()),
+            format!("{:?}", db.execute(empty, &[]).unwrap_err()),
+            format!("{:?}", db.query(empty, &[]).unwrap_err()),
+        ] {
+            assert!(
+                err.contains("expected one SQL statement"),
+                "{empty:?}: {err}"
+            );
+        }
+    }
+    assert_eq!(
+        db.query("\u{feff}SELECT 1", &[]).unwrap().rows,
+        vec![vec![Value::Integer(1)]]
+    );
+
+    // Leading/trailing whitespace must not bypass the 1 MiB SQL length limit.
+    let padded = format!("{}SELECT 1", " ".repeat(MAX_SQL_BYTES));
+    assert!(db.prepare(&padded).is_err());
+    assert!(db.execute(&padded, &[]).is_err());
+    assert!(db.query(&padded, &[]).is_err());
+}

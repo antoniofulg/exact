@@ -46,6 +46,7 @@ use std::sync::{Arc, Mutex};
 mod app_icon;
 mod app_list;
 mod desktop;
+pub(in crate::runner) use desktop::{Numbers, Registrar};
 mod handed;
 mod notification_group;
 mod reach;
@@ -60,9 +61,10 @@ pub type AppState = Arc<Mutex<BTreeMap<String, Json>>>;
 
 #[derive(Default)]
 pub(in crate::runner) struct Declared {
-    /// The shortcut installations each compiled read could have made. A
-    /// native event can identify its registrar only where these agree.
-    shortcut_sites: Vec<Option<Box<desktop::Registration>>>,
+    /// The registrations open now, oldest first (`desktop.rs`).
+    registrations: Vec<desktop::Open>,
+    /// The presses heard whose release is owed, oldest first.
+    owed: Vec<desktop::Owed>,
     held_shortcuts: std::collections::BTreeSet<u64>,
     /// Each keyed list, by its state name, oldest first.
     lists: BTreeMap<String, Vec<Listed>>,
@@ -100,8 +102,6 @@ pub(in crate::runner) struct Declared {
 /// One entry of a keyed list.
 #[derive(Clone)]
 struct Listed {
-    /// The work that registered this session-local shortcut.
-    registered_by: Option<Cause>,
     reference: u64,
     /// The send that listed it, by its source's name in the plan.
     source: String,
@@ -528,7 +528,6 @@ impl<D: DataSource> Runner<D> {
                 (event, at)
             });
             let entry = Listed {
-                registered_by: None,
                 reference,
                 source,
                 fields: fields.clone(),
@@ -883,9 +882,14 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn emit_list_show(&mut self, extension: &str, event: &str, args: Vec<Json>) {
-        if let Err(why) =
-            self.queue_module_event(extension, event, args, CallOrigin::Device, true, None)
-        {
+        if let Err(why) = self.queue_module_event(
+            extension,
+            event,
+            args,
+            (CallOrigin::Device, None),
+            true,
+            None,
+        ) {
             self.log(why);
         }
     }
@@ -1124,7 +1128,7 @@ impl<D: DataSource> Runner<D> {
         row: &ModulesRow,
         entry: &Json,
         reference: u64,
-        registered_by: Option<Cause>,
+        registered_by: Option<Registrar>,
     ) -> Result<String, String> {
         let tap = self.substitute(row)["list"]["tap"].clone();
         if let Some(location) = (tap["navigate"].as_str())
@@ -1145,7 +1149,7 @@ impl<D: DataSource> Runner<D> {
             &extension,
             event,
             args,
-            CallOrigin::App,
+            (CallOrigin::App, None),
             false,
             registered_by,
         )?;

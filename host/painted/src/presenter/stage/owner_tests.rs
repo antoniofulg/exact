@@ -1420,3 +1420,66 @@ component App
     ));
     assert!(p.host().kernel().safe_area_unsettled().is_empty());
 }
+
+#[test]
+fn predictive_back_sheet_scale_reaches_owner_window_map() {
+    let mut p = folded_at("200px", "fit-content large");
+    tap(&mut p, "open");
+    let rest = p.stage_settles_at().unwrap();
+    p.tick(rest);
+    p.frame();
+    let route = id(&p, "route-fitted");
+    assert!(p.back_progress(0, 0.0, 0, rest));
+    assert!(p.back_progress(1, 0.5, 0, rest));
+    p.frame();
+    let update = (p.owner_updates().into_iter())
+        .find(|(v, _)| *v == route)
+        .map(|(_, u)| u)
+        .expect("sheet owner update");
+    let wm = update.window_map.expect("sheet window map").0;
+    assert!(
+        wm[0] < 0.99 && near(wm[0], wm[3]),
+        "expected predictive scale in window_map: {wm:?}"
+    );
+    let frame = p.host().kernel().node(route).unwrap().frame;
+    let (_, (_, top, _, _)) = p.top_sheet().unwrap();
+    let expected_tx = (1.0 - wm[0]) * (frame.width / 2.0);
+    let expected_ty = top + (1.0 - wm[0]) * (p.viewport.1 - top);
+    assert!(
+        near(wm[4], expected_tx) && near(wm[5], expected_ty),
+        "wm={wm:?} expected=({expected_tx}, {expected_ty})"
+    );
+}
+
+#[test]
+fn background_height_motion_does_not_refit_open_fitted_sheet_while_inner_motion_does() {
+    let mut p = folded_at("200px", "fit-content");
+    tap(&mut p, "open");
+    let rest = p.stage_settles_at().unwrap();
+    p.tick(rest);
+    p.frame();
+    let outside = p.host().kernel().node(id(&p, "open")).unwrap().key;
+    let inside = p.host().kernel().node(id(&p, "fitted-body")).unwrap().key;
+    assert!(!p.height_owner_affects_fitted_sheet(outside));
+    assert!(p.height_owner_affects_fitted_sheet(inside));
+    let pass0 = p.host().kernel().layout_stamp().2;
+    assert_eq!(p.stage.passes.0, pass0);
+    // An outside height-animation layout advances `passes.0` so `sync_stage` skips refitting
+    p.host.layout_unauthored().unwrap();
+    let pass1 = p.host().kernel().layout_stamp().2;
+    assert!(pass1 > pass0);
+    p.note_motion_layout(pass0, Some(outside));
+    assert_eq!(
+        p.stage.passes.0, pass1,
+        "outside motion advances stage pass to skip refit"
+    );
+    // An inside height-animation layout leaves `passes.0` behind so `sync_stage` refits the sheet
+    p.host.layout_unauthored().unwrap();
+    let pass2 = p.host().kernel().layout_stamp().2;
+    assert!(pass2 > pass1);
+    p.note_motion_layout(pass1, Some(inside));
+    assert_eq!(
+        p.stage.passes.0, pass1,
+        "inside motion leaves stage pass stale to trigger refit"
+    );
+}

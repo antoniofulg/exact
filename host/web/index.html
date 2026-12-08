@@ -306,8 +306,8 @@
      shell's place. The bar's neutral paint is in neutral.css. A header drawn as written is no app bar, here or there
      (LLP 1153 D8): a site's, which navigation.js marks `data-exact-site` when it holds a `nav` or more than one link,
      and one whose author wrote `appearance: none`. */
-  :where(#exact-root :is([navigationkey], [navigationkey] > :where([data-exact-list-item])) > header:where(:not([data-exact-site], [data-exact-said~="appearance"]))) { position: sticky; top: 0; min-height: 32px; padding: calc(6px + var(--exact-safe-area-inset-top)) 16px 6px; }
-  :where(#exact-root :is([data-navigationbar="none"], [data-navigationbar="none"] > :where([data-exact-list-item])) > header:where(:not([data-exact-site], [data-exact-said~="appearance"]))) { padding-top: 6px; }
+  :where(#exact-root :is([navigationkey], [navigationkey] > :where([data-exact-list-item])) > header:where(:not([data-exact-site], [data-exact-said~="appearance"]))) { position: sticky; top: 0; min-height: 32px; padding: calc(6px + var(--exact-safe-area-inset-top)) max(16px, var(--exact-safe-area-inset-right)) 6px max(16px, var(--exact-safe-area-inset-left)); }
+  :where(#exact-root :is([data-navigationbar="none"], [data-navigationbar="none"] > :where([data-exact-list-item]), [data-exact-under-bar], [data-exact-under-bar] > :where([data-exact-list-item])) > header:where(:not([data-exact-site], [data-exact-said~="appearance"]))) { padding-top: 6px; }
   :where(#exact-root :is([data-exact-route-popover]:popover-open, [data-exact-route-popover]:popover-open > :where([data-exact-list-item])) > header:where(:not([data-exact-site], [data-exact-said~="appearance"]))) { padding-top: 6px; }
   /* LLP 1116.000 D4: the Back control a pushed route's header holds is pressed through the Back its bar draws
      (navigation.js), which stands for it, so it is not shown. A tap the agent aims at it lands on that Back
@@ -357,6 +357,17 @@
   /* LLP 1115.000 D4.14: the chevron is at the inline end, so on a right-to-left page it is at the left. */
   #exact-root select:not([multiple]):dir(rtl) { background-position: left .75em center, left calc(.75em + 4px) center, 0 0; }
   #exact-root input[data-exact-field] { box-sizing: border-box; line-height: var(--exact-control-line-height); --exact-control-line-height: 2; --exact-shell-line-height: var(--exact-said-line-height) var(--exact-control-line-height); padding: 0 .75em; border: 1px solid; border-radius: calc(8px * var(--exact-curve-reach)); corner-shape: var(--exact-curve); }
+  /* LLP 1069.011.001 D8, LLP 1104 D3: `-exact-control-size` sizes native `select` and single-line `input`
+     controls through `--exact-control-font-size` (`em` padding, height and mark size scale with it).
+     Under a primary coarse pointer, keep a 16 px floor when sized (preventing Mobile Safari focus auto-zoom
+     and preserving coarse-pointer touch targets), clamping smaller authored `font-size` rows via
+     `--exact-control-floor` (resolving authored CSS math in `--exact-control-authored-font-size` first so
+     runtime `NaN` evaluates to `0px` instead of poisoning `max()`); unsaid leaves single controls inherited
+     and multi-selects at the UA font. */
+  @property --exact-control-authored-font-size { syntax: "<length>"; inherits: false; initial-value: 0px; }
+  #exact-root :is(select:not([data-exact-said~="appearance"]), input:is([data-native], [data-exact-field], [data-exact-control], [data-exact-switch]), input[type="color"]:not([data-exact-said~="appearance"])) { --exact-control-font-size: initial; --exact-control-floor: initial; --exact-control-size-used: var(--exact-control-font-size); font-size: var(--exact-control-size-used, inherit); }
+  #exact-root select[multiple]:not([data-exact-said~="appearance"]) { font-size: var(--exact-control-size-used, revert); }
+  @media (pointer: coarse) { #exact-root :is(select:not([data-exact-said~="appearance"]), input:is([data-native], [data-exact-field], [data-exact-control], [data-exact-switch]), input[type="color"]:not([data-exact-said~="appearance"])) { --exact-control-floor: calc(16px + 0 * var(--exact-control-font-size)); --exact-control-size-used: max(16px, var(--exact-control-font-size)); } }
   /* LLP 1116.005 D8: a field the author marks invalid (`aria-invalid=true`,
      beside its error text's `aria-describedby`) is outlined in the system
      red, and focused its ring is red too, as a well-made web form marks

@@ -39,6 +39,7 @@
         tools:replace="android:fullBackupContent,android:dataExtractionRules">
         <meta-data android:name="dev.exact.defaultMediaArtwork" android:value="${defaultMediaArtwork}" />
         <meta-data android:name="dev.exact.audioSession" android:value="${audioSession}" />
+        <meta-data android:name="dev.exact.quiet_push_when_shown" android:value="${quietPushWhenShown}" />
         <profileable android:shell="true" />
         <meta-data android:name="dev.exact.video_pip" android:value="${videoPictureInPicture}" />
         <meta-data android:name="dev.exact.development" android:value="${exactDevelopment}" />

@@ -930,10 +930,10 @@ impl<'a> Resolver<'a> {
                     self.expr(expr);
                 }
                 Stmt::Command { name, args, span } => {
-                    if let ("focus" | "blur", [Expr::Str(id, span)]) =
-                        (name.as_str(), args.as_slice())
-                    {
-                        self.graph.id(id, *span);
+                    if matches!(name.as_str(), "focus" | "blur") {
+                        if let Some(Expr::Str(id, span)) = args.first() {
+                            self.graph.id(id, *span);
+                        }
                     }
                     // A call of an action, an action prop or an inject (LLP
                     // 1089 D1) refers to it; a host command keeps its name.

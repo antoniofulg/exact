@@ -1,5 +1,5 @@
 // Launch facts shared by the agent CLI, programmatic driver and test runner.
-import { faultPayloadKind, faultPrefixPayload, faultSpecOf, fixtureResponse, fixtureStream, parseFaults } from '../host/web/faults.js';
+import { faultPayloadKind, faultPrefixKey, faultPrefixPayload, faultSpecOf, fixtureResponse, fixtureStream, parseFaults } from '../host/web/faults.js';
 import { equalJson } from '../host/web-js/declared-values.js';
 import { editQuery } from '../host/web/agent-parameters.js';
 
@@ -15,21 +15,24 @@ export const DRIVEN_NATIVE_HOSTS = new Set(DRIVEN_HOSTS.filter(h => h !== 'web')
 
 /** The fault table's launch lines (LLP 1103 D3; the runner's `Faults::parse`): `<prefix>` or `<prefix>\t<times>`, or a reload's whole entry. Refused here, before any process starts, as the host would. */
 export function faultSpec(spec, host = 'web') {
-  const options = { allowSetCookie: DRIVEN_NATIVE_HOSTS.has(host) };
+  const native = DRIVEN_NATIVE_HOSTS.has(host);
+  const options = { allowSetCookie: native, allowHoldSource: native };
   const lines = String(spec ?? '').split('\n').filter(l => l.trim());
   for (const line of lines) {
     let [prefix, ...fields] = line.split('\t');
     const counts = fields.slice(0, 4);
     if (!prefix && fields[4]) {
-      const encodedPrefix = faultPrefixPayload(prefix, JSON.parse(fields[4]));
+      const encodedPrefix = faultPrefixPayload(prefix, JSON.parse(fields[4]), options);
       if (encodedPrefix !== null) { prefix = encodedPrefix; fields[4] = ''; }
     }
     if (!prefix) throw new Error('fail fetch: each fault names a non-empty URL prefix');
     if (fields[4]) {
       const o = JSON.parse(fields[4]);
-      const kind = faultPayloadKind(o);
+      const kind = faultPayloadKind(o, options);
       if (kind === 'hold') {
         if (fields[6] !== undefined && !/^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/.test(fields[6])) throw new Error('hold fetch: method must be an HTTP token');
+      } else if (kind === 'holdSource') {
+        // Count, prefix and method constraints are enforced by `parseFaults` below.
       } else if (kind === 'source') {
         if (o.message !== undefined && o.message !== null && typeof o.message !== 'string') throw new Error('fail source: message must be a string');
       } else {
@@ -132,12 +135,15 @@ export function unsupportedPlatformView(nodes, manifest, scope, preferred, line,
 /** What had failed when a test launched: nothing (LLP 1146 D4). */
 export const NO_FAILURES = Object.freeze({ failures: {}, failed: {}, mutations: {}, faults: {}, sourceFaultMessages: {}, journal: 0 });
 
-const faultMarkKey = (f) => f.family === 'stream' || f.family === 'source' || f.family === 'hold' || f.method !== undefined
-  ? JSON.stringify([f.family ?? 'fetch', f.prefix, f.method ?? null])
-  : f.prefix;
+const faultMarkKey = (f) => {
+  const prefix = f.family === 'source' || f.family === 'holdSource' ? f.prefix : faultPrefixKey(f.prefix);
+  return f.family !== undefined || f.method !== undefined
+    ? JSON.stringify([f.family ?? 'fetch', prefix, f.method ?? null])
+    : prefix;
+};
 
 const faultFailureCount = (f) => f.failureHits ?? (
-  f.family === 'hold' ? 0
+  f.family === 'hold' || f.family === 'holdSource' ? 0
     : f.family === 'source' ? f.hits
     : f.stream ? (f.stream.body !== undefined && f.stream.status >= 400 ? f.hits : 0)
     : !f.response || f.response.status >= 400 ? f.hits : 0
@@ -149,11 +155,14 @@ export async function failureMark(s) {
   const state = await s.state();
   const journal = (await s.op({ op: 'logs', since: Number.MAX_SAFE_INTEGER }).catch(() => null))?.next ?? 0;
   const list = state.faults ?? [];
+  // A masked family can give two entries one key (`password.rs`), so their counts add.
+  const faults = new Map();
+  for (const f of list) faults.set(faultMarkKey(f), (faults.get(faultMarkKey(f)) ?? 0) + faultFailureCount(f));
   return {
     failures: Object.fromEntries(Object.entries(state.failures ?? {}).map(([name, f]) => [name, f.count])),
     failed: state.failed ?? {},
     mutations: state.mutationFailures ?? {},
-    faults: Object.fromEntries(list.map((f) => [faultMarkKey(f), faultFailureCount(f)])),
+    faults: Object.fromEntries(faults),
     sourceFaultMessages: Object.fromEntries(list.filter((f) => f.family === 'source').map((f) => [faultMarkKey(f), f.message ?? 'source failed (driver fault)'])),
     journal,
   };
@@ -164,23 +173,24 @@ export async function failureMark(s) {
  * fault arranged, and the runner's churn alerts. One line each. */
 export function unarranged(was, now, { refusals = [], churn = [] } = {}) {
   const out = [];
-  const faulted = Object.entries(now.faults).some(([key, hits]) => hits > (was.faults[key] ?? 0));
+  const hitsOf = (map, key) => (Object.hasOwn(map, key) ? map[key] : 0);
+  const faulted = Object.entries(now.faults).some(([key, hits]) => hits > hitsOf(was.faults, key));
   if (!faulted) {
     for (const [name, count] of Object.entries(now.failures)) {
       if (refusals.includes(name)) continue;
-      const more = count - (was.failures[name] ?? 0);
-      if (more > 0) out.push(`resource ${name} was refused ${more === 1 ? 'once' : `${more} times`}${now.failed[name] ? ` (${now.failed[name]})` : ''}`);
+      const more = count - hitsOf(was.failures, name);
+      if (more > 0) out.push(`resource ${name} was refused ${more === 1 ? 'once' : `${more} times`}${Object.hasOwn(now.failed, name) && now.failed[name] ? ` (${now.failed[name]})` : ''}`);
     }
     // A host that counts no refusals still names what failed.
-    for (const [name, why] of Object.entries(now.failed)) if (!refusals.includes(name) && !(name in now.failures) && !(name in was.failed)) out.push(`resource ${name} failed (${why})`);
+    for (const [name, why] of Object.entries(now.failed)) if (!refusals.includes(name) && !Object.hasOwn(now.failures, name) && !Object.hasOwn(was.failed, name)) out.push(`resource ${name} failed (${why})`);
   }
   const firedSourceMessages = new Set(
     Object.entries(now.sourceFaultMessages ?? {})
-      .filter(([key]) => (now.faults[key] ?? 0) > (was.faults[key] ?? 0))
+      .filter(([key]) => hitsOf(now.faults, key) > hitsOf(was.faults, key))
       .map(([, message]) => message),
   );
   for (const [name, f] of Object.entries(now.mutations)) {
-    if (refusals.includes(name) || JSON.stringify(f) === JSON.stringify(was.mutations[name])) continue;
+    if (refusals.includes(name) || (Object.hasOwn(was.mutations, name) && JSON.stringify(f) === JSON.stringify(was.mutations[name]))) continue;
     if (f.code === 'error' && firedSourceMessages.has(f.message)) continue;
     out.push(`send ${name} failed (${f.code}: ${f.message})`);
   }
@@ -198,7 +208,9 @@ export function leadingFaultStep(st, facts, armed, armedSources, early) {
   if (st.op === 'fail-fetch') {
     early(st);
     add(st.times == null ? st.prefix : `${st.prefix}\t${st.times}`);
-    if (st.times != null) armed.set(st.prefix, st.line);
+    const key = faultPrefixKey(st.prefix);
+    if (st.times != null) armed.set(key, st);
+    else armed.delete(key);
     return true;
   }
   if (st.op === 'fail-source') {
@@ -211,6 +223,7 @@ export function leadingFaultStep(st, facts, armed, armedSources, early) {
     return true;
   }
   if (st.op === 'answer-fetch' || st.op === 'answer-stream') {
+    if (st.op === 'answer-fetch' && st.method === undefined) armed.delete(faultPrefixKey(st.prefix));
     add(faultSpecOf([st.op === 'answer-stream' ? { family: 'stream', prefix: st.prefix, method: st.method, hits: 0, armed: true, stream: st.stream } : { prefix: st.prefix, method: st.method, hits: 0, armed: true, response: st.response }]));
     return true;
   }
@@ -234,7 +247,7 @@ export async function runFaultStep(st, { s, n, leading, beforeData, loaded, host
       if (beforeData && !loaded) early(st);
       await unfired(st.prefix);
       await send({ fail: st.prefix, ...(st.times != null ? { times: st.times } : {}) });
-      if (st.times != null) armed.set(st.prefix, st.line);
+      if (st.times != null) armed.set(faultPrefixKey(st.prefix), st);
       return;
     case 'answer-fetch':
       if (n < leading) return;
@@ -311,7 +324,8 @@ function shapeOf(value) {
  * count, and never the expected operand, which may be a live password's text (LLP 1156.001 D6). */
 export function fetchExpectation(state, step) {
   const method = step.method?.toUpperCase();
-  const entry = (state?.fetches ?? []).find(f => f.prefix === step.prefix && f.method?.toUpperCase() === method);
+  const key = faultPrefixKey(step.prefix);
+  const entry = (state?.fetches ?? []).find(f => f.method?.toUpperCase() === method && faultPrefixKey(f.prefix) === key);
   const label = `fetch ${JSON.stringify(step.prefix)}${method ? ` method ${method}` : ''}`;
   const opSym = COMPARISON_SYMBOLS[step.comparison] ?? step.comparison;
   if (step.kind === 'times') {

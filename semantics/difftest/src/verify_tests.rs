@@ -299,3 +299,14 @@ fn an_app_runs_every_test_file_beside_it_and_another_program_its_own() {
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn lean_loaded_file_matches_lean_path_embedding() {
+    let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../corpus/persist/settings.contract");
+    let (program, _) = contract::property_program(&file).unwrap();
+    assert_eq!(
+        contract::lean::lean_loaded_file(&file, &program, "app").unwrap(),
+        contract::lean::lean_path(&file, "app").unwrap()
+    );
+}

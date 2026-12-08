@@ -160,7 +160,7 @@ pub fn static_tree(
         for b in node.bindings.iter() {
             let row = plan.binding(b);
             match (row.kind, binding_literal(plan, &row)) {
-                (BindingKind::Prop, Some(v)) => match bridge::prop_value(row.id, &v) {
+                (BindingKind::Prop, Some(v)) => match bridge::prop_value(node_type, row.id, &v) {
                     Ok((prop, value)) => ops.push(Op::SetProp {
                         id: view(i),
                         prop,
@@ -819,7 +819,7 @@ fn platform_css(text: &str) -> String {
 }
 
 mod lengths;
-pub use lengths::{length_value, TEXT_STYLE_MAP, TEXT_STYLE_ROWS};
+pub use lengths::{length_value, TEXT_STYLE_MAP, TEXT_STYLE_ROWS, TEXT_STYLE_TABLE};
 
 /// The custom property a bound `font` shorthand writes its style's
 /// `font-weight` or `line-height` to when that longhand is bound as well
@@ -926,10 +926,11 @@ static CORNER_MAP: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
 static CONTROL_SIZE_MAPS: std::sync::LazyLock<[String; 2]> = std::sync::LazyLock::new(|| {
     use exact_web::css::control_size::{font_size, touch_floor};
     let map = |value: fn(&str) -> Option<String>| {
-        let js = |size| value(size).map_or("null".into(), |v| format!("{v:?}"));
+        let js = |s| value(s).map_or("null".into(), |v| format!("{v:?}"));
         let sizes = StyleId::ControlSize.enum_names();
         let pairs: Vec<_> = sizes.iter().map(|s| format!("{s}:{}", js(s))).collect();
-        format!("v=>v==null?v:({{{}}})[v]??{}", pairs.join(","), js(""))
+        let (p, d) = (pairs.join(","), js(""));
+        format!(r#"v=>v==null?v:/^\s*(unset)?\s*$/i.test(v)?"initial":({{{p}}})[v]??{d}"#)
     };
     [
         map(|s| Some(font_size(s))),
@@ -1462,20 +1463,19 @@ pub(super) fn transition_map(entries: &str, press: bool, shift: bool) -> String 
 }
 
 /// The live offset and its CSS axes; `none` removes the composition selector.
-pub(crate) fn press_translation_writes() -> Vec<(String, String, Option<String>)> {
-    let valid = r#"v=>{const t=String(v??'').trim();return /^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:px|%)|[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?\d+)?)(?:\s+(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?(?:px|%)|[+-]?(?:0+(?:\.0+)?|\.0+)(?:e[+-]?\d+)?))?$/i.test(t)&&(typeof CSS==='undefined'||!CSS.supports||CSS.supports('translate',t))?t:null}"#;
+pub(crate) fn press_translation_writes(parts: &str) -> Vec<(String, String, Option<String>)> {
     let mut writes = vec![(
         "--exact-press-translate".into(),
         String::new(),
-        Some(valid.into()),
+        Some(format!(
+            "v=>{{const p={parts}(v);return p?p.join(' '):null}}"
+        )),
     )];
     for (i, axis) in ["x", "y"].iter().enumerate() {
         writes.push((
             format!("--exact-press-{axis}"),
             String::new(),
-            Some(format!(
-                "v=>{{const t=({valid})(v);return t?.split(/\\s+/)[{i}]??'0px'}}"
-            )),
+            Some(format!("v=>{parts}(v)?.[{i}]??'0px'")),
         ));
     }
     writes

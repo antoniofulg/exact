@@ -56,13 +56,28 @@ impl Collection {
         };
         let was = self.padding();
         // Before a first report the runner knew no padding to move.
-        let moved_down = if self.geometry.is_some() {
+        let delta_padding = if self.geometry.is_some() {
             padding[0] - was[0]
         } else {
             0.0
         };
+        let delta_covered = if self.geometry.is_some() {
+            self.covered[0] - self.last_covered[0]
+        } else {
+            0.0
+        };
+        // Leading D14 claim insets (`covered[0]`) keep the CSS offset where it was rather than
+        // shifting rows down as authored CSS padding does (LLP 1123 D14)
+        let moved_down = delta_padding - delta_covered;
         let mut anchor = capture(self, offset + moved_down)?;
+        if delta_covered != 0.0 && self.follows() && !index::SizeIndex::follows_end(&anchor) {
+            let old_end = capture(self, offset + delta_padding)?;
+            if index::SizeIndex::follows_end(&old_end) {
+                anchor = old_end;
+            }
+        }
         self.set_padding(padding);
+        self.last_covered = self.covered;
         if padding != was && self.follows() && !index::SizeIndex::follows_end(&anchor) {
             let at_new = capture(self, offset)?;
             if index::SizeIndex::follows_end(&at_new) {

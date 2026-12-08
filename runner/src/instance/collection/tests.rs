@@ -159,6 +159,8 @@ fn env_with<'a>(plan: &'a Plan, slots: &'a [Value], strings: &'a crate::vm::Stri
         traversal: None,
         lists: Some(&crate::instance::LISTS),
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         derives: &[],
         resources: (&[]).into(),

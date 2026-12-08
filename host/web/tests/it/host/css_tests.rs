@@ -654,7 +654,11 @@ fn explicit_clears_preserve_special_host_row_contracts() {
             "accent-color:unset;--exact-accent:unset;",
             false,
         ),
-        (ControlSize, "--exact-control-font-size:1rem;", false),
+        (
+            ControlSize,
+            "--exact-control-font-size:initial;--exact-touch-floor:initial;",
+            false,
+        ),
         (ExitAnimation, "", false),
         (RotateAxis, "", false),
         (SymbolRendering, "", true),

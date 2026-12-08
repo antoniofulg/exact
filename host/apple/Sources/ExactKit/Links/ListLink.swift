@@ -83,7 +83,8 @@ package protocol ListHosting: AnyObject {
     /// Where list `id`'s port stands before a change of its scroll view's frame, insets or offset (`portMoved`).
     func portMark(_ id: UInt32) -> ListPortMark?
     /// List `id`'s scroll view changed since `mark`, not by the reader: what the list holds of its offsets moves with it.
-    func portMoved(_ id: UInt32, since mark: ListPortMark)
+    /// Pass `offset` when the writer clamps `contentOffset` after the mark so `batchStart` tracks the unclamped position.
+    func portMoved(_ id: UInt32, since mark: ListPortMark, at offset: CGPoint?)
     /// What list `id` draws through of its scroll view's insets, on each edge.
     func drawnThrough(_ id: UInt32) -> UIEdgeInsets?
     func lastRequests() -> [UInt32: UInt64]
@@ -109,6 +110,7 @@ extension ListHosting {
     func gestureBegan(around view: @autoclosure () -> PlatformView?) { gestureBegan(around: view(), at: nil) }
     package func releaseInteractionLater() { releaseInteractionLater(ifCurrent: nil) }
     #if os(iOS) || os(tvOS)
+    package func portMoved(_ id: UInt32, since mark: ListPortMark) { portMoved(id, since: mark, at: nil) }
     package func invalidatePresent(_ batch: Batch) {}
     #endif
 }
@@ -166,7 +168,7 @@ final class NoLists: ListHosting {
     func readerMoves(_ id: UInt32) {}
     func watchContacts(in port: UIView) -> UIGestureRecognizer { UIGestureRecognizer() }
     func portMark(_ id: UInt32) -> ListPortMark? { nil }
-    func portMoved(_ id: UInt32, since mark: ListPortMark) {}
+    func portMoved(_ id: UInt32, since mark: ListPortMark, at offset: CGPoint?) {}
     func drawnThrough(_ id: UInt32) -> UIEdgeInsets? { nil }
     func lastRequests() -> [UInt32: UInt64] { [:] }
     func lastRequest(_ id: UInt32) -> UInt64 { 0 }

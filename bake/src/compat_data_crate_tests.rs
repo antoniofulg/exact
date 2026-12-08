@@ -151,6 +151,7 @@ fn a_path_dependency_outside_the_workspace_is_identity() {
     krate(&root.join("enabled"), "enabled", "");
     let names: Vec<_> = super::super::path_crates(&dir.join("data"))
         .unwrap()
+        .0
         .into_iter()
         .map(|(name, _)| name)
         .collect();
@@ -193,7 +194,7 @@ fn tree_identity_uses_slash_joined_utf8_byte_order() {
     std::fs::write(data.join("src/mod/sub.rs"), "pub const SUB: u8 = 4;\n").unwrap();
 
     let compat_tree = inputs(&dir)["dataCrate"]["tree"].clone();
-    let (digest, files) = super::super::tree_identity(&data).unwrap();
+    let (digest, files) = super::super::tree_identity(&data, None).unwrap();
     let names: Vec<&str> = files.iter().map(|(name, _)| name.as_str()).collect();
     // `-` (0x2d) and `.` (0x2e) precede `/` (0x2f) in UTF-8 bytes, reversing
     // component-wise `PathBuf` order for `a-b` vs `a/` and `mod.rs` vs `mod/`.

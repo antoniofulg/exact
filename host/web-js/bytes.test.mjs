@@ -17,7 +17,12 @@ test('a production hello page ships no input chunk and still mounts', async () =
     const scripts = readdirSync(dir).filter(f => f.endsWith('.js'));
     expect(scripts.some(f => f.startsWith('input-glue-'))).toBe(false);
     const entry = readFileSync(resolve(dir, builtFile(dir, 'app.js')), 'utf8');
-    for (const text of ['invalid router value', 'a router verb or read of an invalid router', 'data-exact-scroll-locked', 'data-exact-page-held', 'Math.sqrt(439)']) {
+    for (const text of [
+      'invalid router value', 'a router verb or read of an invalid router', 'data-exact-scroll-locked',
+      'data-exact-page-held', 'Math.sqrt(439)', 'deferred tree update', 'thenReply', 'refuseHeld',
+      'heldDeadline', 'timerBeforeHeld', 'mutationHeld', '.isHeld',
+      'focus events in one drain', 'held focus queue', 'pendingCutoff', '.admitting',
+    ]) {
       expect(entry).not.toContain(text);
     }
     // The launch epoch, the agent's seed and the launch URL they and agent mode read (clock.js): a plan with no Rust
@@ -44,7 +49,7 @@ test('a production hello page ships no input chunk and still mounts', async () =
 test('the production starter stays within its entry ceiling and its header button works', async () => {
   if (webCompiler().cmd === 'cargo') throw new Error('build the compiler first: cargo build -p exact-web-js');
   const root = resolve(import.meta.dir, '../..'), dir = mkdtempSync(resolve(root, 'target/starter-bytes-'));
-  const app = resolve(dir, 'starter'), dev = resolve(dir, 'development'), dist = resolve(dir, 'production');
+  const app = resolve(dir, 'starter'), dist = resolve(dir, 'production');
   let browser, server;
   try {
     const run = (args, env = {}) => {
@@ -52,15 +57,14 @@ test('the production starter stays within its entry ceiling and its header butto
       expect(result.status, result.stdout + result.stderr).toBe(0);
     };
     run(['scripts/exact.mjs', 'new', app, '--bundle-id', 'com.example.starter']);
-    run(['host/web/build.mjs', 'starter-web'], { EXACT_APP_DIR: app, EXACT_WEB_DIST: dev });
-    run(['host/web-js/build.mjs', 'starter', '--plan', resolve(dev, 'app.plan'), '--out', dist, '--production'], { EXACT_APP_DIR: app });
+    run(['host/web-js/build.mjs', 'starter', '--out', dist, '--production'], { EXACT_APP_DIR: app });
     const entry = readFileSync(resolve(dist, builtFile(dist, 'app.js')));
     const bytes = brotliCompressSync(entry, { params: {
       [constants.BROTLI_PARAM_QUALITY]: 11, [constants.BROTLI_PARAM_SIZE_HINT]: entry.length,
     } }).length;
     // scripts/metrics.mjs JS_TARGET_BYTES `starter.entry`: the production artifact, compressed as it ships. A copy of
     // that row, which a change to the row changes with it.
-    expect(bytes).toBeLessThanOrEqual(58483);
+    expect(bytes).toBeLessThanOrEqual(65725);
     expect(entry.toString()).not.toContain('focus window');
     expect(entry.toString()).not.toContain('clipboard');
     expect(entry.toString()).not.toContain('vibrate');

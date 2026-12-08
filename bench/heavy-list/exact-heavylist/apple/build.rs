@@ -25,6 +25,11 @@ fn main() {
     let source = exact_heavylist_data::Heavy::default();
     let compat = exact_bake::compatibility_id(&app_dir, platform, &target, &manifest, Some(source.grants()), exact_bake::hands_out_work!(source))
         .unwrap_or_else(|e| panic!("compatibility id: {e}"));
+    let linked = exact_bake::apple_link(&compat, "exact_apple");
     std::fs::write(out_dir.join("compat.json"), compat.to_json()).unwrap();
+    std::fs::write(out_dir.join("linked.rs"), linked).unwrap();
+    let fold = contract::fold_service(&compat.inputs);
+    let svc = format!("exact_apple_painted::Services::default(){fold}\n");
+    std::fs::write(out_dir.join("painted_services.rs"), svc).unwrap();
     assert_eq!(compat.inputs["store"]["L"], "0", "app.json deploy.store must stay 0 (no update store)");
 }

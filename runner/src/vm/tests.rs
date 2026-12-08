@@ -18,6 +18,8 @@ fn run_reusing(body: Asm, scratch: &mut Scratch) -> Result<Outcome, Trap> {
         traversal: None,
         lists: None,
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         slots: &[],
         derives: &[],
@@ -209,6 +211,8 @@ fn a_shared_string_counts_its_bytes_in_every_place() {
         traversal: None,
         lists: None,
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         slots: &[],
         derives: &[],
@@ -434,6 +438,8 @@ fn join_takes_a_step_per_item() {
             traversal: None,
             lists: None,
             format: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fold_accents: None,
             geometry: None,
             slots: &[],
             derives: &[],
@@ -512,6 +518,8 @@ fn machine_refuses_call_fn_as_malformed() {
         traversal: None,
         lists: None,
         format: None,
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: None,
         slots: &[],
         derives: &[],

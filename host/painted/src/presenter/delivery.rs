@@ -237,6 +237,7 @@ impl<D: DataSource> Presenter<D> {
                         self.viewport.1,
                         Some(carried),
                         Some(delivery.clone()),
+                        self.fold_accents,
                     )
                 },
             )?;
@@ -521,6 +522,7 @@ impl<D: DataSource> Presenter<D> {
             crate::delivery::within_linked(
                 &candidate.plan,
                 pair.as_ref().map(|pair| pair.receipt.as_str()),
+                Some((&candidate.assets, candidate.names.as_slice())),
                 &self.compat,
             )
             .map_err(HostError::Unlinked)?;
@@ -569,6 +571,7 @@ impl<D: DataSource> Presenter<D> {
                         self.viewport.1,
                         Some(&carried),
                         Some(delivery),
+                        self.fold_accents,
                     )
                 },
             )?;
@@ -606,7 +609,10 @@ impl<D: DataSource> Presenter<D> {
             let faults = self.host.runner().faults().clone();
             host.install_presence();
             self.host = host;
-            self.host.runner_mut().share_faults(&faults);
+            match carried.fault_snapshot() {
+                Some(snap) => self.host.runner_mut().share_faults_spent(&faults, &snap),
+                None => self.host.runner_mut().share_faults(&faults),
+            }
             // The old executor lets go of everything, then says which uploads had
             // begun to go out; the rest never left (LLP 1016.000 D10).
             self.executor.forget(|_| false);
@@ -618,14 +624,14 @@ impl<D: DataSource> Presenter<D> {
             images.fit(self.viewport, self.brush.scale);
             self.images = images;
             self.drain_image_journal();
+            self.text = text.clone();
+            self.brush.text = text;
             self.replaced();
             if self.display.new_session() {
                 self.painted = false;
             }
             self.activation_failed = None;
             self.module = module;
-            self.text = text.clone();
-            self.brush.text = text;
             self.restore_focus(kept);
             self.pointer = None;
             // The reader opens sounds, videos and pages by path: it resolves
@@ -905,6 +911,234 @@ component App
             assert!(p.host.kernel().epoch() > epoch);
             assert_eq!(pixel(&mut p), (0, 0, 255));
         }
+    }
+
+    fn widget_plan(kind: &str, family: &str, expr: &str) -> Vec<u8> {
+        let manifest = contract::Manifest {
+            json: serde_json::json!({
+                "widgets": [{
+                    "kind": kind,
+                    "component": "W",
+                    "props": "WProps",
+                    "refresh": "refreshW",
+                    "families": [family],
+                    "title": kind,
+                    "description": kind,
+                    "preview": { "label": "CALÉ" }
+                }]
+            }),
+            id: "test.painted.widget.admission".into(),
+            name: "WidgetAdmission".into(),
+            declared: true,
+        };
+        let widget = manifest.widgets().unwrap().remove(0);
+        let source = format!(
+            "shape WProps\n  label: string\n\ncomponent W\n  props\n    label: string\n  view\n    text {expr}\n"
+        );
+        contract::snapshot::compile(&source, &widget)
+            .unwrap()
+            .encode()
+    }
+
+    struct StagedAssets {
+        plan: Arc<[u8]>,
+        files: std::collections::BTreeMap<String, Arc<[u8]>>,
+        commits: Arc<std::sync::atomic::AtomicUsize>,
+        refused: Arc<std::sync::Mutex<Option<(u64, String)>>>,
+    }
+
+    impl Store for StagedAssets {
+        fn prepare_selected(&mut self) -> Option<Selection> {
+            None
+        }
+        fn boot_started(&mut self) {}
+        fn entry_refused(&mut self, _: &str, _: &str) {}
+        fn selection_corrupt(&mut self, _: &str) {}
+        fn boot_succeeded(&mut self) {}
+        fn take_note(&mut self) -> Option<String> {
+            None
+        }
+        #[cfg(unix)]
+        fn fd(&self) -> std::os::unix::io::RawFd {
+            -1
+        }
+        fn check(&self, _: fn()) -> bool {
+            false
+        }
+        fn take_line(&mut self) -> Option<String> {
+            None
+        }
+        fn prepare_activation(&self) -> Result<Option<Selection>, String> {
+            let files = self.files.clone();
+            let names = files.keys().cloned().collect();
+            Ok(Some(Selection {
+                entry: Some("widget-candidate".into()),
+                seq: 2,
+                plan: self.plan.clone(),
+                assets: Arc::new(move |name| Ok(files.get(name).cloned())),
+                names,
+                dir: None,
+                verify_assets: Box::new(|| Ok(())),
+            }))
+        }
+        fn commit_activation(&mut self, entry: Option<String>, seq: u64) -> Result<(), String> {
+            assert_eq!(entry.as_deref(), Some("widget-candidate"));
+            assert_eq!(seq, 2);
+            self.commits
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+        fn activation_refused(&mut self, seq: u64, why: &str) {
+            *self.refused.lock().unwrap() = Some((seq, why.to_owned()));
+        }
+        fn staged_stream_into(&self, _: &mut exact_runner::Delivery) {}
+        fn status_into(&self, _: &mut exact_runner::Delivery) {}
+    }
+
+    #[test]
+    fn android_activation_enforces_fold_accents_on_declared_widget_plans() {
+        let old = crate::test_plan("component App\n  view\n    text \"old\"\n");
+        let plain_candidate = crate::test_plan("component App\n  view\n    text \"new\"\n");
+        let home_fold = widget_plan("home", "systemSmall", "foldAccents(label.toLowerCase())");
+        let summary_lower = widget_plan("summary", "systemSmall", "label.toLowerCase()");
+        let accessory_fold = widget_plan("accessory", "accessoryCircular", "foldAccents(label)");
+        let widgets_json = |kind: &str, family: &str| {
+            serde_json::json!([{ "kind": kind, "families": [family] }])
+                .to_string()
+                .into_bytes()
+        };
+        let run = |compat: &str, files: &[(&str, &[u8])]| {
+            let (mut p, error) = Presenter::boot_with(
+                &old,
+                (),
+                (200., 200.),
+                1.,
+                PathBuf::new(),
+                PainterChoice::Cpu,
+            )
+            .unwrap();
+            assert!(error.is_none(), "{error:?}");
+            p.compat = compat.into();
+            let commits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let refused = Arc::new(std::sync::Mutex::new(None));
+            let map = files
+                .iter()
+                .map(|(name, bytes)| ((*name).to_owned(), Arc::from(*bytes)))
+                .collect();
+            p.set_updates(Some(Box::new(StagedAssets {
+                plan: plain_candidate.clone().into(),
+                files: map,
+                commits: commits.clone(),
+                refused: refused.clone(),
+            })));
+            let result = p.activate_update(());
+            let tree = p.host.agent(r#"{"op":"tree"}"#);
+            let refused = refused.lock().unwrap().clone();
+            (
+                result,
+                commits.load(std::sync::atomic::Ordering::SeqCst),
+                refused,
+                tree,
+            )
+        };
+
+        let compat_with_widget = |uses: &[&str], kind: &str, family: &str| {
+            serde_json::json!({
+                "inputs": {
+                    "androidLinked": { "uses": uses, "extensions": [], "permissions": [] },
+                    "widgets": [{ "kind": kind, "families": [family] }]
+                }
+            })
+            .to_string()
+        };
+        let compat_without_widget = |uses: &[&str]| {
+            serde_json::json!({
+                "inputs": {
+                    "androidLinked": { "uses": uses, "extensions": [], "permissions": [] }
+                }
+            })
+            .to_string()
+        };
+        let home_reg = widgets_json("home", "systemSmall");
+        let summary_reg = widgets_json("summary", "systemSmall");
+        let accessory_reg = widgets_json("accessory", "accessoryCircular");
+
+        // Declared via compat.inputs.widgets, via plans/widgets.json, or both: refused without fold_accents.
+        for (label, compat, files) in [
+            (
+                "both",
+                compat_with_widget(&["documents"], "home", "systemSmall"),
+                vec![
+                    ("plans/widgets.json", home_reg.as_slice()),
+                    ("plans/home.plan", home_fold.as_slice()),
+                ],
+            ),
+            (
+                "compat-only",
+                compat_with_widget(&["documents"], "home", "systemSmall"),
+                vec![("plans/home.plan", home_fold.as_slice())],
+            ),
+            (
+                "registry-only",
+                compat_without_widget(&["documents"]),
+                vec![
+                    ("plans/widgets.json", home_reg.as_slice()),
+                    ("plans/home.plan", home_fold.as_slice()),
+                ],
+            ),
+        ] {
+            let (result, commits, refused, tree) = run(&compat, &files);
+            assert!(
+                matches!(result, Err(HostError::Unlinked(ref e)) if e.contains("fold_accents")),
+                "{label}: {result:?}"
+            );
+            assert_eq!(commits, 0, "{label}");
+            assert!(
+                refused
+                    .as_ref()
+                    .is_some_and(|(seq, why)| *seq == 2 && why.contains("fold_accents")),
+                "{label}: {refused:?}"
+            );
+            assert!(
+                tree.contains("old") && !tree.contains("new"),
+                "{label}: {tree}"
+            );
+        }
+
+        // Admitted when androidLinked includes fold_accents.
+        let (result, commits, refused, tree) = run(
+            &compat_with_widget(&["documents", "fold_accents"], "home", "systemSmall"),
+            &[
+                ("plans/widgets.json", home_reg.as_slice()),
+                ("plans/home.plan", home_fold.as_slice()),
+            ],
+        );
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        assert_eq!(commits, 1);
+        assert!(refused.is_none());
+        assert!(tree.contains("new") && !tree.contains("old"), "{tree}");
+
+        // A systemSmall widget using only text_transform (no foldAccents) is admitted without text_transform.
+        let (result, commits, _, _) = run(
+            &compat_with_widget(&["documents"], "summary", "systemSmall"),
+            &[
+                ("plans/widgets.json", summary_reg.as_slice()),
+                ("plans/summary.plan", summary_lower.as_slice()),
+            ],
+        );
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        assert_eq!(commits, 1);
+
+        // An iOS-only accessory widget calling foldAccents does not block Android activation.
+        let (result, commits, _, _) = run(
+            &compat_with_widget(&["documents"], "accessory", "accessoryCircular"),
+            &[
+                ("plans/widgets.json", accessory_reg.as_slice()),
+                ("plans/accessory.plan", accessory_fold.as_slice()),
+            ],
+        );
+        assert!(matches!(result, Ok(true)), "{result:?}");
+        assert_eq!(commits, 1);
     }
 }
 

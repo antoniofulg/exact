@@ -300,7 +300,8 @@ impl CollectionFeedback {
     /// focus and interaction (zero means none), f64 velocity, u32 limit
     /// (`u32::MAX` means none), u32 flags (bit 0: an ancestor list is
     /// moving; bit 1: build only; bit 2: retire only; bit 3: lean; bit 4: a glimpse; bit 5: the reader is scrolling;
-    /// bit 6: a gesture since the request; bit 7: a smooth correction animates; bit 8: a view offset follows the rows),
+    /// bit 6: a gesture since the request; bit 7: a smooth correction animates; bit 8: a view offset follows the rows;
+    /// bit 9: deep fill; bit 10: a scroll of the person's act),
     /// u32 count, then count × (u32 wrapper, u64 epoch, f64 size), then
     /// the optional f64 actual view offset.
     /// Main and cross are the list's axes. No keys, strings, or JSON parsing.
@@ -338,7 +339,8 @@ impl CollectionFeedback {
                 | u32::from(fill.scrolling) << 5
                 | u32::from(fill.gesture) << 6
                 | u32::from(fill.animating) << 7
-                | u32::from(fill.view_offset.is_some()) << 8,
+                | u32::from(fill.view_offset.is_some()) << 8
+                | u32::from(fill.act) << 10,
         );
         w.u32(
             self.measurements
@@ -392,7 +394,7 @@ impl CollectionFeedback {
             let limit = r.u32()?;
             let flags = r.u32()?;
             // A glimpse is built where it applies, and bounded.
-            if flags > 1023
+            if flags > 2047
                 || flags & 6 == 6
                 || (flags & 16 != 0 && (flags & 2 != 0 || limit == u32::MAX))
             {
@@ -414,7 +416,7 @@ impl CollectionFeedback {
                 gesture: flags & 64 != 0,
                 animating: flags & 128 != 0,
                 view_offset: None,
-                act: false,
+                act: flags & 1024 != 0,
                 continue_visible: false,
             };
             let count = r.u32()? as usize;

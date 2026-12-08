@@ -1,6 +1,6 @@
 use super::*;
 use crate::{observe, oracle::Oracle, script};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -14,7 +14,8 @@ fn a_suggested_child_frame_includes_writes_from_unobserved_instances() {
     let file = root().join("semantics/corpus/properties/child-actions.contract");
     let source = std::fs::read_to_string(&file).unwrap();
     let plan = contract::compile_path(&file).unwrap();
-    let mut suggestions = Suggestions::new(&plan, &file).unwrap();
+    let (program, expanded) = contract::property_program(&file).unwrap();
+    let mut suggestions = Suggestions::new(&plan, &program, &expanded);
     let test = contract::tests("test \"visit only the first counter\"\n  tap \"a\"\n  tap \"a\"\n")
         .unwrap()
         .remove(0);
@@ -25,7 +26,7 @@ fn a_suggested_child_frame_includes_writes_from_unobserved_instances() {
         &script.case.events,
     );
     suggestions.observe(&lines);
-    let (blocks, _) = suggestions.blocks(&[], &file).unwrap();
+    let (blocks, _) = suggestions.blocks(&[], &program, &expanded).unwrap();
     let frames: Vec<_> = blocks
         .iter()
         .filter(|s| s.starts_with("after \""))
@@ -44,7 +45,7 @@ fn a_suggested_child_frame_includes_writes_from_unobserved_instances() {
         &std::fs::read_to_string(file.with_extension("test.contract")).unwrap(),
     )
     .unwrap();
-    let (remaining, _) = suggestions.blocks(&authored, &file).unwrap();
+    let (remaining, _) = suggestions.blocks(&authored, &program, &expanded).unwrap();
     assert!(
         !remaining
             .iter()
@@ -67,7 +68,8 @@ fn unreached_corpus_writes_filter_or_widen_observed_candidates() {
         ));
         let source = std::fs::read_to_string(&file).unwrap();
         let plan = contract::compile_path(&file).unwrap();
-        let mut suggestions = Suggestions::new(&plan, &file).unwrap();
+        let (program, expanded) = contract::property_program(&file).unwrap();
+        let mut suggestions = Suggestions::new(&plan, &program, &expanded);
         for t in contract::tests(&source).unwrap() {
             let s = script::test_case(
                 &file.display().to_string(),
@@ -89,7 +91,7 @@ fn unreached_corpus_writes_filter_or_widen_observed_candidates() {
             before.lines().any(|l| l.trim() == false_line),
             "{fixture}: {before}"
         );
-        let (blocks, receipt) = suggestions.blocks(&[], &file).unwrap();
+        let (blocks, receipt) = suggestions.blocks(&[], &program, &expanded).unwrap();
         let after = blocks.join("\n");
         assert!(
             !after.lines().any(|l| l.trim() == false_line),
@@ -125,7 +127,9 @@ fn none_of_the_twelve_false_d6_blocks_can_print() {
     ];
     for (app, candidate, widened) in cases {
         let file = root().join(format!("apps/{app}/app.contract"));
-        let (blocks, receipt) = check_blocks(vec![candidate.into()], &[], &file).unwrap();
+        let (program, expanded) = contract::property_program(&file).unwrap();
+        let (blocks, receipt) =
+            check_blocks(vec![candidate.into()], &[], &program, &expanded).unwrap();
         let original = contract::properties(candidate).unwrap().remove(0);
         assert!(
             !blocks
@@ -180,7 +184,8 @@ fn the_eighteen_kept_blocks_survive_without_existing_property_suppression() {
                                 || p.name == "bpm is a whole number"
                         })
                         .collect();
-                    let checks = contract::check_suggestions_path(&file, &kept).unwrap();
+                    let (program, expanded) = contract::property_program(&file).unwrap();
+                    let checks = contract::check_suggestions(&program, &expanded, &kept).unwrap();
                     for (p, check) in kept.iter().zip(&checks) {
                         assert_eq!(
                             *check,
@@ -191,7 +196,7 @@ fn the_eighteen_kept_blocks_survive_without_existing_property_suppression() {
                     }
                     let source = std::fs::read_to_string(&file).unwrap();
                     let plan = contract::compile_path(&file).unwrap();
-                    let mut suggestions = Suggestions::new(&plan, &file).unwrap();
+                    let mut suggestions = Suggestions::new(&plan, &program, &expanded);
                     let mut scripted = Vec::new();
                     let mut authored = Vec::new();
                     let mut test_files: Vec<_> = std::fs::read_dir(file.parent().unwrap())
@@ -261,7 +266,7 @@ fn the_eighteen_kept_blocks_survive_without_existing_property_suppression() {
                         );
                         suggestions.observe(&walk.observation);
                     }
-                    let (blocks, _) = suggestions.blocks(&[], &file).unwrap();
+                    let (blocks, _) = suggestions.blocks(&[], &program, &expanded).unwrap();
                     let printed = contract::properties(&blocks.join("\n")).unwrap();
                     for p in &kept {
                         assert!(

@@ -84,9 +84,12 @@ for returning to the block modes.
 
 On macOS and the web, use the usual bold/italic and undo/redo shortcuts.
 Normal copy preserves Markdown; ⌘⇧C on macOS or Mod-Shift-C on the web copies
-plain text. iOS exposes Copy Plain Text in its edit menu. Native editors keep
-all syntax visible at normal width, dimming inactive markers. The web editor
-hides syntax (WYSIWYG), with its rules in `markdown/editor/`. These are fixed-height
+plain text. iOS exposes Copy Plain Text in its edit menu. Apple editors hide
+link destinations and the syntax of blocks the selection does not touch (hiding
+all of it without focus), showing the touched blocks' marks dimmed while
+keeping fence lines, bullets, dividers and ordered numbers as source; Linux,
+Windows and Android editors show the source. The web editor hides syntax
+(WYSIWYG), with its rules in `markdown/editor/`. These are fixed-height
 editor demonstrations; phone input ergonomics and intrinsic sizing still
 need separate proof.
 

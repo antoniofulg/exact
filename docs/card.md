@@ -17,6 +17,7 @@ text.endsWith(suffix) -> bool
 xs.filter(x => bool) -> T[]
 first(xs) -> option<T>
 xs.flat() -> T[]
+foldAccents(text) -> string  (strip accents for matching)
 formatDate(msOrDayKey, offset, "medium"|"month-year"|"month-day"|"iso") -> string
 formatDay(then, now, offset, "day"|"day-time"|"list"|"section") -> string  (Today)
 formatDecimal(units, digits) -> string  (cents to "12.34"; literal digits)

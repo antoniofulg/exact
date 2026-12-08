@@ -331,7 +331,7 @@ impl<D: DataSource> Presenter<D> {
                 && self.host.route_visibility(id) == (false, false)
                 && self.display.allows(kernel, id)
         });
-        let active_modal = self.alerts.iter().rev().find(|a| a.modal).map(|a| a.key);
+        let active_modal = self.alerts.iter().rposition(|a| a.modal);
         let in_aria_modal = |id: ViewId| {
             modal.is_none_or(|m| {
                 let mut at = Some(id);
@@ -351,7 +351,10 @@ impl<D: DataSource> Presenter<D> {
             .filter(|(_, a)| !a.modal)
             .filter_map(|(i, a)| {
                 let id = kernel.node_by_key(a.key)?.id;
-                let within_dialog = active_modal.is_none_or(|mk| self.open_holds_key(mk, id));
+                let within_dialog = active_modal.is_none_or(|mp| {
+                    self.open_holds_key(self.alerts[mp].key, id)
+                        || (i > mp && self.alert_stack(a) == Some(exact_kernel::PopoverKind::Hint))
+                });
                 (within_dialog && in_aria_modal(id))
                     .then(|| (i + 1, a.key, !self.manual_popover(a)))
             })

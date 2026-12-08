@@ -50,6 +50,7 @@ import { LAYER, MASKABLE, iconBackgroundOverride, writeIconBackground } from './
 import { packageStaticTrees } from '../host/web/serve.mjs';
 import { takeLock } from '../host/web/build-lock.mjs';
 import { applyScaledBuildJobs, withSlotSync } from './build-slots.mjs';
+import { stringifyExactJson } from './deploy-signing.mjs';
 
 /** The oldest Android the binary runs on (the NDK's clang wrapper names it). */
 const API = ANDROID_MIN_API;
@@ -1180,12 +1181,13 @@ function assembleApk(app, env, profile, writeLocks, bundle, abis, dirs, androidP
     sources: [...icons.files, ...launch.files] }) + '\n');
   // What its bake inlined of each setting (LLP 1153 D4), bound to the APK, for a drive to compare with their sources.
   recordBuiltSettings(apk, app, out);
-  for (const receipt of bakes) {
-    const path = resolve(bakeOutput(app, env), `android-${receipt.compat.target}.build.json`);
-    writeFileSync(`${path}.${process.pid}.tmp`, JSON.stringify(receipt) + '\n');
-    renameSync(`${path}.${process.pid}.tmp`, path);
-  }
+  writeAndroidBuildReceipts(app, env, bakes);
   return apk;
+}
+/** Write Android's `.build.json` receipts preserving exact JSON numbers (e.g. `1.0`). */
+export function writeAndroidBuildReceipts(app, env, bakes) {
+  const dir = bakeOutput(app, env); mkdirSync(dir, { recursive: true });
+  for (const r of bakes) { const p = resolve(dir, `android-${r.compat.target}.build.json`); writeFileSync(`${p}.${process.pid}.tmp`, `${stringifyExactJson(r)}\n`); renameSync(`${p}.${process.pid}.tmp`, p); }
 }
 
 /** Where to run the lock-writing command, through the app's launcher or this repository. */
@@ -1325,7 +1327,7 @@ export function extensionArgs(app, out, config, bound, firebase, development) {
   // The App Links `handle_links` claims (LLP 1038 D8), its https auth callbacks excluded.
   const links = androidLinkFilters(app.manifest, callbacks);
   for (const note of androidLinkNotes(app.manifest, links, { callbacks, signsIn: !!reach?.auth?.sessions || callbacks.some((c) => c.startsWith('https:')) })) console.warn(`${app.name}: ${note}`);
-  const fragment = withAuthCallbacks(withAppLinks(withProtocolHandlers(withMetaData(manifestFragment(bound, { appQueries: app.manifest?.host?.android?.queries, appRemoveProviders: app.manifest?.host?.android?.removeProviders, appCallbacks: app.manifest?.host?.android?.callbacks, applicationId: androidPackageId(app.manifest ?? { app }), privacyPolicy: app.manifest?.privacy_policy ?? null }), [...configMetaData(config), ...(androidShareActivity(app.manifest?.share_target) ?? []), ...(notify ? CHANNELS_RECEIVER : [])]), app.manifest, !development), links), callbacks), fragmentFile = resolve(apkDirs(app).app, 'manifest-fragment.xml');
+  const fragment = withAuthCallbacks(withAppLinks(withProtocolHandlers(withMetaData(manifestFragment(bound, { appQueries: app.manifest?.host?.android?.queries, appRemoveProviders: app.manifest?.host?.android?.removeProviders, appCallbacks: app.manifest?.host?.android?.callbacks, applicationId: androidPackageId(app.manifest ?? { app }), privacyPolicy: app.manifest?.privacy_policy ?? null }), [...configMetaData(config), ...(androidShareActivity(app.manifest?.share_target) ?? []), ...(notify ? CHANNELS_RECEIVER : [])]), app.manifest, !development), links), callbacks, app.manifest), fragmentFile = resolve(apkDirs(app).app, 'manifest-fragment.xml');
   rmSync(fragmentFile, { force: true });
   if (fragment) { mkdirSync(dirname(fragmentFile), { recursive: true }); writeFileSync(fragmentFile, fragment); }
   return [...(bound.length ? [`-PextensionDirs=${[...bound.flatMap((b) => b.dirs), generated].join(',')}`] : []), ...(permissions.length ? [`-Ppermissions=${permissions.join(',')}`] : []),

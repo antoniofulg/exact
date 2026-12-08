@@ -27,6 +27,8 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
     interface Host {
         /** Move [s] by ([dx], [dy]) px as the reader's drag, within its travel. */
         fun pan(s: Scrolling.Scroller, dx: Float, dy: Float)
+        /** Bring [s]'s cached pixel coordinates up to the current display density before reading them. */
+        fun rescale(s: Scrolling.Scroller)
         /** [f], a call that tells exact2, on its thread behind the moves sent before. */
         fun tell(f: () -> Unit)
         /** The touch is this one's: a drag [Scrolling] had ends where it is, and nothing more of the touch is its.
@@ -87,7 +89,8 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
                 val begin = { Native.zoom(s.id, 0, 1f, 0f, 0f, 0f, 0f) }
                 if (panning) {
                     panning = false
-                    val (x, y) = s.at(true) to s.at(false)
+                    host.rescale(s)
+        val (x, y) = s.at(true) to s.at(false)
                     host.tell { begin(); Native.scrollDrag(s.id, true, 0f, 0f, true, x, y, false) }
                 } else take(d.focusX, d.focusY, begin)
             }
@@ -127,13 +130,13 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
     /**
      * A touch came down at [e] ([Scrolling.answered]): over [s], the innermost zoomable scroller under it, or none.
      * [taps]: a double tap there zooms it; [pans]: a drag from there is its pan, the scroller being the innermost one
-     * under the touch, able to move, and no gesture of exact2's claiming the drag.
+     * under the touch and able to move.
      */
     fun down(e: MotionEvent, s: Scrolling.Scroller?, taps: Boolean, pans: Boolean) {
         target = s; this.taps = taps; this.pans = pans || (caught && s != null)
         owns = caught && s != null; panning = false; panAfter = false
         scaling = false; scaled = false; doubled = false
-        pointer = e.getPointerId(0); tool = e.getToolType(0)
+        pointer = e.getPointerId(0); tool = e.tool(0)
         downX = e.x; downY = e.y; lastX = e.x; lastY = e.y
         tracker?.recycle()
         tracker = VelocityTracker.obtain().also { it.addMovement(e) }
@@ -153,7 +156,8 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
 
     /** [e], an event after the touch's down: whether it is this one's. [disallowPan] holds off single-finger
      * panning while a hosted view keeps its drag ([Contacts]). */
-    fun touch(e: MotionEvent, disallowPan: Boolean = false): Boolean {
+    fun touch(e: MotionEvent, disallowPan: Boolean, freePan: Boolean,
+        beforeCrossing: ((Int) -> Unit)?): Boolean {
         if (target == null) return false
         tracker?.addMovement(e)
         toScale(e)
@@ -164,18 +168,18 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
                 if (!panning && disallowPan) return false
                 val i = e.findPointerIndex(pointer).takeIf { it >= 0 } ?: 0.also { pointer = e.getPointerId(0) }
                 val x = e.getX(i); val y = e.getY(i)
-                if (!panning && pans && !doubled && (owns || hypot(x - downX, y - downY) > slop)) {
-                    take(x, y)
-                    beginPan(x, y)
+                val admitted = owns || freePan && travels(true) && travels(false) && hypot(x - downX, y - downY) > slop
+                if (!panning && pans && !doubled && admitted) {
+                    if (!owns) {
+                        beforeCrossing?.invoke(e.historySize)
+                        if (view.natives?.keeps == true) return false
+                    }
+                    startPan(x, y)
                 } else if (panAfter && target!!.let { it.minX < 0f || it.minY < 0f || it.maxX > 0f || it.maxY > 0f }) {
                     panAfter = false
                     beginPan(lastX, lastY)
                 }
-                if (panning) {
-                    val s = target!!
-                    host.pan(s, lastX - x, lastY - y)
-                    lastX = x; lastY = y
-                }
+                if (panning) movePan(x, y)
             }
             MotionEvent.ACTION_POINTER_UP -> {
                 // A finger lifts and one still down is followed, from where it is.
@@ -203,6 +207,27 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
             }
         }
         return owns
+    }
+
+    private fun travels(sideways: Boolean) = target?.let { it.end(sideways) > it.start(sideways) } == true
+
+    /** A zero-travel axis may still take an ordinary drag for pull-to-refresh. */
+    fun panAtCrossing(e: MotionEvent, i: Int, c: Crossing): Boolean {
+        if (!pans || doubled || e.pointerCount != 1 || !travels(c.sideways)) return false
+        val h = c.sampleIndex
+        startPan(e.sampleX(i, h), e.sampleY(i, h))
+        for (sample in h + 1..e.historySize) movePan(e.sampleX(i, sample), e.sampleY(i, sample))
+        return true
+    }
+
+    private fun startPan(x: Float, y: Float) {
+        take(x, y)
+        beginPan(x, y)
+    }
+
+    private fun movePan(x: Float, y: Float) {
+        host.pan(checkNotNull(target), lastX - x, lastY - y)
+        lastX = x; lastY = y
     }
 
     /** [e] to the scale detector. A finger added to or lifted from a pinch of three or more ends its scale and begins
@@ -240,6 +265,7 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
             flung = s
             frames.postFrameCallback(flinger)
         }
+        host.rescale(s)
         val restX = s.at(true) + if (flings) fling.finalX.toFloat() else 0f
         val restY = s.at(false) + if (flings) fling.finalY.toFloat() else 0f
         host.tell { Native.scrollDrag(s.id, true, vx, vy, true, restX, restY, flings) }
@@ -268,6 +294,7 @@ internal class Zooming(private val view: ExactView, private val host: Host) {
         if (!fling.computeScrollOffset()) { halt(); view.timerReport(); return@FrameCallback }
         val dx = (fling.currX - flingX).toFloat(); val dy = (fling.currY - flingY).toFloat()
         flingX = fling.currX; flingY = fling.currY
+        host.rescale(s)
         val (x, y) = s.at(true) to s.at(false)
         host.pan(s, dx, dy)
         // At its ends it goes no further.

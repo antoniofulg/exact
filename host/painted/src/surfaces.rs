@@ -59,6 +59,10 @@ struct Abi {
     library: Library,
     #[cfg(target_os = "android")]
     host_frame: Option<unsafe extern "C" fn(f64, f64, f64, u32)>,
+    /// The address its pages are registered for release by
+    /// (`android::release_module_pages_too`), unregistered before it closes.
+    #[cfg(target_os = "android")]
+    pages: Option<usize>,
     output_error: std::cell::RefCell<Option<String>>,
     rendered: bool,
     device_loaded: bool,
@@ -130,6 +134,8 @@ impl Abi {
             host_frame: unsafe { library.get(b"gpu_host_frame") }
                 .ok()
                 .map(|symbol| *symbol),
+            #[cfg(target_os = "android")]
+            pages: None,
             library,
             output_error: Default::default(),
             shaders: Default::default(),
@@ -207,11 +213,11 @@ impl Abi {
                     }
                 }
             }
-            // Its pages go with the app's own once boot is done (it stays
-            // loaded while this host lives).
+            // Its pages go with the app's own once boot is done, while it is loaded.
             #[cfg(target_os = "android")]
             if let Ok(at) = abi.library.get::<*const ()>(b"gpu_load_headless") {
                 crate::android::release_module_pages_too(*at as *const std::ffi::c_void);
+                abi.pages = Some(*at as usize);
             }
             // Before either path: a headless world's look frames make a device too.
             agent_tier(&abi);
@@ -375,6 +381,12 @@ impl Abi {
 }
 impl Drop for Abi {
     fn drop(&mut self) {
+        // Unregistered before the library closes, after this body: the page release reads a
+        // library's headers under the lock this takes.
+        #[cfg(target_os = "android")]
+        if let Some(at) = self.pages {
+            crate::android::release_module_pages_no_more(at as *const std::ffi::c_void);
+        }
         // A refused Android initialization permits no teardown export (LLP 1009 D11).
         #[cfg(any(target_os = "android", all(test, unix)))]
         if !self.initialized {
@@ -435,46 +447,7 @@ fn artifact_of(compat: &Value, name: &str) -> String {
         .unwrap_or_default()
 }
 mod digest;
-
-fn verify_module(path: &std::path::Path, compat: &Value, artifact: &str) -> Result<(), String> {
-    let card = gpu_card(compat, artifact);
-    let refuse = |reason: &str| format!("GPU module {}: {reason}", path.display());
-    if !card.is_object() {
-        return Err(refuse("missing baked identity"));
-    }
-    for (key, expected) in [("app", &compat["inputs"]["app"]), ("cohort", &compat["id"])] {
-        if !expected.is_string() || &card[key] != expected {
-            return Err(refuse(&format!("{key} identity mismatch")));
-        }
-    }
-    let receipt;
-    let development =
-        card["receipt"] == true && card["trust"] == "development" && !production(compat);
-    let identity = if development {
-        let bytes = std::fs::read(format!("{}.proof.json", path.display()))
-            .map_err(|e| refuse(&format!("completed GPU receipt: {e}")))?;
-        receipt = serde_json::from_slice::<Value>(&bytes).map_err(|e| refuse(&e.to_string()))?;
-        if !receipt["inputs"]
-            .as_str()
-            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
-        {
-            return Err(refuse("invalid GPU receipt inputs"));
-        }
-        &receipt["artifact"]
-    } else {
-        &card["sha256"]
-    };
-    if identity.as_str()
-        != Some(
-            digest::file(path, !development)
-                .map_err(|e| refuse(&e))?
-                .as_str(),
-        )
-    {
-        return Err(refuse("digest mismatch"));
-    }
-    Ok(())
-}
+use digest::verify_module;
 
 #[derive(Clone)]
 pub(crate) struct ControlBinding {
@@ -496,7 +469,7 @@ struct Canvas {
     restored_controls: Option<Vec<Value>>,
     restore_error: Option<String>,
     restore_input: bool,
-    restore_bytes: Option<Vec<u8>>,
+    restore_bytes: Option<std::sync::Arc<[u8]>>,
     restore_logged: bool,
     /// The picture of its children last given to it (`gpu_texture`), which dies with it.
     uploaded: Option<std::sync::Arc<tiny_skia::Pixmap>>,
@@ -558,13 +531,15 @@ pub(crate) struct Surfaces {
     /// Each opened artifact by name, "" the primary; each is tried once.
     abis: BTreeMap<String, Abi>,
     attempted: BTreeSet<String>,
+    /// Updates the next sync binds before the runner's (`Presenter::hold_published_bindings`).
+    queued: Vec<exact_runner::SurfaceUpdate>,
     canvases: BTreeMap<u32, Canvas>,
     defer_readback: bool,
     drawn_sizes: BTreeMap<u32, (f32, f32)>,
     rested_pixels: BTreeMap<u32, (u32, f32, f32, f32)>,
     performance_due: Option<std::time::Instant>,
     edits_admitted: bool,
-    restore: Option<Result<Vec<u8>, String>>,
+    restore: Option<Result<std::sync::Arc<[u8]>, String>>,
     restore_read: bool,
     pub(crate) error: Option<String>,
     work: Vec<RequestOut>,
@@ -697,7 +672,7 @@ impl Surfaces {
             #[cfg(target_os = "android")]
             self.windows.remove(&view);
         }
-        let updates = host.take_surface_updates();
+        let updates = self.take_updates(host);
         if updates.is_empty() && self.canvases.is_empty() && !self.work.is_empty() {
             self.outcomes.extend(self.work.drain(..).map(|request| {
                 (
@@ -744,6 +719,7 @@ impl Surfaces {
                             && report.as_ref().is_none_or(|r| r["status"] != "no device")
                         {
                             self.error = Some("headless recovery did not report no device".into());
+                            continue;
                         }
                     }
                     period::give(&abi);
@@ -858,7 +834,9 @@ impl Surfaces {
                             if m.len() > LIMIT as u64 {
                                 Err("world carrier exceeds 256 MiB limit".into())
                             } else {
-                                std::fs::read(path).map_err(|e| e.to_string())
+                                std::fs::read(path)
+                                    .map(Into::into)
+                                    .map_err(|e| e.to_string())
                             }
                         })
                 });
@@ -1080,8 +1058,8 @@ impl Surfaces {
 }
 impl<D: DataSource> Presenter<D> {
     /// `prefer gpu-tier`: the modules take the tier and remake their renderers.
-    pub fn retier_surfaces(&mut self, code: u8) {
-        self.surfaces.retier(code);
+    pub fn retier_surfaces(&mut self, code: u8, each: &[(String, u8)]) {
+        self.surfaces.retier(code, each);
         self.dirty = true;
     }
     /// Presentation visibility and interruption, independent of saved simulation.
@@ -1096,17 +1074,7 @@ impl<D: DataSource> Presenter<D> {
 
     pub(crate) fn sync_surfaces_with_canvas_tick(&mut self, canvas_frame: bool) {
         // The module's GPU tier is the page's (LLP 1139.003 D2).
-        if let Some(tier) = self.surfaces.tier() {
-            let page = self.host.runner().page();
-            if page.gpu_tier != tier {
-                if let Some(e) = self.set_page(exact_runner::Page {
-                    gpu_tier: tier,
-                    ..page
-                }) {
-                    self.surfaces.error = Some(e);
-                }
-            }
-        }
+        self.sync_tier();
         // A publication/message may change the canvas arguments or ask for another capture.
         // Drain to a fixed point; refuse an app feedback loop rather than hang the carrier.
         for turn in 0..16 {
@@ -1126,6 +1094,10 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             }
             if !changed {
+                // A module this turn opened has its tier: the page takes it before the sync ends.
+                if self.surfaces.error.is_none() && self.sync_tier() {
+                    continue;
+                }
                 return;
             }
             if let Some(e) = self.after_commit() {
@@ -1208,12 +1180,14 @@ impl<D: DataSource> Presenter<D> {
             _ => (0., 0.),
         };
         self.surfaces.pointer = Some((view, x, y));
-        // The agent's hover is a mouse with nothing held, as everywhere.
+        // The agent's hover is a mouse with nothing held, as everywhere; a
+        // pen is a pen, above the screen or on it, as on the web.
         let hover = phase == "move" && buttons & 1 == 0;
-        let kind = if (self.surfaces.finger || self.direct()) && !hover {
-            "touch"
-        } else {
-            "mouse"
+        let kind = match self.pointer_kind() {
+            _ if self.surfaces.finger && !hover => "touch",
+            crate::presenter::PointerKind::Pen => "pen",
+            _ if self.direct() && !hover => "touch",
+            _ => "mouse",
         };
         let pointer = self.held_keys(json!({"t":"pointer","id":1,"phase":phase,"kind":kind,"buttons":buttons,"x":x-ox,"y":y-oy,"dx":dx,"dy":dy,"at":at}));
         self.surfaces.input(view, pointer)
@@ -1261,7 +1235,7 @@ impl<D: DataSource> Presenter<D> {
         } else {
             self.pressed &= !bit;
         }
-        if bit == 8 && self.surfaces.aux & bit == 0 && self.select_mouse_back(down) {
+        if bit == 8 && self.surfaces.aux & bit == 0 && self.select_mouse_back(down, at) {
             return !down;
         }
         let before = self.surfaces.aux;
@@ -1489,8 +1463,8 @@ mod control_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::{hide_placement_child, placement_fixture};
+pub(crate) use tests::{compile_fixture, hide_placement_child, module_digest, placement_fixture};
 
 mod retire;
-mod tier;
+pub(crate) mod tier;
 use tier::agent_tier;

@@ -260,7 +260,7 @@ function hold(offer) {
   // (`offerPage`). The route is not observed: the mark resizes it, and an observed box that resizes in a delivery for
   // a box inside it is reported to the window as an error (Resize Observer 1, "deliver resize loop error").
   route.toggleAttribute(FITS, held.fits);
-  resized ??= typeof ResizeObserver === "function" ? new ResizeObserver(() => { place?.(); fit(); }) : null;
+  resized ??= typeof ResizeObserver === "function" ? new ResizeObserver(() => { place ? place(true) : fit(); }) : null;
   resized?.observe(scroller);
   if (!held.boxes.length) {
     return;
@@ -273,16 +273,26 @@ function hold(offer) {
   }
   route.setAttribute(HOLDS, "");
   route.style.setProperty("--exact-page-room", "0px");
-  place = () => {
+  place = (checkFit = false) => {
+    // Batch all layout reads before mutating CSS custom properties or `FITS` so one pass avoids write-then-read thrash
     const grown = (above) => above.reduce((by, [el, height]) => by + el.offsetHeight - height, 0);
     const { bar } = held, lift = !bar || offer.clear && bar.over ? 0 : bar.el.getBoundingClientRect().height + bar.margin;
     const at = ({ top, under, above }) => top + (under ? lift : 0) + grown(above);
     const tops = held.boxes.map(at);
-    room = Math.max(0, room + at(held) - (scroller.getBoundingClientRect().top - route.getBoundingClientRect().top));
-    held.boxes.forEach(({ el }, i) => el.style.setProperty("--exact-page-top", `${tops[i]}px`));
-    route.style.setProperty("--exact-page-room", `${room}px`);
+    const scrollerRect = scroller.getBoundingClientRect(), routeRect = route.getBoundingClientRect();
+    const minHeight = checkFit ? parseFloat(getComputedStyle(route).minHeight) : NaN;
+    const nextRoom = Math.max(0, room + at(held) - (scrollerRect.top - routeRect.top));
+    const delta = nextRoom - room;
+    room = nextRoom;
+    held.boxes.forEach(({ el }, i) => {
+      const val = `${tops[i]}px`;
+      if (el.style.getPropertyValue("--exact-page-top") !== val) el.style.setProperty("--exact-page-top", val);
+    });
+    const roomVal = `${room}px`;
+    if (route.style.getPropertyValue("--exact-page-room") !== roomVal) route.style.setProperty("--exact-page-room", roomVal);
+    if (checkFit) route.toggleAttribute(FITS, scrollerRect.bottom + delta - routeRect.top < minHeight + 1);
   };
-  place();
+  place(false);
   for (const { el } of held.boxes) {
     resized?.observe(el);
   }

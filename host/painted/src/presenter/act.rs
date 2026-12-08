@@ -114,6 +114,49 @@ impl<D: DataSource> Presenter<D> {
         out
     }
 
+    /// A mobile window's size, scale, bars, cutout, keyboard or folding feature changed: a change
+    /// of size, scale, bars, cutout or hinge renews the budget once its layout has settled, while
+    /// a keyboard-only change renews nothing (LLP 1123 D6).
+    #[cfg(any(target_os = "android", test))]
+    pub fn person_window(
+        &mut self,
+        now_ms: f64,
+        scale: Option<f32>,
+        fold: (i32, i32, [f32; 2]),
+        window: super::Window,
+    ) -> Option<String> {
+        let before = (self.window.window, self.window.feature, self.brush.scale);
+        let ends = self.host.may_open_act();
+        if ends {
+            self.host.renew_at_end(true);
+        }
+        let mut error = None;
+        let scale_changed = scale.is_some_and(|s| s.is_finite() && s > 0.0 && s != before.2);
+        if let Some(s) = scale.filter(|_| scale_changed) {
+            error = self.set_scale(s);
+        }
+        self.folding_feature(fold.0, fold.1, fold.2);
+        let epoch = self.host.kernel().epoch();
+        error = error.or(self.set_window(window));
+        // Re-layout when scale changed while point dimensions and insets happened to match
+        if scale_changed && self.host.kernel().epoch() == epoch {
+            let (w, h) = self.viewport;
+            error = error.or(self.resize(w, h));
+        }
+        if ends {
+            let changed = scale_changed
+                || self.window.feature != before.1
+                || before.0.is_some_and(|prev| {
+                    (prev.size, prev.bars, prev.cutout) != (window.size, window.bars, window.cutout)
+                });
+            match changed {
+                true => self.end_act(now_ms),
+                false => self.host.renew_at_end(false),
+            }
+        }
+        error
+    }
+
     /// Run `f`, work within the person's act that is not theirs, as a followed link's or a Back's
     /// navigation (LLP 1123 D6): its dispatches, and what their receipts dispatch, carry no mark.
     pub(crate) fn not_the_persons<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
@@ -131,6 +174,15 @@ impl<D: DataSource> Presenter<D> {
         let out = f(self);
         self.host.resume_act(act);
         out
+    }
+
+    /// Run `f` with the lineage `act` captured when deferred work began: marked if it came from a
+    /// person's act, bare otherwise, so unrelated open acts neither lend nor strip lineage.
+    pub(super) fn with_lineage<T>(&mut self, act: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        match act {
+            true => self.with_the_persons_mark(f),
+            false => self.not_the_persons(f),
+        }
     }
 
     /// End the act, then deliver what the renewed budget allows at the layout it left. The work

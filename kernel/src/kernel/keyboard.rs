@@ -147,6 +147,42 @@ impl Keyboards {
         self.paired.remove(&slot);
         self.editors.remove(&slot);
     }
+
+    /// The document's virtual-keyboard intersection rectangle for `env(keyboard-inset-*)`
+    /// when the host has reported the session keyboard; `None` when unreported so direct
+    /// `set_env` / `set_keyboard_inset` callers keep control.
+    pub(crate) fn session_keyboard_rect(&self, viewport: (f32, f32)) -> Option<crate::Rect> {
+        if !self.session_reported {
+            return None;
+        }
+        Some(session_keyboard_rect(self.session, viewport))
+    }
+}
+
+/// The intersection of a session keyboard frame with the layout viewport `[0, vw] × [0, vh]`,
+/// or empty when dismissed or outside the viewport (W3C VirtualKeyboard API §4.3).
+fn session_keyboard_rect(keyboard: Option<Keyboard>, (vw, vh): (f32, f32)) -> crate::Rect {
+    let Some(k) = keyboard else {
+        return crate::Rect::default();
+    };
+    let [x, y, w, h] = k.frame;
+    if vw > 0.0 && vh > 0.0 {
+        let x0 = x.clamp(0.0, vw);
+        let y0 = y.clamp(0.0, vh);
+        let x1 = (x + w).clamp(0.0, vw);
+        let y1 = (y + h).clamp(0.0, vh);
+        let rw = (x1 - x0).max(0.0);
+        let rh = (y1 - y0).max(0.0);
+        if rw > 0.0 && rh > 0.0 {
+            crate::Rect::new(x0, y0, rw, rh)
+        } else {
+            crate::Rect::default()
+        }
+    } else if w > 0.0 && h > 0.0 {
+        crate::Rect::new(x.max(0.0), y.max(0.0), w, h)
+    } else {
+        crate::Rect::default()
+    }
 }
 
 /// The depth the keyboard occupies on `slot`'s bottom edge: a docked
@@ -709,13 +745,29 @@ impl Kernel {
             check(k)?;
         }
         let keyboards = &mut self.arena.observations.keyboards;
+        let was_reported = keyboards.session_reported;
         keyboards.session_reported = report != KeyboardReport::Unreported;
-        if keyboards.session == keyboard {
+        let session_changed = keyboards.session != keyboard;
+        if !session_changed && was_reported == keyboards.session_reported {
             return Ok(false);
         }
         keyboards.session = keyboard;
-        let observations = &mut self.arena.observations;
-        Ok(observations.forget_keyboard_readings(&self.arena.readers.observed, |o| o.is_none()))
+        let obs_owed = if session_changed {
+            self.arena
+                .observations
+                .forget_keyboard_readings(&self.arena.readers.observed, |o| o.is_none())
+        } else {
+            false
+        };
+        let rect = session_keyboard_rect(
+            keyboard,
+            (
+                self.arena.env().viewport_width,
+                self.arena.env().viewport_height,
+            ),
+        );
+        let env_owed = self.replace_env(self.arena.env().with_keyboard_inset(rect))?;
+        Ok(obs_owed || env_owed)
     }
 
     /// Set the keyboard policy, the first root's `interactive-widget`, or

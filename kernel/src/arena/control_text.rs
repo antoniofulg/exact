@@ -139,6 +139,74 @@ static NEUTRAL_STARTS: std::sync::LazyLock<[StyleProps; 3]> = std::sync::LazyLoc
     ]
 });
 
+/// Starting styles derived from the host's `ControlTextStyles` and per-size
+/// button/field fonts (LLP 1104 D4; LLP 1069.011.001 D8).
+#[derive(Debug, Clone)]
+pub(crate) struct ControlStyleStarts {
+    pub(crate) field_default: StyleProps,
+    pub(crate) field: [StyleProps; 4],
+    pub(crate) textarea: StyleProps,
+    pub(crate) button: [StyleProps; 4],
+    pub(crate) projected_button: [StyleProps; 4],
+    /// Non-button native controls on hosts that supply `field_fonts` and size
+    /// controls by `-exact-control-size` (macOS AppKit and Material/Android).
+    /// Sets only `FontSize` so other inherited rows remain untouched.
+    pub(crate) control: [StyleProps; 4],
+}
+
+impl ControlStyleStarts {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &StyleProps> {
+        std::iter::once(&self.field_default)
+            .chain(self.field.iter())
+            .chain(std::iter::once(&self.textarea))
+            .chain(self.button.iter())
+            .chain(self.projected_button.iter())
+            .chain(self.control.iter())
+    }
+
+    pub(crate) fn colors(&self, m: &mut crate::style::wide::WideMark) {
+        use crate::style::wide::Colors;
+        for style in self.iter() {
+            style.colors(m);
+        }
+    }
+}
+
+/// Neutral look starting styles for sized native single-line fields and
+/// non-button controls, built lazily for the committed root font size.
+#[derive(Debug, Clone)]
+pub(crate) struct NeutralSizedStyles {
+    pub(crate) field: [StyleProps; 4],
+    pub(crate) control: [StyleProps; 4],
+}
+
+impl NeutralSizedStyles {
+    fn for_root(root: f32) -> Self {
+        debug_assert!(root.is_finite() && root > 0.0);
+        let sizes = CONTROL_SIZES;
+        let field = sizes.map(|size| {
+            let mut style = NEUTRAL_STARTS[0].clone();
+            style.font_size = crate::control::neutral_font_rem(size) * root;
+            style.mask.set(StyleId::FontSize);
+            style
+        });
+        let control = sizes.map(|size| {
+            let mut style = StyleProps::default();
+            style.font_size = crate::control::neutral_font_rem(size) * root;
+            style.mask.set(StyleId::FontSize);
+            style
+        });
+        Self { field, control }
+    }
+}
+
+const CONTROL_SIZES: [crate::ControlSize; 4] = [
+    crate::ControlSize::Mini,
+    crate::ControlSize::Small,
+    crate::ControlSize::Medium,
+    crate::ControlSize::Large,
+];
+
 impl NodeArena {
     /// Native text controls have exactly this predicate (LLP 1104 D1). A
     /// `textfield` is the platform's field too, without a number field's
@@ -148,22 +216,83 @@ impl NodeArena {
             && self.style(slot).appearance != Appearance::None
     }
 
+    /// Native single-line text input (excludes `textarea`).
+    pub(crate) fn is_native_single_line_field(&self, slot: u32) -> bool {
+        self.is_native_text_control(slot)
+            && FieldKind::from_props(self.props(slot)) != FieldKind::Textarea
+    }
+
+    /// Non-button, non-progress native `Control` that honours
+    /// `-exact-control-size` (`select`, `checkbox`, `switch`, `radio`,
+    /// `range`, `date`, `time`, `datetime-local`, `file`).
+    pub(crate) fn is_native_sized_control(&self, slot: u32) -> bool {
+        self.node_type(slot) == NodeType::Control
+            && self.style(slot).appearance != Appearance::None
+            && matches!(
+                crate::ControlKind::of(self.node_type(slot), self.props(slot)),
+                Some(
+                    crate::ControlKind::Select
+                        | crate::ControlKind::Checkbox
+                        | crate::ControlKind::Switch
+                        | crate::ControlKind::Radio
+                        | crate::ControlKind::Range
+                        | crate::ControlKind::Date
+                        | crate::ControlKind::Time
+                        | crate::ControlKind::DateTimeLocal
+                        | crate::ControlKind::File
+                )
+            )
+    }
+
+    /// Whether `slot` reads the neutral look's `-exact-control-size` font
+    /// start, which follows the committed root font size (`rem`).
+    pub(crate) fn neutral_sized_control(&self, slot: u32) -> bool {
+        self.control_styles.is_none()
+            && crate::style::metrics::column() == crate::style::metrics::Column::Neutral
+            && self.style(slot).mask.has(StyleId::ControlSize)
+            && (self.is_native_single_line_field(slot) || self.is_native_sized_control(slot))
+    }
+
+    /// Whether a non-button native `Control` takes its computed `font-size`
+    /// from `env.field_fonts` (hosts with per-size control fonts such as macOS
+    /// AppKit and Material/Android; iOS keeps UIKit's stand-in sizing and
+    /// Neutral uses root-relative `rem` sizing).
+    fn uses_host_control_size_font(&self, slot: u32) -> bool {
+        self.env.field_fonts.is_some()
+            && !matches!(
+                crate::style::metrics::column(),
+                crate::style::metrics::Column::Ios | crate::style::metrics::Column::Neutral
+            )
+            && self.style(slot).mask.has(StyleId::ControlSize)
+            && self.is_native_sized_control(slot)
+    }
+
+    /// Authored `-exact-control-size` beats an implied (unwritten) `font-size`
+    /// such as a grouped-list row's body font, while an authored `font-size`
+    /// still wins.
+    pub(crate) fn control_size_overrides_implied_font(&self, slot: u32) -> bool {
+        let own = self.style(slot);
+        own.written.has(StyleId::ControlSize)
+            && own.mask.has(StyleId::ControlSize)
+            && !own.written.has(StyleId::FontSize)
+            && self
+                .control_text_start(slot)
+                .is_some_and(|start| start.mask.has(StyleId::FontSize))
+    }
+
+    fn neutral_sized_styles(&self) -> &NeutralSizedStyles {
+        self.neutral_sized_styles
+            .get_or_init(|| Rc::new(NeutralSizedStyles::for_root(self.document_style.font_size)))
+    }
+
     pub(crate) fn refresh_control_styles(&mut self) {
+        self.neutral_sized_styles = Default::default();
         self.control_styles = self.env.control_text_styles.as_ref().map(|styles| {
-            Box::new(std::array::from_fn(|index| {
-                if index < 2 {
-                    return starting_style(if index == 0 {
-                        &styles.field
-                    } else {
-                        &styles.textarea
-                    });
-                }
-                let size = [
-                    crate::ControlSize::Mini,
-                    crate::ControlSize::Small,
-                    crate::ControlSize::Medium,
-                    crate::ControlSize::Large,
-                ][(index - 2) % 4];
+            let field_default = starting_style(&styles.field);
+            let field = CONTROL_SIZES
+                .map(|size| starting_style(styles.field_font(size, self.env.field_fonts.as_ref())));
+            let textarea = starting_style(&styles.textarea);
+            let button = CONTROL_SIZES.map(|size| {
                 let mut button =
                     starting_style(styles.button_font(size, self.env.button_fonts.as_ref()));
                 button.text_align = crate::TextAlign::Center;
@@ -171,73 +300,103 @@ impl NodeArena {
                 button.text_color = crate::ColorValue::Role(
                     crate::style::roles::role("ButtonText").expect("schema role"),
                 );
-                if index >= 6 {
-                    projected(button)
-                } else {
-                    button
-                }
-            }))
+                button
+            });
+            let projected_button = std::array::from_fn(|i| projected(button[i].clone()));
+            let control = CONTROL_SIZES.map(|size| {
+                let mut style = StyleProps::default();
+                style.font_size = styles.field_font(size, self.env.field_fonts.as_ref()).size;
+                style.mask.set(StyleId::FontSize);
+                style
+            });
+            Box::new(ControlStyleStarts {
+                field_default,
+                field,
+                textarea,
+                button,
+                projected_button,
+                control,
+            })
         });
     }
 
     pub(crate) fn control_font(&self, slot: u32) -> Option<&ControlFont> {
-        if !self.is_native_text_control(slot) && !self.is_native_button(slot) {
-            return None;
-        }
         let styles = self.env.control_text_styles.as_ref()?;
-        Some(if self.is_native_button(slot) {
-            styles.button_font(
+        if self.is_native_button(slot) {
+            return Some(styles.button_font(
                 self.style(slot).control_size,
                 self.env.button_fonts.as_ref(),
-            )
-        } else if FieldKind::from_props(self.props(slot)) == FieldKind::Textarea {
-            &styles.textarea
-        } else {
-            &styles.field
-        })
+            ));
+        }
+        if self.is_native_text_control(slot) {
+            return Some(
+                if FieldKind::from_props(self.props(slot)) == FieldKind::Textarea {
+                    &styles.textarea
+                } else if self.style(slot).mask.has(StyleId::ControlSize) {
+                    styles.field_font(self.style(slot).control_size, self.env.field_fonts.as_ref())
+                } else {
+                    &styles.field
+                },
+            );
+        }
+        if self.uses_host_control_size_font(slot) {
+            return Some(
+                styles.field_font(self.style(slot).control_size, self.env.field_fonts.as_ref()),
+            );
+        }
+        None
     }
 
     /// The stopped rows' starting values, with no authored overrides.
     pub(crate) fn control_text_start(&self, slot: u32) -> Option<&StyleProps> {
-        if !self.is_native_text_control(slot) && !self.is_native_button(slot) {
-            return None;
-        }
-        let index = if self.is_native_button(slot) {
-            if matches!(
+        if self.is_native_button(slot) {
+            let projected = matches!(
                 self.props(slot).str(crate::PropId::AccessibilityRole),
                 Some("tab" | "menuitem" | "menuitemcheckbox" | "menuitemradio")
-            ) {
-                6 + self.button_font_index(slot)
-            } else {
-                2 + self.button_font_index(slot)
-            }
-        } else {
-            usize::from(FieldKind::from_props(self.props(slot)) == FieldKind::Textarea)
-        };
-        Some(self.control_styles.as_ref().map_or_else(
-            || {
-                let kind = if index >= 6 {
-                    2
-                } else if index >= 2 {
-                    1
-                } else {
-                    0
-                };
-                if crate::style::metrics::column() == crate::style::metrics::Column::Neutral {
-                    &NEUTRAL_STARTS[kind]
-                } else {
-                    [
-                        &*WEB_START,
-                        &*WEB_BUTTON_START,
-                        &*WEB_PROJECTED_BUTTON_START,
-                    ][kind]
+            );
+            let index = self.control_size_index(slot);
+            return Some(match self.control_styles.as_deref() {
+                Some(styles) if projected => &styles.projected_button[index],
+                Some(styles) => &styles.button[index],
+                None if crate::style::metrics::column()
+                    == crate::style::metrics::Column::Neutral =>
+                {
+                    &NEUTRAL_STARTS[if projected { 2 } else { 1 }]
                 }
-            },
-            |s| &s[index],
-        ))
+                None if projected => &*WEB_PROJECTED_BUTTON_START,
+                None => &*WEB_BUTTON_START,
+            });
+        }
+        if self.is_native_text_control(slot) {
+            let textarea = FieldKind::from_props(self.props(slot)) == FieldKind::Textarea;
+            let sized = self.style(slot).mask.has(StyleId::ControlSize);
+            let index = self.control_size_index(slot);
+            return Some(match self.control_styles.as_deref() {
+                Some(styles) if textarea => &styles.textarea,
+                Some(styles) if sized => &styles.field[index],
+                Some(styles) => &styles.field_default,
+                None if !textarea && self.neutral_sized_control(slot) => {
+                    &self.neutral_sized_styles().field[index]
+                }
+                None if crate::style::metrics::column()
+                    == crate::style::metrics::Column::Neutral =>
+                {
+                    &NEUTRAL_STARTS[0]
+                }
+                None => &*WEB_START,
+            });
+        }
+        if self.uses_host_control_size_font(slot) {
+            let styles = self.control_styles.as_deref()?;
+            return Some(&styles.control[self.control_size_index(slot)]);
+        }
+        if self.neutral_sized_control(slot) {
+            return Some(&self.neutral_sized_styles().control[self.control_size_index(slot)]);
+        }
+        None
     }
 
-    fn button_font_index(&self, slot: u32) -> usize {
+    fn control_size_index(&self, slot: u32) -> usize {
         match self.style(slot).control_size {
             crate::ControlSize::Mini => 0,
             crate::ControlSize::Small => 1,
@@ -284,6 +443,7 @@ mod tests {
             }),
             ..Env::default()
         });
+        let neutral_sized = NeutralSizedStyles::for_root(crate::style::relative::MEDIUM);
         let built = [
             &*WEB_START,
             &*WEB_BUTTON_START,
@@ -291,6 +451,8 @@ mod tests {
         ]
         .into_iter()
         .chain(NEUTRAL_STARTS.iter())
+        .chain(neutral_sized.field.iter())
+        .chain(neutral_sized.control.iter())
         .chain(arena.control_styles.as_ref().unwrap().iter())
         .fold(StyleMask::EMPTY, |mask, style| mask.union(style.mask));
         assert_eq!(

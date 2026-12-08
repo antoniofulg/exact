@@ -608,24 +608,25 @@ extension NodeView {
     /// files and folders, each kept or minted for this session, its plain
     /// text, its link, its canonical `types` and its decoded custom `items`,
     /// delivered after the point line `line` as
-    /// `[files, text, url, types, items]` (kind 38). False, and nothing heard,
-    /// when nothing admitted arrived.
+    /// `[files, text, url, types, items]` (kind 38). `settled` hears once
+    /// whether the action heard it: false when nothing admitted arrived or the
+    /// runner refused it (`Presenter.drop`).
     func drop(
         _ urls: [URL],
         text: String = "",
         url: String = "",
         types: [String] = [],
         items: [DragAccept.DecodedCustomItem] = [],
-        line: String
-    ) -> Bool {
-        guard let presenter, let session = presenter.session else { return false }
+        line: String,
+        settled: @escaping (Bool) -> Void
+    ) {
+        guard let presenter, let session = presenter.session else { return settled(false) }
         let docs = Self.droppedDocuments(urls, accepts: { ExactDocuments.accepts($0) && !FileDrag.isStaged($0) },
-                                         keep: { session.keepDocument($0, noting: true) }, mint: session.mintDocument)
+                                         keep: { session.keepDocument($0, noting: true) }, mint: { session.mintHanded($0, "drop") })
         if docs.isEmpty, !urls.isEmpty { session.log("drop: no file could be opened") }
         guard !docs.isEmpty || !text.isEmpty || !url.isEmpty || !items.isEmpty,
-              let json = DragAccept.dropJSON(files: docs, text: text, url: url, types: types, items: items) else { return false }
-        presenter.mouseEvent(id, 38, line + "\n" + json)
-        return true
+              let json = DragAccept.dropJSON(files: docs, text: text, url: url, types: types, items: items) else { return settled(false) }
+        presenter.drop(id, line + "\n" + json, settled: settled)
     }
 
     /// The handles of dropped `urls`. A file of a type the manifest declares

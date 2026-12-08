@@ -289,6 +289,30 @@ final class IconPathTests: XCTestCase {
         XCTAssertEqual(leaf.contentMode, .scaleToFill)
         XCTAssertEqual(leaf.image?.size.width, 24, "its em square, not the box's bitmap")
     }
+
+    @MainActor func testIdenticalPathIconsShareTemplateAndInkedBitmapsAcrossNodes() throws {
+        let color: [String: Any] = ["text_color": [232, 28, 36, 255]]
+        let p = presenter(icon(2, color) + icon(3, color) + icon(4, ["text_color": [0, 122, 255, 255]]))
+        let a = try XCTUnwrap(p.views[2]), b = try XCTUnwrap(p.views[3]), c = try XCTUnwrap(p.views[4])
+        a.layoutSymbol(); b.layoutSymbol(); c.layoutSymbol()
+        let templateA = try XCTUnwrap(a.iconPathImage(size: CGSize(width: 24, height: 24)))
+        let templateB = try XCTUnwrap(b.iconPathImage(size: CGSize(width: 24, height: 24)))
+        XCTAssertTrue(templateA === templateB, "identical SVG icon templates share one rasterized UIImage")
+        let inkedA = try XCTUnwrap(a.symbolView?.image)
+        let inkedB = try XCTUnwrap(b.symbolView?.image)
+        let inkedC = try XCTUnwrap(c.symbolView?.image)
+        XCTAssertTrue(inkedA === inkedB, "identical tinted SVG icons share one inked bitmap across rows")
+        XCTAssertFalse(inkedA === inkedC, "different ink colors produce distinct bitmaps")
+        XCTAssertEqual(rgb(tint(a)), [232, 28, 36])
+        XCTAssertEqual(rgb(tint(c)), [0, 122, 255])
+
+        // Different fill rules must not collide in the template cache.
+        let winding = try XCTUnwrap(IconPath.image(Self.frame, viewBox: "0 0 24 24", size: CGSize(width: 24, height: 24), rule: .winding))
+        let evenOdd = try XCTUnwrap(IconPath.image(Self.frame, viewBox: "0 0 24 24", size: CGSize(width: 24, height: 24), rule: .evenOdd))
+        XCTAssertFalse(winding === evenOdd)
+        XCTAssertEqual(try Self.inked(winding, at: [4, 12]), [true, true])
+        XCTAssertEqual(try Self.inked(evenOdd, at: [4, 12]), [true, false])
+    }
     #endif
 
     /// The image's pixels: an asymmetric bar near its top inks its top rows

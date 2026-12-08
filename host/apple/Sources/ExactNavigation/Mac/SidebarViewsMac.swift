@@ -125,7 +125,7 @@ public final class ExactSidebarController: NSSplitViewController {
         // Removing the page can synchronously reset its toolbar and call
         // viewportFitChanged while release is still on the stack.
         guard exactView.superview === page.view else { return }
-        let cover = exactView.viewportFit == "cover"
+        let cover = exactView.underlapsChrome
         guard cover != pinnedCover else { return }
         pinnedCover = cover
         NSLayoutConstraint.deactivate(pins)
@@ -202,7 +202,7 @@ public final class ExactSidebarController: NSSplitViewController {
     private func pinRouteCover() {
         guard let routeCover else { return }
         NSLayoutConstraint.deactivate(routeCoverPins)
-        routeCoverPins = contentPins(routeCover, in: view, cover: exactView.viewportFit == "cover")
+        routeCoverPins = contentPins(routeCover, in: view, cover: exactView.underlapsChrome)
         NSLayoutConstraint.activate(routeCoverPins)
     }
 
@@ -379,7 +379,7 @@ public final class ExactSidebarController: NSSplitViewController {
     private func pinInspector() {
         guard let pane = inspectorPane, let container = pane.superview else { return }
         NSLayoutConstraint.deactivate(inspectorPins)
-        let cover = exactView.viewportFit == "cover", safe = container.safeAreaLayoutGuide
+        let cover = exactView.underlapsChrome, safe = container.safeAreaLayoutGuide
         inspectorPins = [pane.leadingAnchor.constraint(equalTo: container.leadingAnchor),
                          pane.trailingAnchor.constraint(equalTo: container.trailingAnchor),
                          pane.topAnchor.constraint(equalTo: cover ? container.topAnchor : safe.topAnchor),
@@ -507,7 +507,10 @@ public final class ExactSidebarController: NSSplitViewController {
               view.window != nil, splitView.bounds.width > 0 else { return }
         let want = wantedListWidth
         placing = true
-        defer { placing = false }
+        defer {
+            placing = false
+            exactView.session.presenter.toolbar.fitListSeparator()
+        }
         splitView.layoutSubtreeIfNeeded()
         guard let columns = splitColumns else { return }
         let current = columns.list.frame.width, span = current + columns.detail.frame.width
@@ -589,6 +592,7 @@ public final class ExactSidebarController: NSSplitViewController {
             }
         }
         guard splits, !placing, !configuringInspector, let columns = splitColumns else { return }
+        defer { exactView.session.presenter.toolbar.fitListSeparator() }
         if var track = dividerTrack {
             let widthChanged = abs(splitView.bounds.width - track.splitWidth) > 0.01
             track.splitWidth = splitView.bounds.width

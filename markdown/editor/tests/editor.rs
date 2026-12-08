@@ -1214,7 +1214,7 @@ fn destinations(text: &str) -> Vec<(String, String)> {
     let units = u(text);
     let piece = |a: u32, b: u32| String::from_utf16(&units[a as usize..b as usize]).unwrap();
     let styled = exact_markdown::style(text, None);
-    exact_markdown_editor::link_destinations(text, &styled)
+    exact_markdown_editor::link_destinations(&styled)
         .into_iter()
         .map(|[o, oe, c, ce]| (piece(o, oe), piece(c, ce)))
         .collect()
@@ -1270,12 +1270,16 @@ fn link_destinations_are_each_links_own_syntax() {
     );
     // One that spans a line break stays shown; code and plain brackets hide nothing.
     assert!(destinations("[a](\nb)").is_empty());
+    for separator in ['\u{2028}', '\u{2029}'] {
+        let source = format!("[a](b \"x{separator}y\")");
+        assert!(destinations(&source).is_empty(), "{source:?}");
+    }
     assert!(destinations("`[a](b)` [c] (d) <https://e.f>").is_empty());
     // The editor's own caret rule over the same run: from its start to its
     // end, a caret sits after it.
     let close = |text: &str| {
         let styled = exact_markdown::style(text, None);
-        let [_, _, a, b] = exact_markdown_editor::link_destinations(text, &styled)[0];
+        let [_, _, a, b] = exact_markdown_editor::link_destinations(&styled)[0];
         (a, b)
     };
     let (a, b) = close(&text);

@@ -28,6 +28,62 @@ final class PresentedText: TextPresentation {
         return readerViews.contains(view)
     }
     #endif
+    private struct EditorMeasureState {
+        var owner: ObjectIdentifier?
+        var reveal: NSRange?
+        var measuredReveal: NSRange?
+        var hasMeasured = false
+        var stamp: (index: UInt32, generation: UInt32, revision: UInt64)?
+    }
+    private let editorLock = NSLock()
+    private var editorStates: [UInt32: EditorMeasureState] = [:]
+
+    func editorRevealAndStamp(_ request: ExactMeasureRequest) -> NSRange? {
+        guard request.view != 0 else { return nil }
+        editorLock.lock(); defer { editorLock.unlock() }
+        var state = editorStates[request.view] ?? EditorMeasureState()
+        state.measuredReveal = state.reveal
+        state.hasMeasured = true
+        state.stamp = (request.node_index, request.node_generation, request.revision)
+        editorStates[request.view] = state
+        return state.reveal
+    }
+    func claimEditorReveal(_ view: UInt32, owner: ObjectIdentifier) {
+        editorLock.lock(); defer { editorLock.unlock() }
+        var state = editorStates[view] ?? EditorMeasureState()
+        state.owner = owner
+        editorStates[view] = state
+    }
+    func setEditorReveal(_ view: UInt32, owner: ObjectIdentifier, _ reveal: NSRange?) {
+        editorLock.lock(); defer { editorLock.unlock() }
+        var state = editorStates[view] ?? EditorMeasureState()
+        state.owner = owner
+        state.reveal = reveal
+        editorStates[view] = state
+    }
+    func updateEditorReveal(_ view: UInt32, owner: ObjectIdentifier, _ reveal: NSRange?, layoutChanged: Bool?) -> Bool {
+        editorLock.lock(); defer { editorLock.unlock() }
+        var state = editorStates[view] ?? EditorMeasureState()
+        let ownerChanged = state.owner != owner
+        state.owner = owner
+        state.reveal = reveal
+        editorStates[view] = state
+        guard state.hasMeasured, state.stamp != nil else { return false }
+        let needsMeasure = layoutChanged ?? (state.measuredReveal != reveal)
+        return needsMeasure || (ownerChanged && state.measuredReveal != reveal)
+    }
+    func editorStamp(for view: UInt32) -> (index: UInt32, generation: UInt32, revision: UInt64)? {
+        editorLock.lock(); defer { editorLock.unlock() }
+        return editorStates[view]?.stamp
+    }
+    func clearEditorReveal(_ view: UInt32, owner: ObjectIdentifier) {
+        editorLock.lock(); defer { editorLock.unlock() }
+        if editorStates[view]?.owner == owner { editorStates.removeValue(forKey: view) }
+    }
+    func clearAllEditorReveals() {
+        editorLock.lock(); editorStates.removeAll(); editorLock.unlock()
+    }
+
     var fieldChrome: FieldChromeCache?
     var buttonMeasurements: ButtonMeasureCache?
     var segmentedMeasurements: SegmentedMeasureCache?
@@ -38,11 +94,18 @@ final class PresentedText: TextPresentation {
         #if os(macOS)
         readerParagraphs.removeAll()
         #endif
-        // Installing a catalog keeps the control font registered.
+        // Installing a font catalog keeps the control font registered and
+        // preserves live editors' ownership, reveals and measurement stamps.
     }
     func checkpoint() -> () -> Void {
         let id = platformControlID, font = platformControlFont, name = platformControlName
-        return { [self] in platformControlID = id; platformControlFont = font; platformControlName = name }
+        editorLock.lock()
+        let savedEditors = editorStates
+        editorLock.unlock()
+        return { [self] in
+            platformControlID = id; platformControlFont = font; platformControlName = name
+            editorLock.lock(); editorStates = savedEditors; editorLock.unlock()
+        }
     }
     func controlFont(_ engine: TextEngine, size: CGFloat, weight: Int, family: Int, italic: Bool) -> PlatformFont? {
         engine.controlFont(size: size, weight: weight, family: family, italic: italic)
@@ -60,8 +123,10 @@ final class PresentedText: TextPresentation {
         MarkdownLink.installed?.expand(source.text, base: source, lineHeightRatio: lineHeightRatio, color: nil, boldText: engine.boldTextSteps(source.family), atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl))
     }
     func resolveRuns(_ engine: TextEngine, runs: [Run]) -> [Run] { MarkdownLink.installed?.atomIcons(engine, runs, node: nil) ?? runs }
-    func editorMarkdown(_ engine: TextEngine, source: Run, atoms: String, faces: String, rtl: Bool, width: CGFloat?) -> [Run]? {
-        MarkdownLink.installed?.editorRuns(source.text, base: source, atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl), width: width) { engine.font($0) }
+    func editorMarkdown(_ engine: TextEngine, request: ExactMeasureRequest, source: Run, atoms: String, faces: String, rtl: Bool, width: CGFloat?) -> [Run]? {
+        let ui = engine.painter ?? engine
+        let reveal = (ui.presentation as? PresentedText)?.editorRevealAndStamp(request)
+        return MarkdownLink.installed?.editorRuns(source.text, base: source, atoms: MarkdownAtoms(kinds: atoms, faces: faces, rtl: rtl), width: width, reveal: reveal) { engine.font($0) }
     }
     func attributes(_ r: Run, color: [Double], scale: CGFloat, attributes a: inout [NSAttributedString.Key: Any]) {
         a[.foregroundColor] = r.color.map(TextEngine.color) ?? TextEngine.color(color)
@@ -341,6 +406,24 @@ extension TextEngine {
     var platformControlID: UInt16? { get { presented.platformControlID } set { presented.platformControlID = newValue } }
     var platformControlFont: PlatformFont? { get { presented.platformControlFont } set { presented.platformControlFont = newValue } }
     var platformControlName: NSData { get { presented.platformControlName } set { presented.platformControlName = newValue } }
+    package func claimEditorReveal(_ view: UInt32, owner: ObjectIdentifier) {
+        (painter ?? self).presented.claimEditorReveal(view, owner: owner)
+    }
+    package func setEditorReveal(_ view: UInt32, owner: ObjectIdentifier, _ reveal: NSRange?) {
+        (painter ?? self).presented.setEditorReveal(view, owner: owner, reveal)
+    }
+    package func updateEditorReveal(_ view: UInt32, owner: ObjectIdentifier, _ reveal: NSRange?, layoutChanged: Bool?) -> Bool {
+        (painter ?? self).presented.updateEditorReveal(view, owner: owner, reveal, layoutChanged: layoutChanged)
+    }
+    package func editorStamp(for view: UInt32) -> (index: UInt32, generation: UInt32, revision: UInt64)? {
+        (painter ?? self).presented.editorStamp(for: view)
+    }
+    package func clearEditorReveal(_ view: UInt32, owner: ObjectIdentifier) {
+        (painter ?? self).presented.clearEditorReveal(view, owner: owner)
+    }
+    package func clearAllEditorReveals() {
+        (painter ?? self).presented.clearAllEditorReveals()
+    }
     #if os(macOS)
     var readerParagraphs: [UInt32: RegionReaderParagraph] { get { presented.readerParagraphs } set { presented.readerParagraphs = newValue } }
     func readerHolds(_ view: UInt32) -> Bool { presented.readerHolds(view) }

@@ -406,8 +406,8 @@ function toOpen(preparing = false, overrides = null, leaving = null) {
     // A panel holds the key once this runtime built it: an adopted page's
     // waiting panel already shows its rendered routes, which only `build` wires.
     if (panels.some(p => made(p) && viewChildren(contents(p)).some(r => !leaving?.(r) && read(r, "navigationKey") === key))) continue;
-    const named = [...root.getElementsByTagName("*")].filter(t => read(t, "aria-selected") === "true").map(t => read(t, "aria-controls"));
-    const waiting = panels.filter(p => !made(p)), chosen = waiting.find(p => named.includes(read(p, "id"))) ?? waiting[0];
+    const named = [...root.getElementsByTagName("*")].filter(t => read(t, "aria-selected") === "true").map(t => read(t, "aria-controls")).filter(Boolean);
+    const waiting = panels.filter(p => !made(p)), chosen = waiting.find(p => { const id = read(p, "id"); return id && named.includes(id); }) ?? waiting[0];
     if (chosen) open.push(chosen);
   }
   return open;

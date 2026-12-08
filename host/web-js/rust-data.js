@@ -3,7 +3,7 @@ import { rustGrantSet } from './admission-data.js';
 import { boundedHttpBody, longPollRefusal, streamed } from './http-body.js';
 import { rt } from './rt-link.js'; // (rt.js's own, as a lazy chunk takes them)
 import { heldReply } from './held.js';
-// A Rust data module on the JS runtime (LLP 1029.000's seam, ABI 15,
+// A Rust data module on the JS runtime (LLP 1029.000's seam, ABI 19,
 // `logic/abi/src/lib.rs`): the app's module wasm (importing at most the closed
 // deterministic host table, which rust-host.js supplies where the module
 // imports from it; LLP 1069.005 D5) and its plan's source
@@ -11,7 +11,14 @@ import { heldReply } from './held.js';
 // activated, every answer is a synchronous call, as the runner's
 // `DataSource::answer` is. Until then the runtime shows its compiled value or
 // placeholder and asks again at `ready`.
-const ABI = 15, MAX_MESSAGE = 16 << 20, utf8 = new TextEncoder(), text = new TextDecoder(), CALL = Symbol('call'), TARGET = Symbol('target'), CALL_ID = Symbol.for('exact.call-id');
+const ABI = 19, MAX_MESSAGE = 16 << 20, MAX_OBSERVED_KEYS = 4096, utf8 = new TextEncoder(), text = new TextDecoder(), CALL = Symbol('call'), TARGET = Symbol('target'), CALL_ID = Symbol.for('exact.call-id');
+// `Request::refused_stand_in_at`'s stand-ins, by index: each refused in one rule's words (`timeoutRefusal`, then
+// `keepaliveRefusal`), as the runner's are.
+const REFUSED = 'https://refused.invalid/', REFUSED_STAND_INS = [
+  { url: REFUSED, idleTimeoutMs: 0 }, { url: REFUSED, idleTimeoutMs: 1 }, { url: REFUSED, timeoutMs: 0 },
+  { url: REFUSED, stream: true, timeoutMs: 1 }, { url: 'exact-native:', timeoutMs: 1 }, { url: 'exact-native:' },
+  { url: REFUSED, stream: true }, { url: REFUSED, method: 'POST', bodyFrom: 'app:/refused' }, { url: REFUSED, bodyTo: 'app:/refused' },
+];
 // The page's call ids (LLP 1029.000 §3), outside every module instance, so a replacement never sees one twice.
 let lastCall = 0n;
 const newCall = () => {
@@ -163,11 +170,17 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
     // bad terms cross to host admission so `parse` sees FailureKind::Refused, as for a linked source.
     if (tag === 19) {
       timeoutMs = r.u32(); tag = r.u8();
-      if (![1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20].includes(tag)) throw new Error('invalid timed result');
+      if (![1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 20, 21].includes(tag)) throw new Error('invalid timed result');
     }
     if (tag === 20) {
       idleTimeoutMs = r.u32(); tag = r.u8();
-      if (![1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].includes(tag)) throw new Error('invalid idle-timed result');
+      if (![1, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 21].includes(tag)) throw new Error('invalid idle-timed result');
+    }
+    // Keepalive wraps HTTP and its markers alone: other work crosses as its stand-in (22).
+    const keepalive = tag === 21;
+    if (keepalive) {
+      tag = r.u8();
+      if (![1, 6, 9, 10, 11, 12, 13, 14, 15, 22].includes(tag)) throw new Error('invalid keepalive result');
     }
     // A held mark (tag 15, LLP 1016.000 D9) wraps the HTTP result and its other markers.
     const held = tag === 15;
@@ -195,7 +208,14 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       if (!FAILURE_CLASSES.includes(failure)) throw new Error('invalid failure code');
       throw Object.assign(new Error(message), { [FAILURE_CLASS]: failure, reason, coded: true });
     }
-    const deadlines = { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}) };
+    const deadlines = { ...(timeoutMs !== undefined ? { timeoutMs } : {}), ...(idleTimeoutMs !== undefined ? { idleTimeoutMs } : {}), ...(keepalive ? { keepalive: true } : {}) };
+    if (tag === 22 && keepalive) {
+      // A keepalive request the seam could not carry, as its stand-in, then whether it is ordered: this runtime
+      // refuses it on no lane. The stand-in's deadlines are its own.
+      const stand = REFUSED_STAND_INS[r.u8()], lane = r.u8();
+      if (!stand || (lane !== 0 && lane !== 1) || timeoutMs !== undefined || idleTimeoutMs !== undefined) throw new Error('invalid keepalive refusal');
+      return { req: { ...stand, keepalive: true } };
+    }
     // A stream (9), a long poll (10, LLP 1016.000 D8), a two-way socket (11, LLP 1016.003).
     if (tag === 1 || tag === 6 || (tag >= 9 && tag <= 11)) {
       if (prefetch && tag !== 1) throw new Error('exactPrefetch requires a plain HTTP read');
@@ -361,6 +381,7 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       w.u8(target?.[0] ?? 0);
       if (target) { w.u32(target[1]); if (target[0] === 3) w.u64(target[2]); }
       if (callId == null) w.u8(0); else { w.u8(1); w.u64(callId); }
+      w.u8(0); // no moved web callback: a Rust source on the web names no callback (data/src/auth.rs)
       const names = globalThis.__exactRender ? [] : rustGrantSet.entries.filter(([, , grant]) => grant?.[0] === 'secret-keep').map(([, , grant]) => grant[1]);
       w.u32(names.length); for (const name of names) w.str(name);
       const pairs = globalThis.__exactRender ? [] : [...store.map].filter(([k]) => admitsSecret(rustGrantSet, k));
@@ -385,10 +406,13 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       w.raw(after.done());
     });
     if (r.u8() !== 2) throw new Error('expected a call reply');
-    const observed = r.u8() === 1, topics = [];
+    const readFlag = r.u8(), topics = [];
+    if (readFlag !== 0 && readFlag !== 1) throw new Error('invalid read flag');
+    const observed = readFlag === 1;
     for (let n = r.u32(); n--;) topics.push(r.str());
     // Draws of randomness, which make a server render's page its reader's alone (render.mjs, LLP 1069.005 D2)
     if (r.u32() > 0) globalThis.__exactDrew?.();
+    const fact = r.u32() > 0;
     host?.tainted();
     const writes = [];
     // A write's tag: bit 0, a value follows; bit 1, written under a lease (the page's store keeps no lease).
@@ -398,6 +422,17 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       const v = tag & 1 ? r.str() : null;
       if (!admitsSecret(rustGrantSet, k)) throw new Error(`secret ${k} is not granted`);
       writes.push([k, v]);
+    }
+    if (r.u8() > 1) throw new Error('invalid read-keys flag');
+    const readKeyCount = r.u32();
+    if (readKeyCount > MAX_OBSERVED_KEYS) throw new Error(`read-keys count ${readKeyCount} exceeds ${MAX_OBSERVED_KEYS}`);
+    for (let n = readKeyCount; n--;) r.str();
+    if (r.u8() > 1) throw new Error('invalid written-keys flag');
+    const writtenKeyCount = r.u32();
+    if (writtenKeyCount > MAX_OBSERVED_KEYS) throw new Error(`written-keys count ${writtenKeyCount} exceeds ${MAX_OBSERVED_KEYS}`);
+    for (let n = writtenKeyCount; n--;) {
+      const k = r.str();
+      if (!admitsSecret(rustGrantSet, k)) throw new Error(`secret ${k} is not granted`);
     }
     const { ops, invalid } = socketOps(r);
     let out;
@@ -410,6 +445,7 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
     }
     if (!globalThis.__exactRender) for (const [k, v] of writes) store.set(k, v);
     if (observed) out.store = true;
+    if (fact) out.fact = true;
     if (topics.length) out.watches = new Set(topics);
     if (invalid) { if (ops.length) { said(turn, invalid); failDiscarded(ops, invalid); } throw new Error(invalid); }
     if (!ops.length) return out;
@@ -456,15 +492,17 @@ export async function install(data, sources, load = p => fetchHostAsset(p).then(
       carry(out.req, outcome[CALL]);
       return out;
     }
-    let out, read = false;
+    let out, read = false, fact = false;
     const effects = [];
     for (const m of outcome.streamed) {
       out = targeted(callWith(4, source, args, store, { streamed: m }, m.socket && { own: m.socket, verb: 'mapper', name: m.socket.name }, target, callId), target, callId);
       read ||= !!out.store;
+      fact ||= !!out.fact;
       effects.push(...(out.effects ?? []));
       if (out.req) break;
     }
     if (read) out.store = true;
+    if (fact) out.fact = true;
     if (effects.length) out.effects = effects;
     return out;
   };

@@ -1236,8 +1236,12 @@ fn box_eligible(
     if turns && cfg!(target_os = "macos") && !s.backdrop_filter.is_none() {
         return false;
     }
+    // Core Animation's key paths compose translate, rotate and scale and
+    // nothing after: a `transform` list's matrix (LLP 1055.000 D5) and the
+    // content-box anchor its `transform-box` can give are lost.
     if turns
         && (exact_kernel::motion::rotation_needs_sampling(s)
+            || !s.transform.0.is_empty()
             || n.layout_position() == exact_kernel::PositionType::Sticky
             || !s.transform_origin.centred()
             || !s.rare.layout_transition.0.is_empty()

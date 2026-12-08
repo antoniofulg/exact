@@ -626,6 +626,7 @@ impl<D: DataSource> Presenter<D> {
             .chain(self.host.runner().waits().frame.due_ms)
             .chain(crate::pads::due())
             .chain(self.host.motion_due_ms().filter(|due| *due > now))
+            .chain(self.lowered_svg_hover_due_ms().filter(|due| *due > now))
             .chain(self.image_turn_due_in_ms().map(|ms| now + ms))
             .chain(self.surfaces.performance_due_in_ms().map(|ms| now + ms))
             .reduce(f64::min)

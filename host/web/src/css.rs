@@ -16,7 +16,10 @@ pub use browserless::{browserless_form, NO_BROWSER_FORM};
 pub use decorations::{atom_faces, decoration_styles};
 pub use fonts::{font_alias, font_family_names, runtime_font_family};
 pub use press::PRESS_ROWS;
-use press::{authored_translate_axis, translate_axes, translate_lengths, write_translate_axes};
+use press::{
+    authored_translate_axis, translate_axes, translate_lengths, translate_z_length,
+    write_translate_axes,
+};
 
 use exact_kernel::style::safe_area_properties::SafeAreaProperties;
 use exact_kernel::style::sides::Pair;
@@ -75,7 +78,9 @@ pub(crate) fn css_text_in(
             {
                 (*unit, *n)
             }
-            LengthSpec::Scaled(..) | LengthSpec::Translate(..) => return false,
+            LengthSpec::Scaled(..) | LengthSpec::Translate(..) | LengthSpec::TranslateZ(..) => {
+                return false
+            }
         };
         match unit {
             Unit::Rem => {
@@ -421,19 +426,23 @@ pub(crate) fn css_text_in(
             }
             // A percentage is of the box's own border box, which the browser
             // resolves (chess diary #4); an axis with both is a `calc()`.
-            // Retained viewport lengths stay authored so browser transitions follow resize.
+            // Retained relative lengths stay authored so browser transitions follow resize and root font changes.
             (StyleId::Translate, RowValue::Vec2(v))
                 if style.translate_z != 0.0
                     || style.translate_percent.x != 0.0
                     || style.translate_percent.y != 0.0
-                    || translate_lengths(style, StyleId::Translate).is_some() =>
+                    || translate_lengths(style, StyleId::Translate).is_some()
+                    || translate_z_length(style).is_some() =>
             {
                 let [x, y] = translate_axes(style, StyleId::Translate, *v);
                 out.push_str("translate:");
                 authored_translate_axis(&mut out, x, style.translate_percent.x);
                 out.push(' ');
                 authored_translate_axis(&mut out, y, style.translate_percent.y);
-                if style.translate_z != 0.0 {
+                if let Some(z) = translate_z_length(style) {
+                    out.push(' ');
+                    authored_translate_axis(&mut out, z, 0.0);
+                } else if style.translate_z != 0.0 {
                     out.push(' ');
                     num_into(&mut out, style.translate_z);
                     out.push_str("px");
@@ -785,13 +794,13 @@ pub fn press_keyframes_css(text: &str) -> String {
             else {
                 continue;
             };
-            for (name, px, pct) in [
-                ("x", translation.px.x, translation.percent.x),
-                ("y", translation.px.y, translation.percent.y),
+            for (name, length, pct) in [
+                ("x", translation.axes[0], translation.percent.x),
+                ("y", translation.axes[1], translation.percent.y),
                 ("z", translation.z, 0.0),
             ] {
                 push_text!(&mut out, "--exact-translate-{}:", name);
-                translate_axis(&mut out, px, pct);
+                authored_translate_axis(&mut out, length, pct);
                 out.push(';');
             }
         }

@@ -10,7 +10,12 @@ const GEOMETRY: [&str; 3] = [
     "exactSafeAreaUnsettled",
 ];
 
+/// Whether `name` is one of the runner's geometry facts (LLP 1123 D6).
+pub fn is_geometry_source(name: &str) -> bool {
+    GEOMETRY.contains(&name)
+}
+
 /// Whether an app's data module answers `name`, where no native module or fetch does.
 pub fn data_module_source(name: &str) -> bool {
-    !runner_owned_source(name) && !GEOMETRY.contains(&name)
+    !runner_owned_source(name) && !is_geometry_source(name)
 }

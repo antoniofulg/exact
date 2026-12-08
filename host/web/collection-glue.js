@@ -30,7 +30,7 @@ export function collectionBytes(facts, fill = {}) {
   [facts.offset, facts.port_main, facts.port_cross, facts.cross, facts.padding[0], facts.padding[1]].forEach((n, i) => d.setFloat64(24 + i * 8, n, true));
   d.setUint32(72, facts.focus_view ?? 0, true); d.setUint32(76, facts.interaction_view ?? 0, true);
   d.setFloat64(80, velocity, true); d.setUint32(88, limit, true);
-  d.setUint32(92, (fill.ancestorMoving ? 1 : 0) | (fill.scrolling ? 32 : 0) | (fill.gesture ? 64 : 0) | (fill.animating ? 128 : 0) | (viewOffset == null ? 0 : 256), true); d.setUint32(96, rows.length, true);
+  d.setUint32(92, (fill.ancestorMoving ? 1 : 0) | (fill.scrolling ? 32 : 0) | (fill.gesture ? 64 : 0) | (fill.animating ? 128 : 0) | (viewOffset == null ? 0 : 256) | (fill.act ? 1024 : 0), true); d.setUint32(96, rows.length, true);
   rows.forEach((row, i) => {
     d.setUint32(100 + i * 20, row.view, true); d.setBigUint64(104 + i * 20, u64(row.epoch), true);
     d.setFloat64(112 + i * 20, row.size, true);
@@ -59,7 +59,7 @@ export function applyCollectionFeedback(batch, applyBatch) {
 
 // `report(bytes, facts, fill)`: the wire bytes for the wasm runner, the
 // same facts as values for the JS target's (host/web-js/list.js).
-export function collectionController({ root, views, report, settled=()=>{}, agent = false,
+export function collectionController({ root, views, report, settled=()=>{}, agent = false, markActs = false,
   requestFrame = fn => requestAnimationFrame(fn), cancelFrame = id => cancelAnimationFrame(id), now = () => performance.now(),
   setTimer = (fn, ms) => setTimeout(fn, ms), clearTimer = id => clearTimeout(id) }) {
   const states = new Map(), dirty = new Set(), waiting = new Set(), rowOwners = new WeakMap(), doc = root.ownerDocument;
@@ -84,10 +84,14 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
   function activity(s) {
     let a = ports.get(s.port);
     if (!a) {
-      a = { port: s.port, lists: new Set(), moving: false, quiet: null, ownEnd: false };
+      a = { port: s.port, lists: new Set(), moving: false, quiet: null, ownEnd: false, relative: null };
       // An end that answers the glue's own write (one since the last end) is not the reader's. It also lands any of
       // the glue's own animations in the port.
-      a.ended = () => { if (a.ownEnd) a.ownEnd = false; else ended(a); for (const o of a.lists) animationEnded(o); };
+      a.ended = () => {
+        if (a.ownEnd) a.ownEnd = false;
+        else { clearRelative(a); ended(a); }
+        for (const o of a.lists) animationEnded(o);
+      };
       s.eventTarget.addEventListener('scrollend', a.ended, { passive: true });
       ports.set(s.port, a);
     }
@@ -100,21 +104,41 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     if (a.lists.size) return;
     s.eventTarget.removeEventListener('scrollend', a.ended);
     clearTimer(a.quiet);
+    clearRelative(a);
     ports.delete(s.port);
+  }
+  function clearRelative(a) {
+    if (a.relative === null) return;
+    clearTimer(a.relative);
+    a.relative = null;
+  }
+  function noteRelative(a) {
+    clearRelative(a);
+    a.relative = setTimer(() => { a.relative = null; }, QUIET);
+  }
+  function stopRelative(a) {
+    if (a.relative === null) return;
+    clearRelative(a);
+    const port = a.port;
+    const scroller = port === doc.scrollingElement ? doc.defaultView : port;
+    scroller.scrollTo({ left: port.scrollLeft, top: port.scrollTop, behavior: 'instant' });
+    for (const s of a.lists) s.stoppedIn = frames;
   }
   const tell = a => { for (const s of a.lists) enqueue(s, true); };
   // The port's offset read: a move found there is the reader's motion, wherever it is first seen (the report, the
   // commit, the scroll event, a reorder drag's mapping), unless the glue's own smooth correction made it
   // (`hostMoves`). Whether it changed.
-  function readScroll(s) {
-    const changed = scrollChanged(s);
-    if (changed && !hostMoves(s)) moved(s.activity);
+  function readScroll(s, live = false) {
+    const changed = scrollChanged(s, live);
+    if (changed && s.activity.relative !== null) noteRelative(s.activity);
+    else if (changed && !hostMoves(s)) moved(s.activity);
     return changed;
   }
   // The port moves by the glue's own smooth correction, of any list in it: one running, or one stopped this frame,
   // whose last position the page reads a frame later (`stopAnimation`). One that landed did so at its `scrollend`,
   // which the browser fires after that frame's `scroll` events.
   const hostMoves = s => {
+    if (s.activity.relative !== null) return true;
     for (const o of s.activity.lists) if (o.animating != null || o.stoppedIn === frames) return true;
     return false;
   };
@@ -137,8 +161,12 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     a.moving = true;
     clearTimer(a.quiet); a.quiet = setTimer(() => ended(a), QUIET);
     // A request that has moved the port is the reader's once the reader moves it, whatever the input: its
-    // corrections no longer land whatever the port did, and the next report ends it (LLP 1070.000 §2.5)
-    for (const s of a.lists) if (authored(s)) s.input = true;
+    // corrections no longer land whatever the port did, and the next report ends it (LLP 1070.000 §2.5).
+    // Record the pre-scroll offset outside sent-state deduplication so reached edges carry `CollectionFill::act` (LLP 1123 D6).
+    for (const s of a.lists) {
+      if (authored(s)) s.input = true;
+      if (markActs && s.actOrigin == null) s.actOrigin = s.lastFacts ? s.lastFacts.offset : 0;
+    }
   }
   // Motion over: the next reports say it ended.
   function ended(a) {
@@ -198,8 +226,13 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     return doc.scrollingElement;
   };
   // Keep Safari's vertical rubber-band travel out of collection corrections; the browser owns that motion
-  const scrollOffset = (port, axis, at = port[AXES[axis].offset]) => axis === 'y'
-    ? Math.max(0, Math.min(at, Math.max(0, port.scrollHeight - port.clientHeight))) : at;
+  // Use cached `maxOffset` during hot scroll ticks to avoid forcing layout inside the scroll handler
+  const scrollOffset = (port, axis, at = port[AXES[axis].offset], max = null) => axis === 'y'
+    ? Math.max(0, Math.min(at, max ?? Math.max(0, port.scrollHeight - port.clientHeight))) : at;
+  const refreshMaxOffset = s => {
+    const A = AXES[s.axis];
+    return (s.maxOffset = Math.max(0, s.port[A.scrollSize] - s.port[A.client]));
+  };
   // The port's start edge (viewport px) and its size on each axis.
   const viewport = (port, A) => port === doc.scrollingElement
     ? { start: 0, main: doc.documentElement[A.client], cross: doc.documentElement[A.crossClient] }
@@ -210,7 +243,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
   function geometry(s) {
     if (!s.el.isConnected || !s.el.getClientRects().length) return null;
     const A = AXES[s.axis], css = getComputedStyle(s.el), port = viewport(s.port, A), leading = number(css[A.padStart]);
-    const at = s.port[A.offset], bounce = at - scrollOffset(s.port, s.axis, at);
+    const at = s.port[A.offset], max = refreshMaxOffset(s), bounce = at - scrollOffset(s.port, s.axis, at, max);
     const origin = s.el.getBoundingClientRect()[A.start] + s.el[A.clientStart] + leading
       - (s.el === s.port ? at : 0);
     return { raw: port.start - origin - bounce, portStart: port.start, portMain: port.main, portCross: port.cross,
@@ -281,6 +314,12 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
   // creep (two corrections: 2 px). It holds only while the port still reads exactly that.
   function place(s, at, smooth) {
     const name = AXES[s.axis].offset, was = s.port[name];
+    clearRelative(s.activity);
+    const A = AXES[s.axis], max = refreshMaxOffset(s);
+    if (!smooth && Math.abs(at - was) <= 0.5) {
+      s.exact = at >= 0 && at <= max && Math.abs(at - was) < 1 ? { at, read: was } : null;
+      return;
+    }
     s.port.scrollTo({ [name === 'scrollTop' ? 'top' : 'left']: at, behavior: smooth ? 'smooth' : 'instant' });
     const read = s.port[name];
     if (smooth || read !== was) s.owesScroll = true;
@@ -290,7 +329,6 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     if (!smooth && read !== was) s.activity.ownEnd = true;
     // Only a rounding residual (under a pixel): a target the browser clamped (an offset below 0 or past
     // the end) is not where the port is, and a later correction builds on the port.
-    const A = AXES[s.axis], max = s.port[A.scrollSize] - s.port[A.client];
     s.exact = !smooth && at >= 0 && at <= max && Math.abs(at - read) < 1 ? { at, read } : null;
     echo(s);
   }
@@ -332,8 +370,9 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
   }
   // An animation stopped where the port is: the list reports again from the next frame
   function halt(s) { s.animating = s.owed = null; s.travel = null; s.stoppedIn = frames; }
-  function scrollChanged(s) {
-    const A = AXES[s.axis], at = scrollOffset(s.port, s.axis);
+  function scrollChanged(s, live = false) {
+    const A = AXES[s.axis], raw = s.port[A.offset];
+    const at = scrollOffset(s.port, s.axis, raw, live ? s.maxOffset : null);
     if (at === s.offset) return false;
     // The glue's own animation, which lands at its `scrollend`
     if (s.animating != null) { s.offset = at; s.animationMoved = true; return false; }
@@ -342,7 +381,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
     // painted frame's, where the port was still where it was (LLP 1070.000).
     // (Read only on a move backward: the extent and client sizes force layout in the handler, LLP 1071.001 A2.)
     if (at < s.offset) {
-      const max = s.port[A.scrollSize] - s.port[A.client];
+      const max = refreshMaxOffset(s);
       if (s.offset > max && Math.abs(at - max) <= 1) {
         s.clamp = { from: s.clamp?.from ?? s.offset, at }; s.offset = s.clampAt = at;
         return false;
@@ -428,6 +467,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       // The jump's target, clamped as the browser will: reported before it
       // is assigned, so its rows exist before any frame shows it.
       if (jump != null) {
+        s.actOrigin = null;
         g = { ...g, raw: g.raw + Math.max(0, Math.min(jump, s.port[A.scrollSize] - s.port[A.client])) - s.port[A.offset] };
         s.sequence++; s.jumpedAt = s.sequence;
       }
@@ -452,7 +492,8 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       const outer = s.snapshot.parent == null ? null : states.get(s.snapshot.parent);
       // The agent's settle ends motion and builds all a report owes at once,
       // as the native pumps do.
-      const fill = { viewOffset, velocity: v, scrolling: reader, gesture, animating: s.animating != null, ancestorMoving: !settling && !agent && !!outer && velocity(outer) !== 0, limit: settling || agent ? null : measureOnly ? 0 : jump != null ? 2
+      const act = markActs && s.actOrigin != null && facts.offset !== s.actOrigin;
+      const fill = { viewOffset, velocity: v, scrolling: reader, gesture, animating: s.animating != null, ancestorMoving: !settling && !agent && !!outer && velocity(outer) !== 0, act, limit: settling || agent ? null : measureOnly ? 0 : jump != null ? 2
         : Math.max(1, fits(s, deadline - now()), rowsToCover(s, rects, g, v * interval * 2 / 1000)) };
       let bytes;
       try { bytes = collectionBytes(facts, fill); } catch { continue; }
@@ -471,6 +512,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       // An anchor correction in the reply already moved the port there.
       if (jump != null) { s.jump = null; if (s.offset === at) move(s, jump); }
       if (accepted) {
+        s.actOrigin = null;
         s.viewOffset = viewOffset;
         s.reportedMoving = reader;
         s.signature = signature; s.lastFacts = facts;
@@ -484,6 +526,8 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
   }
   function move(s, at) {
     const name = AXES[s.axis].offset, was = s.port[name];
+    clearRelative(s.activity);
+    s.actOrigin = null;
     s.port[name] = at; s.offset = s.port[name]; s.travel = null; s.exact = null;
     if (s.offset !== was) s.owesScroll = s.positionEventPending = s.activity.ownEnd = true;
     echo(s);
@@ -663,10 +707,10 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
           // (CSSOM View, "run the scroll steps")
           s = { el, port, eventTarget: port === doc.scrollingElement ? doc : port, axis, snapshot, rows: [], valid: false, observed: new Map(), written: new Set(), mutations: new MutationObserver(() => {}), budget: 2, travel: null, perRow: null, lastRows: 1, jump: null,
             sequence: BigInt(snapshot.scrollSequence), offset: scrollOffset(port, axis),
-            dimensions: null, signature: null, lastFacts: null, corrected: null, anchor: el.style.overflowAnchor, requestAt: -Infinity };
+            dimensions: null, signature: null, lastFacts: null, actOrigin: null, corrected: null, anchor: el.style.overflowAnchor, requestAt: -Infinity };
           // A smooth correction's ticks are never sampled as travel.
           s.activity = activity(s);
-          s.scrolled = () => { const own = hostMoves(s), changed = readScroll(s); if (!own) sample(s); if (changed || s.animating != null) enqueue(s, true); };
+          s.scrolled = () => { const own = hostMoves(s), changed = readScroll(s, true); if (!own) sample(s); if (changed || s.animating != null) enqueue(s, true); };
           s.observer = new ResizeObserver(entries => {
             let changed = false, resizedPort = false, pending = false;
             for (const { target } of entries) {
@@ -701,6 +745,7 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
         // on the next callback; revision/height-only refinements keep their cap.
         const epochs = new Map(s.rows.map(row => [row.view, row.epoch]));
         const freshRows = snapshot.rows.some(row => epochs.get(row.view) !== row.epoch);
+        const newRequest = snapshot.lastRequest !== s.snapshot.lastRequest;
         s.snapshot = snapshot;
         for (const [side, fixed] of (snapshot.fixed ?? []).entries()) for (const id of fixed.roots) {
           // The list's child that holds the root: its item shell, or the root itself.
@@ -719,6 +764,8 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
         for (const row of s.rows) rowOwners.set(row.el, s);
         el.style.overflowAnchor = 'none';
         readScroll(s); // catches new user scroll before its scroll event runs
+        // Even an already aligned reveal takes over the port from a smooth scrollBy.
+        if (newRequest) stopRelative(s.activity);
         // A gesture counts against the request it began after: a new one starts with none. A request that ends or is
         // replaced takes its animation with it, stopped where it is (LLP 1070.000 §2.5), as CSSOM View's next scroll
         // aborts a smooth one; a newer request is admitted from the report that follows.
@@ -737,9 +784,11 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
         if (correction && Number.isFinite(correction.from) && s.corrected !== snapshot.revision
             && BigInt(correction.scrollSequence) >= (s.jumpedAt ?? 0n)) {
           const g = geometry(s), name = AXES[axis].offset;
-          // H4: a row list moving under the user's hand is not corrected
-          // (below); a vertical one moves with its rows, mid-fling too.
-          const moving = axis === 'x' && velocity(s) !== 0;
+          const read = port[name], max = s.maxOffset ?? Math.max(0, port[AXES[axis].scrollSize] - port[AXES[axis].client]);
+          const overscrolling = read < -0.5 || read > max + 0.5;
+          // H4: a row list moving under the user's hand is not corrected; a vertical one shifts with its rows
+          // except while Safari owns an elastic rubber-band bounce past either end
+          const moving = (axis === 'x' && (velocity(s) !== 0 || s.activity.moving)) || overscrolling;
           if (g && !moving) {
             s.corrected = snapshot.revision;
             const last = s.shifted;
@@ -756,10 +805,10 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
               // The read-back offset, or where the last correction put it while the port still reads
               // just what the browser made of that: anything that moved it since (the reader, a jump,
               // an authored offset) is the base instead.
-              const read = port[name], base = s.exact && s.exact.read === read ? s.exact.at : read;
+              const base = s.exact && s.exact.read === read ? s.exact.at : read;
               const was = s.clamp?.at === read ? s.clamp.from : base;
               s.clamp = s.clampAt = null;
-              const before = port[name];
+              const before = read;
               place(s, was + correction.offset - done, false);
               s.offset = port[name]; // consume the programmatic scroll echo
               // Not the reader's travel: its velocity reads on from here (by what the browser moved,
@@ -777,10 +826,10 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
             && (BigInt(correction.scrollSequence) === s.sequence || authored(s))
             && Number.isFinite(correction.offset)) {
           const g = geometry(s), name = AXES[axis].offset;
-          // H4: a row list moving under the user's hand is not corrected;
-          // its next report carries the uncorrected offset and the runner
-          // re-anchors from that. Vertical lists correct as before.
-          const moving = axis === 'x' && velocity(s) !== 0;
+          const read = port[name], max = s.maxOffset ?? Math.max(0, port[AXES[axis].scrollSize] - port[AXES[axis].client]);
+          const overscrolling = read < -0.5 || read > max + 0.5;
+          // Non-authored absolute corrections never interrupt an active user scroll or elastic rubber band
+          const moving = !authored(s) && (s.activity.moving || velocity(s) !== 0 || overscrolling);
           if (g && !moving) {
             s.corrected = snapshot.revision;
             // Relative conversion also handles a list below siblings in its port.
@@ -853,6 +902,28 @@ export function collectionController({ root, views, report, settled=()=>{}, agen
       const s = states.get(view);
       if (s && s.port === s.el && AXES[s.axis].offset === name) jumpTo(s, at);
       else { const el = views.get(view); if (el) el[name] = at; }
+    },
+    // The next action or reveal needs the port the authored scroll reached.
+    // The browser's scrollBy already superseded any smooth write to it.
+    reportRelativeScroll(port, x, y) {
+      const activity = ports.get(port);
+      if (!activity) return;
+      if ((x || y) && getComputedStyle(port === doc.scrollingElement ? doc.documentElement : port).scrollBehavior === 'smooth') noteRelative(activity);
+      else clearRelative(activity);
+      const changed = [];
+      for (const s of activity.lists) {
+        const at = scrollOffset(port, s.axis), moved = at !== s.offset;
+        if (!moved && !authored(s) && s.animating == null) continue;
+        if (moved) activity.ownEnd = true;
+        s.animating = s.owed = s.stoppedIn = s.travel = null;
+        s.exact = s.clamp = s.clampAt = null;
+        s.offset = at;
+        s.jumpedAt = ++s.sequence;
+        if (s.seeking) s.input = true;
+        enqueue(s, true);
+        changed.push(s);
+      }
+      if (!delivering) for (const s of changed) flush(true, s, true, true);
     },
     // The agent's `clock settle` (LLP 1070 G3): report every list until a
     // round sends nothing, reading layout now rather than waiting for the

@@ -1,5 +1,5 @@
-//! LLP 1055.000 D17 (stage 6b): `hover` and `cursor` on SVG elements,
-//! owed refusals, and the staged `lower-svg-pointer-host` Apple gate.
+//! LLP 1055.000 D17 (stage 6b): `hover` and `cursor` on SVG elements across
+//! every host, and owed SVG attribute refusals.
 
 use crate::source::{boxed, NoData};
 use exact_kernel::{Cursor, Kernel};
@@ -127,7 +127,7 @@ fn svg_owed_attributes_refuse_with_stage_and_alternative() {
 }
 
 #[test]
-fn svg_pointer_host_gate_refuses_unimplemented_targets() {
+fn svg_hover_and_cursor_compile_for_every_host() {
     let dir = crate::scratch::Scratch::new(format!("exact-svg-pointer-{}", std::process::id()));
     let source = dir.join("app.contract");
     let compile = |src: &str| {
@@ -146,82 +146,31 @@ fn svg_pointer_host_gate_refuses_unimplemented_targets() {
         (app("", &format!("{p} hover=enter")), "hover"),
         (app("", &format!("{p} cursor=\"pointer\"")), "cursor"),
         (app("", "g class=Hand"), "cursor"),
-        (app(" hover=enter cursor=\"pointer\"", p), ""),
+        (app(" hover=enter cursor=\"pointer\"", p), "svg"),
     ];
-    let gate_err = |src: &str, id: &str, needle: &str| {
-        let msg = compile(src).unwrap_err().to_string();
-        check(&msg, id, needle);
-        msg
-    };
-    let gate = "lower-svg-pointer-host";
     for host in "web linux windows tvos watchos android macos ios".split(' ') {
         set_hosts(&format!(r#""{host}":{{}}"#));
-        let desc = format!("{host} (app.json `host.{host}`)");
         for (src, attr) in &cases {
-            let blocked = (*attr == "hover" && matches!(host, "android" | "macos" | "ios"))
-                || (*attr == "cursor" && host == "macos");
-            if blocked {
-                let tail = if *attr == "hover" {
-                    "It works on the web, Linux and Windows; `hover` on the `svg` works on macOS and iOS, while Android forwards no mouse hover yet"
-                } else {
-                    "It works on the web, Linux and Windows, and `cursor` on the `svg` works everywhere today"
-                };
-                let want = format!(
-                    "`{attr}` on an SVG element is not implemented on {desc} yet (LLP 1055.000 D17). {tail}"
-                );
-                gate_err(src, gate, &want);
-            } else {
-                compile(src).unwrap_or_else(|e| panic!("{host} {attr}: {e}"));
-            }
+            compile(src).unwrap_or_else(|e| panic!("{host} {attr}: {e}"));
         }
     }
-    // An `android/` target crate also blocks SVG shape `hover` while admitting `cursor`.
-    set_hosts(r#""web":{}"#);
+    set_hosts(r#""android":{},"ios":{},"macos":{},"web":{}"#);
     std::fs::create_dir_all(dir.join("android")).unwrap();
     std::fs::write(dir.join("android/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
-    gate_err(&cases[0].0, gate, "android (the `android/` crate)");
-    compile(&cases[1].0).unwrap_or_else(|e| panic!("android crate cursor: {e}"));
-    std::fs::remove_dir_all(dir.join("android")).unwrap();
-
-    set_hosts(r#""android":{},"ios":{},"macos":{}"#);
-    let all = "android (app.json `host.android`), ios (app.json `host.ios`), macos (app.json `host.macos`)";
-    gate_err(&cases[0].0, gate, all);
-    let msg = gate_err(&cases[1].0, gate, "macos (app.json `host.macos`)");
-    assert!(!msg.contains("ios") && !msg.contains("android"), "{msg}");
+    for (src, attr) in &cases {
+        compile(src).unwrap_or_else(|e| panic!("multi-host {attr}: {e}"));
+    }
     let defs = app("", "defs hover=enter");
-    gate_err(&defs, "lower-svg-attr", "a definition handles no events");
+    let msg = compile(&defs).unwrap_err().to_string();
+    check(&msg, "lower-svg-attr", "a definition handles no events");
 
-    // Nested entry compiled against an owning app (`--app`) reads targets from the
-    // owning manifest, not from the nested entry's directory.
     let views = dir.join("views");
     std::fs::create_dir_all(&views).unwrap();
     let nested = views.join("detail.contract");
-    let nested_hover = app("", "rect width=10 height=10 hover=enter");
-    let nested_cursor = app("", "rect width=10 height=10 cursor=\"pointer\"");
-    let check_nested_refused = |src: &str, needle: &str| {
-        std::fs::write(&nested, src).unwrap();
-        for (label, res) in [
-            (
-                "compile_web_js",
-                contract::compile_web_js(&nested, Some(&dir), None, false).0,
-            ),
-            (
-                "compile_path_in_app",
-                contract::compile_path_in_app_with_warnings(&nested, &dir, false).0,
-            ),
-        ] {
-            let errs = res
-                .err()
-                .unwrap_or_else(|| panic!("{label}: expected refusal"));
-            let text = errs
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join("\n");
-            check(&text, gate, needle);
-        }
-    };
-    let check_nested_ok = |src: &str| {
+    for src in [
+        app("", "rect width=10 height=10 hover=enter"),
+        app("", "rect width=10 height=10 cursor=\"pointer\""),
+    ] {
         std::fs::write(&nested, src).unwrap();
         contract::compile_web_js(&nested, Some(&dir), None, false)
             .0
@@ -229,29 +178,5 @@ fn svg_pointer_host_gate_refuses_unimplemented_targets() {
         contract::compile_path_in_app_with_warnings(&nested, &dir, false)
             .0
             .unwrap_or_else(|e| panic!("compile_path_in_app: {e:?}"));
-    };
-    set_hosts(r#""macos":{}"#);
-    check_nested_refused(&nested_hover, "macos (app.json `host.macos`)");
-    check_nested_refused(&nested_cursor, "macos (app.json `host.macos`)");
-    check_nested_ok(&cases[3].0);
-    set_hosts(r#""android":{}"#);
-    check_nested_refused(&nested_hover, "android (app.json `host.android`)");
-    check_nested_ok(&nested_cursor);
-    // A conflicting web-only manifest beside `views/detail.contract` cannot hide the owning app's macOS target.
-    std::fs::write(
-        views.join("app.json"),
-        r#"{"app":{"id":"dev.test.views","name":"Views"},"host":{"web":{}}}"#,
-    )
-    .unwrap();
-    set_hosts(r#""macos":{}"#);
-    check_nested_refused(&nested_hover, "macos (app.json `host.macos`)");
-    // Conversely, a web-only owning app admits `views/detail.contract` even if `views/app.json` names macOS.
-    std::fs::write(
-        views.join("app.json"),
-        r#"{"app":{"id":"dev.test.views","name":"Views"},"host":{"macos":{}}}"#,
-    )
-    .unwrap();
-    set_hosts(r#""web":{}"#);
-    check_nested_ok(&nested_hover);
-    check_nested_ok(&nested_cursor);
+    }
 }

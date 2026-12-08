@@ -888,19 +888,26 @@ fn linked_entry_preserves_packages_identities_and_in_app_targets() {
     let esc = contract::compile_path(&stage.join("unm_esc.contract")).unwrap_err();
     assert_eq!(esc.id, "contract-use-path", "{esc}");
     assert!(esc.message.contains("leaves the package `unm`"), "{esc}");
-    let check_graph = |name: &str, svg_path: PathBuf| {
+    // A link's graph is its target's, file for file, but names an app
+    // icon's SVG under the link's own `assets/`, where its build reads it:
+    // in the link's directory resolved, the SVG's own link not followed.
+    let real_stage = stage.canonicalize().unwrap();
+    let check_graph = |name: &str, svg: PathBuf| {
+        let real = |g: &contract::SourceGraph| {
+            let real = |s: &contract::Source| (s.path.canonicalize().unwrap(), s.origin.clone());
+            g.sources.iter().map(real).collect::<Vec<_>>()
+        };
         let g = contract::source_graph(&stage.join(name));
-        assert_eq!(g.sources, contract::source_graph(&nest.join(name)).sources);
-        let want = svg_path.canonicalize().unwrap();
-        assert!(g.sources.iter().any(|x| x.path == want), "{name}");
+        assert_eq!(real(&g), real(&contract::source_graph(&nest.join(name))));
+        assert!(g.sources.iter().any(|x| x.path == svg), "{name}");
         g
     };
-    check_graph("app.contract", nest.join("assets/a.svg"));
+    check_graph("app.contract", real_stage.join("assets/a.svg"));
     // Named `stage/package.json`: `source_graph` reports `stage/assets/pin.svg`, not `nest/assets/pin.svg`.
     write_files(&stage, &[("package.json", r#"{"name":"stage-pkg"}"#)]);
     let (vs, vn) = (stage.join("vend.contract"), nest.join("vend.contract"));
     assert_eq!(plan_bytes(&vs), plan_bytes(&vn));
-    let vg = check_graph("vend.contract", stage.join("assets/pin.svg"));
+    let vg = check_graph("vend.contract", real_stage.join("assets/pin.svg"));
     assert!(!has_c(&vg, "nest/assets/pin.svg"));
     let _ = std::fs::remove_dir_all(&base);
 }

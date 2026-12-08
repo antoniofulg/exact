@@ -58,7 +58,7 @@ pub(super) fn state<D: DataSource>(runner: &Runner<D>, s: &mut String) {
     // Held device requests, after the network's (LLP 1069.007 D3): each
     // with its capability and that capability's inspection summary.
     let network = in_flight.len() + held.len() + kept.len() + timers.len();
-    for (i, hold) in runner.device_holds().iter().enumerate() {
+    for (i, hold) in runner.live_device_holds().enumerate() {
         if i > 0 || network > 0 {
             s.push(',');
         }

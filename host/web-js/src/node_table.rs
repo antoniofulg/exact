@@ -790,4 +790,211 @@ mod tests {
         assert!(table(&baked).of(&plan));
         assert!(!table(&other).of(&plan));
     }
+
+    /// Rust SSR (`project_for_js_with` and `project_tree`) clamps authored `font-size` and
+    /// yields implied grouped-row `font-size` identically to the JS build's `.cN` classes when
+    /// `-exact-control-size` comes from deferred `@media` or an initially inactive conditional
+    /// class, so `runtime_style` leaves no unclamped inline `font-size` behind on adopted pages.
+    #[test]
+    fn served_control_size_font_matches_js_classes_under_deferred_media_and_inactive_class() {
+        use exact_web::document::{project_for_js_with, project_tree, NodeTables, Writing};
+        let source = "\
+style Compact
+  -exact-control-size = \"small\"
+
+style Plain
+  opacity = 1
+
+component App
+  state dense = false
+  view
+    column
+      input testId=\"media-12\" font-size=\"12px\" value=\"a\" aria-label=\"Media 12\"
+        @media (min-width: 600px)
+          -exact-control-size = \"small\"
+      select testId=\"media-unset\" font-size=\"unset\" value=\"a\" aria-label=\"Media unset\"
+        @media (min-width: 600px)
+          -exact-control-size = \"small\"
+        option \"A\" value=\"a\"
+      input testId=\"cond-12\" class=(dense ? Compact : Plain) font-size=\"12px\" value=\"a\" aria-label=\"Cond 12\"
+      select testId=\"cond-inherit\" class=(dense ? Compact : Plain) font-size=\"inherit\" value=\"a\" aria-label=\"Cond inherit\"
+        option \"A\" value=\"a\"
+";
+        let grouped_source = "\
+component App
+  view
+    list appearance=\"auto\" listStyle=\"inset-grouped\"
+      section
+        select testId=\"grp-media\" value=\"a\" aria-label=\"Grouped media\"
+          @media (min-width: 600px)
+            -exact-control-size = \"small\"
+          option \"A\" value=\"a\"
+";
+        let check = |src: &str, expect_tree: bool, cases: &[(&str, &str)]| {
+            let plan = contract::compile(src).unwrap();
+            let out = crate::emit::emit(&plan, false, false).unwrap();
+            let tables = NodeTables::parse(out.nodes.as_bytes()).unwrap();
+            exact_web::link(exact_web_capabilities::ALL);
+            let (mut host, _) = exact_runner::page::defer_media(true, || {
+                exact_web::Host::boot(&plan.encode(), (), Default::default(), "/")
+            })
+            .unwrap();
+            let root = project_for_js_with(host.runner(), host.location(), Some(&tables))
+                .unwrap()
+                .root;
+            if expect_tree {
+                let tree = host.runner_mut().document_tree().unwrap();
+                let (free, _) = project_tree(
+                    &tree,
+                    host.runner(),
+                    Writing {
+                        js_target: true,
+                        tables: Some(&tables),
+                        ..Writing::at(host.location())
+                    },
+                )
+                .unwrap();
+                assert_eq!(free.root, root);
+            }
+            for (id, want) in cases {
+                let el = tag(&root, id);
+                let style = attr(el, "style").unwrap_or("");
+                assert!(style.contains(want), "{id}: expected `{want}` in `{el}`");
+                let class = attr(el, "class").unwrap_or_else(|| panic!("{id}: no class in `{el}`"));
+                let needle = format!(".{class}{{");
+                let rest = out
+                    .css
+                    .split_once(&needle)
+                    .unwrap_or_else(|| panic!("{id}: missing `{needle}` in {}", out.css))
+                    .1;
+                let body = &rest[..rest.find('}').unwrap()];
+                assert!(
+                    body.contains(want),
+                    "{id}: class `{class}` (`{body}`) missing `{want}`"
+                );
+            }
+        };
+        check(
+            source,
+            true,
+            &[
+                (
+                    "media-12",
+                    "font-size:max(var(--exact-control-floor,0px),12px);",
+                ),
+                (
+                    "media-unset",
+                    "font-size:max(var(--exact-control-floor,0px),1em);",
+                ),
+                (
+                    "cond-12",
+                    "font-size:max(var(--exact-control-floor,0px),12px);",
+                ),
+                (
+                    "cond-inherit",
+                    "font-size:max(var(--exact-control-floor,0px),1em);",
+                ),
+            ],
+        );
+        check(
+            grouped_source,
+            false,
+            &[(
+                "grp-media",
+                "font-size:var(--exact-control-size-used,1rem);",
+            )],
+        );
+        let rem_math_source = "\
+component App
+  view
+    input testId=\"rem-math\" font-size=\"min(24px, calc((max(1rem, 16px) - 16px) / 0))\" value=\"a\" aria-label=\"Rem math\"
+      @media (min-width: 600px)
+        -exact-control-size = \"small\"
+";
+        check(
+            rem_math_source,
+            false,
+            &[(
+                "rem-math",
+                "--exact-control-authored-font-size:min(24px, infinity * (-16px + max(1rem, 16px)));font-size:max(var(--exact-control-floor,0px),var(--exact-control-authored-font-size));",
+            )],
+        );
+    }
+
+    #[test]
+    fn dynamic_control_size_font_rejects_raw_var_before_forma_token_map() {
+        let dir = std::env::temp_dir().join(format!(
+            "exact-web-js-control-size-forma-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("app.forma"),
+            "forma t\n\naxes\n  density = regular | compact\n\ntheme\n  type.caption = 400 12px/1.2 system-ui\n    when density=compact: 400 10px/1.2 system-ui\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("app.contract"),
+            "component App\n  state sz = \"type.caption\"\n  view\n    input -exact-control-size=\"small\" font-size=sz value=\"a\"\n",
+        )
+        .unwrap();
+        let plan = contract::compile_path(&dir.join("app.contract")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let out = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(
+            out.js
+                .contains("\"type.caption\":\"var(--x-type-caption-size)\""),
+            "expected Forma type token map in emitted JS:\n{}",
+            out.js
+        );
+        let map_name = crate::measures::map_name(
+            exact_kernel::StyleId::FontSize,
+            false,
+            false,
+            !crate::base_scale::named(&plan).is_empty(),
+        );
+        assert!(
+            out.js.contains(
+                "import{controlFontSize as $controlFontSize}from\"./control-font-size.js\";"
+            ),
+            "expected optional control-font-size.js import in emitted JS:\n{}",
+            out.js
+        );
+        let expected_call = format!("$controlFontSize(e0,v,{map_name}(v),$textStyles)");
+        assert!(
+            out.js.contains(&expected_call),
+            "expected `{expected_call}` in emitted JS:\n{}",
+            out.js
+        );
+        let plain = contract::compile(
+            "component App\n  view\n    input -exact-control-size=\"small\" value=\"a\"\n",
+        )
+        .unwrap();
+        let plain_out = crate::emit::emit(&plain, false, false).unwrap();
+        assert!(
+            !plain_out.js.contains("control-font-size.js"),
+            "static control-size inputs must not pull control-font-size.js:\n{}",
+            plain_out.js
+        );
+    }
+
+    #[test]
+    fn folded_native_input_type_emits_data_native_without_appearance_none() {
+        let plan = contract::compile(
+            "component App\n  view\n    input testId=\"folded\" type=(true ? \"text\" : \"week\") -exact-control-size=\"small\"\n",
+        )
+        .unwrap();
+        let out = crate::emit::emit(&plan, false, false).unwrap();
+        assert!(
+            !out.css.contains("appearance:none"),
+            "folded native text input emitted appearance:none:\n{}",
+            out.css
+        );
+        assert!(
+            out.js.contains("data-native"),
+            "folded native text input missing data-native:\n{}",
+            out.js
+        );
+    }
 }

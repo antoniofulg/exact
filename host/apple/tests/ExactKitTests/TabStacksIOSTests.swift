@@ -230,6 +230,49 @@ final class TabStacksIOSTests: XCTestCase {
         XCTAssertEqual(root.view.convert(root.view.bounds, to: nil), frame, "the root is where it was")
     }
 
+    /// The app's Back to a root whose tablist is hidden, from a route that hides it too, leaves the tab bar hidden for the
+    /// whole pop, and the navigation bar leaves sideways with its route. As UIKit starts the pop it
+    /// holds the popped route in `viewControllers`, before the root (iOS 27.2).
+    func testAnAppsPopToARootWhoseTablistIsHiddenKeepsTheTabBarHidden() throws {
+        try popToHiddenTablistRoot(by: "back-detail", removed: true)
+    }
+
+    /// The same pop made by naming the root while Detail stays declared: no route is removed.
+    func testAnAppsPopToARootWhoseTablistIsHiddenKeepsTheTabBarHiddenWhenTheRouteStays() throws {
+        try popToHiddenTablistRoot(by: "root-detail", removed: false)
+    }
+
+    private func popToHiddenTablistRoot(by testId: String, removed: Bool) throws {
+        guard #available(iOS 18.0, *) else { throw XCTSkip("isTabBarHidden requires iOS 18") }
+        let session = try fixture("hidden-tablist", plan: "EXACT_HIDDEN_TABLIST_PLAN")
+        let navigation = session.presenter.navigationHost
+        let (tabs, nav, _) = try barless(session)
+        let settled = { nav.transitionCoordinator == nil && !navigation.changing }
+        UIView.setAnimationsEnabled(true)
+        defer { UIView.setAnimationsEnabled(false) }
+        waitFor("the hidden tablist hides the tab bar") { tabs.isTabBarHidden && settled() }
+        try press(session, "open")
+        waitFor("Detail is pushed") { nav.viewControllers.count == 2 && settled() }
+        XCTAssertFalse(nav.isNavigationBarHidden, "Detail shows UIKit's bar")
+        let bar = nav.navigationBar, top = bar.frame.minY
+        var shown = false, lowest = top, sideways: CGFloat = 0
+        let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { _ in
+            shown = shown || !tabs.isTabBarHidden
+            let frame = (bar.layer.presentation() ?? bar.layer).frame
+            (lowest, sideways) = (min(lowest, frame.minY), max(sideways, frame.minX))
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        defer { timer.invalidate() }
+        try press(session, testId)
+        XCTAssertNotNil(nav.transitionCoordinator, "the pop animates")
+        waitFor("popped to the root") { nav.viewControllers.count == 1 && settled() }
+        XCTAssertEqual(session.presenter.views.values.contains { $0.props["testId"] == "route-detail" }, !removed, "Detail stays declared only when the pop keeps it")
+        XCTAssertFalse(shown, "the tab bar stayed hidden")
+        XCTAssertTrue(tabs.isTabBarHidden)
+        XCTAssertEqual(lowest, top, accuracy: 0.5, "the navigation bar did not slide up")
+        XCTAssertGreaterThan(sideways, 100, "it left with its route")
+    }
+
     /// A refused write to an inactive tab keeps the agent waiting and is
     /// retried without selecting the tab or reporting an at-rest difference.
     func testAnInactiveTabsRefusedStackWriteIsRetried() throws {

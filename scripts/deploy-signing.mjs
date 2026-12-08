@@ -1,10 +1,10 @@
-import { createHash, createPrivateKey, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
+import { createHash, createPublicKey, generateKeyPairSync, sign, verify } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { parseManifest } from './paths.mjs';
+import { COMPOSITE_ALGORITHM, COMPOSITE_KEY_PREFIX, COMPOSITE_PUBLIC_KEY_BYTES, ED25519_ALGORITHM, ML_DSA_65_PUBLIC_KEY_BYTES, Refusal, UPDATE_HEAD_CONTEXT, canonicalBase64, generateCompositeKeyPair, keyKind, parseAlgorithmFlag, parseKeyFile, readKeyFile, refuse, signComposite } from './deploy-composite.mjs';
 
-/** A refusal: printed as one line, exit 1. Anything else is a bug and keeps its stack. */
-export class Refusal extends Error {}
-export const refuse = (message) => { throw new Refusal(message); };
+export { Refusal, refuse };
 
 // ---------------------------------------------------------------- the signer
 
@@ -24,19 +24,47 @@ function requireUnicodeScalars(text) {
   return text;
 }
 
-export function canonicalJson(value, dropSignature = false) {
+const MIN_CANONICAL_INT = -(1n << 63n), MAX_CANONICAL_INT = (1n << 64n) - 1n, rawNumbers = new WeakMap();
+function exactReviver(key, value, context) {
+  if (typeof value !== 'number' || !context?.source) return value;
+  if (!Number.isSafeInteger(value) && /^-?\d+$/.test(context.source)) return BigInt(context.source);
+  if (context.source !== String(value) && this && typeof this === 'object') {
+    let map = rawNumbers.get(this);
+    if (!map) rawNumbers.set(this, map = new Map());
+    map.set(key, { value, source: context.source });
+  }
+  return value;
+}
+/** Parse JSON while preserving exact 64-bit integers and non-canonical number spellings (such as `1.0`). */
+export const parseExactJson = (text) => parseManifest(text, exactReviver);
+export const parseJson = (text) => JSON.parse(text, exactReviver);
+export const stringifyExactJson = (value, space) => JSON.stringify(value, function (key, val) {
+  const saved = this && typeof this === 'object' ? rawNumbers.get(this)?.get(key) : null;
+  return saved && Object.is(val, saved.value) ? JSON.rawJSON(saved.source) : typeof val === 'bigint' ? JSON.rawJSON(val.toString()) : val;
+}, space);
+
+export function canonicalJson(value, dropSignature = false, { preserveNumbers = false, raw = preserveNumbers } = {}) {
   if (value === null) return 'null';
   if (typeof value === 'boolean') return value ? 'true' : 'false';
   if (typeof value === 'string') return JSON.stringify(requireUnicodeScalars(value));
+  if (typeof value === 'bigint') {
+    if (value < MIN_CANONICAL_INT || value > MAX_CANONICAL_INT) refuse(`the head carries out-of-range integer ${value}; canonical bytes require 64-bit integers (update/src/envelope.rs)`);
+    return value.toString();
+  }
   if (typeof value === 'number') {
+    if (preserveNumbers && Number.isFinite(value)) return raw && Object.is(value, -0) ? '-0' : String(value);
     if (!Number.isSafeInteger(value) || Object.is(value, -0)) refuse(`the head carries the unsafe or non-canonical integer ${value}; canonical bytes require exact integers (update/src/envelope.rs)`);
     return String(value);
   }
-  if (Array.isArray(value)) return `[${value.map((item) => canonicalJson(item)).join(',')}]`;
+  const emit = (parent, k, child) => {
+    const saved = raw ? rawNumbers.get(parent)?.get(k) : null;
+    return saved && Object.is(child, saved.value) ? saved.source : canonicalJson(child, false, { preserveNumbers, raw });
+  };
+  if (Array.isArray(value)) return `[${value.map((item, i) => emit(value, String(i), item)).join(',')}]`;
   if (!value || typeof value !== 'object') refuse(`the head carries a ${typeof value}; canonical bytes require JSON values`);
   const keys = Object.keys(value).filter((key) => !dropSignature || key !== 'signature').map(requireUnicodeScalars)
     .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(value[key])}`).join(',')}}`;
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${emit(value, key, value[key])}`).join(',')}}`;
 }
 
 /** Refuse a numeric token whose spelling Rust's canonical parser cannot
@@ -74,9 +102,9 @@ export function validateRawIntegers(text, label = 'the envelope') {
 
 /** The bytes the signature covers: the head without its top-level
  * `signature`, keys sorted by UTF-8 bytes and emitted directly. */
-export function canonicalBytes(head) {
+export function canonicalBytes(head, options) {
   if (!head || typeof head !== 'object' || Array.isArray(head)) refuse('the envelope is not a JSON object');
-  return Buffer.from(canonicalJson(head, true), 'utf8');
+  return Buffer.from(canonicalJson(head, true, options), 'utf8');
 }
 
 // ------------------------------------------------------- the envelope's files
@@ -111,10 +139,10 @@ export function assetIndex(cards, url) {
 }
 
 /** An envelope's bytes as served, refused over its bound with its largest inline part. */
-export function envelopeBytes(envelope) {
-  const bytes = Buffer.from(JSON.stringify(envelope) + '\n', 'utf8');
+export function envelopeBytes(envelope, { canonical = false } = {}) {
+  const bytes = Buffer.from(`${canonical ? canonicalJson(envelope) : stringifyExactJson(envelope)}\n`, 'utf8');
   if (bytes.length > ENVELOPE_BYTES) {
-    const size = value => Buffer.byteLength(JSON.stringify(value) ?? '');
+    const size = value => Buffer.byteLength(stringifyExactJson(value) ?? '');
     const parts = Object.entries(envelope).map(([name, value]) => ({ name, value, bytes: size(value) }));
     const { name, value, bytes: largest } = parts.reduce((a, b) => a.bytes >= b.bytes ? a : b);
     let detail = `${name} is ${kib(largest)}`;
@@ -213,7 +241,7 @@ export function publicKeyFromRaw(raw) {
 /** The 32 raw bytes of an Ed25519 public key object. */
 const rawPublic = (key) => key.export({ type: 'spki', format: 'der' }).subarray(-32);
 
-/** The signer for the app's `deploy.signing.key`: the PEM at `<keys>/<id>.pem`, refused by path when missing, and refused when the manifest's public key for that id is not this private key's. A dry run never calls this. */
+/** The signer for the app's `deploy.signing.key`: the PEM at `<keys>/<id>.pem` (Ed25519 or composite `MLDSA65-Ed25519-SHA512`), refused by path when missing, and refused when the manifest's public key for that id does not match this private key. A dry run never calls this. */
 export function loadSigner(app, keysDir) {
   const signing = app.manifest.deploy?.signing ?? {};
   const keyId = signing.key;
@@ -225,43 +253,59 @@ export function loadSigner(app, keysDir) {
   }
   const path = resolve(resolvedDir, `${keyId}.pem`);
   if (!existsSync(path)) refuse(`no signing key at ${path} — bun scripts/deploy.mjs keygen ${keyId} --keys ${keysDir} writes one (and prints the public half for app.json's deploy.signing.keys["${keyId}"])`);
-  let privateKey;
-  try { privateKey = createPrivateKey(readFileSync(path)); } catch (e) { refuse(`${path} is not a PEM private key: ${e.message}`); }
-  if (privateKey.asymmetricKeyType !== 'ed25519') refuse(`${path} is a ${privateKey.asymmetricKeyType} key; the head is signed with Ed25519`);
   const declared = signing.keys?.[keyId];
   if (!declared) refuse(`${app.dir}/app.json's deploy.signing.keys has no "${keyId}": the binary verifies with that key (LLP 1030 D3a); paste the public half keygen printed`);
-  const manifestKey = publicKeyFromRaw(Buffer.from(declared, 'base64'));
-  const probe = Buffer.from('exact deploy: is this key mine?');
-  if (!verify(null, probe, manifestKey, sign(null, probe, privateKey))) refuse(`the manifest's public key for ${keyId} is not this private key's (${path}): a head signed here would be refused by every installed binary`);
+  const declaredKind = keyKind(declared, `the manifest's public key for ${keyId}`);
+  const parsed = parseKeyFile(readKeyFile(path, declaredKind), path);
+  if (declaredKind !== parsed.algorithm) refuse(`the manifest's public key for ${keyId} is ${declaredKind === ED25519_ALGORITHM ? 'Ed25519' : COMPOSITE_ALGORITHM}, but ${path} is a ${parsed.algorithm === ED25519_ALGORITHM ? 'Ed25519' : COMPOSITE_ALGORITHM} private key`);
+  const base = { keyId, algorithm: parsed.algorithm, path, keysDir: resolvedDir, signing: app.manifest.deploy?.signing };
+  if (parsed.algorithm === ED25519_ALGORITHM) {
+    const probe = Buffer.from('exact deploy: is this key mine?');
+    if (!verify(null, probe, publicKeyFromRaw(Buffer.from(declared, 'base64')), sign(null, probe, parsed.ed25519))) refuse(`the manifest's public key for ${keyId} is not this private key's (${path}): a head signed here would be refused by every installed binary`);
+    const der = parsed.ed25519.export({ type: 'pkcs8', format: 'der' });
+    let subtleKey = null;
+    return {
+      ...base, publicKey: parsed.ed25519Public.toString('base64'),
+      signBytes(bytes) { return sign(null, bytes, parsed.ed25519); },
+      async sign(head) {
+        subtleKey ??= crypto.subtle.importKey('pkcs8', der, 'Ed25519', false, ['sign']);
+        return { keyId, ed25519: Buffer.from(await crypto.subtle.sign('Ed25519', await subtleKey, canonicalBytes(head))).toString('base64') };
+      },
+    };
+  }
+  const manifestRaw = canonicalBase64(declared.slice(COMPOSITE_KEY_PREFIX.length), COMPOSITE_PUBLIC_KEY_BYTES, `the manifest's public key for ${keyId}`);
+  const pqMatch = manifestRaw.subarray(0, ML_DSA_65_PUBLIC_KEY_BYTES).equals(parsed.mlDsa65Public), edMatch = manifestRaw.subarray(ML_DSA_65_PUBLIC_KEY_BYTES).equals(parsed.ed25519Public);
+  if (!pqMatch || !edMatch) refuse(`the manifest's public key for ${keyId} does not match ${path} (${!pqMatch && !edMatch ? 'both ML-DSA-65 and Ed25519 parts differ' : !pqMatch ? 'its ML-DSA-65 part differs' : 'its Ed25519 part differs'}): a head signed here would be refused by every installed binary`);
+  const pqDer = parsed.mlDsa65.export({ type: 'pkcs8', format: 'der' }), edDer = parsed.ed25519.export({ type: 'pkcs8', format: 'der' });
+  let subtleKeys = null;
   return {
-    keyId,
-    path,
-    keysDir: resolvedDir,
-    signing: app.manifest.deploy?.signing,
-    publicKey: rawPublic(createPublicKey(privateKey)).toString('base64'),
-    /** An Ed25519 signature over `bytes`: how an AppDrop origin authenticates a write. */
-    signBytes(bytes) { return sign(null, bytes, privateKey); },
-    /** The `signature` member for `head` (which must not carry one yet). */
-    sign(head) { return { keyId, ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }; },
+    ...base, publicKey: `${COMPOSITE_KEY_PREFIX}${Buffer.concat([parsed.mlDsa65Public, parsed.ed25519Public]).toString('base64')}`,
+    async sign(head) {
+      subtleKeys ??= Promise.all([crypto.subtle.importKey('pkcs8', pqDer, 'ML-DSA-65', false, ['sign']), crypto.subtle.importKey('pkcs8', edDer, 'Ed25519', false, ['sign'])]);
+      const [mlDsa65, ed25519] = await subtleKeys;
+      return { keyId, [COMPOSITE_ALGORITHM]: (await signComposite(mlDsa65, ed25519, canonicalBytes(head), UPDATE_HEAD_CONTEXT)).toString('base64') };
+    },
   };
 }
 
-/** `keygen <id>`: a fresh Ed25519 key at `<keys>/<id>.pem` (mode 0600, never overwritten) and its public half printed for the manifest. */
-export function keygen(opts, usage) {
+/** `keygen <id> [--algorithm MLDSA65-Ed25519-SHA512|ed25519]`: a fresh key at
+ * `<keys>/<id>.pem` (mode 0600, never overwritten; composite by default) and
+ * its manifest entry printed on stdout. */
+export async function keygen(opts, usage) {
   const id = opts._[1];
   if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) refuse(`keygen <id>: letters, digits, . _ - (it names the PEM and the manifest entry)\n${usage}`);
-  const path = resolve(opts.keys, `${id}.pem`);
+  const algorithm = parseAlgorithmFlag(opts.algorithm), path = resolve(opts.keys, `${id}.pem`);
   if (existsSync(path)) refuse(`${path} exists: a signing key is never overwritten — remove it yourself, or pick another id (a rotation is a new cohort, LLP 1030 D3a)`);
-  const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+  const pair = algorithm === ED25519_ALGORITHM ? generateKeyPairSync('ed25519') : null;
+  const { pem, publicKey } = pair ? { pem: pair.privateKey.export({ type: 'pkcs8', format: 'pem' }), publicKey: rawPublic(pair.publicKey).toString('base64') } : await generateCompositeKeyPair();
   mkdirSync(opts.keys, { recursive: true, mode: 0o700 });
   try {
-    writeFileSync(path, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600, flag: 'wx' });
+    writeFileSync(path, pem, { mode: 0o600, flag: 'wx' });
   } catch (error) {
     if (error.code === 'EEXIST') refuse(`${path} exists: a signing key is never overwritten — remove it yourself, or pick another id (a rotation is a new cohort, LLP 1030 D3a)`);
     throw error;
   }
-  const raw = rawPublic(publicKey).toString('base64');
-  if (opts.json) console.log(JSON.stringify({ id, path, publicKey: raw }));
-  else console.log(`wrote ${path}\npaste into app.json → deploy.signing.keys["${id}"]: ${JSON.stringify(raw)}`);
+  if (opts.json) console.log(JSON.stringify({ id, path, publicKey }));
+  else console.log(`wrote ${path}\npaste into app.json → deploy.signing.keys["${id}"]: ${JSON.stringify(publicKey)}`);
   return 0;
 }

@@ -57,17 +57,20 @@ fn main() {
     } else {
         "exact_apple_update"
     };
+    // What the archive links, as its compatibility inputs name it (LLP 1047.001 D2).
+    let linked = exact_bake::apple_link(&compat, host);
     std::fs::write(
         out_dir.join("entry.rs"),
         format!(
-            "{}\n{host}::host!(AppData, PLAN, COMPAT);\n",
+            "{}\n{}{host}::host!(AppData, PLAN, COMPAT; linked = EXACT_LINKED);\n",
             contract::rust_entry(
                 "exact_data_host::Storage<calendar_data::Calendar>",
                 "exact_data_host::Storage::new(calendar_data::Calendar::default())",
                 compat.inputs["rustMode"].as_str().unwrap(),
                 &compat.inputs,
             )
-            .unwrap()
+            .unwrap(),
+            linked,
         ),
     )
     .unwrap();

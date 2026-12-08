@@ -4,7 +4,9 @@ import android.app.Activity
 import android.content.ClipData
 import android.text.InputType
 import android.view.ContentInfo
+import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.TextAttribute
 import android.widget.EditText
 import android.widget.FrameLayout
 import org.junit.Assert.*
@@ -15,6 +17,9 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.annotation.Implementation
+import org.robolectric.annotation.Implements
+import org.robolectric.shadows.ShadowLooper
 import java.io.File
 import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
@@ -472,6 +477,49 @@ class FieldsTest {
         assertEquals(-20f, port.getChildAt(0).translationY, 0f)
     }
 
+    @Test fun focusingAnOffscreenHostedFieldDoesNotAskAncestorsToScroll() {
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val fields = Fields(activity)
+        var ancestorScrollRequests = 0
+        val outer = object : FrameLayout(activity) {
+            override fun requestChildRectangleOnScreen(child: android.view.View, rectangle: android.graphics.Rect, immediate: Boolean): Boolean {
+                ancestorScrollRequests++
+                return true
+            }
+        }
+        outer.isFocusableInTouchMode = true
+        outer.addView(fields, FrameLayout.LayoutParams(400, 800))
+        activity.setContentView(outer)
+        fields.told(statement(listOf(Told(1, 0f, 3000f, 200f, 48f, 1, flags = 0, value = "hello"))))
+        val port = fields.getChildAt(0) as FrameLayout
+        val text = port.getChildAt(0) as EditText
+        val rect = android.graphics.Rect(0, 0, 16, 16)
+        val listener = checkNotNull(text.onFocusChangeListener)
+        text.setOnFocusChangeListener { view, hasFocus ->
+            listener.onFocusChange(view, hasFocus)
+            if (hasFocus) text.requestRectangleOnScreen(rect)
+        }
+        fields.focus(1, keyboard = true)
+        assertTrue(text.isFocused)
+        assertEquals(1, ancestorScrollRequests)
+        val exact = android.view.View.MeasureSpec.EXACTLY
+        outer.measure(android.view.View.MeasureSpec.makeMeasureSpec(400, exact),
+            android.view.View.MeasureSpec.makeMeasureSpec(800, exact))
+        outer.layout(0, 0, 400, 800)
+        text.viewTreeObserver.dispatchOnPreDraw()
+        assertNotNull(text.layout)
+        val before = ancestorScrollRequests
+        fields.blur()
+        assertFalse(text.isFocused)
+        fields.focus(1, keyboard = true, preventScroll = true)
+        assertTrue(text.isFocused)
+        assertEquals(before, ancestorScrollRequests)
+        text.viewTreeObserver.dispatchOnPreDraw()
+        assertEquals(before, ancestorScrollRequests)
+        text.requestRectangleOnScreen(rect)
+        assertEquals(before + 1, ancestorScrollRequests)
+    }
+
     @Test fun textareaMeasuredAndPlacedAtOneSnappedPhysicalWidthKeepsLineCount() {
         val before = Fields.context
         Fields.context = RuntimeEnvironment.getApplication()
@@ -507,6 +555,197 @@ class FieldsTest {
             assertEquals(h101, text.layout.height)
         } finally {
             Fields.context = before
+        }
+    }
+
+    @Implements(Native::class, isInAndroidSdk = false)
+    class ComposingHost {
+        companion object {
+            @JvmStatic @Implementation fun __staticInitializer__() {}
+            val events = ArrayList<String>()
+            @JvmStatic @Implementation fun fieldInput(id: Int, generation: Int, kind: Int) {}
+            @JvmStatic @Implementation fun fieldSelected(id: Int, generation: Int, start: Int, end: Int) {}
+            @JvmStatic @Implementation fun fieldScrolled(id: Int, generation: Int, x: Int, y: Int) {}
+            @JvmStatic @Implementation fun fieldFocused(id: Int, generation: Int, focused: Boolean) {
+                events.add("focus:$id:$focused")
+            }
+            @JvmStatic @Implementation fun fieldComposing(id: Int, generation: Int, composing: Boolean, value: String) {
+                events.add("compose:$id:$composing:$value")
+            }
+            @JvmStatic @Implementation fun fieldEdited(id: Int, generation: Int, seq: Int, value: String, start: Int, end: Int, composing: Boolean) {
+                events.add("edit:$id:$value:$composing")
+            }
+            @JvmStatic @Implementation fun fieldAction(id: Int, generation: Int, action: Int) {
+                events.add("action:$id:$action")
+            }
+        }
+    }
+
+    /** Two fields told to the reader, "seed" and empty, the first holding the focus with its caret at the end, and
+     * nothing heard yet. */
+    private fun twoFields(): Triple<Fields, EditText, EditText> {
+        ComposingHost.events.clear()
+        val activity = Robolectric.buildActivity(Activity::class.java).setup().get()
+        val fields = Fields(activity)
+        val root = FrameLayout(activity).apply { addView(fields, FrameLayout.LayoutParams(400, 400)) }
+        activity.setContentView(root)
+        fields.told(statement(listOf(
+            Told(1, 0f, 0f, 200f, 48f, 1, value = "seed"),
+            Told(2, 0f, 60f, 200f, 48f, 1, value = ""),
+        )))
+        val first = (fields.getChildAt(0) as FrameLayout).getChildAt(0) as EditText
+        val second = (fields.getChildAt(1) as FrameLayout).getChildAt(0) as EditText
+        first.requestFocus()
+        first.setSelection(first.length())
+        ShadowLooper.idleMainLooper()
+        ComposingHost.events.clear()
+        return Triple(fields, first, second)
+    }
+
+    @Config(shadows = [ComposingHost::class])
+    @Test fun compositionStartPrecedesFirstEditAndEndFollowsCommittingEdit() {
+        val (_, first, second) = twoFields()
+        val ime = requireNotNull(first.onCreateInputConnection(EditorInfo()))
+        assertTrue(ime.setComposingText("n", 1))
+        ShadowLooper.idleMainLooper()
+        assertTrue(ime.setComposingText("に", 1))
+        ShadowLooper.idleMainLooper()
+        assertTrue(ime.commitText("日", 1))
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf("compose:1:true:seedn", "edit:1:seedn:true", "edit:1:seedに:true", "edit:1:seed日:false", "compose:1:false:seed日"),
+            ComposingHost.events,
+        )
+
+        // finishComposingText ends composition with no edit.
+        ComposingHost.events.clear()
+        assertTrue(ime.setComposingText("か", 1))
+        ShadowLooper.idleMainLooper()
+        assertTrue(ime.finishComposingText())
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf("compose:1:true:seed日か", "edit:1:seed日か:true", "compose:1:false:seed日か"),
+            ComposingHost.events,
+        )
+
+        // Cancelling with empty setComposingText delivers the edit before composition end.
+        ComposingHost.events.clear()
+        assertTrue(ime.setComposingText("x", 1))
+        ShadowLooper.idleMainLooper()
+        assertTrue(ime.setComposingText("", 1))
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf("compose:1:true:seed日かx", "edit:1:seed日かx:true", "edit:1:seed日か:false", "compose:1:false:seed日か"),
+            ComposingHost.events,
+        )
+
+        // Moving focus to another field flushes a pending commit before telling exact2 focus moved.
+        ComposingHost.events.clear()
+        assertTrue(ime.setComposingText("y", 1))
+        ShadowLooper.idleMainLooper()
+        ComposingHost.events.clear()
+        assertTrue(ime.commitText("Y", 1))
+        second.requestFocus()
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf("edit:1:seed日かY:false", "compose:1:false:seed日かY", "focus:2:true"),
+            ComposingHost.events,
+        )
+    }
+
+    @Config(shadows = [ComposingHost::class])
+    @Test fun compositionsBegunAndEndedInOneTurnAreEachTold() {
+        val (_, first, _) = twoFields()
+        val ime = requireNotNull(first.onCreateInputConnection(EditorInfo()))
+        assertTrue(ime.setComposingText("に", 1))
+        assertTrue(ime.commitText("日", 1))
+        assertTrue(ime.commitText("A", 1))
+        assertTrue(ime.setComposingText("か", 1))
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf(
+                "compose:1:true:seedに", "edit:1:seedに:true", "edit:1:seed日:false", "compose:1:false:seed日",
+                "edit:1:seed日A:false", "compose:1:true:seed日Aか", "edit:1:seed日Aか:true",
+            ),
+            ComposingHost.events,
+        )
+    }
+
+    /** API 33's `TextAttribute` overloads and API 34's `replaceText`, which a keyboard may call instead. */
+    @Config(sdk = [34], shadows = [ComposingHost::class])
+    @Test fun theOverloadsWithATextAttributeAreToldAsTheOthersAre() {
+        val (_, first, _) = twoFields()
+        val ime = requireNotNull(first.onCreateInputConnection(EditorInfo()))
+        val attribute = TextAttribute.Builder().build()
+        assertTrue(ime.setComposingText("に", 1, attribute))
+        assertTrue(ime.commitText("日", 1, attribute))
+        assertTrue(ime.setComposingRegion(4, 5, attribute))
+        assertTrue(ime.replaceText(4, 5, "本", 1, attribute))
+        assertTrue(ime.setComposingText("か", 1, attribute))
+        ShadowLooper.idleMainLooper()
+        assertEquals(
+            listOf(
+                "compose:1:true:seedに", "edit:1:seedに:true", "edit:1:seed日:false", "compose:1:false:seed日",
+                "compose:1:true:seed日", "edit:1:seed本:false", "compose:1:false:seed本",
+                "compose:1:true:seed本か", "edit:1:seed本か:true",
+            ),
+            ComposingHost.events,
+        )
+    }
+
+    @Config(shadows = [ComposingHost::class])
+    @Test fun aCompositionEndsWhereItStandsWhenItsFieldLosesTheFocusOrTakesNoMoreText() {
+        val (fields, first, second) = twoFields()
+        fun compose(text: String) {
+            ComposingHost.events.clear()
+            assertTrue(requireNotNull(first.onCreateInputConnection(EditorInfo())).setComposingText(text, 1))
+            ShadowLooper.idleMainLooper()
+        }
+        val ends = listOf(
+            "a tap on another field" to { second.requestFocus(); first.requestFocus() },
+            "exact2's blur" to { fields.blur(); fields.focus(1) },
+            "read-only" to { fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, flags = 8, value = first.text.toString())))) },
+            "disabled" to { fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, flags = 4, value = first.text.toString())))) },
+        )
+        var text = "seed"
+        for ((how, end) in ends) {
+            compose("に")
+            text += "に"
+            assertEquals(how, listOf("compose:1:true:$text", "edit:1:$text:true"), ComposingHost.events)
+            ComposingHost.events.clear()
+            end()
+            // exact2's own blur or statement is told nothing while it is applied: a call into exact2 then could apply
+            // another statement inside it.
+            if (how != "a tap on another field") assertEquals(how, emptyList<String>(), ComposingHost.events)
+            ShadowLooper.idleMainLooper()
+            assertEquals(how, "compose:1:false:$text", ComposingHost.events.firstOrNull())
+            assertEquals(how, text, first.text.toString())
+            assertEquals(how, -1, BaseInputConnection.getComposingSpanStart(first.text))
+            fields.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, value = text), Told(2, 0f, 60f, 200f, 48f, 1, value = ""))))
+            fields.focus(1)
+            first.setSelection(first.length())
+            ShadowLooper.idleMainLooper()
+        }
+    }
+
+    /** exact2's blur ends a composition and tells it once the turn is over. A keyboard that calls again in that turn,
+     * after exact2 gave the field the focus back, is told after that end: its edits are not the ended composition's. */
+    @Config(shadows = [ComposingHost::class])
+    @Test fun aKeyboardsCallAfterAnEndNotYetToldFollowsThatEnd() {
+        for (composes in listOf(true, false)) {
+            val (fields, first, _) = twoFields()
+            assertTrue(requireNotNull(first.onCreateInputConnection(EditorInfo())).setComposingText("に", 1))
+            ShadowLooper.idleMainLooper()
+            ComposingHost.events.clear()
+            fields.blur()
+            fields.focus(1)
+            val ime = requireNotNull(first.onCreateInputConnection(EditorInfo()))
+            if (composes) assertTrue(ime.setComposingText("か", 1))
+            assertTrue(ime.commitText("日", 1))
+            ShadowLooper.idleMainLooper()
+            val next = if (composes) listOf("compose:1:true:seedにか", "edit:1:seedにか:true", "edit:1:seedに日:false", "compose:1:false:seedに日")
+            else listOf("edit:1:seedに日:false")
+            assertEquals("composes $composes", listOf("compose:1:false:seedに") + next, ComposingHost.events)
         }
     }
 }

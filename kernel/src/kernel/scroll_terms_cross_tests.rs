@@ -1210,8 +1210,8 @@ fn band_extra_tracks_pure_additive_stacks_and_clears_when_non_additive() {
 #[test]
 fn d4_passed_outer_scroller_emits_explicit_carried_depth_including_zero() {
     // 6 is a filling outer scroller that passes its top band under D4 (`-exact-safe-area-ignore: container top`);
-    // 4 inside it carries that depth explicitly in `reserved[0]` even when the band is 0, while
-    // `band_extra[0]` stays `None` because the band passed through an outer scroller.
+    // Carry the zero depth in `carried[0]` while keeping `reserved[0]` and `band_extra[0]` as
+    // `None` so reservation and bar provenance stay separate from D4 carry
     let mut outer = scroller(&[(StyleId::SafeAreaIgnore, "container top")]);
     outer.push((StyleId::Height, "100%"));
     let k = owner_with(
@@ -1223,7 +1223,8 @@ fn d4_passed_outer_scroller_emits_explicit_carried_depth_including_zero() {
         None,
     );
     let t = terms(&k, 4);
-    assert_eq!(t.reserved[0], Some(0.0));
+    assert_eq!(t.reserved[0], None);
+    assert_eq!(t.carried[0], Some(0.0));
     assert_eq!(t.band_extra[0], None);
     assert!(t.band_reaches[0]);
 }

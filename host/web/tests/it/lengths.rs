@@ -92,6 +92,50 @@ fn an_unbounded_maximum_is_none_and_a_px_text_is_pixels() {
 }
 
 #[test]
+fn set_root_font_size_updates_both_rem_layout_and_translate_spring_target() {
+    let plan = contract::compile(
+        r#"
+component App
+  state on = false
+  action flip
+    on = not on
+  view
+    main
+      view testId="track" press=flip role="switch" aria-checked=on width="2.5rem" height="1.5rem"
+        view testId="thumb" width="1.125rem" height="1.125rem" translate=(on ? "calc(1rem - 4px) 0px" : "0px 0px") transition="translate -exact-spring(400, 40, 1)"
+"#,
+    )
+    .unwrap();
+    exact_web::link(exact_web_capabilities::ALL);
+    let (mut host, first) = Host::boot(&plan.encode(), NoData, Default::default(), "/").unwrap();
+    assert!(first.contains("width:40px"), "{first}");
+    let track_id = {
+        let k = host.runner().kernel();
+        k.node_by_key(k.find_by_test_id("track")[0]).unwrap().id
+    };
+    let toggled = host.dispatch_at(track_id, exact_runner::Event::Press, 0.0);
+    let toggled_json: serde_json::Value = serde_json::from_str(&toggled).unwrap();
+    let spring_end = |batch: &serde_json::Value| -> Option<f64> {
+        batch["ops"]
+            .as_array()?
+            .iter()
+            .find(|op| op["op"] == "animate" && op["property"] == "translate")?["values"]
+            .as_array()?
+            .last()?
+            .as_array()?
+            .first()?
+            .as_f64()
+    };
+    assert_eq!(spring_end(&toggled_json), Some(12.0), "{toggled}");
+    let _ = host.advance(2000.0);
+    let grown = host.set_root_font_size(24.0);
+    let grown_json: serde_json::Value = serde_json::from_str(&grown).unwrap();
+    // Both the track's `width: 2.5rem` (40px -> 60px) and the thumb's `calc(1rem - 4px)` spring target (12px -> 20px) update.
+    assert!(grown.contains("width:60px"), "{grown}");
+    assert_eq!(spring_end(&grown_json), Some(20.0), "{grown}");
+}
+
+#[test]
 fn the_document_declares_every_owner_env_property() {
     use exact_kernel::style::env::{owner_name, Edge, Region, SegmentVar, ENV_NAMES};
     use std::collections::BTreeSet;
@@ -135,4 +179,19 @@ fn autocomplete_is_the_fields_attribute() {
         assert!(batch.contains(expected), "{expected} in {batch}");
     }
     assert!(!batch.contains("data-autocomplete"), "{batch}");
+}
+
+#[test]
+fn keyboard_inset_env_emits_verbatim_css_on_web() {
+    let src = "component App\n  view\n    column padding-bottom=\"env(keyboard-inset-height, 0px)\" padding-top=\"calc(env(keyboard-inset-top) + 4px)\"\n      text \"Hi\"\n";
+    let plan = contract::compile(src).unwrap();
+    let (_, batch) = Host::boot(&plan.encode(), NoData, Default::default(), "/").unwrap();
+    assert!(
+        batch.contains("padding-bottom:env(keyboard-inset-height, 0px)"),
+        "{batch}"
+    );
+    assert!(
+        batch.contains("padding-top:calc(4px + env(keyboard-inset-top))"),
+        "{batch}"
+    );
 }

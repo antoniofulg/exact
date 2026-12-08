@@ -367,7 +367,9 @@ fn status_sites(plan: &Plan, sites: &super::Sites) -> StatusSites {
         }
         if property(plan, n, PropId::Id).is_some() {
             if let Some(id) = text(plan, n, PropId::Id) {
-                ids.entry(id).or_insert_with(Vec::new).push(n);
+                if !id.is_empty() {
+                    ids.entry(id).or_insert_with(Vec::new).push(n);
+                }
             } else {
                 let mut at = parents[n as usize];
                 while let Some(i) = at {
@@ -414,7 +416,8 @@ fn status_sites(plan: &Plan, sites: &super::Sites) -> StatusSites {
             if text(plan, tab, PropId::AccessibilityRole).as_deref() != Some("tab") {
                 continue;
             }
-            let Some(id) = text(plan, tab, PropId::AccessibilityControls) else {
+            let Some(id) = text(plan, tab, PropId::AccessibilityControls).filter(|s| !s.is_empty())
+            else {
                 continue;
             };
             let Some(candidates) = ids.get(&id) else {

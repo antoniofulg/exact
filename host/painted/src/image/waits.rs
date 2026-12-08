@@ -14,7 +14,7 @@ impl Images {
         self.pending_work(true)
     }
     fn pending_work(&self, shown_only: bool) -> bool {
-        if !self.canvas_reads.is_empty() {
+        if !self.canvas_reads.is_empty() || !shown_only && self.parts_pending() {
             return true;
         }
         // Worker waits (`shown_only == false`) skip package pictures because

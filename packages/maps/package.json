@@ -1,6 +1,6 @@
 {
   "name": "@exact/maps",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "private": true,
   "description": "exact-map, a map as a package view: MapKit on Apple, the Maps SDK on Android, the app's raster tiles on the web (LLP 1133.021 Part I).",
   "exports": {

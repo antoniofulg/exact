@@ -667,3 +667,45 @@ fn a_screen_change_runs_no_timer_for_a_basis_it_keeps() {
         assert!(presents(&b, mover).is_empty() && tr_y(&h, mover, false) == 200.);
     }
 }
+
+#[test]
+fn rem_translate_and_press_translate_follow_root_font_size() {
+    let plan = compile(
+        r#"component App
+  state on = false
+  action flip
+    on = not on
+  view
+    column width="100%" height="100%"
+      view press=flip testId="sw" width="2.5rem" height="1.5rem"
+        :active
+          translate = "calc(1rem - 4px) 0.5rem"
+        view width="1.125rem" height="1.125rem" testId="thumb" translate=(on ? "calc(1rem - 4px) 0px" : "0px 0px")
+      view testId="depth" width=40 height=40 translate="1rem 0px calc(2rem - 6px)"
+"#,
+    );
+    let (mut h, boot) = boot_vp(&plan, 200., 0, &[]);
+    let (sw, thumb, depth) = (id(&h, "sw"), id(&h, "thumb"), id(&h, "depth"));
+
+    // At 16pt root: press_translate = [12, 8], depth = (16, 0), translate_z = 26.
+    assert_eq!(
+        style_of(&boot, sw).unwrap()["press_translate"],
+        json!([12, 8])
+    );
+    assert_eq!(presents(&boot, depth), vec![(16., 0.)]);
+    assert_eq!(style_of(&boot, depth).unwrap()["translate_z"], json!(26));
+
+    // Tap switch -> thumb moves to calc(1rem - 4px) = 12pt.
+    let tap = h.dispatch(sw, exact_runner::Event::Press);
+    assert_eq!(presents(&tap, thumb), vec![(12., 0.)]);
+
+    // Changing root font size to 24pt updates thumb (20), depth (24, z=42), and press_translate ([20, 12]).
+    let scaled = h.set_root_font_size(24.);
+    assert_eq!(presents(&scaled, thumb), vec![(20., 0.)]);
+    assert_eq!(presents(&scaled, depth), vec![(24., 0.)]);
+    assert_eq!(style_of(&scaled, depth).unwrap()["translate_z"], json!(42));
+    assert_eq!(
+        style_of(&scaled, sw).unwrap()["press_translate"],
+        json!([20, 12])
+    );
+}

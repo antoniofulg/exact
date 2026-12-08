@@ -21,6 +21,7 @@ pub use build_advice::{
 };
 
 mod activities;
+mod bake_lint;
 mod excerpt;
 mod fence;
 pub use excerpt::excerpt;
@@ -62,6 +63,7 @@ mod resolve;
 mod retained;
 pub mod root;
 mod shape_schema;
+pub mod web_bake;
 pub use retained::{check_path_reusing, retention_build, Check, Kept, Retained, Stop};
 mod properties;
 mod reach;
@@ -73,7 +75,7 @@ use surface::fact_shape;
 mod symbols;
 pub use contract_analyze::SuggestionCheck;
 pub use properties::{
-    check_and_resolve_test_substitutes, check_properties, check_properties_path,
+    check_and_resolve_test_substitutes, check_properties, check_properties_path, check_suggestions,
     check_suggestions_path, check_test_substitutes, properties, property_program,
     resolve_properties_path, resolve_test_states_path, tests, tests_with_defaults,
 };
@@ -99,8 +101,8 @@ pub use exact_runner::DataSource;
 mod preload;
 mod rerun;
 pub use logic::{
-    apple_linked, linux_entry, native_storage_constructor, rust_entry, rust_entry_composed,
-    rust_entry_naming, web_linked, web_rust_mode,
+    apple_linked, fold_service, linked_uses, linux_entry, native_storage_constructor, rust_entry,
+    rust_entry_composed, rust_entry_naming, web_linked, web_rust_mode,
 };
 pub use manifest::{Activity, Choices, Configuration, Manifest, Parameter, RustData, Widget};
 pub use manifest::{Control, ControlAction};
@@ -134,7 +136,7 @@ pub fn strings_tables(app_root: &Path) -> Result<Option<std::sync::Arc<Strings>>
     })
 }
 use contract_syntax::{File, Span};
-use exact_kernel::{Dimension, Kernel, NodeType, Offer, PropValue};
+use exact_kernel::Kernel;
 use exact_plan::builder::PlanBuilder;
 use exact_plan::{Plan, ResourcesId};
 use exact_runner::{Runner, RunnerError};
@@ -499,32 +501,28 @@ pub fn compile_path_source_mapped(
 /// from, and the loader's refusals if it stopped (LLP 1091 D10): what a
 /// capture copies, a watcher watches, and a deploy freezes.
 pub fn source_graph(path: &Path) -> SourceGraph {
-    source_graph_base(path).map_or_else(|refused| refused, |base| base.tail())
+    source_graph_base(path).map_or_else(|refused| *refused, |base| base.tail())
 }
 
 /// [`source_graph`]'s Contract half ([`sources::GraphBase`]), which reads no design file, or its refusal (the root
 /// unreadable) as the whole graph: the design server's walk keeps it across a design-only edit.
-pub fn source_graph_base(path: &Path) -> Result<GraphBase, SourceGraph> {
+pub fn source_graph_base(path: &Path) -> Result<GraphBase, Box<SourceGraph>> {
     graph_base_for(path, None, contract_lower::image_svg_paths)
 }
 
 /// The inputs to a web frame built in its owning app.
 pub fn frame_source_graph(path: &Path, frame: &Path) -> SourceGraph {
     graph_base_for(path, Some(frame), contract_lower::image_svg_paths)
-        .map_or_else(|refused| refused, |base| base.tail())
+        .map_or_else(|refused| *refused, |base| base.tail())
 }
 
 fn graph_base_for(
     path: &Path,
     frame: Option<&Path>,
     image_paths: impl FnOnce(&File) -> Vec<String>,
-) -> Result<GraphBase, SourceGraph> {
+) -> Result<GraphBase, Box<SourceGraph>> {
     // The server's planned text of the root, where it has one (stage 8 D).
     let refused = |message: String| SourceGraph {
-        sources: Vec::new(),
-        packages: Vec::new(),
-        consulted: Vec::new(),
-        owners: Vec::new(),
         errors: vec![CompileError {
             pass: "use",
             id: "contract-use-unreadable".into(),
@@ -533,10 +531,11 @@ fn graph_base_for(
             file: Some(path.into()),
             related: Box::new([]),
         }],
+        ..SourceGraph::default()
     };
     let src = match sources::contract_text(path).map_or_else(|| std::fs::read_to_string(path), Ok) {
         Ok(src) => src,
-        Err(e) => return Err(refused(format!("{}: {e}", path.display()))),
+        Err(e) => return Err(Box::new(refused(format!("{}: {e}", path.display())))),
     };
     let source_root = path
         .parent()
@@ -550,7 +549,7 @@ fn graph_base_for(
             frame,
             image_paths,
         )),
-        Err(e) => Err(refused(format!("{}: {e}", source_root.display()))),
+        Err(e) => Err(Box::new(refused(format!("{}: {e}", source_root.display())))),
     }
 }
 
@@ -1155,30 +1154,19 @@ pub fn bake<D: DataSource>(plan: Plan, data: D) -> Result<Plan, BakeError> {
     bake_with_warnings(plan, data).map(|(plan, _)| plan)
 }
 
+type Baked = Result<(Plan, Vec<String>), BakeError>;
 /// Bake the first frame and retain warnings about calls deferred until launch.
-pub fn bake_with_warnings<D: DataSource>(
-    mut plan: Plan,
-    data: D,
-) -> Result<(Plan, Vec<String>), BakeError> {
-    // The manifest names the app. An unnamed stand-in source preserves it;
-    // Runner::boot refuses a nonempty source identity that disagrees.
-    if plan.app_id.is_empty() {
-        plan.app_id = data.app_id().to_string();
-    }
-    // A source naming its product boots the plan of the selected variant
-    // (LLP 1030.008 D2); the plan keeps the variant's id.
-    let variant = (plan.app_id != data.app_id())
-        .then(|| manifest::selected_base(&plan.app_id))
-        .flatten()
-        .filter(|base| base == data.app_id())
-        .map(|base| std::mem::replace(&mut plan.app_id, base));
-    let runner = first_frame(&plan, data, true)?;
-    if let Some(id) = variant {
-        plan.app_id = id;
-    }
+pub fn bake_with_warnings<D: DataSource>(mut plan: Plan, data: D) -> Baked {
+    let runner = boot_for_bake(
+        &mut plan,
+        data,
+        true,
+        "/",
+        exact_runner::Delivery::default(),
+    )?;
+    let dated = runner.resources_tainted_for_bake();
     let mut b = PlanBuilder::from_plan(plan);
     let pending: Vec<String> = runner.pending().into_iter().map(|(n, _)| n).collect();
-    let dated = runner.resources_tainted_for_bake();
     // A resource over a list compiles nothing: its elements are the
     // launch's to ask (LLP 1017.000 P4c), and they follow the plan's rows.
     for i in 0..runner.declared_resources().len() {
@@ -1204,14 +1192,15 @@ pub fn bake_with_warnings<D: DataSource>(
         // its placeholder there; that is not its answer, so a launch asks it.
         // @ref LLP 1054.000.002 D4 — nor is any placeholder, even one shown
         // without a ticket (a source not ready).
-        // @ref LLP 1069.005 D2 — nor is an answer that drew randomness: its
-        // value would be one draw every install shares.
+        // @ref LLP 1069.005 D2 — nor is an answer that drew randomness or read a
+        // device fact: its value would be the build host's shared by every install.
         // @ref LLP 1027.000.000 D2 — nor is an answer asked at the bake's
         // date, which is unknown (zero): a launch would show it as the
         // device's, as a fresh install's "edited 20743d ago".
         if pending.contains(&name)
             || runner.resource_is_placeholder(&name)
             || runner.resource_draws_entropy(&name)
+            || runner.resource_reads_fact(&name)
             || dated.get(i) == Some(&true)
         {
             continue;
@@ -1232,19 +1221,47 @@ pub fn bake_with_warnings<D: DataSource>(
         .map_err(|e| BakeError::Runner(RunnerError::Plan(e)))
 }
 
-/// The bake's refusals for a build that does not bake — the web's JS target
+pub(crate) fn boot_for_bake<D: DataSource>(
+    plan: &mut Plan,
+    data: D,
+    answered: bool,
+    location: &str,
+    delivery: exact_runner::Delivery,
+) -> Result<Runner<D>, BakeError> {
+    if plan.app_id.is_empty() {
+        plan.app_id = data.app_id().to_string();
+    }
+    let variant = (plan.app_id != data.app_id())
+        .then(|| manifest::selected_base(&plan.app_id))
+        .flatten()
+        .filter(|base| base == data.app_id())
+        .map(|base| std::mem::replace(&mut plan.app_id, base));
+    if (plan.resources.iter()).any(|r| r.initial.len > 0 || r.initial_args.len > 0) {
+        *plan = plan.without_compiled_values();
+    }
+    let runner = first_frame(plan, data, answered, location, delivery);
+    if let Some(id) = variant {
+        plan.app_id = id;
+    }
+    runner
+}
+
+/// The bake's refusals before any source answers — the web's JS target
 /// (LLP 1071), whose page asks its data module after it boots: the same
 /// shape checks and the same layout lint, at the same point, so the web
 /// loop fails where a native bake would (files diary F13). The frame linted
 /// is the one that page shows first — every app source not yet answering,
 /// each resource at its placeholder. What only an answer shows is the
 /// native bake's alone, and a boot that needs an answer to finish (an
-/// `else source()` row) is not refused here: the page's own boot reports it.
+/// `else source()` row) is not refused here: Rust-owned rows are checked at
+/// build by [`web_bake::bake`], and TypeScript-owned rows at page boot.
 pub fn check(plan: &Plan) -> Result<(), BakeError> {
-    struct Unanswered;
+    struct Unanswered {
+        placeholders: std::collections::BTreeSet<usize>,
+    }
     impl DataSource for Unanswered {
         fn ready(&self) -> bool {
-            false
+            true
         }
         fn query(
             &mut self,
@@ -1255,11 +1272,46 @@ pub fn check(plan: &Plan) -> Result<(), BakeError> {
                 "{source} answers in the page, not at build"
             )))
         }
+        fn answer_for(
+            &mut self,
+            target: exact_runner::Target,
+            store: &mut exact_runner::Store,
+            source: &str,
+            _: &[exact_plan::Value],
+        ) -> Result<exact_runner::Answer, exact_runner::DataError> {
+            let message = format!("{source} answers in the page, not at build");
+            let is_placeholder = match target {
+                exact_runner::Target::Resource(i) => self
+                    .placeholders
+                    .contains(&store.resource_site().unwrap_or(i)),
+                _ => false,
+            };
+            if is_placeholder {
+                Err(exact_runner::DataError::Unavailable(message))
+            } else {
+                Err(exact_runner::DataError::DeferredAtBake {
+                    message,
+                    warning: false,
+                    fact: false,
+                })
+            }
+        }
     }
+    let placeholders = plan
+        .resources
+        .iter()
+        .filter_map(|r| r.placeholder.map(|p| p.0 as usize))
+        .collect();
     // Only the unanswered source is excused: a trap, a shape, a derive's
     // type or anything else the boot refuses fails here as a bake fails
     // (review C2).
-    match first_frame(plan, Unanswered, false) {
+    match first_frame(
+        plan,
+        Unanswered { placeholders },
+        false,
+        "/",
+        exact_runner::Delivery::default(),
+    ) {
         Err(BakeError::Runner(RunnerError::Data {
             error: exact_runner::DataError::Unavailable(_),
             ..
@@ -1277,6 +1329,8 @@ fn first_frame<D: DataSource>(
     plan: &Plan,
     data: D,
     answered: bool,
+    location: &str,
+    delivery: exact_runner::Delivery,
 ) -> Result<Runner<D>, BakeError> {
     use exact_runner::{delivery, page, transport, viewport};
     fact_shape(
@@ -1312,15 +1366,22 @@ fn first_frame<D: DataSource>(
     surface::shape(plan)?;
     // The bake answers `presented` false: no picture of it was presented.
     let was = exact_runner::page::set_awaits_present(true);
-    let runner = Runner::boot(
+    let runner = Runner::boot_with_delivery(
         plan.clone(),
         data,
         Kernel::with_monospace(),
+        None,
+        Vec::new(),
+        delivery,
         exact_runner::Viewport::sized(LINT_VIEWPORT.0 as f64, LINT_VIEWPORT.1 as f64),
-        "/",
+        location,
     );
     exact_runner::page::set_awaits_present(was);
     let mut runner = runner?;
+    if answered {
+        let dated = runner.resources_tainted_for_bake();
+        runner.check_bake(&dated)?;
+    }
     // A binding that traps on the baked answers fails the build, where the
     // runner would unset its row and go on (LLP 1017.003 D3).
     if let Some(line) = runner.journal().find(|l| l.contains(" trapped Trap(")) {
@@ -1334,166 +1395,6 @@ fn first_frame<D: DataSource>(
             site: site.and_then(|s| s.parse().ok()).map(exact_plan::NodesId),
         });
     }
-    lint(&mut runner, answered)?;
+    bake_lint::lint(&mut runner, answered)?;
     Ok(runner)
-}
-
-/// The layout lint (LLP 1017 P1d): the compiler cannot see layout, bake can.
-/// The first frame is laid out at [`LINT_VIEWPORT`] on the monospace
-/// measurer, and two things the diaries lost hours to are refused with the
-/// node's name: a `scroll` that is exactly as tall as its children with
-/// nothing bounding it (it grows, and never scrolls — 0102, 0103), and a
-/// pressable with zero area (nothing can press it — valet 0003). A pressable
-/// holding an image or a canvas is exempt: their size is the host's.
-/// A pressable no person can reach (under `display: none`, in a closed `dialog`,
-/// `inert`, or with computed `visibility` other than `visible`) is skipped.
-///
-/// Unanswered (`answered` false, [`check`]), a verdict that could rest on a
-/// placeholder is not given: an empty list's `scroll`, or a button whose
-/// label is a resource's empty zero. A zero-area pressable is still refused
-/// if its own `width` or `height` is explicitly zero.
-fn lint<D: DataSource>(runner: &mut Runner<D>, answered: bool) -> Result<(), BakeError> {
-    let (w, h) = LINT_VIEWPORT;
-    let roots = runner.roots();
-    for root in &roots {
-        let site = runner.site_of(*root).map(|(site, _)| site);
-        runner
-            .kernel_mut()
-            .compute_layout(*root, Offer::definite(w, h))
-            .map_err(|e| BakeError::Lint {
-                site,
-                id: "bake-layout",
-                message: format!("the first frame does not lay out: {e:?}"),
-            })?;
-    }
-    let kernel = runner.kernel();
-    for row in kernel.rows(None).unwrap_or_default() {
-        let Some(node) = kernel.node(row.id) else {
-            continue;
-        };
-        let test_id = node.props.iter().find_map(|(id, v)| match v {
-            PropValue::Str(s) if id.name() == "testId" => Some(s.to_string()),
-            _ => None,
-        });
-        let at = match &test_id {
-            Some(t) => format!("`{}` testId=\"{t}\"", node.node_type.name()),
-            None => format!("`{}` #{}", node.node_type.name(), node.id),
-        };
-        match node.node_type {
-            NodeType::ScrollView | NodeType::List if answered => {
-                if node.node_type == NodeType::List
-                    && !node.props.iter().any(|(id, value)| {
-                        id == exact_kernel::PropId::Virtualized
-                            && matches!(value, PropValue::Bool(true))
-                    })
-                {
-                    continue;
-                }
-                let s = node.style;
-                if matches!(s.overflow_y, exact_kernel::Overflow::Hidden) {
-                    continue;
-                }
-                let unbounded = s.height.is_content_sized()
-                    && s.max_height.is_content_sized()
-                    && s.flex_grow == 0.0;
-                if !unbounded {
-                    continue;
-                }
-                // The children's extent below the node's top, in its own space.
-                let extent = node
-                    .children()
-                    .iter()
-                    .filter_map(|c| kernel.node(*c))
-                    .map(|c| c.frame.y + c.frame.height - node.frame.y)
-                    .fold(0.0f32, f32::max);
-                let bottom_padding = match s.padding_bottom {
-                    Dimension::Points(p) => p,
-                    _ => 0.0,
-                };
-                if extent > 0.0 && (node.frame.height - (extent + bottom_padding)).abs() < 0.5 {
-                    return Err(BakeError::Lint {
-                        site: runner.site_of(node.id).map(|(site, _)| site),
-                        id: "bake-scroll-unbounded",
-                        message: format!(
-                            "{at} is exactly as tall as its children ({:.0} pt) at {w:.0}×{h:.0} and nothing bounds it, so it grows with its content and never scrolls — give it a `height`, `max-height`, or `flex`",
-                            node.frame.height
-                        ),
-                    });
-                }
-            }
-            NodeType::Pressable | NodeType::Control
-                if node.node_type == NodeType::Pressable
-                    || node.props.str(exact_kernel::PropId::Type) == Some("button") =>
-            {
-                if hidden(kernel, node) {
-                    continue;
-                }
-                if node.frame.width > 0.0 && node.frame.height > 0.0 {
-                    continue;
-                }
-                if (!answered && !has_zero_dimension(node)) || in_placeholder(kernel, node) {
-                    continue;
-                }
-                let mut stack = node.children();
-                let mut replaced = false;
-                while let Some(id) = stack.pop() {
-                    if let Some(c) = kernel.node(id) {
-                        if matches!(c.node_type, NodeType::Image | NodeType::Canvas) {
-                            replaced = true;
-                            break;
-                        }
-                        stack.extend(c.children());
-                    }
-                }
-                if !replaced {
-                    return Err(BakeError::Lint {
-                        site: runner.site_of(node.id).map(|(site, _)| site),
-                        id: "bake-zero-size",
-                        message: format!(
-                            "{at} has zero area ({:.0}×{:.0}) at {w:.0}×{h:.0}, so nothing can press it — give it children or a size",
-                            node.frame.width, node.frame.height
-                        ),
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-/// Whether a node is in the split's own placeholder (LLP 1116.006 D2): no box
-/// but where a wide window's split shows it, which this layout is not.
-fn in_placeholder(kernel: &Kernel, node: exact_kernel::NodeRef<'_>) -> bool {
-    let mut at = Some(node);
-    while let Some(n) = at {
-        if n.props.str(exact_kernel::PropId::NavigationSplit) == Some("placeholder") {
-            return true;
-        }
-        at = n.parent.and_then(|p| kernel.node(p));
-    }
-    false
-}
-
-fn has_zero_dimension(node: exact_kernel::NodeRef<'_>) -> bool {
-    let zero = |d: Dimension| matches!(d, Dimension::Points(p) if p == 0.0);
-    zero(node.style.width.clone()) || zero(node.style.height.clone())
-}
-
-fn hidden(kernel: &Kernel, node: exact_kernel::NodeRef<'_>) -> bool {
-    if !kernel.is_reachable(node.id) {
-        return true;
-    }
-    let mut at = Some(node);
-    for _ in 0..kernel.live_count() {
-        let Some(n) = at else {
-            return false;
-        };
-        if kernel.is_closed_dialog(n.id) {
-            return true;
-        }
-        at = n.parent.and_then(|p| kernel.node(p));
-    }
-    debug_assert!(at.is_none(), "parent chain exceeded live node count");
-    at.is_some()
 }

@@ -242,6 +242,7 @@ impl NodeArena {
             label: self
                 .props(slot)
                 .str(PropId::AccessibilityLabel)
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned),
             fits: true,
             ..PressFace::default()
@@ -346,8 +347,8 @@ impl NodeArena {
         let panel_tab = self.props(slot).str(PropId::AccessibilityRole) == Some("tab")
             && self
                 .props(slot)
-                .get(PropId::AccessibilityControls)
-                .is_some();
+                .str(PropId::AccessibilityControls)
+                .is_some_and(|s| !s.is_empty());
         (panel_tab || self.inside_bar(slot))
             && self.node_type(child) == NodeType::View
             && (self.children(child).is_empty()
@@ -448,6 +449,14 @@ impl NodeArena {
         if crate::style::metrics::column() == crate::style::metrics::Column::Neutral {
             title_mask = title_mask.union(mask(&crate::TextStyle::ROWS));
         }
+        let own_mask = if own.mask.has(StyleId::FontSize)
+            && !own.written.has(StyleId::FontSize)
+            && self.control_size_overrides_implied_font(slot)
+        {
+            own.mask.minus(StyleMask::of(StyleId::FontSize))
+        } else {
+            own.mask
+        };
         let text_style = |child: Option<u32>| {
             let at = child.unwrap_or(slot);
             let mut style = self.computed_rows(at, title_mask);
@@ -456,7 +465,7 @@ impl NodeArena {
                 // A text style the title names gives its own (LLP 1115.000
                 // D12.2).
                 if !self.style(at).mask.has(row)
-                    && own.mask.has(row)
+                    && own_mask.has(row)
                     && self.text_style_source(at, row).is_none()
                 {
                     let mut one = StyleMask::EMPTY;
@@ -464,7 +473,7 @@ impl NodeArena {
                     style.copy_rows(own, one);
                 }
             }
-            style.mask = own.mask.union(self.style(at).mask).intersect(title_mask);
+            style.mask = own_mask.union(self.style(at).mask).intersect(title_mask);
             if mac_menu_row {
                 let align = StyleMask::of(StyleId::TextAlign);
                 style.mask = style

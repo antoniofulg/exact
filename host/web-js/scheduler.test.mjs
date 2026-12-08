@@ -80,11 +80,11 @@ test('live tool deadlines refresh time and arm a wake without unrelated commits;
   writeFileSync(resolve(dir, 'calls.js'), runtimeSource('calls.js'));
   // Keep the production dispatcher: its callback result decides whether an advance continues.
   const runtime = readFileSync(resolve(ROOT, 'host/web-js/clock.js'), 'utf8');
-  const advance = runtime.slice(runtime.indexOf('export function advance('), runtime.indexOf('let driving ='));
+  const advance = runtime.slice(runtime.indexOf('export function mutationDue('), runtime.indexOf('let driving ='));
   expect(advance).toContain('function fire(');
   writeFileSync(resolve(dir, 'rt.js'), `export const clock={now:0,agent:false,timers:[]},wall={now:0},data={},After=[],Clocked=[],Resources=[],Mutations=[],Origin={now:()=>'app'},journal=[],say=x=>journal.push(x),order=()=>0,drive=()=>{};
 export const Invocation={id:0,pending:new Set()},Writes=null,stood=()=>{};
-const Link={},Poisoned=false,deferForReplacement=()=>false;let Timing=false,Instant=null,start=0;
+const Mut=null,Sh=null,TimerWait=null,Poisoned=false,deferForReplacement=()=>false;let Timing=false,Instant=null,start=0;
 export const time=()=>{if(!clock.agent)clock.now=Math.max(clock.now,wall.now)};\n${advance}`);
   writeFileSync(resolve(dir, 'held.js'), 'export const Counting=new Set(),heldTickets=()=>[];');
   try {

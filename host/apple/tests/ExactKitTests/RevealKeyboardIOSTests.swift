@@ -463,8 +463,10 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertEqual(p.keyboardPolicy, "resizes-content")
         XCTAssertEqual((Agent(session: session).stateSections()["keyboard"] as? [String: Any])?["policy"] as? String, "resizes-content", "the agent reports it")
         let route = try XCTUnwrap(p.views.values.first { $0.props["testId"] == "route-home" })
-        let bottom = { route.convert(route.bounds, to: nil).maxY }
-        XCTAssertEqual(bottom(), 874, accuracy: 0.5, "the whole window without a keyboard")
+        // Measure `laidOutBox`: the route's covering frame may extend through the keyboard layer for a reaching vertical scroller (LLP 1123 D13)
+        let bottom = { route.convert(route.laidOutBox, to: nil).maxY }
+        let safeBottom = window.bounds.height - host.view.safeAreaInsets.bottom
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "the whole safe window without a keyboard")
         setKeyboard(p, top: 574)
         spin(0.3)
         XCTAssertEqual(p.viewportSize, window.bounds.size, "native navigation keeps the application root full-size")
@@ -476,7 +478,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         XCTAssertNil(p.keyboardTop)
         XCTAssertEqual(p.keyboardInset, 0)
         spin(0.3)
-        XCTAssertEqual(bottom(), 874, accuracy: 0.5)
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5)
         // The opt-out: the web's inset, the layout viewport left alone.
         let root = try XCTUnwrap(p.root.subviews.first as? NodeView)
         p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": "resizes-visual"]]]))
@@ -486,7 +488,7 @@ final class RevealKeyboardIOSTests: XCTestCase {
         let scrollport = try XCTUnwrap(p.navigationHost.controllers[route.id]?.contentViewport)
         XCTAssertEqual(scrollport.contentInset.bottom, 300, accuracy: 0.5, "the route's scrollport takes the overlap")
         XCTAssertEqual(p.viewport.contentInset.bottom, 0, "the outer page gains no keyboard range")
-        XCTAssertEqual(bottom(), 874, accuracy: 0.5, "laid out as without a keyboard")
+        XCTAssertEqual(bottom(), safeBottom, accuracy: 0.5, "laid out as without a keyboard")
         setKeyboard(p, top: nil)
         for policy in ["resizes-content", "overlays-content"] {
             p.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": policy]]]))

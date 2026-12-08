@@ -1,4 +1,4 @@
-import { onVisualViewport, listItem, syncListItemRoles, sheetLeaves, liveById, sourceField, popoverCommand, contextAt, placePopovers, grantOrigins, createGrantSet, grantError, rawGrantText, scopedGrantSet, deferredFulfill, refusal, commitGuestOrigin, guestMessageAuthorized, pageGivenFiles, focusController, runFocusCommands, controlEvent, environment, keyboardInset, onKeyboard, preferences, updateCode, orientationCode, anyInputCode, onPreferences, inertAncestor, modalLayers, stampOpenings, editMenu, navigation, afterPaintPieces, afterPaint, presenceLoader, animationClock, scrollFollowers, renderMarkup, navigableURL, navigates, refuseURL, frameURL, dataURL, releaseAssets, devFirst, reportPlace, reportTime, launchLocation, pageReporter, appRootFontSize, valuedControl, typedControl, settleValue, foldBits, foldEnv, onFold, preferFold, fold, animationClocks, onSelection, noteFit, refitTexts, pageTitle, pageStore, routeFlags, scrollDrag, pageScroller, isDocumentScroll, syncDocumentScrollLock } from "./navigation.js";
+import { onVisualViewport, listItem, syncListItemRoles, sheetLeaves, liveById, sourceField, popoverCommand, contextAt, placePopovers, grantOrigins, createGrantSet, grantError, rawGrantText, scopedGrantSet, deferredFulfill, refusal, commitGuestOrigin, guestMessageAuthorized, pageGivenFiles, focusController, runFocusCommands, controlEvent, environment, keyboardInset, onKeyboard, preferences, updateCode, orientationCode, anyInputCode, onPreferences, inertAncestor, modalLayers, stampOpenings, editMenu, navigation, afterPaintPieces, afterPaint, presenceLoader, animationClock, scrollFollowers, renderMarkup, refreshLinkHrefs, navigableURL, navigates, refuseURL, frameURL, dataURL, releaseAssets, devFirst, reportPlace, reportTime, launchLocation, pageReporter, appRootFontSize, valuedControl, typedControl, settleValue, foldBits, foldEnv, onFold, preferFold, fold, animationClocks, onSelection, noteFit, refitTexts, pageTitle, pageStore, routeFlags, scrollDrag, pageScroller, isDocumentScroll, syncDocumentScrollLock } from "./navigation.js";
 import { send, applyBatch } from "./wasm/commit.js";
 import { positionContexts, contextPanel } from "./wasm/context.js";
 import { refreshSymbols, syncViewportFit } from "./wasm/views.js";
@@ -258,8 +258,11 @@ host.fragmentGlue = null;
 host.fragmentTurn = 0;
 host.page = document.querySelector("script[type=\"application/vnd.exact.checkpoint\"]") ? {
   holding: true,
-  early: globalThis.exact?.taps?.() ?? []
+  early: globalThis.exact?.taps?.() || []
 } : null;
+if (host.page && !globalThis.exact?.documentPage) {
+  refreshLinkHrefs(document);
+}
 // a built document (LLP 1048.000 D6), held until the runtime settles; the presses its capture script took before now come first
 export const moduleReady = new Promise((resolve) => {
   host.resolveModuleReady = resolve;
@@ -474,7 +477,12 @@ export const pageFacts = pageReporter(agentMode), pageChanged = () => {
     }
     applyBatch(JSON.parse(readOut(host.wasm.exact_set_page(pageFacts.bits()))));
     if (host.wasm.exact_set_root_font_size) {
-      applyBatch(JSON.parse(readOut(host.wasm.exact_set_root_font_size(pageFacts.rootFontSize()))));
+      const nextRoot = pageFacts.rootFontSize();
+      if (!pageFacts.agent && host.wasm.exact_advance && host.toldRoot !== undefined && host.toldRoot !== nextRoot) {
+        applyBatch(JSON.parse(readOut(host.wasm.exact_advance(now(), 0))));
+      }
+      host.toldRoot = nextRoot;
+      applyBatch(JSON.parse(readOut(host.wasm.exact_set_root_font_size(nextRoot))));
     }
     if (host.wasm.exact_set_display_scale) {
       applyBatch(JSON.parse(readOut(host.wasm.exact_set_display_scale(pageFacts.displayScale()))));
@@ -570,6 +578,14 @@ for (const [type, on] of [["compositionstart", true], ["compositionend", false]]
     e.target.exactComposing = on;
   }, true);
 }
+// A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+// (Chromium), which hears its composing edits and no start: the field it left composes no more.
+addEventListener("input", (e) => {
+  if (e.isComposing) e.target.exactComposing = true;
+}, true);
+addEventListener("blur", (e) => {
+  if (e.target.exactComposing) e.target.exactComposing = false;
+}, true);
 // which field composes, for a piece loaded later (LLP 1114.007)
 host.markupModule = undefined;
 host.decorationsModule = undefined;
@@ -640,7 +656,9 @@ export function markScrollDocument() {
     addEventListener("scroll", dispatchDocScroll("exactDocScroll", false), { passive: true });
     addEventListener("scrollend", dispatchDocScroll("exactDocScrollEnd", true), { passive: true });
   }
+  const hadScrollDoc = document.documentElement.hasAttribute("data-scrolldocument");
   document.documentElement.toggleAttribute("data-scrolldocument", live.length > 0);
+  if (hadScrollDoc !== (live.length > 0)) syncViewportFit();
   for (let a = live.length === 1 ? live[0].parentElement : null; a && a.id !== "exact-root"; a = a.parentElement) {
     path.push(a);
   }
@@ -685,10 +703,16 @@ export function track(p, ticket) {
   // Its end may be what a replacement waits for (wasm/boot.js).
   p.finally(() => { inflight.delete(p); replacements.changed(); });
 }
-export const holds = (ticket, owner = host.incarnation) => owner === host.incarnation && host.wasm?.exact_request_active(ticket) === 1;
-export const waiting = () => [...inflight].filter((p) => p.ticket == null || holds(p.ticket, p.owner));
+export const holds = (ticket, owner = host.incarnation) => owner === host.incarnation && (host.wasm?.exact_request_active(ticket) ?? 0) > 0;
+// A superseded request with effects returns `2` (transport-only) until settlement
+// decides whether its source keeps it; the browser clock waits only on `1`.
+export const clockWaits = (ticket, owner = host.incarnation) => owner === host.incarnation && host.wasm?.exact_request_active(ticket) === 1;
+export const waiting = () => [...inflight].filter((p) => p.ticket == null || clockWaits(p.ticket, p.owner));
+// Module replacement waits on every request whose transport the runner still owns,
+// including superseded requests with effects (`2`) until settlement decides their fate.
+export const replacementWaiting = () => [...inflight].filter((p) => p.ticket == null || holds(p.ticket, p.owner));
 export const heldNamed = (r) => {
-  const h = [...heldAsks].filter(([ticket, e]) => holds(ticket, e.owner));
+  const h = [...heldAsks].filter(([ticket, e]) => clockWaits(ticket, e.owner));
   return h.length && r && !r.error ? {
     ...r,
     held: h.length,

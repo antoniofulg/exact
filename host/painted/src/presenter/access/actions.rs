@@ -49,10 +49,9 @@ impl<D: DataSource> Presenter<D> {
         {
             return false;
         }
-        if let Some(surface) = self.surface() {
-            if !surface.targets.iter().any(|row| row.node == view) && surface.node != view {
-                return false;
-            }
+        // What the tree shows: the open surface's, or the page's.
+        if self.surface_tree() && !self.surface_tree_holds(view) {
+            return false;
         }
         let Some(target) = kernel.node(view) else {
             return false;
@@ -114,7 +113,7 @@ impl<D: DataSource> Presenter<D> {
             return false;
         };
         let prior_focus = self.focus;
-        if let Some(done) = self.surface_tap(view) {
+        if let Some(done) = self.surface_tap(view, None, false) {
             if done.is_err() {
                 return false;
             }

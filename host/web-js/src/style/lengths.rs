@@ -38,22 +38,34 @@ fn literal(id: StyleId, name: &str) -> String {
         .to_string()
 }
 
-fn map(id: StyleId, names: impl Iterator<Item = String>) -> String {
+fn table(id: StyleId, names: impl Iterator<Item = String>) -> String {
     let pairs: Vec<_> = names
         .map(|name| {
             let css = literal(id, &name);
             format!("{name:?}:{css:?}")
         })
         .collect();
+    format!("{{{}}}", pairs.join(","))
+}
+
+fn map(id: StyleId, names: impl Iterator<Item = String>) -> String {
     format!(
-        r#"(M=>v=>typeof v==="string"?cssNames(v.trim(),M):v)({{{}}})"#,
-        pairs.join(",")
+        r#"(M=>v=>typeof v==="string"?cssNames(v.trim(),M):v)({})"#,
+        table(id, names)
     )
 }
 
+/// Lowercase text-style name/alias -> `rem` lookup object (`exact_kernel::TEXT_STYLES`).
+pub static TEXT_STYLE_TABLE: LazyLock<String> =
+    LazyLock::new(|| table(StyleId::FontSize, style_names().map(|(_, name)| name)));
+
 /// A text style's length, including aliases, anywhere in a bound font size.
-pub static TEXT_STYLE_MAP: LazyLock<String> =
-    LazyLock::new(|| map(StyleId::FontSize, style_names().map(|(_, name)| name)));
+pub static TEXT_STYLE_MAP: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        r#"(M=>v=>typeof v==="string"?cssNames(v.trim(),M):v)({})"#,
+        *TEXT_STYLE_TABLE
+    )
+});
 
 static NAMED_LENGTH_MAP: LazyLock<String> = LazyLock::new(|| {
     map(

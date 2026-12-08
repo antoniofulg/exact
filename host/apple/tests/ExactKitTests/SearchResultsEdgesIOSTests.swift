@@ -747,6 +747,163 @@ extension SearchLevelsIOSTests {
             XCTAssertEqual(deviations, [], "rows changed width while closing search (query='\(query)'): " + deviations.prefix(10).joined(separator: "; "))
         }
     }
+
+    /// Opening search in an expanded split hides the sidebar's navigation bar and slides the sidebar's first row up
+    /// smoothly across intermediate frames rather than jumping in one frame (#3726, LLP 1123 D13, D14).
+    func testSidebarListSlidesSmoothlyWhenSearchHidesTheNavigationBar() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else { throw missing("scene", "UIKit presents search in a window scene") }
+        let fixture = try boot(regular: true, detailSearch: true)
+        try fixture.navigate("/keys-over-sidebar")
+        let window = try XCTUnwrap(window)
+        // Warm UIKit's search and keyboard daemon once before measuring the open transition
+        let warmUp = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        XCTAssertTrue(fixture.search.bindEditor().becomeFirstResponder())
+        wait(for: [warmUp], timeout: 15)
+        fixture.settle("search warmed up")
+        let warmDown = expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+        fixture.search.controller.isActive = false
+        wait(for: [warmDown], timeout: 15)
+        fixture.settle("search closed before measuring")
+
+        let collection = try XCTUnwrap(try fixture.node("books").scrollView as? UICollectionView, "the sidebar list is a grouped list")
+        func firstRowY() -> CGFloat? {
+            guard let cell = collection.cellForItem(at: IndexPath(item: 0, section: 0)) else { return nil }
+            if let p = cell.layer.presentation(), let w = window.layer.presentation() {
+                return p.convert(p.bounds, to: w).minY
+            }
+            return cell.convert(cell.bounds, to: window).minY
+        }
+        let startY = try XCTUnwrap(firstRowY(), "first sidebar cell is visible before search")
+        var ys: [CGFloat] = [startY], moved = false, still = 0, keysUp = false
+        let up = NotificationCenter.default.addObserver(forName: UIResponder.keyboardDidShowNotification, object: nil, queue: .main) { _ in keysUp = true }
+        defer { NotificationCenter.default.removeObserver(up) }
+        let sampler = EachFrame {
+            if let y = firstRowY() {
+                if abs(y - startY) > 1 { moved = true }
+                let same = ys.last.map { abs($0 - y) <= 0.1 } ?? false
+                still = moved && keysUp && fixture.search.controller.isActive && !fixture.agent.nativeInFlight() && same ? still + 1 : 0
+                ys.append(y)
+            }
+        }
+        defer { sampler.stop() }
+        XCTAssertTrue(fixture.search.bindEditor().becomeFirstResponder())
+        waitFor("search opens and sidebar rows rest for ten frames", cap: 10, facts: { fixture.searchFacts }) { still >= 10 }
+        sampler.stop()
+
+        let endY = try XCTUnwrap(ys.last)
+        XCTAssertLessThan(endY, startY - 10, "sidebar rows moved up when the navigation bar hid (start=\(startY), end=\(endY))")
+        let intermediates = Set(ys.filter { $0 < startY - 1 && $0 > endY + 1 }.map { ($0 * 2).rounded() / 2 })
+        XCTAssertGreaterThanOrEqual(intermediates.count, 2, "sidebar rows slide across intermediate frames (start=\(startY), end=\(endY), samples=\(ys.prefix(30)))")
+    }
+
+    /// Repeated layouts of `HeaderSearchResults` whose sampled state did not change skip
+    /// full `OwnerBlocks.take`, while a real input change still publishes.
+    func testUnchangedSearchResultsLayoutSkipsRedundantOwnerTake() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents search and its keyboard in a window scene")
+        }
+        let fixture = try boot(regular: true, detailSearch: true)
+        try fixture.openQuery("Fuji")
+        fixture.settle("search results settled")
+        let results = try XCTUnwrap(fixture.search.results)
+        XCTAssertTrue(results.visible, "results should be visible. \(fixture.searchFacts)")
+        let view = try XCTUnwrap(results.view)
+        let owners = fixture.session.presenter.owners
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        waitForMainQueue()
+        waitForMainQueue()
+
+        let before = owners.testTakeCount
+        for _ in 0..<20 {
+            view.setNeedsLayout()
+            view.layoutIfNeeded()
+        }
+        waitForMainQueue()
+        XCTAssertEqual(owners.testTakeCount, before, "unchanged search results layouts must not trigger full OwnerBlocks.take")
+
+        results.additionalSafeAreaInsets.top += 10
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        waitForMainQueue()
+        XCTAssertGreaterThan(owners.testTakeCount, before, "changing an owner-sample input on search results must publish")
+    }
+
+    /// `HeaderSearch.fieldResized()` compares live paired occupancy against `owners.toldUpdates[id]?.paired`:
+    /// it skips unchanged resizes, publishes on an A -> B -> A round-trip after an external take, and
+    /// publishes unconditionally when no keyboard sampler is installed on the window yet.
+    func testFieldResizedPublishesMissingSamplerAndRoundTripAfterExternalTake() throws {
+        guard UIApplication.shared.connectedScenes.first is UIWindowScene else {
+            throw missing("scene", "UIKit presents search and its keyboard in a window scene")
+        }
+        let fixture = try boot(regular: true, detailSearch: true)
+        try fixture.openQuery("Fuji")
+        fixture.settle("detail search results settled")
+        let results = try XCTUnwrap(fixture.search.results)
+        let root = try XCTUnwrap(results.root)
+        let view = try XCTUnwrap(results.view)
+        let window = try XCTUnwrap(view.window)
+        let owners = fixture.session.presenter.owners
+        XCTAssertTrue(results.visible, "results should be visible. \(fixture.searchFacts)")
+
+        // Float the search bar directly in the window so moving it does not lay out `results.view`,
+        // matching UIKit's floating search field above the keyboard during an interactive dismiss.
+        let bar = fixture.search.controller.searchBar
+        let origSuperview = bar.superview
+        let origFrame = bar.frame
+        defer {
+            if let origSuperview {
+                origSuperview.addSubview(bar)
+                bar.frame = origFrame
+            }
+        }
+        window.addSubview(bar)
+        let frameA = CGRect(x: 20, y: window.bounds.maxY - 120, width: 320, height: 52)
+        let frameB = CGRect(x: 20, y: window.bounds.maxY - 60, width: 320, height: 52)
+
+        // State A via fieldResized().
+        bar.frame = frameA
+        fixture.search.fieldResized()
+        waitForMainQueue()
+        waitForMainQueue()
+        let pairedA = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil, "floating bar at A must report a paired search rect")
+
+        // Unchanged fieldResized at A skips OwnerBlocks.take.
+        let beforeNoop = owners.testTakeCount
+        for _ in 0..<5 {
+            fixture.search.fieldResized()
+            waitForMainQueue()
+        }
+        XCTAssertEqual(owners.testTakeCount, beforeNoop, "unchanged fieldResized must not publish")
+
+        // External publish moves toldUpdates[root.id]?.paired from A -> B (simulating fitSession on drag dismiss).
+        bar.frame = frameB
+        owners.publish()
+        waitForMainQueue()
+        waitForMainQueue()
+        let pairedB = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil, "external publish must record paired rect B")
+        XCTAssertNotEqual(pairedB, pairedA, "external publish must record paired rect B")
+
+        // Return floating bar to A without calling owners.publish(); fieldResized() must detect B != A and publish.
+        bar.frame = frameA
+        let beforeRoundTrip = owners.testTakeCount
+        fixture.search.fieldResized()
+        waitForMainQueue()
+        waitForMainQueue()
+        XCTAssertGreaterThan(owners.testTakeCount, beforeRoundTrip, "A -> B -> A round-trip via fieldResized must publish")
+        let pairedAfter = try XCTUnwrap(owners.toldUpdates[root.id]?.paired ?? nil)
+        XCTAssertEqual(pairedAfter, pairedA, "toldUpdates must reflect paired rect A again")
+
+        // Missing keyboard sampler on the window must always publish and install the sampler even when unchanged at A.
+        KeyboardSampleIOS.resetForTesting(in: window)
+        XCTAssertNil(KeyboardSampleIOS.existing(in: window))
+        let beforeMissing = owners.testTakeCount
+        fixture.search.fieldResized()
+        waitForMainQueue()
+        waitForMainQueue()
+        XCTAssertGreaterThan(owners.testTakeCount, beforeMissing, "fieldResized without an installed keyboard sampler must publish")
+        XCTAssertNotNil(KeyboardSampleIOS.existing(in: window), "publishing must install the window's keyboard sampler")
+    }
 }
 
 /// Runs `body` on each display frame until `stop`, which ends the display link's hold on it.

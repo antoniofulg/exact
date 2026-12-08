@@ -1,0 +1,84 @@
+// A gated or keyed `after` with a computed delay (LLP 1092 D8): read only when
+// the task arms or its `key=` re-arms it, never while armed with an unchanged
+// key; out-of-range values refuse the arming commit and roll back state.
+component App
+  state sseRetryNeeded = false
+  state sseRetryAttempts = 0
+  state sseRetryDelayMs = 250
+  state fired = 0
+  state firedAt = -1
+  state showChild = false
+  state childMs = 150
+  state childFired = 0
+  action arm250
+    sseRetryDelayMs = 250
+    sseRetryAttempts = 1
+    sseRetryNeeded = true
+  action bumpDelayOnly
+    sseRetryDelayMs = 9000
+  action rearm500
+    sseRetryDelayMs = 500
+    sseRetryAttempts = 2
+    sseRetryNeeded = true
+  action rearmBad
+    sseRetryDelayMs = 0
+    sseRetryAttempts = 3
+    sseRetryNeeded = true
+  action disarm
+    sseRetryNeeded = false
+  action retryStreamNow
+    fired = fired + 1
+    firedAt = performanceNow()
+  action mountChild
+    showChild = true
+  action onChild
+    childFired = childFired + 1
+  task sseRetry when sseRetryNeeded key=sseRetryAttempts
+    after(sseRetryDelayMs, retryStreamNow)
+  view
+    column
+      text `${fired}:${firedAt}:${childFired}` testId="status"
+      button "arm" press=arm250 testId="arm"
+      button "bump" press=bumpDelayOnly testId="bump"
+      button "rearm" press=rearm500 testId="rearm"
+      button "bad" press=rearmBad testId="bad"
+      button "disarm" press=disarm testId="disarm"
+      button "child" press=mountChild testId="child"
+      if showChild
+        Child(ms=childMs, onHit=onChild)
+
+component Child
+  props
+    ms: number
+    onHit: action
+  action fire
+    onHit()
+  task backoff when true
+    after(ms, fire)
+  view
+    text "child"
+
+test "arms, ignores delay edits while armed, re-arms on key change, refuses invalid delay"
+  clock +100
+  tap "arm"
+  clock +50
+  tap "bump"
+  clock +50
+  tap "rearm"
+  tap "bad"
+  expect state sseRetryAttempts == 2
+  expect state sseRetryDelayMs == 500
+  clock +499
+  expect state fired == 0
+  clock +1
+  expect state fired == 1
+  expect state firedAt == 700
+  tap "bump"
+  clock +1000
+  expect state fired == 1
+  tap "disarm"
+  tap "child"
+  clock +149
+  expect state childFired == 0
+  clock +1
+  expect state childFired == 1

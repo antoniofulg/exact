@@ -182,6 +182,62 @@ export function controlEvent(el, kind, on, dispatch) {
     settleValue(el, true);
   });
 }
+// Composition session events on plain text fields (LLP 1005): start at DOM compositionstart, end (capture,
+// ahead of held-value rewrite) after any committing `input`, before later edits, keys, change or blur. `release` ends
+// the field's hold on the app's values where the app ended a composition the browser may compose on.
+export function compositionSession(e, { has, live, deliver, release }) {
+  const compInput = ev => /composition/i.test(ev.inputType ?? "");
+  const active = () => e.ownerDocument?.activeElement === e;
+  const afterInput = ev => { if (s.pending && compInput(ev)) { s.text = e.value; if (!/^delete/i.test(ev.inputType)) flush(); } };
+  const clear = () => { s.pending = false; clearTimeout(s.timer); e.removeEventListener("input", afterInput); };
+  const flush = () => { if (s.pending) { clear(); deliver("compositionend", s.text); } };
+  const close = () => {
+    if (s.pending) flush();
+    else if (s.open) { const value = s.heard ?? e.value; s.open = s.pre = false; s.shut = true; s.heard = undefined; deliver("compositionend", value); }
+  };
+  // A field already focused at bind time (adoption) may already be composing. `shut`: the app ended the session, and the
+  // browser may compose on; its composing `input`s reopen none until it stops (its own end or next start, or an edit
+  // that does not compose) or the field takes the focus again, so one composition ends once. `heard` is what the app
+  // has heard of a composition a served page replays (document-glue.js), which its end passes if the app ends it as it
+  // replays.
+  const s = { open: false, pre: active(), shut: false, pending: false, text: "", timer: 0, blurs: 0, heard: undefined, clear, close };
+  e.addEventListener("compositionstart", () => {
+    const b = s.blurs, focused = active();
+    close();
+    s.pre = s.shut = false;
+    if (!live() || s.blurs !== b || (focused && !active()) || e.disabled || e.readOnly || (!has("compositionstart") && !has("compositionend"))) return;
+    s.open = true;
+    deliver("compositionstart", e.value);
+    // A start whose handler took the field's editing ends as it begins. One whose handler took the focus ended as it
+    // left, and the browser composes on, here if the handler gave the focus back.
+    if (e.readOnly || e.disabled) close();
+    if (!s.open) {
+      s.shut = true;
+      release();
+    }
+  });
+  e.addEventListener("compositionend", () => {
+    s.shut = false;
+    if (!s.open && !s.pre) return;
+    s.open = s.pre = false;
+    if (!has("compositionend") || !live()) return;
+    s.pending = true;
+    s.text = e.value;
+    s.timer = setTimeout(flush, 0);
+    e.addEventListener("input", afterInput);
+  }, true);
+  e.addEventListener("beforeinput", ev => { if (!compInput(ev)) { if (s.pending) flush(); else if (!ev.isComposing) { s.pre = false; close(); s.shut = false; } } }, true);
+  e.addEventListener("input", ev => {
+    if (s.pending) compInput(ev) ? (s.text = e.value) : flush();
+    else if (!ev.isComposing) s.shut = false;
+    else if (!s.shut && (has("compositionstart") || has("compositionend"))) s.open = true;
+  }, true);
+  e.addEventListener("focus", () => { s.shut = false; }, true);
+  e.addEventListener("keydown", flush, true);
+  e.addEventListener("change", ev => { if (s.pending) flush(); else if (s.open && ev.isTrusted && !active()) close(); }, true);
+  e.addEventListener("blur", () => { s.blurs++; s.pre = false; close(); }, true);
+  return s;
+}
 
 // Capture may move to another element before the physical up. Suppress that
 // contact's click wherever it lands. A new down with the same id supersedes it.

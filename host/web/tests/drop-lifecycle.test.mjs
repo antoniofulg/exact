@@ -42,7 +42,7 @@ component App
   action heard(node: string, kind: string, e: DragEvent)
     if node == "z1" && kind != "dragover"
       over = kind == "dragenter"
-    log = \`\${log}\${node}|\${kind}|\${e.offsetX}|\${e.offsetY}|\${e.clientX}|\${e.clientY}|\${e.shiftKey}|\${e.ctrlKey}|\${e.altKey}|\${e.metaKey}|\${e.dropEffect}|\${e.files.join(",")}|\${e.text}|\${e.url};\`
+    log = \`\${log}\${node}|\${kind}|\${e.offsetX}|\${e.offsetY}|\${e.clientX}|\${e.clientY}|\${e.shiftKey}|\${e.ctrlKey}|\${e.altKey}|\${e.metaKey}|\${e.dropEffect}|\${e.files.map(f => f.path).join(",")}|\${e.text}|\${e.url};\`
     if node == "refusing" && kind == "dragenter"
       disabled = true
     if kind == "dragleave"
@@ -191,10 +191,12 @@ async function exercise({ mode, cases }) {
     Object.defineProperty(dataTransfer, 'effectAllowed', { value: 'all' });
     if (payload === 'text') dataTransfer.setData('text/plain', 'drag text');
     else {
-      dataTransfer.items.add(new File(['drag content'], 'drag.txt', { type: 'text/plain' }));
-      // Chromium gives a new item wrapper on each lookup. Keep the real transfer and control its handle promise.
+      const file = new File(['drag content'], 'drag.txt', { type: 'text/plain' });
+      dataTransfer.items.add(file);
+      // Chromium gives a new item wrapper on each lookup. Keep the real transfer and control its File and handle promise.
       const getAsFileSystemHandle = () => payload === 'failed' ? Promise.reject(new Error('test file read failed')) : readFile();
-      Object.defineProperty(dataTransfer, 'items', { value: [{ kind: 'file', getAsFileSystemHandle }] });
+      const getAsFile = () => payload === 'failed' ? null : file;
+      Object.defineProperty(dataTransfer, 'items', { value: [{ kind: 'file', getAsFile, getAsFileSystemHandle }] });
       if (payload === 'failed') Object.defineProperty(dataTransfer, 'files', { value: [] });
     }
     let last;

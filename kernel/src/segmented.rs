@@ -95,10 +95,11 @@ impl NodeArena {
         let tablist = props.str(PropId::AccessibilityRole) == Some("tablist");
         if tablist {
             if column == Column::Neutral
-                && self
-                    .children(slot)
-                    .iter()
-                    .any(|c| self.props(*c).get(PropId::AccessibilityControls).is_some())
+                && self.children(slot).iter().any(|c| {
+                    self.props(*c)
+                        .str(PropId::AccessibilityControls)
+                        .is_some_and(|s| !s.is_empty())
+                })
             {
                 return None;
             }

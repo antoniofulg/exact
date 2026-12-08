@@ -865,7 +865,7 @@ component App
         let shown_update_activations = shown_update_data.activations.clone();
         shown_updates.lock().unwrap().staged = Some(Arc::from(baked.as_slice()));
         let apply_btn = node_id(&shown, "apply-update");
-        shown.status_press(apply_btn, 1.5);
+        shown.status_press(apply_btn, 1.5, false);
         assert_eq!(
             desktop_turn(&mut shown, 2.0, true, || shown_update_data.clone()),
             None
@@ -905,7 +905,7 @@ component App
         );
         updates.lock().unwrap().staged = Some(Arc::from(baked.as_slice()));
         let apply_btn = node_id(&presenter, "apply-update");
-        presenter.status_press(apply_btn, 1.5);
+        presenter.status_press(apply_btn, 1.5, false);
         assert_eq!(
             desktop_turn(&mut presenter, 2.0, true, || hidden_update_data.clone()),
             None

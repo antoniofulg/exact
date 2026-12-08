@@ -1,8 +1,40 @@
+// Prototype accessors so `<form>` controls named after DOM properties cannot shadow them in browser walks.
+let parentElGet, parentNodeGet, nodeTypeGet;
+const hasAttr = (el, name) => !!(el && (globalThis.Element?.prototype?.hasAttribute && el instanceof Element
+  ? Element.prototype.hasAttribute.call(el, name) : el.hasAttribute?.(name)));
+const getAttr = (el, name) => !el ? null : (globalThis.Element?.prototype?.getAttribute && el instanceof Element
+  ? Element.prototype.getAttribute.call(el, name) : el.getAttribute?.(name) ?? null);
+const matchesEl = (el, sel) => !!(el && (globalThis.Element?.prototype?.matches && el instanceof Element
+  ? Element.prototype.matches.call(el, sel) : el.matches?.(sel)));
+const parentEl = (el) => {
+  if (!el) return null;
+  if (globalThis.Node?.prototype && el instanceof Node) {
+    parentElGet ??= Object.getOwnPropertyDescriptor(Node.prototype, "parentElement")?.get ?? false;
+    return parentElGet ? parentElGet.call(el) : el.parentElement ?? null;
+  }
+  return el.parentElement ?? null;
+};
+const parentNodeOf = (el) => {
+  if (!el) return null;
+  if (globalThis.Node?.prototype && el instanceof Node) {
+    parentNodeGet ??= Object.getOwnPropertyDescriptor(Node.prototype, "parentNode")?.get ?? false;
+    return parentNodeGet ? parentNodeGet.call(el) : el.parentNode ?? null;
+  }
+  return el.parentNode ?? null;
+};
+const nodeTypeOf = (el) => {
+  if (!el) return 0;
+  if (globalThis.Node?.prototype && el instanceof Node) {
+    nodeTypeGet ??= Object.getOwnPropertyDescriptor(Node.prototype, "nodeType")?.get ?? false;
+    return nodeTypeGet ? nodeTypeGet.call(el) : el.nodeType ?? 0;
+  }
+  return el.nodeType ?? 0;
+};
 // A view presence is taking out (presence-glue.js `exit`) is no input of the projection: it keeps what the last
 // projection wrote until it is removed. Attribute and parent walks also work in the server renderer's DOM.
-export const leaving = (el) => el.hasAttribute("data-exiting");
+export const leaving = (el) => hasAttr(el, "data-exiting");
 export const live = (el) => {
-  for (let n = el; n; n = n.parentElement) {
+  for (let n = el; n; n = parentEl(n)) {
     if (leaving(n)) {
       return false;
     }
@@ -11,13 +43,13 @@ export const live = (el) => {
 };
 export const listRow = (el) => [...el.children].find((c) => !leaving(c));
 export function viewChildren(el) {
-  return [...el?.children ?? []].flatMap((c) => c.hasAttribute("data-exact-list-item") ? [listRow(c)].filter(Boolean) : [c]);
+  return [...el?.children ?? []].flatMap((c) => hasAttr(c, "data-exact-list-item") ? [listRow(c)].filter(Boolean) : [c]);
 }
 export const liveChildren = (el) => viewChildren(el).filter((child) => !leaving(child));
 // Semantic list items keep the row's own element and contribute no layout box.
 export function viewParent(el) {
-  const p = el?.parentElement;
-  return p?.hasAttribute("data-exact-list-item") ? p.parentElement : p;
+  const p = parentEl(el);
+  return hasAttr(p, "data-exact-list-item") ? parentEl(p) : p;
 }
 export const listOwner = (p) => p?.$listOwner ?? (p?.hasAttribute?.("data-exact-list") ? p : null);
 const concreteRole = /^(?:alert|alertdialog|application|article|banner|blockquote|button|caption|cell|checkbox|code|columnheader|combobox|comment|complementary|contentinfo|definition|deletion|dialog|directory|doc-abstract|doc-acknowledgments|doc-afterword|doc-appendix|doc-backlink|doc-biblioentry|doc-bibliography|doc-biblioref|doc-chapter|doc-colophon|doc-conclusion|doc-cover|doc-credit|doc-credits|doc-dedication|doc-endnote|doc-endnotes|doc-epigraph|doc-epilogue|doc-errata|doc-example|doc-footnote|doc-foreword|doc-glossary|doc-glossref|doc-index|doc-introduction|doc-noteref|doc-notice|doc-pagebreak|doc-pagefooter|doc-pageheader|doc-pagelist|doc-part|doc-preface|doc-prologue|doc-pullquote|doc-qna|doc-subtitle|doc-tip|doc-toc|document|emphasis|feed|figure|form|generic|graphics-document|graphics-object|graphics-symbol|grid|gridcell|group|heading|image|img|insertion|link|list|listbox|listitem|log|main|mark|marquee|math|menu|menubar|menuitem|menuitemcheckbox|menuitemradio|meter|navigation|none|note|option|paragraph|presentation|progressbar|radio|radiogroup|region|row|rowgroup|rowheader|scrollbar|search|searchbox|sectionfooter|sectionheader|separator|slider|spinbutton|status|strong|subscript|suggestion|superscript|switch|tab|table|tablist|tabpanel|term|textbox|time|timer|toolbar|tooltip|tree|treegrid|treeitem)$/i, listRole = (el) => {
@@ -53,6 +85,7 @@ export function listItem(el, owner) {
   return w;
 }
 
+// kernel/src/props.rs `list_item_roles` holds the same table for the compiler and the prerender.
 const itemRoles = new Map([
   ["list", ["listitem"]], ["directory", ["listitem"]], ["listbox", ["option"]],
   ["menu", ["menuitem", "menuitemcheckbox", "menuitemradio"]],
@@ -64,15 +97,15 @@ export const menuItemSelector = "button, a[href], [data-exact-menuitem]";
 const menuItemMark = "data-exact-menuitem";
 const nativeMenuItem = el => el.matches("button, a[href]");
 function parentElementOf(node) {
-  let parent = node?.parentNode ?? node?.$parent;
-  while (parent?.nodeType === 11) parent = parent.$parent;
-  return parent?.nodeType === 1 ? parent : null;
+  let parent = parentNodeOf(node) ?? node?.$parent;
+  while (nodeTypeOf(parent) === 11) parent = parent.$parent;
+  return nodeTypeOf(parent) === 1 ? parent : null;
 }
 function menuAncestor(el, wrapper, owner) {
   for (let parent = parentElementOf(el); parent; parent = parent === wrapper ? (owner ?? parentElementOf(parent)) : parentElementOf(parent)) {
-    const role = parent.getAttribute("role");
+    const role = getAttr(parent, "role");
     if (role === "menu") return true;
-    if (role?.startsWith("menuitem") || parent.matches("[popover], dialog, button, a[href]")) break;
+    if (role?.startsWith("menuitem") || matchesEl(parent, "[popover], dialog, button, a[href]")) break;
   }
   return false;
 }
@@ -89,6 +122,12 @@ function writeMenuItemRole(el, wrapper, owner) {
   el.toggleAttribute(menuItemMark, item);
 }
 
+// An author's `role` is never the projection's, even where it is the same word: writing one takes the element from
+// writeMenuItemRole, which would otherwise take it off where the element leaves its menu.
+export const authorRole = el => el.removeAttribute(menuItemMark);
+// Whether the element's role is the menu projection's, which a role bound to none leaves in place.
+export const projectedRole = el => el.hasAttribute(menuItemMark);
+
 export function syncMenuItem(el) {
   const wrapper = virtualRowFor(el);
   const row = wrapper && listRow(wrapper);
@@ -97,6 +136,12 @@ export function syncMenuItem(el) {
   } else {
     writeMenuItemRole(el);
   }
+}
+
+// A page rendered at build carries the roles menu-rows.js gives on the live page, so a position written on a menu's
+// plain button means what it says before that loads (the Rust renderer's host/web/src/roles.rs `menu_item`).
+export function markMenuItems(root) {
+  for (const el of root.getElementsByTagName("*")) if (el.localName === "button" || el.localName === "a") syncMenuItem(el);
 }
 
 export const virtualRowRoleAttr = name =>
@@ -109,8 +154,8 @@ function rowRole(el) {
 }
 
 function containingVirtualRow(el) {
-  for (let node = el; node; node = node.parentElement) {
-    if (node.hasAttribute?.("data-listitemkey")) return node;
+  for (let node = el; node; node = parentEl(node)) {
+    if (hasAttr(node, "data-listitemkey")) return node;
   }
 }
 

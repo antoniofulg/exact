@@ -39,7 +39,7 @@ package func minimalTextEdit(from old: String, to new: String) -> FieldTextEdit?
 
 /// An external write takes an interior caret to the replacement's end. A filter
 /// keeps its offset inside the accepted middle, up to that end.
-func carrySelection(_ selection: NSRange, through edit: FieldTextEdit, filtered: Bool = false) -> NSRange {
+package func carrySelection(_ selection: NSRange, through edit: FieldTextEdit, filtered: Bool = false) -> NSRange {
     let delta = (edit.text.utf16.count) - edit.range.length
     let span = filtered ? edit.selectionSpan : edit.range
     let end = NSMaxRange(span)

@@ -244,7 +244,7 @@ final class MarkupEditorTests: XCTestCase {
         XCTAssertEqual(f.string, "に本")
     }
 
-    func testStylingRetainsEverySourceCharacterAndMarkerAdvance() {
+    func testStylingRetainsEverySourceCharacterAndHidesTheMarksOutsideTheCaretsBlock() {
         let source = "# Heading\n\n**bold** and [link](https://example.com)\n- item"
         let storage = NSTextStorage(string: source)
         let editor = MarkupEditor()
@@ -255,8 +255,20 @@ final class MarkupEditorTests: XCTestCase {
         storage.enumerateAttribute(.font, in: NSRange(location: 0, length: storage.length)) { value, _, _ in
             XCTAssertGreaterThan((value as? NSFont)?.pointSize ?? 0, 1)
         }
-        let linkRange = (source as NSString).range(of: "link")
+        let text = source as NSString, linkRange = text.range(of: "link")
         XCTAssertEqual((storage.attribute(.link, at: linkRange.location, effectiveRange: nil) as? URL)?.absoluteString, "https://example.com")
+        // The heading holds the caret and shows its `# `; the next line's
+        // marks are hidden; a bullet is drawn in place, never hidden.
+        var hidden = IndexSet()
+        storage.enumerateAttribute(.markupHidden, in: NSRange(location: 0, length: storage.length)) { value, run, _ in
+            if value != nil { hidden.insert(integersIn: run.location..<NSMaxRange(run)) }
+        }
+        let bold = text.range(of: "**bold**")
+        var expected = IndexSet(integersIn: bold.location..<bold.location + 2)
+        expected.insert(integersIn: NSMaxRange(bold) - 2..<NSMaxRange(bold))
+        expected.insert(linkRange.location - 1)
+        expected.insert(integersIn: NSMaxRange(linkRange)..<NSMaxRange(text.range(of: "](https://example.com)")))
+        XCTAssertEqual(hidden, expected)
     }
 
     func testThematicBreakDrawsInTheSecondaryLabelsOpacityWhateverTheSelection() {
@@ -357,7 +369,7 @@ final class MarkupEditorTests: XCTestCase {
         // The person's own range selects natively; HTML's `select` (kind 42) is never the editor's.
         f.setSelectedRange(NSRange(location: 0, length: 3))
         XCTAssertEqual(selects, 0)
-        // A caret anywhere in the source, hidden syntax included: AppKit draws every character.
+        // A caret anywhere in the source, hidden syntax included: the caret's block shows its syntax.
         p.fieldSelections.setSelectionRange(["editor", 3, 3])
         XCTAssertEqual(f.selectedRange(), NSRange(location: 3, length: 0))
         p.fieldSelections.setSelectionRange(["editor", 99, 99])
@@ -900,6 +912,135 @@ final class MarkupEditorTests: XCTestCase {
         node.applyTextArea(value: node.props["value"])
         XCTAssertEqual(directions(field, [0, 2, 6]), [.rightToLeft, .rightToLeft, .rightToLeft])
     }
+
+    /// Freezing the reveal before `pressEditorFirst` dispatches `pointerdown`
+    /// prevents a `pointerdown` handler's `setSelectionRange` from shifting the
+    /// target word before AppKit hit-tests `mouseDown`, and releases the freeze
+    /// on mouse-up or cancellation.
+    func testPointerDownHandlerCannotShiftMarkdownLayoutBeforeMouseDown() throws {
+        let wasEveryClick = NodeView.everyClickCounts
+        NodeView.everyClickCounts = true
+        defer { NodeView.everyClickCounts = wasEveryClick }
+
+        let text = "# Title\n\nA **bold** word", ns = text as NSString
+        let boldB = ns.range(of: "bold").location
+        _ = NSApplication.shared
+        let session = ExactApp.shared.makeSession(label: "pointerdown-freeze")
+        defer { session.destroy() }
+        let p = session.presenter
+        let bounds = NSRect(x: 0, y: 0, width: 420, height: 260)
+        let window = NSWindow(contentRect: bounds, styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        p.viewport.frame = bounds
+        window.contentView = p.viewport
+        defer { window.makeFirstResponder(nil); window.close() }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "textarea",
+             "props": ["id": "editor", "value": text, "markup": "markdown"],
+             "style": ["appearance": "none", "font_size": 16.0],
+             "handlers": ["input", "pointerdown", "pointerup"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 420.0, "h": 260.0],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": 400.0, "h": 240.0],
+        ]))
+        let node = try XCTUnwrap(p.views[2]), f = try XCTUnwrap(node.textArea as? TextArea)
+        XCTAssertTrue(window.makeFirstResponder(f))
+        f.setSelectedRange(NSRange(location: 2, length: 0))
+        node.restyleMarkup()
+
+        let bBefore = f.firstRect(forCharacterRange: NSRange(location: boldB, length: 1), actualRange: nil)
+        XCTAssertLessThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 0.5, "`*` hidden before press")
+        let windowPoint = window.convertPoint(fromScreen: NSPoint(x: bBefore.midX, y: bBefore.midY))
+        func mouse(_ type: NSEvent.EventType, number: Int) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(with: type, location: windowPoint, modifierFlags: [],
+                                             timestamp: ProcessInfo.processInfo.systemUptime,
+                                             windowNumber: window.windowNumber, context: nil,
+                                             eventNumber: number, clickCount: 1, pressure: 1))
+        }
+
+        // Case 1: unprevented `pointerdown` sets selection inside `bold`.
+        var prevent = false, pointerDowns = 0
+        p.onPointer = { _, kind, _ in
+            guard kind == .down else { return }
+            pointerDowns += 1
+            if prevent { p.defaultPrevented = true }
+            p.fieldSelections.setSelectionRange(["editor", boldB + 1, boldB + 1])
+        }
+        let down1 = try mouse(.leftMouseDown, number: 101)
+        XCTAssertFalse(p.pressEditorFirst(down1))
+        XCTAssertEqual(pointerDowns, 1, "pressEditorFirst dispatched pointerdown")
+        let bDuring = f.firstRect(forCharacterRange: NSRange(location: boldB, length: 1), actualRange: nil)
+        XCTAssertEqual(bDuring.origin.x, bBefore.origin.x, accuracy: 0.5, "`pointerdown` must not shift `bold` before AppKit hit-tests")
+        XCTAssertLessThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 0.5, "`**` stays hidden while press is active")
+        // Handing to tracking then ending the press reveals `**`.
+        node.tracksPointer(down1) {
+            f.setSelectedRange(NSRange(location: boldB, length: 0))
+        }
+        f.pressEnded(down1)
+        XCTAssertGreaterThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 1, "ending press reveals `**`")
+
+        // Case 2: prevented `pointerdown` keeps layout frozen until mouse-up.
+        f.setSelectedRange(NSRange(location: 2, length: 0))
+        XCTAssertLessThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 0.5)
+        prevent = true
+        let down2 = try mouse(.leftMouseDown, number: 102)
+        XCTAssertTrue(p.pressEditorFirst(down2))
+        XCTAssertEqual(pointerDowns, 2)
+        XCTAssertLessThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 0.5, "prevented press stays frozen until mouse-up")
+        XCTAssertFalse(p.releaseEarlyPress(try mouse(.leftMouseUp, number: 102)))
+        XCTAssertEqual(f.markup?.pressing, false)
+        XCTAssertGreaterThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 1, "mouse-up thaws and reveals `**`")
+
+        // Case 3: prevented `pointerdown` cancelled by `systemCancel` (Escape / resign key) thaws too.
+        f.setSelectedRange(NSRange(location: 2, length: 0))
+        let down3 = try mouse(.leftMouseDown, number: 103)
+        XCTAssertTrue(p.pressEditorFirst(down3))
+        XCTAssertEqual(pointerDowns, 3)
+        XCTAssertEqual(f.markup?.pressing, true)
+        p.mouseLayoutPan.systemCancel()
+        XCTAssertEqual(f.markup?.pressing, false)
+        XCTAssertGreaterThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 1, "systemCancel thaws and reveals `**`")
+        _ = p.releaseEarlyPress(nil)
+
+        // Case 4: prevented `pointerdown` cancelled by `endPresses` thaws too.
+        f.setSelectedRange(NSRange(location: 2, length: 0))
+        let down4 = try mouse(.leftMouseDown, number: 104)
+        XCTAssertTrue(p.pressEditorFirst(down4))
+        XCTAssertEqual(pointerDowns, 4)
+        XCTAssertEqual(f.markup?.pressing, true)
+        p.endPresses(in: window)
+        XCTAssertEqual(f.markup?.pressing, false)
+        XCTAssertGreaterThan(f.firstRect(forCharacterRange: NSRange(location: boldB - 1, length: 1), actualRange: nil).width, 1, "endPresses thaws and reveals `**`")
+        _ = p.releaseEarlyPress(nil)
+    }
+
+    /// A native replacement covering the full buffer without Select All
+    /// preserves hidden marks in untouched blocks; genuine Select All replaces
+    /// the whole buffer.
+    func testFullBufferReplacementWithoutSelectAllKeepsUntouchedHiddenMarks() {
+        let source = "# Old\n\nTail", len = (source as NSString).length
+        let (_, f, window, p, session) = styled(source, caret: len)
+        defer { window.close(); session.destroy(); _ = p }
+        // Caret in `Tail`: `# ` is hidden; replacing 0..<len preserves `# `.
+        f.insertText("X", replacementRange: NSRange(location: 0, length: len))
+        XCTAssertEqual(f.string, "# X", "caret in Tail: full-buffer replacement preserves hidden `# `")
+
+        // Partial selection (`Tail`): replacing 0..<len also preserves `# `.
+        let (_, f2, w2, p2, s2) = styled(source, caret: len)
+        defer { w2.close(); s2.destroy(); _ = p2 }
+        f2.setSelectedRange(NSRange(location: 7, length: 4))
+        f2.insertText("X", replacementRange: NSRange(location: 0, length: len))
+        XCTAssertEqual(f2.string, "# X", "partial selection: full-buffer replacement preserves hidden `# `")
+
+        // Genuine Select All replaces the entire buffer.
+        let (_, f3, w3, p3, s3) = styled(source, caret: 0)
+        defer { w3.close(); s3.destroy(); _ = p3 }
+        f3.setSelectedRange(NSRange(location: 0, length: len))
+        f3.insertText("X", replacementRange: NSRange(location: 0, length: len))
+        XCTAssertEqual(f3.string, "X", "genuine Select All replaces the whole buffer")
+    }
 }
 #endif
 
@@ -1284,6 +1425,35 @@ final class MarkupEditorIOSTests: XCTestCase {
         node.props["value"] = f.text
         p.apply(wireBatch([["op": "props", "id": 2, "set": ["value": f.text ?? "", "paragraphDirs": "rtl"]]]))
         XCTAssertEqual(directions(f, [0, 2, 6]), [.rightToLeft, .rightToLeft, .rightToLeft])
+    }
+
+    /// On UIKit, a native full-buffer replacement without Select All preserves
+    /// hidden marks in untouched blocks; genuine Select All owns the source.
+    func testFullBufferReplacementWithoutSelectAllKeepsUntouchedHiddenMarks() {
+        let source = "# Old\n\nTail", len = (source as NSString).length
+        do {
+            let (_, node, f, session) = styledField(source)
+            defer { session.destroy() }
+            XCTAssertTrue(f.becomeFirstResponder())
+            f.selectedRange = NSRange(location: len, length: 0)
+            XCTAssertFalse(node.textView(f, shouldChangeTextIn: NSRange(location: 0, length: len), replacementText: "X"))
+            XCTAssertEqual(f.text, "# X", "caret in Tail preserves untouched `# `")
+        }
+        do {
+            let (_, node, f, session) = styledField(source)
+            defer { session.destroy() }
+            XCTAssertTrue(f.becomeFirstResponder())
+            f.selectedRange = NSRange(location: 7, length: 4)
+            XCTAssertFalse(node.textView(f, shouldChangeTextIn: NSRange(location: 0, length: len), replacementText: "X"))
+            XCTAssertEqual(f.text, "# X", "partial selection preserves untouched `# `")
+        }
+        do {
+            let (_, node, f, session) = styledField(source)
+            defer { session.destroy() }
+            XCTAssertTrue(f.becomeFirstResponder())
+            f.selectedRange = NSRange(location: 0, length: len)
+            XCTAssertTrue(node.textView(f, shouldChangeTextIn: NSRange(location: 0, length: len), replacementText: "X"))
+        }
     }
 }
 #endif

@@ -184,6 +184,7 @@ impl<D: DataSource> Runner<D> {
 
     /// Resource `i`'s answer was refused (D4): counted while measuring.
     pub(super) fn count_failure(&mut self, i: usize) {
+        self.resources[i].source_fault_failure = self.source_fault_ask.take() == Some(i);
         if self.ids.work.sites.is_empty() {
             return;
         }

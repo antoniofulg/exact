@@ -138,6 +138,9 @@ test.each([false, true])('deferred adoption preserves autofocus suppression (car
     const { prepareDev } = await import('/host/web-js/checkpoint.js');
     const root = document.getElementById('exact-root');
     root.innerHTML = '<div></div>'.repeat(9999) + '<div><input autofocus style="display:none"></div>';
+    // Let the browser flush the served document's own autofocus candidate while the field is hidden, as happens before
+    // the runtime loads on a rendered page.
+    await new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
     const field = root.lastElementChild.firstChild;
     if (carried) {
       const cp = document.createElement('script');
@@ -163,45 +166,139 @@ test.each([false, true])('deferred adoption preserves autofocus suppression (car
     const deferred = adopted;
     field.style.display = '';
     rt.commit(() => {});
-    return { initial, deferred, identity: root.lastElementChild.firstChild === field, focused: document.activeElement === field };
+    // Earlier rows still wait for their adoption slice, so the offer waits until they apply their bindings.
+    const beforeSlices = document.activeElement === field;
+    while (rt.inflight.n) await new Promise(r => setTimeout(r, 0));
+    return { initial, deferred, beforeSlices, identity: root.lastElementChild.firstChild === field, focused: document.activeElement === field };
   }, carried);
-  expect(result).toEqual({ initial: 1, deferred: 2, identity: true, focused: !carried });
+  expect(result).toEqual({ initial: 1, deferred: 2, beforeSlices: false, identity: true, focused: !carried });
 }));
 
-// A row waiting for its adoption slice has run no `h()`: its rendered field is a candidate from the mount's offer on.
-test.each(['earlier', 'parsed'])('a rendered field awaiting adoption is a candidate at mount (%s)', mode => fixture(async page => {
+// A candidate at or after a row still waiting for its adoption slice waits until earlier rows have adopted and applied
+// their live bindings, so a later field cannot steal autofocus ahead of an earlier waiting row.
+test.each(['earlier', 'parsed'])('autofocus waits for earlier pending rows before offering (%s)', mode => fixture(async page => {
   const result = await page.evaluate(async mode => {
     await import('/host/web-js/page-checkpoint.js'); // hears the reader's acts on waiting rows
     const rt = await import('/host/web-js/rt.js');
     const root = document.getElementById('exact-root');
     root.innerHTML = '<div>' + '<div></div>'.repeat(5) + '<div><input autofocus></div>' + '<div></div>'.repeat(4) + '</div><input autofocus>';
     const waiting = root.firstChild.children[5].firstChild, after = root.lastChild;
-    // As the browser's own autofocus does while it parses the page.
-    if (mode === 'parsed') waiting.focus();
+    // The browser's own autofocus focuses the first field, as while it parses a served page, and makes no other later.
+    // On a page that was focused so, the capture script keeps its arrival, marked as the browser's autofocus; on one
+    // where it was not, nothing holds the focus at the boot.
+    await new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(ok)));
+    if (document.activeElement !== waiting) throw new Error('the browser made no autofocus');
+    if (mode === 'parsed') globalThis.exact = { taps: () => [{ type: 'focus', target: waiting, related: null, auto: true }] };
+    else waiting.blur();
     rt.checkpoint().kept = new Map();
     const now = performance.now.bind(performance);
     let elapsed = now();
     performance.now = () => elapsed += 100;
+    let fieldFocused = 0, listFocusin = 0;
     try {
       rt.mount(() => {
         const list = rt.h(root, 'div', 0, 0, 0);
+        rt.on(list, 'focusin', () => { listFocusin++; }, rt.onFocusWithin);
         rt.each(list, () => Array.from({ length: 10 }, (_, i) => i), item => item(), (p, item) => {
           const row = rt.h(p, 'div', 0, 0, 0);
-          if (item() === 5) rt.h(row, 'input', 0, { autofocus: 'true' }, 0);
+          if (item() === 5) rt.on(rt.h(row, 'input', 0, { autofocus: 'true' }, 0), 'focus', () => { fieldFocused++; }, rt.onFocus);
         }, 1);
         rt.h(root, 'input', 0, { autofocus: 'true' }, 0);
       });
     } finally { performance.now = now; }
-    const atMount = document.activeElement === waiting ? 'waiting' : document.activeElement === after ? 'after' : 'other';
+    const atMount = document.activeElement === waiting ? 'waiting' : document.activeElement === after ? 'after' : 'body';
+    while (rt.inflight.n) await new Promise(r => setTimeout(r, 0));
+    const afterSlices = document.activeElement === waiting ? 'waiting' : document.activeElement === after ? 'after' : 'other';
+    const mountHeard = [fieldFocused, listFocusin];
     if (mode === 'parsed') waiting.blur();
-    // The slice adopts the row, then a commit runs.
-    waiting.dispatchEvent(new Event('input', { bubbles: true }));
     rt.commit(() => {});
     const afterCommit = document.activeElement === waiting ? 'waiting' : document.activeElement === after ? 'after' : 'body';
-    return { atMount, afterCommit, identity: root.firstChild.children[5].firstChild === waiting };
+    return { atMount, afterSlices, afterCommit, identity: root.firstChild.children[5].firstChild === waiting, mountHeard };
   }, mode);
-  // Offered at mount, the waiting field takes the focus (or keeps the parser's); the field after it waits its turn.
-  expect(result).toEqual({ atMount: 'waiting', afterCommit: mode === 'parsed' ? 'after' : 'waiting', identity: true });
+  // While earlier rows wait, the field after the list does not steal focus; once slices adopt through row 5, the
+  // waiting field takes focus once and its `focus` and list's `focusin` hear it once; the field after waits its turn.
+  expect(result).toEqual({ atMount: 'body', afterSlices: 'waiting', afterCommit: mode === 'parsed' ? 'after' : 'waiting', identity: true, mountHeard: [1, 1] });
+}));
+
+// A mount hook that moves focus away from the served field and returns to it during the mount commit runs the field's
+// `focus` handler once; `early()` tracks focus from handoff through mount commit so the stale arrival is not replayed.
+test('a mount hook bouncing focus back to the served field does not replay the stale arrival', () => fixture(async page => {
+  const result = await page.evaluate(async () => {
+    await import('/host/web-js/page-checkpoint.js');
+    const rt = await import('/host/web-js/rt.js');
+    const root = document.getElementById('exact-root');
+    root.innerHTML = '<div><input id="first" autofocus data-exact-on="focus"><input id="second" data-exact-on="focus"></div>';
+    const first = document.getElementById('first');
+    first.focus();
+    // Simulate a reader pressing End in the served autofocus field before boot (`moved: 1`, so `parserAuto` is false).
+    globalThis.exact = { taps: () => [{ type: 'focus', target: first, related: null, auto: true, moved: 1 }] };
+    rt.checkpoint().kept = new Map();
+    const heard = [];
+    rt.mount(() => {
+      const box = rt.h(root, 'div', 0, 0, 0);
+      const f1 = rt.h(box, 'input', 0, { id: 'first', autofocus: 'true', 'data-exact-on': 'focus' }, 0);
+      rt.on(f1, 'focus', () => heard.push('first'), rt.onFocus);
+      const f2 = rt.h(box, 'input', 0, { id: 'second', 'data-exact-on': 'focus' }, 0);
+      rt.on(f2, 'focus', () => heard.push('second'), rt.onFocus);
+      rt.onMount(() => {
+        f2.focus();
+        f1.focus();
+      });
+    });
+    return { heard, active: document.activeElement.id };
+  });
+  expect(result).toEqual({ heard: ['second', 'first'], active: 'first' });
+}));
+
+// A synthetic `FocusEvent` dispatched during mount does not move focus, so it must not suppress replaying the served
+// field's arrival.
+test('a synthetic focus event during mount does not suppress replaying the active field arrival', () => fixture(async page => {
+  const result = await page.evaluate(async () => {
+    await import('/host/web-js/page-checkpoint.js');
+    const rt = await import('/host/web-js/rt.js');
+    const root = document.getElementById('exact-root');
+    root.innerHTML = '<div><input id="first" autofocus data-exact-on="focus"></div>';
+    const first = document.getElementById('first');
+    first.focus();
+    globalThis.exact = { taps: () => [{ type: 'focus', target: first, related: null, auto: true, moved: 1 }] };
+    rt.checkpoint().kept = new Map();
+    const heard = [];
+    rt.mount(() => {
+      const box = rt.h(root, 'div', 0, 0, 0);
+      const f1 = rt.h(box, 'input', 0, { id: 'first', autofocus: 'true', 'data-exact-on': 'focus' }, 0);
+      rt.on(f1, 'focus', () => heard.push('first'), rt.onFocus);
+      rt.onMount(() => {
+        box.dispatchEvent(new FocusEvent('focus'));
+      });
+    });
+    return { heard, active: document.activeElement.id };
+  });
+  expect(result).toEqual({ heard: ['first'], active: 'first' });
+}));
+
+// On a non-adopted boot (`Adopted === false`) of a rendered plan, a mount hook focusing a control whose `focus`
+// handler blurs back to `body` still suppresses the boot autofocus offer for `f1`.
+test('a mount hook focusing and blurring on a non-adopted boot suppresses boot autofocus', () => fixture(async page => {
+  const result = await page.evaluate(async () => {
+    await import('/host/web-js/page-checkpoint.js');
+    const rt = await import('/host/web-js/rt.js');
+    const root = document.getElementById('exact-root');
+    globalThis.exact = { taps: () => [] };
+    rt.checkpoint().kept = null;
+    const heard = [];
+    rt.mount(() => {
+      const box = rt.h(root, 'div', 0, 0, 0);
+      const f1 = rt.h(box, 'input', 0, { id: 'f1', autofocus: 'true', 'data-exact-on': 'focus' }, 0);
+      rt.on(f1, 'focus', () => heard.push('f1'), rt.onFocus);
+      const f2 = rt.h(box, 'input', 0, { id: 'f2', 'data-exact-on': 'focus' }, 0);
+      rt.on(f2, 'focus', () => { heard.push('f2'); f2.blur(); }, rt.onFocus);
+      rt.onMount(() => {
+        f2.focus();
+      });
+    });
+    return { heard, active: document.activeElement.id || document.activeElement.localName };
+  });
+  expect(result).toEqual({ heard: ['f2'], active: 'body' });
 }));
 
 // Rows wait under two lists and under a list inside the first list's rows, with every slice held.
@@ -706,13 +803,12 @@ test('a row that adopts in a slice adopts the rows of its own list that fit the 
   expect(result).toEqual({ slices: [7, 7, 8, 8, 7, 7, 7, 7, 1], adopted: true, settled: 0, afresh: [] });
 }));
 
-// LLP 1048.001 D5. Rows 1 to 12 wait for their slices, which never run. Each from the third on is rendered otherwise
-// than the plan builds it, so adopting it builds it afresh. Whether a press ends in a click, and where it lands, is
-// the browser's, so the browser's own input is what these drive.
+// LLP 1048.001 D5. The adoption budget runs out after the first row and later slices never run. The browser's
+// own input drives the waiting rows.
 const engineTest = await engineTests(['chromium', 'webkit']);
-// WebKit's Tab stops at fields only; with Option it stops at a button too.
+// WebKit's Tab stops at fields only. Option also stops at buttons.
 const TAB = { chromium: 'Tab', webkit: 'Alt+Tab' };
-for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key or an edit on a waiting row built afresh reaches the new row's control on ${engine}`, () => fixture(async (page, browser) => {
+for (const engine of ['chromium', 'webkit']) engineTest[engine](`waiting rows preserve keyboard focus and drop unproven early acts on ${engine}`, () => fixture(async (page, browser) => {
   const render = () => {
     const root = document.getElementById('exact-root');
     const pick = i => `<button data-exact-on="press" data-testid="pick-${i}">Pick ${i}</button>`;
@@ -723,20 +819,15 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key 
       `<div>${pick(1)}${field(1)}</div>`,
       // Another button stands where this one was rendered.
       `<div><button data-exact-on="press" data-testid="archive-2">Apply</button><i></i></div>`,
-      // The same controls, and the row differs after them, as the eighth row does.
-      `<div>${pick(3)}${field(3)}<i></i></div>`,
+      `<div>${pick(3)}${field(3)}<b></b></div>`,
       stale(4),
       `<section><input type="checkbox" data-exact-on="change" data-testid="check-5"></section>`,
       `<section><input type="range" data-exact-on="input" data-testid="range-6"></section>`,
       `<div>${field(7)}<i></i></div>`,
       stale(8), stale(9), stale(10), stale(11), stale(12),
-      // The same button under another row element, and under another label.
-      stale(13),
-      `<div><button data-exact-on="press" data-testid="pick-14">Choose</button>${field(14)}<i></i></div>`,
-      stale(15),
-      `<div><button data-exact-on="press" data-testid="pick-16">Choose</button><i></i></div>`,
       // A link with no handler of its own.
-      `<section><a href="#seventeen" data-testid="link-17">Seventeen</a></section>`,
+      `<section><a href="#thirteen" data-testid="link-13">Thirteen</a></section>`,
+      stale(14), '<section>' + pick(15).replace('Pick 15', 'Choose') + field(15) + '</section>',
     ].join('') + '</div>';
     for (const e of root.firstChild.children) e.dataset.rendered = '';
     // What the reader typed and selected before the runtime ran.
@@ -750,8 +841,13 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key 
     const rt = await import('/host/web-js/rt.js');
     const root = document.getElementById('exact-root'), at = name => root.querySelector(`[data-testid=${name}]`);
     // What capture.js kept of the reader's acts before the runtime ran.
-    globalThis.exact = { taps: () => early.map(([type, name]) => ({ type, target: at(name) })) };
+    globalThis.exact = { taps: () => early.map(([type, name]) => {
+      const target = at(name);
+      return type === 'click' ? { type, target }
+        : { type, target, s: [target.value, target.checked, target.selectionStart, target.selectionEnd, target.selectionDirection] };
+    }) };
     rt.checkpoint().kept = new Map();
+    at('pick-15').setAttribute('data-exact-replay', '0 n:15');
     const heard = [];
     root.addEventListener('focusin', ev => ev.target.dataset.testid === 'field-7' && heard.push('focusin field-7'));
     root.addEventListener('beforeinput', ev => heard.push(`beforeinput ${ev.target.dataset.testid} ${ev.data}`));
@@ -768,16 +864,25 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key 
     performance.now = () => elapsed += 100;
     Object.defineProperty(globalThis, 'scheduler', { value: { postTask: () => new Promise(() => {}) }, configurable: true });
     try {
-      rt.mount(() => rt.each(rt.h(root, 'div', 0, 0, 0), () => [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], item => item(), (p, item) => {
+      rt.mount(() => rt.each(rt.h(root, 'div', 0, 0, 0), () => Array.from({ length: 16 }, (_, i) => i), item => item(), (p, item) => {
         const i = item(), row = rt.h(p, 'div', 0, 0, 0);
-        if (i === 17) return rt.h(row, 'a', 0, { href: '#seventeen', 'data-testid': 'link-17' }, 'Seventeen');
-        const value = (type, kind, name) => rt.on(rt.h(row, 'input', 0, { ...(type ? { type } : {}), 'data-exact-on': kind, 'data-testid': `${name}-${i}` }, 0), kind, value => heard.push(`${name} ${i} ${value}`), rt.onValue);
+        if (i === 13) return rt.h(row, 'a', 0, { href: '#thirteen', 'data-testid': 'link-13' }, 'Number thirteen');
+        const value = (type, kind, name) => {
+          const attrs = { 'data-exact-on': kind, 'data-testid': `${name}-${i}` };
+          if (type) attrs.type = type;
+          if (i === 14) attrs.value = 'fresh';
+          rt.on(rt.h(row, 'input', 0, attrs, 0), kind, value => heard.push(`${name} ${i} ${value}`), rt.onValue);
+        };
         if (i === 5) return value('checkbox', 'change', 'check');
         if (i === 6) return value('range', 'input', 'range');
-        if (i !== 7) rt.on(rt.h(row, 'button', 0, { 'data-exact-on': 'press', 'data-testid': i === 2 ? 'delete-2' : `pick-${i}` }, i === 2 ? 'Apply' : `Pick ${i}`), 'press',
-          ([shift, , , , x]) => heard.push(`${i === 2 ? 'delete' : 'pick'} ${i}${shift ? ' shift' : ''}${x > 0 ? ' at' : ''}`), rt.onPress);
-        if (i !== 16) value(0, 'input', 'field');
-        if ([3, 7, 14, 16].includes(i)) rt.h(row, 'b', 0, 0, 0);
+        if (i !== 7) {
+          const button = rt.h(row, 'button', 0, { 'data-exact-on': 'press', 'data-testid': i === 2 ? 'delete-2' : `pick-${i}` }, i === 2 ? 'Apply' : `Pick ${i}`);
+          rt.controlSite(button, i === 2 ? 1 : 0);
+          rt.on(button, 'press',
+            ([shift, , , , x]) => heard.push(`${i === 2 ? 'delete' : 'pick'} ${i}${shift ? ' shift' : ''}${x > 0 ? ' at' : ''}`), rt.onPress);
+        }
+        value(0, 'input', 'field');
+        if (i === 3 || i === 7) rt.h(row, 'b', 0, 0, 0);
       }, 1));
     } finally {
       performance.now = now;
@@ -792,36 +897,34 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key 
   // The pointer rests on a waiting row as the runtime starts.
   await page.mouse.move(...await center(page, 'pick-10'));
   await page.evaluate(mount);
-  // An early press and edit go to the same controls of the row built afresh for them, whose field shows what the reader
-  // left in it, selection included. The press on a button that another took the place of is dropped. The row under
-  // the pointer is built afresh as the runtime starts.
-  expect(await state()).toEqual({ heard: ['pick 3', 'field 3 early'], afresh: [2, 3, 10], dropped: ['document: an early click was dropped (its element is gone)'], focus: 'field-3' });
+  // The retained field keeps the reader's edit and selection. The row under the pointer is built afresh at boot.
+  expect(await state()).toEqual({ heard: ['pick 3', 'field 3 early'], afresh: [2, 10], dropped: ['document: an early click was dropped (its control could not be matched)'], focus: 'field-3' });
   expect(await page.getByTestId('field-3').evaluate(e => [e.value, e.selectionStart, e.selectionEnd])).toEqual(['early', 1, 3]);
-  // A key in the field that held the focus is the new field's, over the selection, and its edit is heard before it.
+  // A key in the retained field edits the selection.
   await page.keyboard.press('k');
   expect(await state()).toMatchObject({ heard: ['beforeinput field-3 k', 'field 3 ekly'], focus: 'field-3' });
   // A press with no move before it finds the new button.
   await page.mouse.down();
   await page.mouse.up();
-  expect(await state()).toMatchObject({ heard: ['pick 10 at'], afresh: [2, 3, 10] });
+  expect(await state()).toMatchObject({ heard: ['pick 10 at'], afresh: [2, 10] });
   // A row that is the plan's projection is adopted in place.
   await page.getByTestId('pick-1').click();
-  expect(await state()).toMatchObject({ heard: ['pick 1 at'], afresh: [2, 3, 10] });
+  expect(await state()).toMatchObject({ heard: ['pick 1 at'], afresh: [2, 10] });
   // The pointer reaching a row builds it afresh, so the press is the browser's own on the new button, with its keys.
   await page.keyboard.down('Shift');
   await page.mouse.click(...await center(page, 'pick-4'));
   await page.keyboard.up('Shift');
-  expect(await state()).toMatchObject({ heard: ['pick 4 shift at'], afresh: [2, 3, 4, 10] });
+  expect(await state()).toMatchObject({ heard: ['pick 4 shift at'], afresh: [2, 4, 10] });
   // Shift let go while the button is held changes nothing but the click's keys.
   await page.mouse.move(...await center(page, 'pick-11'));
   await page.keyboard.down('Shift');
   await page.mouse.down();
   await page.keyboard.up('Shift');
   await page.mouse.up();
-  expect(await state()).toMatchObject({ heard: ['pick 11 at'], afresh: [2, 3, 4, 10, 11] });
+  expect(await state()).toMatchObject({ heard: ['pick 11 at'], afresh: [2, 4, 10, 11] });
   // A box is checked and a slider dragged as on any row.
   await page.mouse.click(...await center(page, 'check-5'));
-  expect(await state()).toMatchObject({ heard: ['check 5 true'], afresh: [2, 3, 4, 5, 10, 11] });
+  expect(await state()).toMatchObject({ heard: ['check 5 true'], afresh: [2, 4, 5, 10, 11] });
   const slider = await page.getByTestId('range-6').boundingBox();
   await page.mouse.move(slider.x + 4, slider.y + slider.height / 2);
   await page.mouse.down();
@@ -830,34 +933,45 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key 
   const dragged = await state();
   expect(dragged.heard.length).toBeGreaterThan(1);
   expect(dragged.heard.every(line => line.startsWith('range 6 '))).toBe(true);
-  // Tab moves the focus into the next row, built afresh around it, and the list hears the focus arrive once.
+  // One Tab reaches the replacement field and the list hears the focus arrive once.
   await page.getByTestId('range-6').focus();
   await page.keyboard.press('Tab');
-  expect(await state()).toMatchObject({ heard: ['focusin field-7'], afresh: [2, 3, 4, 5, 6, 7, 10, 11], focus: 'field-7' });
+  expect(await state()).toMatchObject({ heard: ['focusin field-7'], afresh: [2, 4, 5, 6, 7, 10, 11], focus: 'field-7' });
   // An act with no pointer or focus before it is lost on a row built afresh, and the journal says so.
   await page.getByTestId('pick-9').evaluate(e => e.click());
   await page.getByTestId('field-12').evaluate(e => e.dispatchEvent(new Event('input', { bubbles: true })));
-  await page.getByTestId('link-17').evaluate(e => e.click());
-  expect(await state()).toMatchObject({ heard: [], afresh: [2, 3, 4, 5, 6, 7, 9, 10, 11, 12, 17], dropped: ['document: an early click was dropped (its element is gone)',
+  await page.getByTestId('link-13').evaluate(e => e.click());
+  expect(await state()).toMatchObject({ heard: [], afresh: [2, 4, 5, 6, 7, 9, 10, 11, 12, 13], dropped: ['document: an early click was dropped (its control could not be matched)',
     'document: a click was dropped (its row was built afresh)', 'document: an input was dropped (its row was built afresh)', 'document: a click was dropped (its row was built afresh)'] });
   expect(new URL(page.url()).hash).toBe('');
-  // A button is the same control under another row element or another label: an early press reaches it, and so does
-  // the key that follows the focus into its row.
   const keys = await browser.newPage();
   await keys.goto(page.url());
   await keys.evaluate(render);
-  await keys.evaluate(mount, [['click', 'pick-13'], ['click', 'pick-14']]);
-  expect(await state(keys)).toEqual({ heard: ['pick 13', 'pick 14'], afresh: [3, 13, 14], dropped: [], focus: 'field-3' });
-  await keys.getByTestId('field-14').focus();
-  for (const i of [15, 16]) {
-    await keys.keyboard.press(TAB[engine]);
-    expect(await state(keys)).toMatchObject({ heard: [], focus: `pick-${i}` });
-    await keys.keyboard.press('Enter');
-    // WebKit puts a key's click at the button's centre.
-    expect(await state(keys)).toMatchObject({ heard: [`pick ${i}${engine === 'webkit' ? ' at' : ''}`], focus: `pick-${i}` });
-    if (i === 15) await keys.keyboard.press(TAB[engine]);
-  }
-  expect((await state(keys)).afresh).toEqual([3, 13, 14, 15, 16]);
+  await keys.getByTestId('field-14').evaluate(e => {
+    e.value = 'draft';
+    e.focus();
+    e.setSelectionRange(1, 3, 'backward');
+  });
+  await keys.evaluate(mount, [['input', 'field-14']]);
+  expect(await state(keys)).toEqual({ heard: [], afresh: [14], focus: 'field-14',
+    dropped: ['document: an early input was dropped (its control could not be matched)'] });
+  expect(await keys.getByTestId('field-14').evaluate(e => [e.value, e.selectionStart, e.selectionEnd, e.selectionDirection]))
+    .toEqual(['fresh', 1, 3, 'backward']);
+  await keys.keyboard.press(TAB[engine]);
+  expect(await state(keys)).toMatchObject({ heard: [], afresh: [14, 15], focus: 'pick-15' });
+  await keys.keyboard.press('Enter');
+  // WebKit puts the keyboard click at the button's center.
+  expect(await state(keys)).toMatchObject({ heard: [engine === 'webkit' ? 'pick 15 at' : 'pick 15'], focus: 'pick-15' });
+  const changed = await browser.newPage();
+  await changed.goto(page.url());
+  await changed.evaluate(render);
+  await changed.evaluate(mount, []);
+  await changed.getByTestId('archive-2').evaluate(e => e.focus());
+  expect(await state(changed)).toMatchObject({ heard: [], afresh: [2], focus: null,
+    dropped: ['document: a focus was dropped (its row was built afresh)'] });
+  await changed.getByTestId('link-13').evaluate(e => e.focus());
+  expect(await state(changed)).toMatchObject({ heard: [], afresh: [2, 13], focus: 'link-13',
+    dropped: ['document: a focus was dropped (its row was built afresh)'] });
   // A finger's tap is the new button's.
   const touch = await browser.newPage({ hasTouch: true });
   await touch.goto(page.url());
@@ -865,7 +979,7 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`a press, a key 
   await touch.evaluate(mount);
   await state(touch);
   await touch.touchscreen.tap(...await center(touch, 'pick-8'));
-  expect(await state(touch)).toMatchObject({ heard: ['pick 8 at'], afresh: [2, 3, 8] });
+  expect(await state(touch)).toMatchObject({ heard: ['pick 8 at'], afresh: [2, 8] });
 }, engine), 30000);
 
 // expo/exact#543: a box whose transform changes frame after frame is its own compositor layer while it changes, and

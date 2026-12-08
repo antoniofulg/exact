@@ -1,9 +1,6 @@
 //! Stdio drives an opted-in Windows desktop on the window thread.
 use exact_painted::Presenter;
-use exact_runner::{
-    json::{field_num, field_str},
-    DataSource,
-};
+use exact_runner::{json::field_num, DataSource};
 use serde_json::json;
 
 /// The windowed driver announces `ready` only after the presenter has acknowledged first pixel
@@ -79,7 +76,7 @@ pub(crate) fn answer_window<D: DataSource + Default>(
     native_scale: f32,
     full_screen: bool,
 ) -> String {
-    let op = field_str(line, "op");
+    let op = exact_painted::agent::carrier_op(line);
     if op.as_deref() == Some("quit") {
         return json!({"quit": true}).to_string();
     }
@@ -101,7 +98,6 @@ mod os {
     use super::super::*;
     use super::answer_window;
     use crate::accessibility::Event;
-    use exact_runner::json::field_str;
     use serde_json::json;
     use std::io::{self, BufRead, Read, Write};
 
@@ -142,7 +138,7 @@ mod os {
                 ));
             }
             let (reply, receive) = std::sync::mpsc::sync_channel(1);
-            let quit = field_str(&line, "op").as_deref() == Some("quit");
+            let quit = exact_painted::agent::carrier_op(&line).as_deref() == Some("quit");
             proxy
                 .send_event(Event::Agent(std::mem::take(&mut line), reply))
                 .map_err(|_| io::Error::other("the window's event loop has ended"))?;
@@ -160,7 +156,7 @@ mod os {
 
     impl<D: DataSource + Default + 'static> App<D> {
         pub(in crate::window) fn agent_answer(&mut self, line: &str) -> String {
-            if field_str(line, "op").as_deref() == Some("quit") {
+            if exact_painted::agent::carrier_op(line).as_deref() == Some("quit") {
                 return json!({"quit": true}).to_string();
             }
             let (Some(presenter), Some(window)) = (&mut self.presenter, &self.window) else {
@@ -420,5 +416,24 @@ mod tests {
         assert_eq!(service_now_ms(&p, started, true), 0.0);
         assert_eq!(p.clock(42.0), (42.0, None));
         assert_eq!(service_now_ms(&p, started, true), 42.0);
+    }
+
+    #[test]
+    fn windowed_agent_routes_source_holds_before_quit_and_state() {
+        let mut l = exact_runner::time::Launch::NONE;
+        l.faults = Some(String::new());
+        let mut p = exact_runner::time::launching_with(l, || {
+            boot_source("component App\n  view\n    text \"idle\"\n", (400., 300.))
+        });
+        let hold_quit = r#"{"\u006fp":"prefer","op":"quit","faults":{"holdSource":"feed"}}"#;
+        let hold_state = r#"{"\u006fp":"prefer","op":"state","faults":{"holdSource":"feed"}}"#;
+        let rel_quit = r#"{"\u006fp":"prefer","op":"quit","faults":{"releaseSource":"feed"}}"#;
+        let parse = |s: String| serde_json::from_str::<serde_json::Value>(&s).unwrap();
+        let armed = parse(answer_window(&mut p, hold_quit, 1.0, false));
+        assert_eq!(armed["faults"][0]["family"], "holdSource");
+        let kept = parse(answer_window(&mut p, hold_state, 1.0, true));
+        assert!(kept["faults"][0]["family"] == "holdSource" && kept.get("windows").is_none());
+        let released = parse(answer_window(&mut p, rel_quit, 1.0, false));
+        assert_eq!(released["faults"], json!([]));
     }
 }

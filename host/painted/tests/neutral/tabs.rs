@@ -58,12 +58,12 @@ component App
         if gate == 3
           text "" role="tab" width=1 height=1
         else
-          text "" role=(gate == 2 ? "button" : "tab") aria-controls="" width=1 height=1
+          text "" role=(gate == 2 ? "button" : "tab") aria-controls="missing-panel" width=1 height=1
       row role="tablist" height=12 box-sizing="border-box" testId="indirect"
         column
           text "" role="tab" aria-controls="missing-panel" width=1 height=1
       row role="tablist" height=12 box-sizing="border-box" border-top="none" testId="no-edge"
-        text "" role="tab" aria-controls="" width=1 height=1
+        text "" role="tab" aria-controls="missing-panel" width=1 height=1
       row height=12 box-sizing="border-box" background-color="-exact-background" border-top="1px solid -exact-separator" testId="surface-reference"
       row
         button press=toggle width=80 height=24 testId="toggle"
@@ -262,7 +262,7 @@ pub(super) fn narrow_tab_bars_follow_the_neutral_paint_rules() {
                 Op::SetProp {
                     id: child,
                     prop: PropId::AccessibilityControls,
-                    value: PropValue::Str("".into()),
+                    value: PropValue::Str("missing-panel".into()),
                 }
             } else {
                 Op::ClearProp {
@@ -406,7 +406,7 @@ fn route_header_tab_bar_defaults_compose() {
   view
     column navigationKey="route" width=320
       header role="tablist" height=40 min-height=0 padding=0 testId="both"
-        text "" role="tab" aria-controls="" width=1 height=1
+        text "" role="tab" aria-controls="missing-panel" width=1 height=1
 "##,
     )
     .unwrap();
@@ -470,7 +470,7 @@ component App
         button role="tab" aria-controls="missing" press=pressTab flex=1 testId="leading"
           image "symbol:book" testId="leading-image"
           text "Library" testId="leading-title"
-        button role="tab" aria-controls="" buttonStyle="gray" flex=1 testId="title-only"
+        button role="tab" aria-controls="missing" buttonStyle="gray" flex=1 testId="title-only"
           text "Reading" testId="title-only-title"
         button role="tab" aria-controls="missing" aria-label="Library" flex=1 testId="image-only"
           image "symbol:book" testId="image-only-image"
@@ -523,7 +523,7 @@ component App
             image "symbol:book" testId="member-absent-image"
             text "Member" testId="member-absent-title"
         else
-          button role=(gate == 2 ? "button" : "tab") aria-controls="" testId="member"
+          button role=(gate == 2 ? "button" : "tab") aria-controls="missing" testId="member"
             image "symbol:book" testId="member-image"
             text "Member" testId="member-title"
       row align-items="flex-start" testId="outside-row"
@@ -924,7 +924,7 @@ fn tab_retained_membership_changes(p: &mut Presenter<()>, width: f32) {
             Op::SetProp {
                 id: member,
                 prop: PropId::AccessibilityControls,
-                value: PropValue::Str("".into()),
+                value: PropValue::Str("missing".into()),
             }
         } else {
             Op::ClearProp {

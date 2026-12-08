@@ -140,7 +140,7 @@ struct Row {
     sticky: Vec<RowSticky>,
     /// A fresh geometry walk can translate these hits without consulting descendants.
     can_translate_hits: bool,
-    /// Whether a box in it may have hit slop.
+    /// Whether a box or inline run in it may have hit slop.
     may_have_hit_slop: bool,
     /// Kept through a clipped fractional move. Re-record its glyphs before drawing.
     paint_stale: bool,
@@ -182,12 +182,11 @@ impl Row {
         // its hit slop.
         let (x, y, w, h) = self.bounds;
         let drawn = (x + self.origin.0, y + self.origin.1, w, h);
-        let (x, y, w, h) = self
-            .boxes
-            .iter()
-            .filter(|_| self.may_have_hit_slop)
-            .filter_map(|b| super::fragments::slop_bounds(kernel, b))
-            .fold(drawn, |u, r| union(Some(u), r));
+        let (x, y, w, h) = if self.may_have_hit_slop {
+            super::fragments::row_slop_bounds(kernel, &self.boxes, &self.inline, drawn)
+        } else {
+            drawn
+        };
         // Recorded far from the viewport, each edge rounded by up to an
         // `f32` step there: allow two.
         let far = [x, y, x + w, y + h]
@@ -251,7 +250,7 @@ pub(super) struct Rows {
     pub(super) frame: u64,
     /// [`sticky_parents`] and the walk it was found for.
     sections: Option<(u64, Rc<IdSet<ViewId>>)>,
-    sticky_scrollers: Option<IdSet<ViewId>>,
+    pub(super) sticky_scrollers: Option<IdSet<ViewId>>,
     /// Nodes that are, or contain, a vertical scroller eligible for its own group.
     pub(super) scroller_ancestors: Option<(u64, Rc<IdSet<ViewId>>)>,
     /// The controls' own states and choices the kept rows drew
@@ -261,6 +260,8 @@ pub(super) struct Rows {
     active: bool,
     recording: Option<Capture>,
     pub(super) uncached_drag: IdSet<ViewId>,
+    /// The nodes above a picture drawn from its part (`image::parts`).
+    pub(super) part_ancestors: IdSet<ViewId>,
     freed: Vec<u32>,
     /// The rows drawings kept apart hold, by id.
     pins: HashMap<u32, std::rc::Weak<RowPin>>,
@@ -650,20 +651,10 @@ impl Painter {
         self.rows.open_groups.push(at);
     }
 
-    /// A sticky box moves with its constraint, independently of the group.
-    pub(super) fn group_can_move(&mut self, kernel: &Kernel, id: ViewId) -> bool {
-        !self.pixel_grid
-            || !self
-                .rows
-                .sticky_scrollers
-                .get_or_insert_with(|| {
-                    kernel
-                        .sticky_nodes()
-                        .into_iter()
-                        .filter_map(|key| kernel.sticky_constraint(key).map(|c| c.scroller))
-                        .collect()
-                })
-                .contains(&id)
+    /// Rows on, whatever `EXACT_ROWS` the test runs under.
+    #[cfg(test)]
+    pub(crate) fn pin_rows(&mut self) {
+        self.rows.off = Some(false);
     }
 
     pub(super) fn group_end(&mut self, walk: &Walk<'_, '_>) {
@@ -705,6 +696,8 @@ impl Painter {
         // replayed at another offset would not follow.
         self.rows.active
             && (self.rows.refer.is_some() || self.backend.rows() || self.backend.geometry_rows())
+            && node.node_type.can_hold_children()
+            && node.node_type.lays_out_children()
             && (scrolls(y) || self.rows_wrapper(node.key))
             && zoom::range(node).is_none()
     }
@@ -923,6 +916,7 @@ impl Painter {
 
     pub(super) fn row_inline(&mut self, id: ViewId, p: &Rc<inline_frame::PaintedInline>) {
         if let Some(c) = &mut self.rows.recording {
+            c.may_have_hit_slop |= c.split_sections && p.may_have_slop();
             c.inline.push((id, p.clone()));
         }
     }
@@ -1478,6 +1472,14 @@ fn same_picture(now: Option<&Arc<Bitmap>>, kept: &Option<std::sync::Weak<Bitmap>
             .and_then(std::sync::Weak::upgrade)
             .is_some_and(|t| Arc::ptr_eq(&t, n))
     })
+}
+
+/// The scrollers a sticky box sticks in. On a pixel grid (the Canvas
+/// recorder's) none of them has a row group ([`Painter::group_can_move`]).
+pub(crate) fn sticky_scrollers(kernel: &Kernel) -> IdSet<ViewId> {
+    (kernel.sticky_nodes().into_iter())
+        .filter_map(|key| kernel.sticky_constraint(key).map(|c| c.scroller))
+        .collect()
 }
 
 /// Whether an overflow scrolls: `scroll`, or `auto` (a scroller's default

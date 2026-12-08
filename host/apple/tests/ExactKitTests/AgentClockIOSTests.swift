@@ -394,5 +394,139 @@ final class AgentClockIOSTests: XCTestCase {
         XCTAssertEqual(jumped["settled"] as? Bool, false, "and says it still runs: \(jumped)")
         XCTAssertEqual(jumped["reason"] as? String, "motion")
     }
+
+    /// Non-settle `clock` advances skip `waitForImages` only when `images: false` is explicit
+    /// (`+N real`, held touches), while still evaluating already-landed animated images; every
+    /// ordinary seek chunk (including `step: true` intermediate chunks and final `jump` chunks)
+    /// and `settle` wait for images at `from`.
+    func testClockImageWaitsSkipOnlyOnImagesFalseAndAlwaysRunOnSettle() throws {
+        let loader = RecordingImageLoader()
+        let animated = RecordingAnimatedImages()
+        let savedLoader = ImageLink.makeLoader, savedAnimated = ImageLink.animated
+        ImageLink.makeLoader = { loader }
+        ImageLink.animated = animated
+        defer { ImageLink.makeLoader = savedLoader; ImageLink.animated = savedAnimated }
+
+        let session = try booted()
+        let agent = Agent(session: session)
+        loader.clock = { [weak session] in session?.clock }
+        animated.clock = { [weak session] in session?.clock }
+
+        let at = try XCTUnwrap(agent.clock(["take": true])["clock"] as? Double)
+
+        // Real-time / held-touch advance (`step: true, images: false`): skips `waitForImages`
+        // without polling `loadingOnScreen`, while still evaluating landed animated images.
+        loader.reset(remaining: 2)
+        animated.evaluatedAt = []
+        let optedOutStep = agent.clock(["to": at + 100, "step": true, "images": false])
+        XCTAssertNil(optedOutStep["error"], "\(optedOutStep)")
+        XCTAssertEqual(optedOutStep["clock"] as? Double, at + 100)
+        XCTAssertEqual(loader.reads, 0, "images: false must not poll loadingOnScreen")
+        XCTAssertEqual(loader.remaining, 2)
+        XCTAssertEqual(animated.evaluatedAt, [at, at + 100])
+
+        // Explicit `images: false` without `step`: also skips `waitForImages`.
+        let optedOutStart = at + 100
+        loader.reset(remaining: 2)
+        animated.evaluatedAt = []
+        let optedOut = agent.clock(["to": optedOutStart + 100, "images": false])
+        XCTAssertNil(optedOut["error"], "\(optedOut)")
+        XCTAssertEqual(optedOut["clock"] as? Double, optedOutStart + 100)
+        XCTAssertEqual(loader.reads, 0, "images: false must not poll loadingOnScreen")
+        XCTAssertEqual(loader.remaining, 2)
+        XCTAssertEqual(animated.evaluatedAt, [optedOutStart, optedOutStart + 100])
+
+        // Ordinary split seek intermediate chunk (`step: true`, no `images` key): waits at `from`.
+        let splitStart = optedOutStart + 100
+        loader.reset(remaining: 1)
+        animated.evaluatedAt = []
+        let first = agent.clock(["to": splitStart + 1000, "step": true])
+        XCTAssertNil(first["error"], "\(first)")
+        XCTAssertEqual(first["clock"] as? Double, splitStart + 1000)
+        XCTAssertGreaterThan(loader.reads, 0, "ordinary split chunk must wait for images before moving the clock")
+        XCTAssertEqual(loader.remaining, 0)
+        XCTAssertTrue(loader.readClocks.allSatisfy { $0 == splitStart }, "images must land at from: \(loader.readClocks)")
+        XCTAssertEqual(animated.evaluatedAt, [splitStart, splitStart + 1000])
+
+        // Ordinary split seek final chunk (`jump`, no `images` key): waits at its `from` so an
+        // animated image mounted by a timer in an earlier chunk lands before the final advance.
+        let finalStart = splitStart + 1000
+        loader.reset(remaining: 1)
+        animated.evaluatedAt = []
+        let last = agent.clock(["to": finalStart + 500, "jump": 1500.0])
+        XCTAssertNil(last["error"], "\(last)")
+        XCTAssertEqual(last["clock"] as? Double, finalStart + 500)
+        XCTAssertGreaterThan(loader.reads, 0, "final split chunk must wait for images at its from")
+        XCTAssertEqual(loader.remaining, 0)
+        XCTAssertTrue(loader.readClocks.allSatisfy { $0 == finalStart }, "images must land at from: \(loader.readClocks)")
+        XCTAssertEqual(animated.evaluatedAt, [finalStart, finalStart + 500])
+
+        // Ordinary unsplit jump waits at `from`.
+        let unsplitStart = finalStart + 500
+        loader.reset(remaining: 1)
+        animated.evaluatedAt = []
+        let unsplit = agent.clock(["to": unsplitStart + 100])
+        XCTAssertNil(unsplit["error"], "\(unsplit)")
+        XCTAssertEqual(unsplit["clock"] as? Double, unsplitStart + 100)
+        XCTAssertGreaterThan(loader.reads, 0)
+        XCTAssertEqual(loader.remaining, 0)
+        XCTAssertTrue(loader.readClocks.allSatisfy { $0 == unsplitStart }, "unsplit seek waits at from: \(loader.readClocks)")
+        XCTAssertEqual(animated.evaluatedAt, [unsplitStart, unsplitStart + 100])
+
+        // `settle` always waits for images, ignoring `images: false` and `step: true`.
+        loader.reset(remaining: 1)
+        let settled = agent.clock(["settle": true, "step": true, "images": false])
+        XCTAssertNil(settled["error"], "\(settled)")
+        XCTAssertGreaterThan(loader.reads, 0, "settle always waits for images")
+        XCTAssertEqual(loader.remaining, 0)
+    }
+}
+
+private final class RecordingImageLoader: ImageLoader {
+    var reads = 0
+    var readClocks: [Double?] = []
+    var remaining = 0
+    var clock: (() -> Double?)?
+    func reset(remaining: Int) { reads = 0; readClocks = []; self.remaining = remaining }
+    var loadingOnScreen: Int {
+        reads += 1
+        readClocks.append(clock?())
+        guard remaining > 0 else { return 0 }
+        remaining -= 1
+        return 1
+    }
+    var hasRefusedPictures: Bool { false }
+    var diagnostics: [String: Any] { [:] }
+    var encodedHTTPCache: Any { [:] }
+    @discardableResult func load(_ view: NodeView, source: String, resolver: AssetResolver) -> Bool { false }
+    func cancel(_ view: UInt32) {}
+    func resized(_ view: NodeView) {}
+    func destinationsChanged(under root: NodeView?) {}
+    func rangeChanged(_ view: NodeView) {}
+    func displayChanged() {}
+    func fit(size: CGSize, scale: CGFloat) {}
+    func setPaused(_ paused: Bool) {}
+    func invalidate(_ source: String) {}
+    func reset() {}
+    func bootPass() {}
+    func readmitPictures() {}
+    func visibilityChanged() {}
+    func leftScreen() {}
+    func shutdown() { clock = nil }
+    func sampleBlank() {}
+    func trimCold(keeping bytes: UInt64?) {}
+    func loading(inside root: NodeView) -> Bool { remaining > 0 }
+    func pictureChanged(_ source: String) {}
+    func revokePicture(_ source: String) {}
+}
+
+private final class RecordingAnimatedImages: AnimatedImages {
+    var evaluatedAt: [Double?] = []
+    var clock: (() -> Double?)?
+    func attach(_ view: NodeView) {}
+    func frame(for view: NodeView) -> CGImage? { nil }
+    func poke() {}
+    func evaluate() { evaluatedAt.append(clock?()) }
+    var diagnostics: [String: Any] { [:] }
 }
 #endif

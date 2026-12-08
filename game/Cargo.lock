@@ -334,6 +334,7 @@ dependencies = [
 name = "contract-syntax"
 version = "0.1.0"
 dependencies = [
+ "exact-grants",
  "exact-motion",
  "serde_json",
  "sha2",
@@ -882,6 +883,8 @@ dependencies = [
  "exact-num",
  "exact-plan",
  "exact-route",
+ "icu_normalizer",
+ "icu_properties",
  "serde_json",
  "sha2",
 ]

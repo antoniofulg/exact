@@ -566,7 +566,7 @@ final class PackageScreenIOSTests: XCTestCase {
         session.presenter.press(button.id)
         settle("the dialog is presented") { self.window?.rootViewController?.presentedViewController?.viewIfLoaded?.window != nil }
         XCTAssertNil(navigation.primaryOwner)
-        let dialog = try XCTUnwrap(session.presenter.views.values.first { $0.props["id"] == "dialog" })
+        let dialog = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "dialog" })
         let box = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "dialog-table" })
         let sheet = try XCTUnwrap(ViewPresentation.controller(for: box))
         let table = try XCTUnwrap(sheet.children.compactMap { $0 as? UITableViewController }.first { $0.view.superview === box })
@@ -692,7 +692,8 @@ final class PackageScreenIOSTests: XCTestCase {
         window?.layoutIfNeeded()
         waitForMainQueue()
 
-        session.presenter.dialogCommand("close", "dialog")
+        let dialogId = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "dialog" }?.props["id"])
+        session.presenter.dialogCommand("close", dialogId)
         waitFor("the dialog sheet left its window") { sheet.view.window == nil }
         XCTAssertNil(PopoverLayer.containing(popupBox)?.sheet)
         XCTAssertTrue(popup.parent === host)

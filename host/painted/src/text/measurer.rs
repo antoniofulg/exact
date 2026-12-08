@@ -28,13 +28,18 @@ impl TextMeasurer for Measurer {
         &mut self,
         request: &exact_kernel::FieldChromeRequest,
     ) -> exact_kernel::FieldChrome {
-        crate::paint::control::field_chrome(request.font.size, request.labelled)
+        crate::paint::control::field_chrome(
+            request.font.size,
+            request.labelled,
+            request.control_size,
+        )
     }
 
     /// The shell's own field measures a field it hosts (LLP 1115.001 D8).
     fn field_text(
         &mut self,
         kind: exact_kernel::FieldKind,
+        _stamp: Option<&ParagraphStamp>,
         request: &TextMeasureRequest<'_>,
     ) -> Option<TextMetrics> {
         crate::fields::measure(&mut self.0.borrow_mut(), kind, request)

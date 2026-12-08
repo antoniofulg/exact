@@ -343,27 +343,31 @@ fn serve(mut stream: TcpStream, shared: Arc<Shared>, key: [u8; 8]) -> io::Result
                         InputEvent::Absolute(
                             Some(x / shared.width.max(1) as f32),
                             Some(y / shared.height.max(1) as f32),
+                            None,
                         ),
                     );
                     let pressed = mask & !buttons;
                     let released = buttons & !mask;
                     if pressed & 1 != 0 {
-                        push(&shared, InputEvent::MouseDown(std::time::SystemTime::now()));
+                        push(
+                            &shared,
+                            InputEvent::MouseDown(std::time::SystemTime::now(), None),
+                        );
                     }
                     if released & 1 != 0 {
-                        push(&shared, InputEvent::ButtonUp);
+                        push(&shared, InputEvent::ButtonUp(None));
                     }
                     // RFB's middle (2) and right (4) are the web's 4 and 2.
                     for (rfb, bit) in [(2, 4), (4, 2)] {
                         if (pressed | released) & rfb != 0 {
-                            push(&shared, InputEvent::Aux(bit, pressed & rfb != 0));
+                            push(&shared, InputEvent::Aux(bit, pressed & rfb != 0, None));
                         }
                     }
                     if pressed & 8 != 0 {
-                        push(&shared, InputEvent::Wheel(0.0, -LINE));
+                        push(&shared, InputEvent::Wheel(0.0, -LINE, None));
                     }
                     if pressed & 16 != 0 {
-                        push(&shared, InputEvent::Wheel(0.0, LINE));
+                        push(&shared, InputEvent::Wheel(0.0, LINE, None));
                     }
                     buttons = mask;
                 }
@@ -668,9 +672,9 @@ mod contact_tests {
         let events = disconnect_holding(1);
         assert!(events
             .iter()
-            .any(|event| matches!(event, InputEvent::MouseDown(_))));
+            .any(|event| matches!(event, InputEvent::MouseDown(_, None))));
         assert_eq!(events.last(), Some(&InputEvent::Cancel));
-        assert!(!events.contains(&InputEvent::ButtonUp));
+        assert!(!events.contains(&InputEvent::ButtonUp(None)));
     }
 
     /// RFB's middle (2) and right (4) buttons are the web's 4 and 2: a
@@ -679,9 +683,12 @@ mod contact_tests {
     fn disconnect_holding_the_middle_or_right_button_cancels_too() {
         for (rfb, bit) in [(2, 4), (4, 2)] {
             let events = disconnect_holding(rfb);
-            assert!(events.contains(&InputEvent::Aux(bit, true)), "{rfb}");
+            assert!(events.contains(&InputEvent::Aux(bit, true, None)), "{rfb}");
             assert_eq!(events.last(), Some(&InputEvent::Cancel), "{rfb}");
-            assert!(!events.contains(&InputEvent::Aux(bit, false)), "{rfb}");
+            assert!(
+                !events.contains(&InputEvent::Aux(bit, false, None)),
+                "{rfb}"
+            );
         }
     }
 

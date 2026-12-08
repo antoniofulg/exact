@@ -62,12 +62,14 @@ impl Painter {
     /// the page's canvases (their bitmaps, the hatches' overlays, where
     /// surfaces place and composite their children) goes with it.
     pub(super) fn apart(&self, kernel: &Kernel, width: f32, height: f32) -> Painter {
-        let mut painter = Painter::new(
-            self.text.clone(),
-            self.scale,
-            Box::new(crate::raster::Raster::transparent()),
-        );
+        let backend: Box<dyn Backend> = if self.unculled_geometry {
+            Box::new(super::layer::Unpainted::<false>)
+        } else {
+            Box::new(crate::raster::Raster::transparent())
+        };
+        let mut painter = Painter::new(self.text.clone(), self.scale, backend);
         painter.dark = self.dark;
+        painter.unculled_geometry = self.unculled_geometry;
         painter.symbols = self.symbols;
         painter.placements = self.placements.clone();
         painter.canvases = self.canvases.clone();
@@ -220,7 +222,7 @@ mod tests {
             roots: &kernel.roots(),
             hidden: &|_| false,
             presented: &|_| Presented::IDENTITY,
-            scaled_presented: &Default::default(),
+            transformed_presented: &Default::default(),
             paths: &|_| None,
             filters: &|_| None,
             clips: &|_| None,

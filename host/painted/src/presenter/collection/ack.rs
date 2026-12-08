@@ -70,9 +70,12 @@ impl<D: DataSource> Presenter<D> {
                 // What this acknowledgement applied is no longer the newer position's to apply.
                 self.advance_pending_base(view, (after.0 - before.0, after.1 - before.1));
             }
-            if moved && view != PAGE {
-                self.collection.scroll_event(view, accepted.key);
-                self.executor.notify();
+            if moved {
+                self.publish_scroll_offset(view);
+                if view != PAGE {
+                    self.collection.scroll_event(view, accepted.key, false);
+                    self.executor.notify();
+                }
             }
             if retire {
                 self.collection.cursors.remove(&view);
@@ -231,6 +234,7 @@ impl<D: DataSource> Presenter<D> {
         }
         if !self.display.attached() {
             self.scroll.insert(view, to);
+            self.publish_scroll_offset(view);
             self.rebase_clamped_anchor(view, input, to);
             return;
         }
@@ -247,6 +251,52 @@ impl<D: DataSource> Presenter<D> {
         cursor.model_offset(key, to, true, Origin::Clamp, &mut input.clone());
         self.dirty = true;
     }
+
+    pub(in crate::presenter) fn has_pending_scroll(&self, view: ViewId) -> bool {
+        self.collection
+            .scroll_events
+            .iter()
+            .any(|(id, _, _)| *id == view)
+    }
+
+    // Browser scroll events are coalesced per event-loop turn. Report the
+    // current acknowledged position, never an unpresented model target.
+    pub(in crate::presenter) fn dispatch_authored_scroll(&mut self) -> Option<String> {
+        self.release_owed_scrolls();
+        let events = std::mem::take(&mut self.collection.scroll_events);
+        let mut error = None;
+        for (view, key, act) in events {
+            // The offset the event would report is not yet shown.
+            if self.scroll_owed(view) {
+                self.collection.scroll_event(view, key, act);
+                continue;
+            }
+            if self.host.kernel().node(view).is_none_or(|n| n.key != key)
+                || self.host.route_visibility(view).0
+                || (self.host.route_visibility(view).1 && !self.tracks_scroll_end(view))
+                || !self
+                    .host
+                    .runner()
+                    .handlers_of(view)
+                    .contains(&EventKind::Scroll)
+            {
+                continue;
+            }
+            // An earlier handler may have changed this pending target. Fold
+            // that change into this event, at its original queue position.
+            self.collection
+                .scroll_events
+                .retain(|(id, _, _)| *id != view);
+            self.publish_scroll_offset(view);
+            self.sync_scroll_state();
+            let event = self.scroll_event(view);
+            let result = self.with_lineage(act, |p| p.host.dispatch_at(view, event, p.host.now()));
+            let after = self.after_commit();
+            error = error.or(result).or(after);
+        }
+        error
+    }
+
     /// Whether `view` has a cursor, and how many staging cursors there are.
     #[cfg(test)]
     pub(in crate::presenter) fn cursors_left(&self, view: ViewId) -> (bool, usize) {

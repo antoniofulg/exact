@@ -521,6 +521,7 @@ fn contextual_attributes_are_refused_elsewhere() {
         ("apple.allowsMagnification", "view", "true"),
         ("apple.magnification", "view", "2"),
         ("apple.inactiveSchedulingPolicy", "view", "\"throttle\""),
+        ("-exact-control-size", "view", "\"small\""),
     ];
     let listed: Vec<&str> = contract_lower::vocab::CONTEXTUAL
         .iter()
@@ -537,6 +538,7 @@ fn contextual_attributes_are_refused_elsewhere() {
             "reachstart" | "reachend" => "lower-collection-edge",
             "historyswipe" => "lower-navigate-root",
             "keyboardgeometrychange" => "lower-keyboardgeometrychange-root",
+            "-exact-control-size" => "lower-button-style-attr",
             _ => "lower-attr-tag",
         };
         assert_eq!(error.id, id, "{tag} {name}={val}: {error}");
@@ -1467,33 +1469,6 @@ fn an_iframe_takes_a_frame_name() {
 
 /// expo/exact#488: a builder looking up right to left found CSS's
 /// `direction`, not the strings table that sets the page's `lang` and `dir`.
-#[test]
-fn right_to_left_leads_to_the_strings_table() {
-    for name in ["rtl", "dir", "right-to-left"] {
-        let out = stdout(&vocab(&[name]));
-        assert!(out.contains("rtl (a concept)"), "{name}: {out}");
-        assert!(
-            out.contains("\"strings\": { \"base\": \"ur\" }"),
-            "{name}: {out}"
-        );
-    }
-    let out = stdout(&vocab(&["direction"]));
-    assert!(out.contains("`contract vocab rtl`"), "{out}");
-}
 
-#[test]
-fn host_safe_area_custom_properties_look_up_the_safe_area_concept() {
-    for name in [
-        "--exact-safe-area-inset-bottom",
-        "--exact-owner-safe-area-inset-bottom",
-    ] {
-        let out = stdout(&vocab(&[name]));
-        assert!(out.contains("safe-area (a concept)"), "{name}: {out}");
-        assert!(
-            out.contains("--exact-owner-safe-area-inset-"),
-            "{name}: {out}"
-        );
-        assert!(out.contains("docs/recipes/safe-areas.md"), "{name}: {out}");
-    }
-    assert_eq!(vocab(&["--unknown-flag"]).status.code(), Some(2));
-}
+#[path = "vocab_concepts.rs"]
+mod concepts;

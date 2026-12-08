@@ -230,7 +230,7 @@ test.each(modes)('%s reports typed evaluation outcomes from mounted views and co
       const dropped = await step(p => p.evaluate(() => {
         // Enter the compiled handler inside its caller's commit, as dispatchDrop does after certifying a gap.
         const list = document.querySelector('[data-testid="list"]');
-        return globalThis.exact.commit(() => list.$reorderdrop('0', '2'), 'action');
+        return list.$reorderdrop(action => globalThis.exact.commit(() => action('0', '2'), 'action'));
       }).then(result => expect(result).toBe(false)));
       alert(dropped, /^refused action \(dropTrap\): Trap\(IterationLimit.* in action "dropTrap":/);
     }

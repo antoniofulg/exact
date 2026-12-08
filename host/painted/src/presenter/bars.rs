@@ -25,7 +25,7 @@
 //! a bar and the page under it change in one frame
 //! ([`Presenter::reader_bars`]): each bar's frame in the window and its
 //! picture, when either is not what the shell was last told. In, one call
-//! ([`Presenter::bar_event`]): a touch in a bar at its own points.
+//! ([`Presenter::bar_tool`]): a touch in a bar at its own points.
 //!
 //! **What a touch does.** The Up arrow goes Back, in Back's order (D6,
 //! [`Presenter::system_back`]). A header's button is pressed as a touch in
@@ -40,6 +40,7 @@ use crate::paint::look::over;
 
 mod badge;
 pub(super) mod look;
+mod sheet;
 use crate::paint::ripple::Ripple;
 pub use look::{Badge, BadgePicture, Bottom, Button, Tab, Target, Top, What};
 use look::{BarColors, Inputs, Layout, Lit, TitleOpacity};
@@ -107,6 +108,8 @@ pub(super) struct State {
     bottom: Option<Shown<Bottom>>,
     /// The top open modal sheet's projected bar, in window coordinates.
     sheet_top: Option<(ViewId, Shown<Top>)>,
+    /// Cache key `(route, epoch, width_bits, scrolled, scroller)` for `sheet_top` layout.
+    sheet_key: Option<(ViewId, u64, u32, bool, Option<ViewId>)>,
     /// The target a finger holds: the bar, and its place among the targets.
     pressed: Option<(i32, usize)>,
     /// The ripple of the last target a finger held (LLP 1115.001 D9), and
@@ -562,63 +565,6 @@ impl<D: DataSource> Presenter<D> {
         }
     }
 
-    fn layout_sheet_bar(&self, route: ViewId, width: f32) -> Option<Shown<Top>> {
-        let r = self.sheet_route_header(route)?;
-        let scrolled = self
-            .content_scroller(route)
-            .is_some_and(|s| self.scroll.get(&s).is_some_and(|at| at.1 > 0.5));
-        let plan = Top {
-            scrolled,
-            ..self.top_plan(r)
-        };
-        let dark = self.dark_at(r.shape.header);
-        let mut authored = self.bar_colors(Some(r.shape.header), dark);
-        if authored.container.is_none() && !plan.scrolled {
-            let ground = super::top::look::Role::SurfaceContainerLow.color(dark);
-            authored.container = Some(look::BarFill {
-                paint: [0, 0, 0, 0],
-                ground,
-            });
-        }
-        let (_, safe, _) = self.bar_window();
-        let margin = (self.viewport.0 - width).max(0.0) / 2.0;
-        let inputs = Inputs {
-            device_inks: &self.bars.device_inks,
-            colors: BarColors {
-                seed: self.bars.seed,
-                ..authored
-            },
-            dark,
-            font_scale: self.bar_font_scale(),
-            width,
-            edge: 0.0,
-            sides: ((safe[3] - margin).max(0.0), (safe[1] - margin).max(0.0)),
-        };
-        let layout = Layout::top(&mut self.text.borrow_mut(), &plan, &inputs);
-        let frame = [0.0, 0.0, layout.size.0, layout.size.1];
-        Some(Shown {
-            plan,
-            layout,
-            frame,
-        })
-    }
-
-    fn sync_sheet_bar(&mut self) {
-        let next = self.top_sheet().and_then(|(route, rect)| {
-            let mut shown = self.layout_sheet_bar(route, rect.2)?;
-            let page = self.chrome().frame;
-            let handle = self.top_sheet_handle();
-            shown.frame = [
-                page[0] + rect.0,
-                page[1] + rect.1 + handle,
-                shown.layout.size.0,
-                shown.layout.size.1,
-            ];
-            Some((route, shown))
-        });
-        self.bars.sheet_top = next;
-    }
-
     /// What the bars say now, from the host's projection: the top bar of
     /// the route that shows, less whether it has scrolled, and the
     /// navigation bar.
@@ -858,123 +804,11 @@ impl<D: DataSource> Presenter<D> {
         }
         self.bars.authored = authored;
         self.bars.seed = seed;
+        self.bars.sheet_key = None;
         self.sync_sheet_bar();
         if repaint_top || repaint_bottom || title_opacity_changed {
             self.bars.revision += 1;
         }
-    }
-
-    /// A modal sheet route's projected top bar picture (LLP 1156.008.001 B5).
-    pub(super) fn sheet_bar_picture(
-        &mut self,
-        route: ViewId,
-        width: f32,
-        active: bool,
-    ) -> Option<std::rc::Rc<crate::paint::tape::Tape>> {
-        self.sync_bars();
-        self.ripple_bars();
-        let _roles = self.host.runner().bind_roles();
-        let shown = self.layout_sheet_bar(route, width)?;
-        let (now, still) = self.bar_clock();
-        let lit = active
-            .then(|| match self.bars.ripple.filter(|r| r.0 == SHEET_TOP) {
-                Some((_, index, r)) => Some((index, Some((r, now, still)))),
-                None => self
-                    .bars
-                    .focused
-                    .filter(|f| f.0 == SHEET_TOP)
-                    .map(|f| (f.1, None)),
-            })
-            .flatten();
-        let text = self.text.clone();
-        let title_opacity = self
-            .sheet_route_header(route)
-            .map_or(TitleOpacity::OPAQUE, |r| self.route_title_opacity(r));
-        Some(crate::paint::stage::picture(|backend| {
-            shown.layout.paint_with_title_opacity(
-                backend,
-                &mut text.borrow_mut(),
-                lit,
-                title_opacity,
-            )
-        }))
-    }
-
-    pub(super) fn prepare_sheet_bars(
-        &mut self,
-    ) -> BTreeMap<exact_kernel::NodeKey, std::rc::Rc<crate::paint::tape::Tape>> {
-        let (width, top_modal, sheets, crossing) = self.sheet_bar_slots();
-        for (modal, shown) in sheets {
-            let bar = self
-                .host
-                .kernel()
-                .node_by_key(shown)
-                .map(|n| n.id)
-                .and_then(|id| self.sheet_bar_picture(id, width, top_modal == Some(modal)));
-            self.set_sheet_bar(modal, shown, bar);
-        }
-        let mut out = BTreeMap::new();
-        for key in crossing {
-            if let Some(id) = self.host.kernel().node_by_key(key).map(|n| n.id) {
-                if let Some(tape) = self.sheet_bar_picture(id, width, false) {
-                    out.insert(key, tape);
-                }
-            }
-        }
-        out
-    }
-
-    /// The top open sheet's bar target at page coordinates `(x, y)`, if any.
-    pub(super) fn sheet_bar_target_at(
-        &mut self,
-        x: f32,
-        y: f32,
-    ) -> Option<(usize, What, (f32, f32))> {
-        self.sync_bars();
-        let (_, shown) = self.bars.sheet_top.as_ref()?;
-        let page = self.chrome().frame;
-        let (lx, ly) = (x + page[0] - shown.frame[0], y + page[1] - shown.frame[1]);
-        if lx < 0.0 || ly < 0.0 || lx > shown.frame[2] || ly > shown.frame[3] {
-            return None;
-        }
-        let index = shown.layout.target_at(lx, ly)?;
-        let target = shown.layout.targets[index];
-        target
-            .enabled
-            .then_some((index, target.what, target.held_at(lx, ly)))
-    }
-
-    pub(super) fn sheet_bar_ripple(&mut self, press: Option<(usize, (f32, f32))>, now_ms: f64) {
-        let now = now_ms.max(self.host.now());
-        match press {
-            Some((index, point)) => {
-                self.bars.ripple = Some((SHEET_TOP, index, Ripple::new(Some(point), now)));
-                self.bars.rippled = None;
-                self.dirty = true;
-            }
-            None => {
-                if let Some((SHEET_TOP, _, ripple)) = &mut self.bars.ripple {
-                    ripple.release(now, false);
-                    self.dirty = true;
-                }
-            }
-        }
-    }
-
-    /// The active modal sheet's bar plan and geometry for accessibility.
-    pub(super) fn sheet_bar_access(&mut self) -> Option<SheetBarAccess> {
-        self.sync_bars();
-        let (route, shown) = self.bars.sheet_top.as_ref()?;
-        let opacity = self
-            .sheet_route_header(*route)
-            .map_or(TitleOpacity::OPAQUE, |r| self.route_title_opacity(r));
-        Some((
-            shown.plan.clone(),
-            shown.frame,
-            shown.layout.targets.clone(),
-            shown.layout.texts(),
-            opacity,
-        ))
     }
 
     /// The bars as they now show, for a driver and a test.
@@ -1168,25 +1002,22 @@ impl<D: DataSource> Presenter<D> {
         (stack.len() == 1 && stack[0] == shows).then_some(shows)
     }
 
-    /// A person chose what `what` is. Its press carries no point: the bar is
-    /// the shell's, outside the page, and a popover it opens hangs from the
+    /// A person chose what `what` is. Its press carries `(0, 0)` page coordinates:
+    /// the bar is the shell's, outside the page, and a popover it opens hangs from the
     /// item (`surface_anchor`), as the Mac's toolbar item's (LLP 1021 D2).
-    pub(super) fn bar_choose(&mut self, what: What, now_ms: f64) {
-        self.press_point = None;
+    pub(super) fn bar_choose(&mut self, what: What, press: Option<pointer::Press>, now: f64) {
+        let ptr = press.is_some();
+        self.press_point = press;
         match what {
-            What::Up => {
-                self.system_back(now_ms);
-            }
+            What::Up => _ = self.system_back_with(now, ptr),
             What::Item(node) => {
                 if self.top_invoker(node) == Some(node) {
-                    self.invoke(node, now_ms, true);
-                    return;
-                }
-                // A handlerless link takes the item's press (LLP 1141.004 D1).
-                if let Some(link) = self.link_on(node) {
-                    self.follow_press_link(node, link, now_ms);
+                    self.invoke(node, now, ptr);
+                } else if let Some(link) = self.link_on(node) {
+                    // A handlerless link takes the item's press (LLP 1141.004 D1).
+                    self.follow_press_link(node, link, now);
                 } else {
-                    self.activate(node, now_ms);
+                    self.activate_with(node, now, ptr);
                 }
             }
             What::Tab(node) => {
@@ -1204,9 +1035,9 @@ impl<D: DataSource> Presenter<D> {
                         .collect()
                 });
                 if (self.host.runner().handlers_of(node)).contains(&EventKind::Press) {
-                    self.press_then_follow(node, now_ms, true);
+                    self.press_then_follow(node, now, ptr);
                 } else if let Some(key) = self.host.kernel().node(node).map(|n| n.key) {
-                    self.follow_invocation(key, node, now_ms);
+                    self.follow_invocation(key, node, now);
                 }
                 let scroller = root
                     .filter(|route| self.reselected_root(node) == Some(*route))
@@ -1231,21 +1062,33 @@ impl<D: DataSource> Presenter<D> {
                 }
             }
         }
+        self.press_point = None;
     }
 
     /// What the shell says happened in bar `which` ([`TOP`], [`BOTTOM`]):
     /// a touch (0 down, 1 up, 2 move, 3 cancel) at (`x`, `y`), points from
-    /// the bar's own top left. A target is lit while a finger holds it and
-    /// chosen when the finger lifts in it; a finger that leaves it lets go.
-    pub fn bar_event(&mut self, which: i32, action: i32, x: f32, y: f32, now_ms: f64) {
-        self.advance_overdue(now_ms);
+    /// the bar's own top left, with Android's `MotionEvent` tool type. A
+    /// target is lit while a finger holds it and chosen when the finger lifts
+    /// in it; a finger that leaves it lets go.
+    pub fn bar_tool(&mut self, which: i32, action: i32, (x, y): (f32, f32), tool: i32, now: f64) {
+        self.advance_overdue(now);
         // The finger itself, which a move off its target leaves down: only
         // its lift or its cancel ends it. Each bar is a view of its own, with
         // a finger of its own.
-        let bit = if which == BOTTOM { 64 } else { 32 };
+        let (bit, slot) = if which == BOTTOM { (64, 1) } else { (32, 0) };
+        let m = &mut self.pointers.held_mask[slot];
         match action {
-            0 => self.pressed |= bit,
-            1 | 3 => self.pressed &= !bit,
+            0 => {
+                self.pressed |= bit;
+                *m = pointer::tool_device(tool)
+                    .unwrap_or(PointerKind::Touch)
+                    .bit();
+            }
+            2 if tool != 0 && self.pressed & bit != 0 => *m = (tool as u8) & 3,
+            1 | 3 => {
+                self.pressed &= !bit;
+                *m = 0;
+            }
             _ => {}
         }
         // Under a sheet the bars are the page's, under its scrim, and inert.
@@ -1267,7 +1110,7 @@ impl<D: DataSource> Presenter<D> {
         });
         let at = at.map(|(index, what, point)| {
             if action == 0 {
-                let now = now_ms.max(self.host.now());
+                let now = now.max(self.host.now());
                 self.bars.ripple = Some((which, index, Ripple::new(Some(point), now)));
                 self.bars.rippled = None;
             }
@@ -1288,7 +1131,7 @@ impl<D: DataSource> Presenter<D> {
         }
         if self.bars.pressed != before {
             if self.bars.pressed.is_none() {
-                let now = now_ms.max(self.host.now());
+                let now = now.max(self.host.now());
                 if let Some((_, _, ripple)) = &mut self.bars.ripple {
                     ripple.release(now, false);
                 }
@@ -1297,7 +1140,7 @@ impl<D: DataSource> Presenter<D> {
             self.executor.notify();
         }
         if let Some(what) = chosen {
-            self.bar_choose(what, now_ms);
+            self.bar_choose(what, Some(((0., 0.), (1, pointer::tool_label(tool)))), now);
         }
     }
 
@@ -1412,7 +1255,7 @@ impl<D: DataSource> Presenter<D> {
 
     /// The agent's `tap` on a node a bar stands for: its target is chosen,
     /// as a finger lifting in it chooses it. `None` for any other node.
-    pub(super) fn bar_tap(&mut self, id: ViewId) -> Option<Result<String, String>> {
+    pub(super) fn bar_tap(&mut self, id: ViewId, ptr: bool) -> Option<Result<String, String>> {
         self.sync_bars();
         let (which, target) = self.bar_target(id)?;
         let name = match which {
@@ -1423,7 +1266,8 @@ impl<D: DataSource> Presenter<D> {
         if !target.enabled {
             return Some(Err(format!("view {id} is disabled in the {name} bar")));
         }
-        self.bar_choose(target.what, self.host.now());
+        let sample = ptr.then_some(((0., 0.), (1, pointer::HOST_POINTER_KIND.label())));
+        self.bar_choose(target.what, sample, self.host.now());
         Some(Ok(format!("{{\"tapped\":{id},\"bar\":\"{name}\"}}")))
     }
 

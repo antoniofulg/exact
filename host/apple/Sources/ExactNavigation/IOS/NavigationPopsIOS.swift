@@ -216,9 +216,9 @@ extension NavigationHost {
         }
     }
 
-    func prepare(_ batch: Batch) {
+    func prepare(_ batch: Batch, rowsOnly: Bool) {
         #if os(iOS)
-        split?.pairedSearch?.results?.prepare(batch)
+        if !rowsOnly || syncOwed { split?.pairedSearch?.results?.readFocus() }
         #endif
         checkOwned()
         presenter.elements.checkOwned()
@@ -300,9 +300,19 @@ extension NavigationHost {
                 covered.viewIfLoaded?.endEditing(true)
             }
         }
+        // UIKit calls `willShow` for an animated write after this call returns, while `viewControllers` still holds the
+        // stack as it was (iOS 27.2): until the transition the write starts ends, the host reads the written stack.
+        let id = ObjectIdentifier(nav), running = nav.transitionCoordinator, prior = stackWrites[id]
+        nextStackWriteToken &+= 1
+        let token = nextStackWriteToken
+        stackWrites[id] = (routes, token)
         nav.setViewControllers(routes, animated: animated)
+        let transition = nav.transitionCoordinator.flatMap { $0 === running ? nil : $0 }
+        let ends = transition?.animate(alongsideTransition: nil) { [weak self] _ in
+            if self?.stackWrites[id]?.token == token { self?.stackWrites[id] = nil }
+        } ?? false
+        if !ends { stackWrites[id] = (running != nil && nav.transitionCoordinator === running) ? prior : nil }
         let held = nav.viewControllers
-        let id = ObjectIdentifier(nav)
         if held.elementsEqual(routes, by: ===) {
             stackWriteRefusals.removeValue(forKey: id)
             exhaustedStackWrites.removeValue(forKey: id)

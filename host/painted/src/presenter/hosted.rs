@@ -31,15 +31,16 @@
 //! selection stand), and one that sets another replaces the text.
 //!
 //! **The app's value never ends a composition** (LLP 1115.000 §5, ruling 6;
-//! LLP 1115.001 D8 as corrected): Contract gives an action no way to know
-//! text is composing, so one that rewrites what it hears would end a
-//! Japanese or Chinese composition at its first keystroke, and on Android,
-//! where the keyboard composes ordinary words, every word. The reader says
-//! when a field's composition starts and ends
-//! ([`Presenter::reader_field_composing`]). While it composes, a statement
-//! says the field's own text where the app's value differs, so the reader
-//! changes nothing; the app's value is held here, the last one, which is
-//! whatever it shows when the composition ends, committed or cancelled.
+//! LLP 1115.001 D8 as corrected): an action that rewrites what it hears
+//! without asking `isComposing` would end a Japanese or Chinese
+//! composition at its first keystroke, and on Android, where the keyboard
+//! composes ordinary words, every word. The reader says when a field's
+//! composition starts and ends ([`Presenter::reader_field_composing`]),
+//! which the app hears as `compositionstart` and `compositionend`. While it
+//! composes, a statement says the field's own text where the app's value
+//! differs, so the reader changes nothing; the app's value is held here,
+//! the last one, which is whatever it shows when the composition ends,
+//! committed or cancelled.
 //! The statement after that says it, and the reader's field takes it then.
 //! An edit that ends the composition reaches the app first.
 //!
@@ -157,14 +158,28 @@ impl Known {
     }
 }
 
+/// A composition of a field the shell hosts.
+struct Composing {
+    /// The field's own text as the shell last told it: what a statement
+    /// says of it until the composition ends, so a value the app writes
+    /// meanwhile is held.
+    own: String,
+    /// The text the app last heard the field hold: what `compositionend`
+    /// passes.
+    heard: String,
+}
+
 /// What the presenter keeps of the fields its shell hosts.
 #[derive(Default)]
 pub(super) struct State {
     known: BTreeMap<ViewId, Known>,
-    /// The fields that compose now, each with its own text as the reader
-    /// last told it: what a statement says of it until the composition
-    /// ends, so a value the app writes meanwhile is held.
-    composing: BTreeMap<ViewId, String>,
+    /// The fields that compose now.
+    composing: BTreeMap<ViewId, Composing>,
+    /// The fields whose shell composes with no composition here: the app
+    /// ended it (the focus left, or the field took no more of it), or it
+    /// began where the field took none. Their edits are told back until the
+    /// shell says that composition ended.
+    refused: BTreeSet<ViewId>,
     /// The last statement [`Presenter::reader_fields`] returned.
     last: Vec<i32>,
 }
@@ -209,7 +224,7 @@ impl<D: DataSource> Presenter<D> {
 
     /// The shell editor's text while it holds a composition.
     pub(crate) fn hosted_composing_text(&self, id: ViewId) -> Option<&str> {
-        self.hosted.composing.get(&id).map(String::as_str)
+        self.hosted.composing.get(&id).map(|c| c.own.as_str())
     }
 
     /// The live text fields the shell hosts, in tree order.
@@ -286,6 +301,7 @@ impl<D: DataSource> Presenter<D> {
             if !self.hosted.known.is_empty() {
                 self.hosted.known.clear();
                 self.hosted.composing.clear();
+                self.hosted.refused.clear();
                 self.brush.field_content.clear();
             }
             // The last field went: said once, with nothing in it.
@@ -297,6 +313,7 @@ impl<D: DataSource> Presenter<D> {
         let wanted: BTreeSet<ViewId> = ids.iter().copied().collect();
         self.hosted.known.retain(|id, _| wanted.contains(id));
         self.hosted.composing.retain(|id, _| wanted.contains(id));
+        self.hosted.refused.retain(|id| wanted.contains(id));
         self.brush.field_content.retain(|id, _| wanted.contains(id));
         // Where the last paint put each: its box, among which rows.
         let mut painted: BTreeMap<ViewId, usize> = BTreeMap::new();
@@ -391,7 +408,7 @@ impl<D: DataSource> Presenter<D> {
         // While it composes the field is told its own text: the app's
         // value, where it differs, is held until the composition ends.
         match self.hosted.composing.get(&id) {
-            Some(own) => requests::string(out, own),
+            Some(c) => requests::string(out, &c.own),
             None => requests::string(out, &self.field_text(id)),
         }
         self.field_look(id, known, followed, scale, out);
@@ -590,6 +607,7 @@ impl<D: DataSource> Presenter<D> {
             // A person's input is later than a `focus()` waiting for its
             // node to land, and supersedes it as a later `focus()` would.
             self.host.flights.focus = None;
+            self.host.flights.focus_prevent_scroll = false;
             self.hold_input(Some(id));
             match kind {
                 1 => self.touched(),
@@ -601,16 +619,18 @@ impl<D: DataSource> Presenter<D> {
 
     /// The reader's field holds `value` after its edit number `seq`, with
     /// the selection at `start` to `end` (UTF-16 units): an edit of the
-    /// person's, composing text included. It is the field's text from now
-    /// on and its `input` fires, as for a key typed on desktop Linux; the
-    /// field's `change` waits for the focus to leave or the action key. A
-    /// text the field already shows changes only where the selection is.
+    /// person's, composing text included, `composing` when the field
+    /// composes after it. It is the field's text from now on and its `input`
+    /// fires, as for a key typed on desktop Linux; the field's `change`
+    /// waits for the focus to leave or the action key. A text the field
+    /// already shows changes only where the selection is.
     pub fn reader_field_edited(
         &mut self,
         id: ViewId,
         (generation, seq): (u32, u32),
         value: &str,
         (start, end): (u32, u32),
+        composing: bool,
         now_ms: f64,
     ) {
         self.advance_overdue(now_ms);
@@ -621,68 +641,277 @@ impl<D: DataSource> Presenter<D> {
         if let Some(known) = self.hosted.known.get_mut(&id) {
             known.seq = seq;
         }
-        if let Some(own) = self.hosted.composing.get_mut(&id) {
-            value.clone_into(own);
+        if let Some(c) = self.hosted.composing.get_mut(&id) {
+            value.clone_into(&mut c.own);
         }
+        let shown = self.hosted_shown(id);
         let len = utf16_len(value);
         let selection =
             FieldSelection::clamped(start.into(), end.into(), SelectionDirection::None, len);
-        if self.field_text(id) == value {
+        if shown == value {
             self.note_field(id, value, selection);
             return;
         }
-        let editable = (self.host.kernel().node(id)).is_some_and(|n| {
-            n.props.bool(PropId::Editable) != Some(false)
-                && n.props.bool(PropId::Disabled) != Some(true)
-        });
-        if !editable {
-            // Told back what it shows: the next statement answers this edit.
+        // Told back what it shows, so the next statement answers this edit:
+        // an uneditable field's, and one of a composition with none here
+        // (its start's handler, or since, took the focus or the editing),
+        // its commit included, which the reader's field then ends too.
+        if !self.field_editable(id) || !self.hosted_takes(id, composing) {
             return;
         }
         self.forget_replaced_choices();
         // The platform's field made the edit already, but the app has not
         // heard it: `beforeinput` runs first, as on desktop, and an edit it
-        // prevents goes no further. The next statement answers this edit
-        // with the text from before, which the reader's field then takes.
-        let edit = told_edit(
-            &self.field_text(id),
-            value,
-            self.hosted.composing.contains_key(&id),
-        );
-        if let Some(e) = self.edit_field(
-            id,
-            value.to_owned(),
-            field::EditSelection::Native(selection),
-            now_ms,
-            edit,
-        ) {
+        // prevents goes no further, nor one of a composition it ended. The
+        // next statement answers such an edit with the text from before,
+        // which the reader's field then takes.
+        let edit = told_edit(&shown, value, composing);
+        let bound = self.bound_text(id);
+        let error = match self.before_input(id, &edit, now_ms) {
+            Err(e) => Some(e),
+            Ok(true) if self.hosted_takes(id, composing) => {
+                let at = field::EditSelection::Native(selection);
+                let edit = InputDetails {
+                    cancelable: false,
+                    ..edit
+                };
+                self.apply_field_edit(id, value.to_owned(), at, bound, now_ms, edit)
+            }
+            Ok(_) => None,
+        };
+        if let Some(e) = error {
             eprintln!("exact: {e}");
+        }
+        // A field the app made uneditable as it heard the edit composes no more.
+        if !self.field_editable(id) {
+            if let Some(error) = self.hosted_composition_end(id, now_ms, true).1 {
+                self.host.log(error);
+            }
         }
     }
 
-    /// The reader's field began to compose, holding `value`, or its
-    /// composition ended (committed or cancelled), before any edit that
-    /// began or ended it is told. While a field composes, a value the app
-    /// writes is held: a statement says the field's own text
-    /// ([`Self::reader_fields`]). When it ends the next statement says the
-    /// app's value as it then stands, the last it wrote, after the app has
-    /// heard the edit that ended it.
+    /// The reader's field began to compose, holding `value`, told before the
+    /// edit that began it; or its composition ended, committed or cancelled,
+    /// told after any edit that ended it. `compositionstart` and
+    /// `compositionend` pass the text the app has heard. While a field
+    /// composes, a value the app writes is held: a statement says the
+    /// field's own text ([`Self::reader_fields`]), and the next one after the
+    /// end says the app's value.
     pub fn reader_field_composing(
         &mut self,
         id: ViewId,
         generation: u32,
         composing: bool,
         value: &str,
+        now_ms: f64,
     ) {
         if !self.hosted_live(id, generation) {
             return;
         }
         self.hold_input(Some(id)); // real input on the field lets a hold of it go (presenter/held.rs)
-        if composing {
-            self.hosted.composing.insert(id, value.to_owned());
-        } else {
-            self.hosted.composing.remove(&id);
+        let error = match composing {
+            false => self.hosted_composition_ended(id, now_ms),
+            true => self.hosted_composition_start(id, now_ms),
+        };
+        if let Some(c) = self.hosted.composing.get_mut(&id).filter(|_| composing) {
+            value.clone_into(&mut c.own);
         }
+        if let Some(error) = error {
+            self.host.log(error);
+        }
+    }
+
+    /// The shell's `id` begins to compose. If it holds the focus and takes
+    /// edits, `compositionstart` passes the text the app has heard;
+    /// otherwise the composition is refused: a shell reports its editor as
+    /// it stood, which may be after exact2 moved the focus from it. The
+    /// handler's commands run at once, as a `focus()` does on the web, and a
+    /// handler that takes the field's focus or its editing ends the
+    /// composition as it begins. The shell's editor began the composition
+    /// before this hears it: the reader tells exact2 on exact2's thread once
+    /// the keyboard's call has returned, and RichEdit composes inside its own
+    /// window procedure. So a selection or a text the handler sets does not
+    /// move what the composition replaces, as it does in a painted field
+    /// ([`Self::ime_begin`]); moving it would mean replacing the editor's
+    /// text, which ends the platform's composition.
+    pub(super) fn hosted_composition_start(&mut self, id: ViewId, now_ms: f64) -> Option<String> {
+        if self.hosted.composing.contains_key(&id) {
+            return None;
+        }
+        self.hosted.refused.remove(&id);
+        if self.focus != Some(id) || !self.field_editable(id) {
+            self.hosted.refused.insert(id);
+            return None;
+        }
+        let before = self.field_text(id);
+        let (own, heard) = (before.clone(), before.clone());
+        self.hosted.composing.insert(id, Composing { own, heard });
+        let start = self.send_composition(id, EventKind::Compositionstart, before, now_ms, true);
+        self.run_commands_now();
+        let end = match self.field_editable(id) && self.focus == Some(id) {
+            true => None,
+            false => self.hosted_composition_end(id, now_ms, true).1,
+        };
+        start.1.or(end)
+    }
+
+    /// A native editor that owns its text (Windows' RichEdit,
+    /// `windows_field.rs`) reports `value`, `composing` when its text
+    /// composes now and `began` when a composition began since its last
+    /// report; `apply` tells the app the edit. Its compositions start and end
+    /// as the reader's do ([`Self::reader_field_composing`]): `compositionend`
+    /// after the edit that ended one, `compositionstart` before the edit that
+    /// began one, and an edit of a composition the app ended or refused,
+    /// its commit included, is refused, so the editor shows the app's value
+    /// once it stops composing.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn native_composition(
+        &mut self,
+        id: ViewId,
+        value: &str,
+        (began, composing): (bool, bool),
+        now_ms: f64,
+        apply: impl FnOnce(&mut Self) -> Option<String>,
+    ) -> Option<String> {
+        // One ended and another began between two reports: the first ends
+        // with the text the app heard.
+        let mut error = match began {
+            true => self.hosted_composition_ended(id, now_ms),
+            false => None,
+        };
+        let open = self.hosted.composing.contains_key(&id) || self.hosted.refused.contains(&id);
+        if began || (composing && !open) {
+            error = error.or(self.hosted_composition_start(id, now_ms));
+        }
+        if let Some(c) = self.hosted.composing.get_mut(&id) {
+            value.clone_into(&mut c.own);
+        }
+        if !self.hosted.refused.contains(&id) {
+            error = error.or(apply(self));
+            // A field the app made uneditable as it heard the edit composes
+            // no more.
+            if !self.field_editable(id) {
+                error = error.or(self.hosted_composition_end(id, now_ms, true).1);
+            }
+        }
+        match composing {
+            false => error.or(self.hosted_composition_ended(id, now_ms)),
+            true => error,
+        }
+    }
+
+    /// A native editor that owns its text (Windows' RichEdit,
+    /// `windows_field.rs`) reports `value` and `selection`, with the
+    /// composition state [`Self::native_composition`] reads; `shut` when the
+    /// field takes no edit at all (disabled, or under a route). An edit is
+    /// measured against the text the app heard, as the reader's is.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn native_field_report(
+        &mut self,
+        id: ViewId,
+        value: &str,
+        selection: FieldSelection,
+        (began, composing): (bool, bool),
+        shut: bool,
+        now_ms: f64,
+    ) -> Option<String> {
+        let apply = |p: &mut Self| {
+            if shut {
+                return None;
+            }
+            if p.hosted_shown(id) == value {
+                p.mark_field(id, value, selection, false);
+                return None;
+            }
+            if !p.field_editable(id) {
+                return None;
+            }
+            let details = InputDetails {
+                input_type: if composing {
+                    "insertCompositionText"
+                } else {
+                    "insertText"
+                }
+                .into(),
+                data: None,
+                cancelable: false,
+                is_composing: composing,
+            };
+            let bound = p.bound_text(id);
+            let at = field::EditSelection::Native(selection);
+            p.apply_field_edit(id, value.to_owned(), at, bound, now_ms, details)
+        };
+        self.native_composition(id, value, (began, composing), now_ms, apply)
+    }
+
+    /// What `id` held before the shell's edit, as the app heard it: while it
+    /// composes, a value the app wrote meanwhile is held, and the field still
+    /// shows the text the app heard.
+    fn hosted_shown(&self, id: ViewId) -> String {
+        match self.hosted.composing.get(&id) {
+            Some(c) => c.heard.clone(),
+            None => self.field_text(id),
+        }
+    }
+
+    /// Whether the app hears the shell's edit of `id`: not one of a
+    /// composition the app ended or refused, its commit included.
+    fn hosted_takes(&self, id: ViewId, composing: bool) -> bool {
+        !self.hosted.refused.contains(&id)
+            && (!composing || self.hosted.composing.contains_key(&id))
+    }
+
+    /// The app hears `id` hold `value` (`apply_field_edit`): what its
+    /// composition's end passes.
+    pub(super) fn hosted_heard(&mut self, id: ViewId, value: &str) {
+        if let Some(c) = self.hosted.composing.get_mut(&id) {
+            value.clone_into(&mut c.heard);
+        }
+    }
+
+    /// The app ends `id`'s composition, if it has one: `compositionend`
+    /// passes the text it heard. The shell may compose on, and its edits are
+    /// told back until it says that composition ended. Whether a handler
+    /// ran, and its error.
+    pub(super) fn hosted_composition_end(
+        &mut self,
+        id: ViewId,
+        now_ms: f64,
+        service: bool,
+    ) -> (bool, Option<String>) {
+        let Some(c) = self.hosted.composing.remove(&id) else {
+            return (false, None);
+        };
+        self.hosted.refused.insert(id);
+        self.send_composition(id, EventKind::Compositionend, c.heard, now_ms, service)
+    }
+
+    /// The shell's composition in `id` ended, committed or cancelled: one
+    /// here ends with it, and its edits are heard again.
+    fn hosted_composition_ended(&mut self, id: ViewId, now_ms: f64) -> Option<String> {
+        let error = self.hosted_composition_end(id, now_ms, true).1;
+        self.hosted.refused.remove(&id);
+        error
+    }
+
+    /// The shell's editor of `id` is gone: Windows' RichEdit retired it
+    /// (`fields::Edit::retired`), its field removed, replaced, renewed or
+    /// no longer drawn in one, and it composes no more. A `live` field's
+    /// composition ends, as one does where the field is disabled or hidden;
+    /// a removed field hears nothing, as it hears no `blur`.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn hosted_editor_gone(
+        &mut self,
+        id: ViewId,
+        live: bool,
+        now_ms: f64,
+    ) -> Option<String> {
+        if live {
+            return self.hosted_composition_ended(id, now_ms);
+        }
+        self.hosted.composing.remove(&id);
+        self.hosted.refused.remove(&id);
+        None
     }
 
     /// The reader's field moved its selection with no edit: kept for the
@@ -811,6 +1040,15 @@ impl<D: DataSource> Presenter<D> {
     /// shell has up for one answers nothing (`picks_renewed`).
     pub(super) fn hosted_renewed(&mut self, renewed: &[ViewId]) {
         self.picks_renewed(renewed);
+        // A composition of the last item ends unheard, as it does in a
+        // painted field (`ime_forget`). Windows' RichEdit, which the reader's
+        // statement does not tell, replaces the field's editor.
+        for id in renewed {
+            self.hosted.composing.remove(id);
+            self.hosted.refused.remove(id);
+            #[cfg(windows)]
+            exact_ink::device::d3d11::fields::renew(*id);
+        }
         if self.hosted.known.is_empty() {
             return;
         }
@@ -819,7 +1057,6 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             };
             known.renew();
-            self.hosted.composing.remove(id);
             self.fields.remove(id);
             self.chosen.remove(id);
             if self.edited == Some(*id) {
@@ -838,6 +1075,7 @@ impl<D: DataSource> Presenter<D> {
             known.renew();
         }
         self.hosted.composing.clear();
+        self.hosted.refused.clear();
     }
 
     /// The reader was made again: it is told every field anew, and its new
@@ -845,6 +1083,7 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn hosted_reset(&mut self) {
         self.hosted.last.clear();
         self.hosted.composing.clear();
+        self.hosted.refused.clear();
     }
 
     /// A text field's own starting font follows the device's font scale

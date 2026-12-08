@@ -9,6 +9,12 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
 
+/** Offsets in points and the opacity exact2's engine gives there, for `scroll-bound-tracks.ops`
+ * (lower_timeline_tests.rs's `SAMPLES`). */
+private val SCROLL_BOUND_SAMPLES = listOf(
+    0f to 0.2f, 150f to 0.2f, 200f to 0.30333f, 250f to 0.76578f, 300f to 1f, 420f to 1f,
+)
+
 /** [x] as op 31's two words for a double, low word first. */
 internal fun doubleWords(x: Double): IntArray {
     val bits = x.toRawBits()
@@ -420,6 +426,19 @@ class LayersTest {
         assertFalse(layers.sample(2_500_000_000L))
         assertEquals(0.4f, layers.node(7).alpha, 1e-3f)
         assertFalse(layers.playing())
+    }
+
+    @Test fun aTrackAtItsEndShowsTheLastOfItsKeyframesThere() {
+        // `from` 0, `to` 0.2 eased in, then a last `to` 0.9, held at its end: exact2's engine shows 0.9 there.
+        val layers = Layers({ _, _, _, _, _, _ -> })
+        layers.set(7, IntBuffer.wrap(layerWords), 0, layerWords.size)
+        layers.clock(0, 0)
+        val easeIn = intArrayOf(1, 0.42f.toRawBits(), 0, 1f.toRawBits(), 1f.toRawBits())
+        val track = intArrayOf(0, 0, 1, 1f.toRawBits(), 0, 1f.toRawBits(), 1f.toRawBits(), 0, 1, 0, 3, 0, 0, 0) +
+            intArrayOf(1f.toRawBits(), 0.2f.toRawBits()) + easeIn + intArrayOf(1f.toRawBits(), 0.9f.toRawBits(), 0)
+        layers.tracks(7, IntBuffer.wrap(track), 0, track.size)
+        assertFalse(layers.sample(0L))
+        assertEquals(0.9f, layers.node(7).alpha, 1e-3f)
     }
 
     @Test fun loweredColorTracksApplyWholeTrackEasing() {
@@ -939,6 +958,28 @@ class LayersTest {
         layers.tracks(7, IntBuffer.wrap(track), 0, track.size)
         layers.sample(0L)
         assertEquals(0.5f, layers.node(7).alpha, 1e-3f)
+    }
+
+    @Test fun rustScrollBoundTracksSampleAsTheEngine() {
+        // exact2's tracks for a bar `progress 1s ease-in-out 0.5s both` fades from 0.2 to 1 over its scroller's offsets
+        // 100 to 300 points down, sent with a stream that has the scroller at 150. lower_timeline_tests.rs writes them
+        // and checks the engine gives these opacities at these offsets.
+        val bytes = javaClass.getResourceAsStream("/scroll-bound-tracks.ops")!!.use { it.readBytes() }
+        val buffer = java.nio.ByteBuffer.wrap(bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN).asIntBuffer()
+        val tracks = IntArray(buffer.remaining()).also { buffer.get(it) }
+        val layers = Layers({ _, _, _, _, _, _ -> })
+        val words = identityLayer()
+        layers.set(7, IntBuffer.wrap(words), 0, words.size)
+        layers.clock(0, 0)
+        layers.tracks(7, IntBuffer.wrap(tracks), 0, tracks.size)
+        assertFalse(layers.sample(0L))
+        assertEquals("where the stream has the scroller", 0.2f, layers.node(7).alpha, 1e-3f)
+        val scroller = tracks[9]
+        for ((at, opacity) in SCROLL_BOUND_SAMPLES) {
+            layers.scroll(scroller, 0f, at, 0L)
+            assertEquals("at $at", opacity, layers.node(7).alpha, 1e-3f)
+        }
+        assertFalse(layers.playing())
     }
 
     @Test fun aMoveLeavesAScrollerItDoesNotMoveUnsampled() {

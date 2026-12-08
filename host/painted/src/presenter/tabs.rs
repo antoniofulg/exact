@@ -207,7 +207,8 @@ impl<D: DataSource> Presenter<D> {
         } else {
             events::FocusService::After
         };
-        let (_, error) = self.move_focus_serviced(Some(next), self.host.now(), service, None, true);
+        let (_, error) =
+            self.move_focus_serviced(Some(next), self.host.now(), service, None, true, false);
         self.host.acts.sync_dispatch -= 1;
         self.focus_state.recovery_depth -= 1;
         error

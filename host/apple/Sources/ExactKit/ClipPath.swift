@@ -37,11 +37,16 @@ extension NodeView {
     /// clip-path instead of dropping it when CALayer's circular fast path fails.
     var ellipticalClip: CGPath? {
         #if os(macOS)
-        let backdrop = layer?.backgroundFilters?.isEmpty == false
+        let backdrop = (backdropStand ?? layer)?.backgroundFilters?.isEmpty == false
+        let clips = clipsToBounds || clipBox != nil || backdrop || (frameHolder != nil && overflowClips)
         #else
-        let backdrop = false
+        let clips = clipsToBounds || clipBox != nil
         #endif
-        guard clipsToBounds || clipBox != nil || backdrop else { return nil }
+        return ellipticalClipPath(clips: clips)
+    }
+
+    func ellipticalClipPath(clips: Bool) -> CGPath? {
+        guard clips else { return nil }
         let sizes = cornerSizes(in: bounds)
         guard let first = sizes.first else { return nil }
         // Core Animation's corner radius is one circular radius: an
@@ -55,7 +60,11 @@ extension NodeView {
     /// over the clip's outline (`BoxMaskIOS.swift`, `BoxMaskMac.swift`) — for
     /// a filtered box's picture.
     func resolvedClipMask() -> CALayer? {
+        #if os(macOS)
+        let outline = clipBox == nil && frameHolder?.clipView == nil ? overflowShapedOutline() : nil
+        #else
         let outline = clipBox == nil ? shapedOutline() : nil
+        #endif
         let image = style["mask_image"]
         #if os(macOS)
         let scale = pixelScale ?? 2
@@ -84,6 +93,11 @@ final class BoxMaskState {
         var image: BatchValue?, clip: BatchValue?, outline: CGPath?, size: CGSize, dark: Bool
         var scale: CGFloat, tint: [[Double]]?
         var clipBox: Bool, filter: Bool, material: Bool, materialOutline: CGPath?
+        var holder: Bool = false
+        var holderClip: Bool = false
+        var stand: Bool = false
+        var standOutline: CGPath?
+        var caster: Bool = false
     }
     struct FilterKey: Equatable {
         var image: BatchValue?, clip: BatchValue?, outline: CGPath?
@@ -97,6 +111,8 @@ final class BoxMaskState {
     var filterMask: CALayer?
     var layerMask: CALayer?
     var boxMask: CALayer?
+    var standMask: CALayer?
+    var casterMask: CALayer?
     var effectMask: AnyObject?
     /// The clip's shape layer while it is the layer's own mask ([`NodeView.noteClipLayer`]).
     weak var clipLayer: CAShapeLayer?

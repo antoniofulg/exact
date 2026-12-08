@@ -198,6 +198,7 @@ impl Core {
             .or(r.request.preload_refusal())
             .or(r.request.long_poll_refusal())
             .or(r.request.timeout_refusal())
+            .or(r.request.keepalive_refusal())
             .or(r.request.protocols_refusal())
             .or(r.request.body_from_refusal())
             .or(r.request.body_to_refusal())

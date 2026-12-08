@@ -20,10 +20,10 @@ component MapDemo
   derive coitBadge = showBadges ? some(MapBadge(label="$18", backgroundColor=some("light-dark(#eef2ff, #1e1b4b)"), color=some("light-dark(#312e81, #e0e7ff)"), borderColor=some("light-dark(#6366f1, #818cf8)"), selected=some(MapBadgeColors(backgroundColor=some("light-dark(#4338ca, #6366f1)"), color=some("#ffffff"), borderColor=none)))) : none
   derive chinatownBadge = showBadges ? some(MapBadge(label="4.9 ★", backgroundColor=none, color=none, borderColor=none, selected=none)) : none
   derive stores = [
-    MapMarker(id="ferry", latitude=37.7955, longitude=-122.3937, title=some("Ferry Building"), badge=ferryBadge, zIndex=some(10)),
-    MapMarker(id="coit", latitude=37.8024, longitude=-122.4058, title=some("Coit Tower"), badge=coitBadge, zIndex=some(20)),
-    MapMarker(id="union", latitude=37.788, longitude=-122.4075, title=some("Union Square"), badge=none, zIndex=some(5)),
-    MapMarker(id="chinatown", latitude=37.7941, longitude=-122.4078, title=some("Dragon Gate"), badge=chinatownBadge, zIndex=some(15))
+    MapMarker(id="ferry", latitude=37.7955, longitude=-122.3937, title=some("Ferry Building"), badge=ferryBadge, image=none, zIndex=some(10)),
+    MapMarker(id="coit", latitude=37.8024, longitude=-122.4058, title=some("Coit Tower"), badge=coitBadge, image=none, zIndex=some(20)),
+    MapMarker(id="union", latitude=37.788, longitude=-122.4075, title=some("Union Square"), badge=none, image=none, zIndex=some(5)),
+    MapMarker(id="chinatown", latitude=37.7941, longitude=-122.4078, title=some("Dragon Gate"), badge=chinatownBadge, image=none, zIndex=some(15))
   ]
   // The camera's zoom as the map last reported it, so the buttons zoom from
   // where a person's pinch left it.

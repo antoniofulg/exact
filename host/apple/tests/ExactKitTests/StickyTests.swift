@@ -65,5 +65,29 @@ final class StickyMacTests: XCTestCase {
             XCTAssertEqual(drawn.minY, expected, accuracy: 0.01, "scroll \(offset)")
         }
     }
+
+    func testStickyUsesCssScrollTopUnderNonZeroContentInsets() throws {
+        let fixture = try SheetFixture(page: """
+        component App
+          view
+            scroll width=200 height=160 testId="port"
+              column height=600
+                box position="sticky" top=0 height=30 width=50 testId="sticky"
+                box height=570
+        """)
+        defer { fixture.close() }
+        let port = try fixture.node("port"), sticky = try fixture.node("sticky")
+        let scroll = try XCTUnwrap(port.scroll)
+        scroll.contentInsets = NSEdgeInsets(top: 52, left: 0, bottom: 0, right: 0)
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: -52))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        fixture.settle()
+        XCTAssertEqual(sticky.stickyOffset.y, 0, accuracy: 0.01, "CSS scrollTop 0 does not push sticky behind top inset")
+
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: 48))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        fixture.settle()
+        XCTAssertEqual(sticky.stickyOffset.y, 100, accuracy: 0.01, "sticky sticks below top inset at CSS scrollTop 100")
+    }
 }
 #endif

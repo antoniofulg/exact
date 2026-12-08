@@ -146,11 +146,21 @@ impl<D: DataSource> Runner<D> {
         &mut self,
         delivery: Delivery,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
+        // The commit's answers read the new page; a refused one keeps the previous facts, and with them their page.
+        let page = delivery.web_callback.clone();
         self.replace_fact(
             |r| &mut r.delivery,
             delivery,
             SOURCE,
-            |r, _, readers| r.recommit(readers, "delivery"),
+            |r, previous, readers| {
+                let previous = previous.web_callback.clone();
+                r.store.set_web_callback(page);
+                let receipt = r.recommit(readers, "delivery");
+                if receipt.is_err() {
+                    r.store.set_web_callback(previous);
+                }
+                receipt
+            },
         )
     }
 

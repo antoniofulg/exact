@@ -62,15 +62,15 @@ final class TextRasterizer {
     private var kept: [TextRasterKey: Kept] = [:]
     private var keptBytes = 0
     private var keptClock: UInt64 = 0
-    private weak var keptEngine: TextEngine?
-    private var keptNamespace = -1
+    /// The `TextEngine.namespace` the kept surfaces were painted in.
+    private var keptNamespace: Int?
     private static let keptLimit = 4 * 1024 * 1024
     private static let keptEntryLimit = 256 * 1024
 
-    private func keptImage(_ key: TextRasterKey, engine: TextEngine) -> TextRasterImage? {
-        if keptEngine !== engine || keptNamespace != engine.namespace {
+    private func keptImage(_ key: TextRasterKey, namespace: Int) -> TextRasterImage? {
+        if keptNamespace != namespace {
             kept.removeAll(); keptBytes = 0
-            keptEngine = engine; keptNamespace = engine.namespace
+            keptNamespace = namespace
         }
         guard var hit = kept[key] else { return nil }
         keptClock += 1
@@ -78,10 +78,10 @@ final class TextRasterizer {
         return hit.image
     }
 
-    private func keep(_ image: TextRasterImage?, for key: TextRasterKey, engine: TextEngine, namespace: Int) -> TextRasterImage? {
-        // A late worker cannot repopulate an obsolete font catalog or line scale.
-        guard let image, keptEngine === engine, namespace == keptNamespace, namespace == engine.namespace else { return image }
-        if let shared = keptImage(key, engine: engine) { return shared }
+    private func keep(_ image: TextRasterImage?, for key: TextRasterKey, namespace: Int) -> TextRasterImage? {
+        // A late worker cannot repopulate an obsolete engine, font catalog or line scale.
+        guard let image, namespace == keptNamespace else { return image }
+        if let shared = keptImage(key, namespace: namespace) { return shared }
         let text = key.spec.runs.reduce(0) { $0 + $1.text.utf8.count }
         let bytes = image.surface.allocationSize + (image.cast?.allocationSize ?? 0) + text
         guard bytes <= Self.keptEntryLimit else { return image }
@@ -94,19 +94,21 @@ final class TextRasterizer {
                 if keptBytes <= Self.keptLimit * 3 / 4 { break }
             }
         }
+        assert(keptBytes >= 0)
         return image
     }
 
-    private func begin(_ node: NodeView, key: TextRasterKey) {
+    private func begin(_ node: NodeView, key: TextRasterKey, namespace: Int) {
         node.textRasterKey = key
+        node.textRasterNamespace = namespace
         node.textRasterReady = false
         node.textRasterFailed = false
         node.textRasterPending = false
     }
 
     private func reuse(_ node: NodeView, key: TextRasterKey, deferOffscreen: Bool = false) -> Bool {
-        guard let engine = node.text, let image = keptImage(key, engine: engine) else { return false }
-        begin(node, key: key)
+        guard let namespace = node.text?.namespace, let image = keptImage(key, namespace: namespace) else { return false }
+        begin(node, key: key, namespace: namespace)
         node.showTextRaster(image.surface, for: key, frame: image.frame, cast: image.cast, deferOffscreen: deferOffscreen)
         return true
     }
@@ -121,7 +123,7 @@ final class TextRasterizer {
         let layout = engine.measuredLayout(key.spec, width: key.box.width, wantGlyphs: key.spec.color.count == 4)
         let paragraph = layout.lines == nil ? node.paragraphLayout() : nil
         guard let geometry = layout.lines ?? paragraph.map(LineGeometry.init) else { return nil }
-        begin(node, key: key)
+        begin(node, key: key, namespace: engine.namespace)
         let source = paragraph?.shape?.attributed ?? engine.attributed(key.spec)
         return TextRasterJob(source: source.copy() as! NSAttributedString,
                    ranges: geometry.ranges, baselines: geometry.baselines,
@@ -136,10 +138,10 @@ final class TextRasterizer {
     /// visible batch below, or a worker if an AppKit display pass gets here first.
     @discardableResult
     func ensure(_ node: NodeView, urgent: Bool) -> Bool {
-        if node.textRasterFailed, node.textRasterKey != nil { return true }
+        if node.textRasterFailed, node.textRasterKey != nil, node.textRasterNamespaceCurrent { return true }
         guard node.rastersText else { return true }
         let key = key(node)
-        if node.textRasterKey == key, node.textRasterReady || !urgent || node.textRaster != nil {
+        if node.textRasterKey == key, node.textRasterNamespaceCurrent, node.textRasterReady || !urgent || node.textRaster != nil {
             if node.textRasterReady && node.textRasterPending { node.presentTextRaster() }
             return true
         }
@@ -151,22 +153,24 @@ final class TextRasterizer {
         guard let job = prepare(node, key: key) else { node.dropTextRaster(); return true }
         if firstPixels {
             let lines = job.measuredGlyphs == nil ? node.text?.rasterLines(key.spec, ranges: job.ranges, width: key.box.width).1 : nil
-            let image = keep(Self.render(job, firstPixels: true, lines: lines), for: key, engine: engine, namespace: namespace)
+            let image = keep(Self.render(job, firstPixels: true, lines: lines), for: key, namespace: namespace)
             node.showTextRaster(image?.surface, for: key, frame: image?.frame, cast: image?.cast)
             return true
         }
         if urgent { node.useTextStrips() }
         active += 1
-        RegionTextExecutor.queue.addOperation { [weak self, weak node] in
+        RegionTextExecutor.queue.addOperation { [weak self, weak node, weak engine] in
             let image = Self.render(job)
             DispatchQueue.main.async { [weak self, weak node, weak engine] in
-                self?.active -= 1
-                if let self, let engine, engine.namespace == namespace {
-                    let image = self.keep(image, for: key, engine: engine, namespace: namespace)
-                    if node?.text === engine {
-                        node?.showTextRaster(image?.surface, for: key, frame: image?.frame, cast: image?.cast, deferOffscreen: true)
-                    }
-                } else if let node, node.textRasterKey == key, !node.textRasterReady {
+                if let self {
+                    assert(self.active > 0)
+                    self.active -= 1
+                }
+                if let self, let engine, engine.namespace == namespace, node == nil || node?.text === engine {
+                    let image = self.keep(image, for: key, namespace: namespace)
+                    node?.showTextRaster(image?.surface, for: key, frame: image?.frame, cast: image?.cast, deferOffscreen: true)
+                } else if let node, node.textRasterKey == key, node.textRasterNamespace == namespace, !node.textRasterReady {
+                    // Still the node's job, in a namespace no longer its engine's: ask again.
                     node.invalidateText()
                 }
                 self?.slotFreed?()
@@ -209,7 +213,7 @@ final class TextRasterizer {
         // `canRasterText` is the costly question.
         for node in nodes where (node.textRaster != nil || node.textRasterUsesStrips) && node.needsTextRaster && node.canRasterText {
             let key = key(node)
-            if node.textRasterKey == key {
+            if node.textRasterKey == key, node.textRasterNamespaceCurrent {
                 if node.textRasterReady && node.textRasterPending { node.presentTextRaster() }
                 continue
             }
@@ -247,16 +251,20 @@ final class TextRasterizer {
         let publish = { [weak self] in
             guard !result.published else { return }
             result.published = true
-            self?.active -= workers
-            self?.replacing = false
+            if let self {
+                assert(self.active >= workers)
+                self.active -= workers
+                self.replacing = false
+            }
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             for (index, entry) in jobs.enumerated() {
                 guard entry.node.text === entry.engine, entry.engine.namespace == entry.namespace else {
-                    if entry.node.textRasterKey == entry.key, !entry.node.textRasterReady { entry.node.invalidateText() }
+                    if entry.node.textRasterKey == entry.key, entry.node.textRasterNamespace == entry.namespace,
+                       !entry.node.textRasterReady { entry.node.invalidateText() }
                     continue
                 }
-                let image = self?.keep(result.images[index], for: entry.key, engine: entry.engine, namespace: entry.namespace)
+                let image = self?.keep(result.images[index], for: entry.key, namespace: entry.namespace)
                 entry.node.showTextRaster(image?.surface, for: entry.key, frame: image?.frame, cast: image?.cast)
             }
             CATransaction.commit()
@@ -288,7 +296,7 @@ extension NodeView {
     var rastersText: Bool { canRasterText && !textRasterUsesStrips }
 
     var canRasterText: Bool {
-        if textRasterFailed, textRasterKey != nil { return false }
+        if textRasterFailed, textRasterKey != nil, textRasterNamespaceCurrent { return false }
         // Cheapest first: this is asked of every visible paragraph on every
         // text refresh, and the ancestor walk and the paragraph's spec are
         // the costly questions.
@@ -353,8 +361,8 @@ extension NodeView {
 
     /// Whether the pump still owes this paragraph pixels.
     var needsTextRaster: Bool {
-        if textRasterFailed, textRasterKey != nil { return false }
-        return !textRasterReady || textRasterKey == nil || textRasterPending
+        if textRasterFailed, textRasterKey != nil, textRasterNamespaceCurrent { return false }
+        return !textRasterReady || textRasterKey == nil || textRasterPending || !textRasterNamespaceCurrent
     }
 
     /// The box a raster was painted for is gone — the layer would stretch its
@@ -377,6 +385,7 @@ extension NodeView {
         }
         if let key = textRasterKey, key.size == bounds.size && key.box == paragraphBox() { return }
         textRasterKey = nil
+        textRasterNamespace = nil
         textRasterPending = false
         // Position the accepted surface at its original dimensions immediately;
         // the node's new frame must never stretch old glyphs.
@@ -393,8 +402,10 @@ extension NodeView {
         // instead of committing identical pixels again when that worker ends.
         guard textRasterKey == key, !textRasterReady else { return }
         guard let image else {
+            let namespace = textRasterNamespace
             dropTextRaster()
             textRasterKey = key
+            textRasterNamespace = namespace
             textRasterFailed = true
             needsDisplay = true
             // A synchronous failure can occur inside updateLayer, whose dirty
@@ -465,6 +476,7 @@ extension NodeView {
         layer?.setValue(nil, forKey: CALayer.textHeadroomKey)
         textRaster = nil; textRasterCast = nil
         textRasterKey = nil
+        textRasterNamespace = nil
         textRasterReady = false
         textRasterFailed = false
         textRasterPending = false

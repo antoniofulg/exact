@@ -380,16 +380,6 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
             (target, held, binding.map_or(value.span(), |a| a.span)),
         );
     }
-    for action in &c.actions {
-        child_subst.insert(
-            action.name.clone(),
-            Expr::Call(
-                names[&action.name].clone(),
-                captures.iter().map(|(_, value, _)| value.clone()).collect(),
-                *span,
-            ),
-        );
-    }
     // Resolve derives in the child's own scope before substituting
     // parent expressions for props. That distinction is what
     // keeps a parent `a` passed through a prop from being mistaken
@@ -401,90 +391,10 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
         ctx.errors.push(e);
         c.derives.iter().map(|d| (d, absent(d.span))).collect()
     });
-    let resolved: Vec<Expr> = {
-        let mut base = Subst::new(&child_subst, records).with_value_only(&value_names);
-        derives
-            .iter()
-            .map(|(_, expr)| subst_expr(expr, &mut base))
-            .collect()
-    };
-    for ((derive, _), expr) in derives.iter().zip(resolved) {
-        ctx.thunks.push(Thunk {
-            name: lifted(&derive.name),
-            expr: expr.clone(),
-            owner,
-            instance,
-            span: derive.span,
-        });
-        child_subst.insert(derive.name.clone(), expr);
-    }
-    let mut child = Subst::new(&child_subst, records).with_value_only(&value_names);
-    for r in &owned {
-        ctx.extra_resources.push((
-            ResourceDecl {
-                name: names[&r.name].clone(),
-                args: r.args.iter().map(|a| subst_expr(a, &mut child)).collect(),
-                gate: r.gate.as_ref().map(|g| subst_expr(g, &mut child)),
-                ..(*r).clone()
-            },
-            owner,
-            instance,
-        ));
-    }
-    // A `then` runs its lifted action with the captured props a handler
-    // would pass, read where the instance was made.
-    let then_args: Vec<Expr> = captures.iter().map(|(_, value, _)| value.clone()).collect();
-    for m in &c.mutations {
-        let lift = |name: &String| names.get(name).cloned().unwrap_or_else(|| name.clone());
-        ctx.extra_mutations.push((
-            MutationDecl {
-                name: names[&m.name].clone(),
-                refreshes: m.refreshes.iter().map(|(r, s)| (lift(r), *s)).collect(),
-                then: m.then.as_ref().map(|(a, s)| (lift(a), *s)),
-                ..m.clone()
-            },
-            owner,
-            instance,
-            if m.then.is_some() {
-                then_args.clone()
-            } else {
-                Vec::new()
-            },
-        ));
-    }
-    for t in &c.tasks {
-        ctx.extra_tasks.push((
-            crate::Task {
-                name: lifted(&t.name),
-                gate: t.gate.as_ref().map(|e| subst_expr(e, &mut child)),
-                key: t.key.as_ref().map(|e| subst_expr(e, &mut child)),
-                timer: (
-                    t.timer.0.clone(),
-                    names
-                        .get(&t.timer.1)
-                        .cloned()
-                        .unwrap_or_else(|| t.timer.1.clone()),
-                    t.timer.2,
-                ),
-                ..t.clone()
-            },
-            owner,
-            instance,
-            then_args.clone(),
-        ));
-    }
-    for st in &c.states {
-        ctx.extra_states.push((
-            Binding {
-                name: names[&st.name].clone(),
-                expr: subst_expr(&st.expr, &mut child),
-                span: st.span,
-            },
-            owner,
-            instance,
-        ));
-    }
-    for a in &c.actions {
+    // Lift action bodies first so components in files with computed `after`
+    // delays capture only the props and curried action args each action (or a
+    // callee) reads, keeping unread delay expressions out of unrelated actions.
+    let component_names = {
         let mut action_subst = BTreeMap::new();
         for (param, _, source_name) in captures.iter().filter(|(_, _, n)| !n.is_empty()) {
             action_subst.insert(
@@ -520,34 +430,177 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
         for ((derive, _), expr) in derives.iter().zip(resolved) {
             action_subst.insert(derive.name.clone(), expr);
         }
-        // A callee of this component reads these names as its
-        // caller does: its body is substituted with all of them.
-        let component_names = action_subst.clone();
-        // An action's declared parameters are still the
-        // innermost binders and shadow same-named captures.
-        for param in &a.params {
-            action_subst.remove(&param.name);
-        }
-        let body = subst_stmts(
-            &a.body,
-            &mut Subst::new(&action_subst, records)
-                .with_value_only(&value_names)
-                .into_calls(&component_names),
-            &names,
+        action_subst
+    };
+    let raw_bodies: Vec<Vec<Stmt>> = c
+        .actions
+        .iter()
+        .map(|a| {
+            // An action's declared parameters are still the
+            // innermost binders and shadow same-named captures.
+            let mut action_subst = component_names.clone();
+            for param in &a.params {
+                action_subst.remove(&param.name);
+            }
+            let body = subst_stmts(
+                &a.body,
+                &mut Subst::new(&action_subst, records)
+                    .with_value_only(&value_names)
+                    .into_calls(&component_names),
+                &names,
+            );
+            call_marked(body, &called)
+        })
+        .collect();
+    let outer_fill_has = ctx.fill.as_ref().is_some_and(|f| f.has_computed_delay);
+    let fill_has = c.slot
+        && ctx.rendered_slots.contains(name)
+        && nodes_have_computed_delay(
+            children,
+            &ctx.self_computed_delay,
+            ctx.rendered_slots,
+            outer_fill_has,
         );
-        let held: Vec<(String, crate::Span)> = captures
+    let prune = ctx.self_computed_delay.contains(name) || fill_has;
+    if prune {
+        let curried_caps: Vec<(String, Expr, Owner)> = captures
             .iter()
-            .map(|(param, _, _)| (param.name.clone(), param.span))
+            .filter(|(p, _, _)| p.ty.is_none())
+            .map(|(p, arg, _)| (p.name.clone(), arg.clone(), owner))
+            .collect();
+        if !curried_caps.is_empty() {
+            ctx.pruned_captures.insert(instance, curried_caps);
+        }
+    }
+    let action_caps: Vec<Vec<usize>> = if prune && !captures.is_empty() {
+        raw_bodies
+            .iter()
+            .map(|body| used_captures(body, &captures))
+            .collect()
+    } else {
+        vec![(0..captures.len()).collect(); c.actions.len()]
+    };
+    let args_for = |target: &str| match c.actions.iter().position(|a| a.name == target) {
+        Some(i) => action_caps[i]
+            .iter()
+            .map(|&k| captures[k].1.clone())
+            .collect(),
+        None if prune => Vec::new(),
+        None => captures.iter().map(|(_, v, _)| v.clone()).collect(),
+    };
+    for action in &c.actions {
+        child_subst.insert(
+            action.name.clone(),
+            Expr::Call(names[&action.name].clone(), args_for(&action.name), *span),
+        );
+    }
+    let resolved: Vec<Expr> = {
+        let mut base = Subst::new(&child_subst, records).with_value_only(&value_names);
+        derives
+            .iter()
+            .map(|(_, expr)| subst_expr(expr, &mut base))
+            .collect()
+    };
+    for ((derive, _), expr) in derives.iter().zip(resolved) {
+        ctx.thunks.push(Thunk {
+            name: lifted(&derive.name),
+            expr: expr.clone(),
+            owner,
+            instance,
+            span: derive.span,
+        });
+        child_subst.insert(derive.name.clone(), expr);
+    }
+    let mut child = Subst::new(&child_subst, records).with_value_only(&value_names);
+    for r in &owned {
+        ctx.extra_resources.push((
+            ResourceDecl {
+                name: names[&r.name].clone(),
+                args: r.args.iter().map(|a| subst_expr(a, &mut child)).collect(),
+                gate: r.gate.as_ref().map(|g| subst_expr(g, &mut child)),
+                ..(*r).clone()
+            },
+            owner,
+            instance,
+        ));
+    }
+    // A `then` runs its lifted action with the captured props a handler
+    // would pass, read where the instance was made.
+    for m in &c.mutations {
+        let lift = |name: &String| names.get(name).cloned().unwrap_or_else(|| name.clone());
+        ctx.extra_mutations.push((
+            MutationDecl {
+                name: names[&m.name].clone(),
+                refreshes: m.refreshes.iter().map(|(r, s)| (lift(r), *s)).collect(),
+                then: m.then.as_ref().map(|(a, s)| (lift(a), *s)),
+                ..m.clone()
+            },
+            owner,
+            instance,
+            m.then
+                .as_ref()
+                .map(|(a, _)| args_for(a))
+                .unwrap_or_default(),
+        ));
+    }
+    for t in &c.tasks {
+        ctx.extra_tasks.push((
+            crate::Task {
+                name: lifted(&t.name),
+                gate: t.gate.as_ref().map(|e| subst_expr(e, &mut child)),
+                key: t.key.as_ref().map(|e| subst_expr(e, &mut child)),
+                timer: (
+                    subst_expr(&t.timer.0, &mut child),
+                    names
+                        .get(&t.timer.1)
+                        .cloned()
+                        .unwrap_or_else(|| t.timer.1.clone()),
+                    t.timer.2,
+                ),
+                ..t.clone()
+            },
+            owner,
+            instance,
+            args_for(&t.timer.1),
+        ));
+    }
+    for st in &c.states {
+        ctx.extra_states.push((
+            Binding {
+                name: names[&st.name].clone(),
+                expr: subst_expr(&st.expr, &mut child),
+                span: st.span,
+            },
+            owner,
+            instance,
+        ));
+    }
+    let callee_caps: BTreeMap<&str, Vec<(&str, crate::Span)>> = c
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| {
+            let held = action_caps[i]
+                .iter()
+                .map(|&k| (captures[k].0.name.as_str(), captures[k].0.span))
+                .collect();
+            (names[&a.name].as_str(), held)
+        })
+        .collect();
+    for (i, (a, body)) in c.actions.iter().zip(raw_bodies).enumerate() {
+        let held: BTreeSet<&str> = action_caps[i]
+            .iter()
+            .map(|&k| captures[k].0.name.as_str())
             .collect();
         ctx.extra_actions.push((
             Action {
                 name: names[&a.name].clone(),
-                params: captures
+                params: action_caps[i]
                     .iter()
-                    .map(|(param, _, _)| param.clone())
+                    .map(|&k| captures[k].0.clone())
                     .chain(a.params.iter().cloned())
                     .collect(),
-                body: call_marked(with_captures(body, &held), &called),
+                body: with_captures(body, &callee_caps, &held),
                 span: a.span,
             },
             owner,
@@ -612,6 +665,7 @@ fn prepare_use(node: &Node, subst: &mut Subst<'_, Expr>, ctx: &mut Ctx<'_>) -> O
                 Some(instance)
             },
             path: ctx.path.clone(),
+            has_computed_delay: fill_has,
         })
     });
     // Rename only the view: declarations were lifted above.
@@ -771,14 +825,13 @@ fn share_view_props(
     }
 }
 
-/// The components whose views never render the fill of a use: one without
-/// `slot`, or one whose every `children` node is in the fill of a use of a
-/// component that discards it.
+/// `slot` components whose views reach `children` directly or through another
+/// rendered slot.
 // The least fixed point matters for cycles: a slot reached again through a
 // recursive component only renders a fill if another path reaches `children`.
 // Each component is scanned once per newly proven renderer, so empty fills
 // cannot cause an unbounded recursive search during the depth preflight.
-pub fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
+pub(super) fn rendered_slots(file: &crate::File) -> BTreeSet<String> {
     let mut rendered = BTreeSet::new();
     loop {
         let mut changed = false;
@@ -795,6 +848,13 @@ pub fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
             break;
         }
     }
+    rendered
+}
+
+pub(super) fn discarded_slots_from(
+    file: &crate::File,
+    rendered: &BTreeSet<String>,
+) -> BTreeSet<String> {
     file.components
         .iter()
         // A slotless component renders no fill either: its children are an
@@ -804,25 +864,19 @@ pub fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
         .collect()
 }
 
+/// The components whose views never render the fill of a use: one without
+/// `slot`, or one whose every `children` node is in the fill of a use of a
+/// component that discards it.
+pub fn discarded_slots(file: &crate::File) -> BTreeSet<String> {
+    discarded_slots_from(file, &rendered_slots(file))
+}
+
 fn renders_fill(nodes: &[Node], rendered: &BTreeSet<String>) -> bool {
-    let mut pending: Vec<_> = nodes.iter().collect();
-    while let Some(node) = pending.pop() {
-        match node {
-            Node::Children { .. } => return true,
-            Node::Element { children, .. } => pending.extend(children),
-            Node::When {
-                then, otherwise, ..
-            } => pending.extend(then.iter().chain(otherwise)),
-            Node::Each { body, .. } => pending.extend(body),
-            Node::Match { some, none, .. } => pending.extend(some.1.iter().chain(none)),
-            Node::Use { name, children, .. } => {
-                if !children.is_empty() && rendered.contains(name) {
-                    pending.extend(children);
-                }
-            }
-        }
-    }
-    false
+    Node::walk_with(nodes, (), |node, _| match node {
+        Node::Use { name, .. } if !rendered.contains(name) => [None, None],
+        _ => [Some(()), Some(())],
+    })
+    .any(|(node, _)| matches!(node, Node::Children { .. }))
 }
 
 fn exceeds_site_budget(
@@ -866,4 +920,81 @@ fn exceeds_site_budget(
         }
     }
     false
+}
+
+/// Whether expanding `nodes` (given whether an enclosing `children` fill
+/// reaches one) instantiates a non-root component in `self_has`.
+pub(super) fn nodes_have_computed_delay(
+    nodes: &[Node],
+    self_has: &BTreeSet<String>,
+    rendered_slots: &BTreeSet<String>,
+    fill_has: bool,
+) -> bool {
+    if self_has.is_empty() && !fill_has {
+        return false;
+    }
+    Node::walk_with(nodes, (), |node, _| match node {
+        Node::Use { name, .. } if !rendered_slots.contains(name) => [None, None],
+        _ => [Some(()), Some(())],
+    })
+    .any(|(node, _)| match node {
+        Node::Children { .. } => fill_has,
+        Node::Use { name, .. } => self_has.contains(name),
+        _ => false,
+    })
+}
+
+/// Non-root components whose own view (ignoring any `children` fill)
+/// instantiates a computed-delay `after` task. A `slot` component prunes an
+/// instance's captures only when that instance's own view or rendered fill
+/// encloses one.
+pub(super) fn self_computed_delay_components(
+    file: &File,
+    rendered_slots: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut has: BTreeSet<String> = file
+        .components
+        .iter()
+        .skip(1)
+        .filter(|c| c.tasks.iter().any(crate::Task::is_computed_delay))
+        .map(|c| c.name.clone())
+        .collect();
+    if has.is_empty() {
+        return has;
+    }
+    for _ in 0..=file.components.len() {
+        let before = has.len();
+        for c in file.components.iter().skip(1) {
+            if !has.contains(&c.name)
+                && nodes_have_computed_delay(&c.view, &has, rendered_slots, false)
+            {
+                has.insert(c.name.clone());
+            }
+        }
+        if has.len() == before {
+            break;
+        }
+    }
+    has
+}
+
+/// Indices of `captures` read anywhere in `stmts` (expanded same-component
+/// `Stmt::Call` bodies and marked `@call:` arguments included).
+fn used_captures(stmts: &[Stmt], captures: &[(Param, Expr, String)]) -> Vec<usize> {
+    let mut exprs = Vec::new();
+    stmt_exprs(stmts, &mut exprs);
+    let read: BTreeSet<&str> = exprs
+        .into_iter()
+        .flat_map(Expr::walk)
+        .filter_map(|n| match n {
+            Expr::Ident(s, _) if s.starts_with("@capture:") => Some(s.as_str()),
+            _ => None,
+        })
+        .collect();
+    captures
+        .iter()
+        .enumerate()
+        .filter(|(_, (p, _, _))| read.contains(p.name.as_str()))
+        .map(|(i, _)| i)
+        .collect()
 }

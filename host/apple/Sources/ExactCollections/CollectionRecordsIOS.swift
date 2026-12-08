@@ -31,7 +31,7 @@ final class CollectionRecords {
         }
     }
     struct Port: Equatable {
-        var bounds: CGRect
+        var size: CGSize
         var insets: UIEdgeInsets
         var outset: UIEdgeInsets
         var through: UIEdgeInsets
@@ -148,7 +148,13 @@ final class CollectionRecords {
             if record.spanDirty {
                 record.span = nil
                 if let node = presenter.views[row.view] {
-                    let frame = node.superview === (scroll as? ScrollView)?.content ? node.frame : node.convert(node.bounds, to: scroll)
+                    let frame: CGRect
+                    if let contentView = (scroll as? ScrollView)?.content, node.superview === contentView {
+                        frame = node.placedFrame.offsetBy(dx: contentView.frame.minX - contentView.bounds.minX,
+                                                          dy: contentView.frame.minY - contentView.bounds.minY)
+                    } else {
+                        frame = node.convert(node.laidOutBox, to: scroll)
+                    }
                     record.span = snapshot.horizontal ? frame.minX...frame.maxX : frame.minY...frame.maxY
                     spanReads += 1
                 }
@@ -191,7 +197,7 @@ final class CollectionRecords {
                 return (row.index == 0, row.index == snapshot.count - 1, span)
             }
             if !snapshot.fixed.isEmpty {
-                let origin = presenter.views[snapshot.view]?.contentBox().minY ?? 0
+                let origin = presenter.views[snapshot.view]?.laidOutContentBox().minY ?? 0
                 frames += presenter.collections.fixedSpans(snapshot.view).map {
                     (first: $0.first, last: $0.last, range: (origin + CGFloat($0.start))...(origin + CGFloat($0.end)))
                 }

@@ -176,7 +176,7 @@ impl<D: DataSource> Runner<D> {
             if !tree.has_collection(view) {
                 continue;
             }
-            if self.pending.iter().any(|p| targets.contains(&p.target)) {
+            if targets.iter().any(|&t| self.pending.has_target(t)) {
                 self.deferred_edges.push((view, targets));
             } else {
                 tree.wake_collection_edge(view)?;

@@ -189,3 +189,73 @@ fn a_switch_cross_fades_the_window_into_its_commit() {
         );
     }
 }
+
+/// `focus(id, preventScroll=bool)` lowers its optional boolean (literal or
+/// computed) beside the id, keeps `focus()` and `focus(id)` unchanged, and
+/// refuses bare `preventScroll=`, non-string ids, non-bool flags, and unknown
+/// or extra arguments (expo/exact#2782).
+#[test]
+fn focus_accepts_optional_prevent_scroll_boolean_with_an_id() {
+    let src = r#"component App
+  state quiet = true
+  action bare
+    focus()
+  action plain
+    focus("field")
+  action stay
+    focus("field", preventScroll=true)
+  action scroll
+    focus("field", preventScroll=false)
+  action dynamic(flag: bool)
+    focus("field", preventScroll=(quiet and flag))
+  view
+    column
+      input id="field" value=""
+"#;
+    let mut r = boot(src);
+    r.act("bare", vec![]).unwrap();
+    r.act("plain", vec![]).unwrap();
+    r.act("stay", vec![]).unwrap();
+    r.act("scroll", vec![]).unwrap();
+    r.act("dynamic", vec![Value::Bool(true)]).unwrap();
+    r.act("dynamic", vec![Value::Bool(false)]).unwrap();
+    let commands: Vec<(&str, Vec<Value>)> = r
+        .take_commands()
+        .into_iter()
+        .map(|c| (Box::leak(c.name.into_boxed_str()) as &str, c.args))
+        .collect();
+    assert_eq!(
+        commands,
+        vec![
+            ("focus", vec![]),
+            ("focus", vec![Value::from("field")]),
+            ("focus", vec![Value::from("field"), Value::Bool(true)]),
+            ("focus", vec![Value::from("field"), Value::Bool(false)]),
+            ("focus", vec![Value::from("field"), Value::Bool(true)]),
+            ("focus", vec![Value::from("field"), Value::Bool(false)]),
+        ]
+    );
+    let check = |call: &str| {
+        let bad = format!(
+            "component App\n  action go\n    {call}\n  view\n    input id=\"field\" value=\"\"\n"
+        );
+        contract::compile(&bad).unwrap_err()
+    };
+    for bad in [
+        "focus(preventScroll=true)",
+        "focus(123)",
+        "focus(\"field\", true)",
+        "focus(\"field\", preventScroll=1)",
+        "focus(\"field\", preventScroll=\"true\")",
+        "focus(\"field\", scroll=true)",
+        "focus(preventScroll=true, \"field\")",
+        "focus(\"field\", \"other\")",
+        "focus(\"field\", preventScroll=true, preventScroll=false)",
+    ] {
+        let error = check(bad);
+        assert!(
+            format!("{error:?}").contains("type-focus"),
+            "{bad}: {error:?}"
+        );
+    }
+}

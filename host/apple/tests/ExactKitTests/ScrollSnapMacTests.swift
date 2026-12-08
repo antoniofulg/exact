@@ -241,5 +241,17 @@ final class ScrollSnapMacTests: XCTestCase {
         spin { sv.contentView.bounds.minX == 150 }
         XCTAssertEqual(sv.contentView.bounds.minX, 150, accuracy: 0.01)
     }
+
+    func testLayoutResnapSkipsActiveLiveScrollingWithoutScrollEndHandler() throws {
+        let (node, sv) = try strip((0..<4).map { ("start", Double($0) * 300, 300.0) })
+        let p = try XCTUnwrap(presenter)
+        XCTAssertNil(node.scrollEnd, "no scrollend handler attached")
+        sv.contentView.scroll(to: NSPoint(x: 140, y: 0))
+        sv.wheelAt = 0
+        sv.liveScrolling = true
+        defer { sv.liveScrolling = false }
+        p.apply(wireBatch([["op": "frame", "id": 10, "x": 0.0, "y": 0.0, "w": 300.0, "h": 100.0]]))
+        XCTAssertEqual(sv.contentView.bounds.minX, 140, accuracy: 0.01, "live scrolling must not be snapped by a layout batch")
+    }
 }
 #endif

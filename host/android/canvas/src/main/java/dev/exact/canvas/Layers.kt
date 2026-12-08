@@ -122,12 +122,12 @@ internal class Layers(
 
         private fun valueAt(p: Double, wholeTrack: Boolean, before: Boolean): Float {
             val n = offsets.size
+            // At 1, the last of the keyframes there (Web Animations 1, "the effect value of a keyframe effect"), as
+            // motion/src/animation.rs's value_from has it.
+            if (p >= 1.0 && n >= 2 && offsets[n - 2] >= 1.0) return values[n - 1]
             var start = 0
             for (i in 0 until n) if (offsets[i] <= p && i + 1 < n) start = i
-            if (p >= 1.0) {
-                start = Math.max(n - 2, 0)
-                while (start > 0 && offsets[start] >= 1.0) start--
-            }
+            if (p >= 1.0) start = Math.max(n - 2, 0)
             val end = Math.min(start + 1, n - 1)
             val span = offsets[end] - offsets[start]
             if (span <= 0.0) return if (p >= offsets[end]) values[end] else values[start]

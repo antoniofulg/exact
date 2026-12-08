@@ -32,6 +32,8 @@ pub struct CFieldChromeRequest {
     /// grouped list's row, which iOS draws borderless in its cell
     /// (LLP 1116.005 D2). AppKit's field is the same anywhere.
     pub kind: u8,
+    /// 0 mini, 1 small, 2 medium, 3 large (`2` for textarea).
+    pub control_size: u8,
     /// Host font registry id.
     pub family_id: u16,
     /// Logical font size.
@@ -76,6 +78,13 @@ fn control_font(f: CControlFont) -> ControlFont {
     }
 }
 
+pub(crate) struct ControlFonts {
+    pub styles: ControlTextStyles,
+    pub button_fonts: Option<exact_kernel::ButtonFonts>,
+    pub field_fonts: Option<exact_kernel::ButtonFonts>,
+    pub bar_item_font: Option<ControlFont>,
+}
+
 pub(crate) fn text_styles(f: ControlTextFn, ctx: *mut c_void) -> ControlTextStyles {
     let font = control_font(f(ctx, 0, HOST_FONT_STACK));
     ControlTextStyles {
@@ -99,6 +108,25 @@ pub(crate) fn button_fonts(f: ControlTextFn, ctx: *mut c_void) -> exact_kernel::
         large: font(4),
     }
 }
+/// Per-size single-line field fonts (kinds 6–9: mini, small, medium, large);
+/// `None` where the host returns size 0 (iOS keeps Dynamic Type `.body`).
+pub(crate) fn field_fonts(f: ControlTextFn, ctx: *mut c_void) -> Option<exact_kernel::ButtonFonts> {
+    let font = |kind| {
+        let cf = f(ctx, kind, HOST_FONT_STACK);
+        (cf.size.is_finite() && cf.size > 0.0).then(|| control_font(cf))
+    };
+    let fonts = exact_kernel::ButtonFonts {
+        mini: font(6),
+        small: font(7),
+        medium: font(8),
+        large: font(9),
+    };
+    (fonts.mini.is_some()
+        || fonts.small.is_some()
+        || fonts.medium.is_some()
+        || fonts.large.is_some())
+    .then_some(fonts)
+}
 pub(crate) fn chrome(f: FieldChromeFn, ctx: *mut c_void, r: &FieldChromeRequest) -> FieldChrome {
     let r = CFieldChromeRequest {
         kind: match r.kind {
@@ -107,6 +135,12 @@ pub(crate) fn chrome(f: FieldChromeFn, ctx: *mut c_void, r: &FieldChromeRequest)
             FieldKind::SearchField => 2,
             FieldKind::Textarea => 3,
         } | if r.cell { 4 } else { 0 },
+        control_size: match r.control_size {
+            exact_kernel::ControlSize::Mini => 0,
+            exact_kernel::ControlSize::Small => 1,
+            exact_kernel::ControlSize::Medium => 2,
+            exact_kernel::ControlSize::Large => 3,
+        },
         family_id: r.font.family_id,
         size: r.font.size,
         weight: r.font.weight,
@@ -241,5 +275,26 @@ pub(crate) fn button_measure(
         width: answer.width,
         height: answer.height,
         provisional: answer.provisional != 0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn c_header_abi_version_tracks_field_chrome_control_size() {
+        let header = include_str!("../include/exact.h");
+        let version: u32 = header
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("#define EXACT_ABI_VERSION"))
+            .and_then(|rest| rest.trim().parse().ok())
+            .expect("exact.h declares EXACT_ABI_VERSION");
+        assert!(
+            header.contains("uint8_t control_size;"),
+            "exact.h must declare ExactFieldChromeRequest.control_size"
+        );
+        assert!(
+            version >= 27,
+            "EXACT_ABI_VERSION must be at least 27 for ExactFieldChromeRequest.control_size, got {version}"
+        );
     }
 }

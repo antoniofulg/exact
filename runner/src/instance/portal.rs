@@ -149,10 +149,7 @@ impl Walk<'_> {
             b.kind == BindingKind::Prop && b.id == PropId::Portal as u16
         });
         let receives = own == view_type
-            && matches!(
-                tag.as_deref(),
-                None | Some("main" | "section" | "article" | "aside" | "nav" | "footer")
-            )
+            && exact_kernel::props::plain_box(tag.as_deref())
             && role.is_none()
             && !keyed
             && !popover

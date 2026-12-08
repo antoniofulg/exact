@@ -13,6 +13,7 @@ import { basename, dirname, isAbsolute, normalize, relative, resolve, sep } from
 import { pkcs12Fingerprint } from './devices.mjs';
 import { recordedSources } from './shader-libraries.mjs';
 import { sourceDateEpoch } from '../../scripts/install-page.mjs';
+import { parseJson, stringifyExactJson } from '../../scripts/deploy-signing.mjs';
 
 export { sourceDateEpoch };
 
@@ -197,7 +198,7 @@ function assertShippedReceipt(shipped, omitStarted, identityKind) {
  * `binary` to its digest, and relativizes Contract sources against `appDir` without climbing
  * out with `..`. */
 export const shippedReceipt = (text, appDir = null, { env = process.env, identityKind = null } = {}) => {
-  const epoch = sourceDateEpoch(env), whole = JSON.parse(text);
+  const epoch = sourceDateEpoch(env), whole = parseJson(text);
   const kind = identityKind ?? whole.identityKind ?? null;
   if (kind !== null && !IDENTITY_KINDS.has(kind)) throw new Error(`host/apple: unknown receipt identityKind: ${kind}`);
   if (epoch !== null) delete whole.started;
@@ -221,5 +222,5 @@ export const shippedReceipt = (text, appDir = null, { env = process.env, identit
       products: (build.products ?? []).filter((product) => !product.input).map((product) => ({ ...product, path: basename(product.path) })) },
   };
   assertShippedReceipt(shipped, epoch !== null, kind);
-  return JSON.stringify(shipped, null, 2) + '\n';
+  return stringifyExactJson(shipped, 2) + '\n';
 };

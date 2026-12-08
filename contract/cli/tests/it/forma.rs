@@ -95,6 +95,30 @@ fn app_forma_beside_the_app_is_its_design_and_the_plan_keeps_what_the_view_names
         "{:?}",
         graph.sources.iter().map(|s| &s.path).collect::<Vec<_>>()
     );
+    // By its full path, whatever the root is named from, as a build
+    // script names it (`../app.contract`).
+    let dir = path.parent().unwrap();
+    std::fs::create_dir(dir.join("web")).unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
+        .args(["sources", "../app.contract"])
+        .current_dir(dir.join("web"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let listed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let design = dir.join("app.forma").canonicalize().unwrap();
+    assert!(
+        listed["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["path"] == design.display().to_string()),
+        "{listed}"
+    );
 }
 
 #[test]

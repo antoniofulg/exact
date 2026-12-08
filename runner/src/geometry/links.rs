@@ -74,14 +74,12 @@ impl GeometryLinks {
         GeometryLinks {
             scroll_metrics: |kernel, scrolled, view| {
                 let node = kernel.node(view)?;
-                // Native hosts answer for mounted textareas until their follow-up slices land
-                // (LLP 1051.000 D1, #2785).
-                if node.node_type != exact_kernel::NodeType::TextInput
-                    || node.props.str(exact_kernel::PropId::SemanticTag) != Some("textarea")
+                kernel.laid_out_frame(node.key)?;
+                if crate::head::hidden_route(kernel, view)
+                    || super::in_closed_top_layer(kernel, scrolled, view)
                 {
                     return None;
                 }
-                kernel.laid_out_frame(node.key)?;
                 scrolled
                     .inline
                     .as_ref()?

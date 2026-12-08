@@ -124,7 +124,7 @@ fn calls_in(e: &Expr, indices: &BTreeMap<&str, usize>, out: &mut Vec<usize>) {
 pub(super) use super::enums::accepts_expr;
 
 /// Check compatibility without constructing a discarded merged type.
-pub(super) fn can_unify(a: &Ty, b: &Ty) -> bool {
+pub fn can_unify(a: &Ty, b: &Ty) -> bool {
     match (a, b) {
         (Ty::String, Ty::Enum(_)) => true,
         (Ty::Enum(a), Ty::Enum(b)) => b.iter().all(|value| a.contains(value)),
@@ -767,12 +767,15 @@ pub(super) fn check_command(
     if name == "preventDefault" && !args.is_empty() {
         return err(
             "type-prevent-default",
-            "`preventDefault()` takes no arguments: it prevents the default action of the event that ran this action (a key's, a wheel's scroll, a `contextmenu`'s browser menu, a `beforeunload`'s close)",
+            "`preventDefault()` takes no arguments: it prevents the default action of the event that ran this action (a key's, a wheel's scroll, a `contextmenu`'s browser menu, a `beforeunload`'s close, or a dialog's `cancel` on the web's JS target)",
             span,
         );
     }
     if matches!(name, "showPopover" | "hidePopover" | "togglePopover") {
         return super::selection::popover_args(name, args, scope, shapes, span);
+    }
+    if name == "focus" {
+        return super::selection::focus_args(args, scope, shapes, span);
     }
     if name == "exitFullscreen" && !args.is_empty() {
         return err(

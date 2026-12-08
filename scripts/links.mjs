@@ -10,13 +10,34 @@ import { withBase } from '../host/web-js/route-pattern.js';
 
 export const EXACT_PATHS = '/.exact/';
 
-/** A web popup return must stay in the browser, including its percent-encoded spellings. */
-export const webAuthCallback = (url) => url.protocol === 'https:' && decodeURIComponent(url.pathname).endsWith(`${EXACT_PATHS}auth/callback`);
+/** The path of the web's sign-in callback page on the app's origin: `host.web.authCallback`, else Exact's own. */
+export const WEB_AUTH_CALLBACK = `${EXACT_PATHS}auth/callback`;
+export const authCallbackPath = (manifest) => manifest?.host?.web?.authCallback ?? WEB_AUTH_CALLBACK;
+/** Whether `route` is the callback page at `callback` or its script beside it. */
+export const callbackRoute = (route, callback) => route === callback || route === `${callback}.js`;
+/** What a claim on the app's own origin leaves to the browser: Exact's paths under `base`, and a moved callback page
+ * with its script. */
+export const ownPaths = (manifest, base = '/') => {
+  const page = authCallbackPath(manifest);
+  return [withBase(EXACT_PATHS, base), ...(page === WEB_AUTH_CALLBACK ? [] : [page, `${page}.js`])];
+};
+/** `text`'s origin as the URL Standard serializes it (`:443` dropped, any other port kept), or null. */
+const originOf = (text) => { try { return new URL(text).origin; } catch { return null; } };
+
+/** A web popup return must stay in the browser, including its percent-encoded spellings: Exact's path, and on
+ * `app.origin` the manifest's `host.web.authCallback`, which a deployed web app grants as its `auth.callback`. */
+export const webAuthCallback = (url, manifest) => {
+  let path;
+  try { path = decodeURIComponent(url.pathname); } catch { return false; } // a malformed escape names no page
+  if (url.protocol !== 'https:') return false;
+  const own = manifest?.app?.origin && originOf(manifest.app.origin);
+  return path.endsWith(WEB_AUTH_CALLBACK) || (!!own && url.origin === own && path === authCallbackPath(manifest));
+};
 
 /** The callbacks Android registers: private schemes and native HTTPS endpoints, without HTTP loopback or web popup returns. */
-export const androidAuthCallbacks = (callbacks) => [...new Set(callbacks.filter(callback => {
+export const androidAuthCallbacks = (callbacks, manifest) => [...new Set(callbacks.filter(callback => {
   const url = new URL(callback);
-  return url.protocol !== 'http:' && !webAuthCallback(url);
+  return url.protocol !== 'http:' && !webAuthCallback(url, manifest);
 }))];
 
 /** `text` as an origin a claim may name, or why it cannot be one. The URL Standard's parser serializes it: the host
@@ -86,7 +107,7 @@ export function rawAndroidAppLinks(manifest, callbacks = []) {
     const pathPrefixes = [...(entry.pathPrefixes ?? [])].sort();
     const paths = [...(entry.paths ?? [])].sort();
     if (!pathPrefixes.length && !paths.length) return [];
-    const exclude = [...(own?.host === target.host ? [withBase(EXACT_PATHS, base)] : []), ...callbackPaths(target.origin, callbacks)];
+    const exclude = excluded(own?.host === target.host ? ownPaths(manifest, base) : [], target.origin, callbacks);
     return [{ ...target, scope: pathPrefixes.length === 1 && !paths.length ? pathPrefixes[0] : null, pathPrefixes, paths, exclude }];
   });
 }
@@ -99,8 +120,10 @@ export function appleCovers(domain, host) {
 }
 
 /** The https callback paths on `origin` (`auth.callback` grants), outside Exact's own paths, which a claim excludes. */
-const callbackPaths = (origin, callbacks) => [...new Set(callbacks.filter((c) => c.startsWith(`${origin}/`))
-  .map((c) => new URL(c).pathname).filter((p) => !p.startsWith(EXACT_PATHS)))];
+const callbackPaths = (origin, callbacks) => callbacks.filter((c) => originOf(c) === origin)
+  .map((c) => new URL(c).pathname).filter((p) => !p.startsWith(EXACT_PATHS));
+/** A claim's `exclude`: `own` (`ownPaths` on the app's origin) and the callback paths on `origin`, each once. */
+const excluded = (own, origin, callbacks) => [...new Set([...own, ...callbackPaths(origin, callbacks)])];
 
 /** Whether a claimed matcher set covers `target` (an excluded path or directory prefix). */
 const matchersCover = (pathPrefixes, paths, target) => pathPrefixes.some((p) => target.startsWith(p))
@@ -123,15 +146,15 @@ export function linkClaims(manifest, callbacks = []) {
       const pathPrefixes = [...(entry.pathPrefixes ?? [])].map(mount).sort();
       const paths = [...(entry.paths ?? [])].map(mount).sort();
       if (!pathPrefixes.length && !paths.length) return [];
-      const exclude = [...(own?.origin === target.origin ? [withBase(EXACT_PATHS, base)] : []), ...callbackPaths(target.origin, callbacks)];
+      const exclude = excluded(own?.origin === target.origin ? ownPaths(manifest, base) : [], target.origin, callbacks);
       return [{ ...target, scope: pathPrefixes.length === 1 && !paths.length ? pathPrefixes[0] : null, pathPrefixes, paths, exclude }];
     });
   }
   if (!own?.origin) return [];
   const extensions = (manifest.scope_extensions ?? []).map((e) => claimedOrigin(e.origin)).filter((e) => e.origin);
   const scope = withBase(effectiveScope(manifest), base);
-  return [{ ...own, scope, pathPrefixes: [scope], paths: [], exclude: [withBase(EXACT_PATHS, base), ...callbackPaths(own.origin, callbacks)] },
-    ...extensions.map((e) => ({ ...e, scope: '/', pathPrefixes: ['/'], paths: [], exclude: callbackPaths(e.origin, callbacks) }))];
+  return [{ ...own, scope, pathPrefixes: [scope], paths: [], exclude: excluded(ownPaths(manifest, base), own.origin, callbacks) },
+    ...extensions.map((e) => ({ ...e, scope: '/', pathPrefixes: ['/'], paths: [], exclude: excluded([], e.origin, callbacks) }))];
 }
 
 /** The `applinks:` entries the claims derive, for iOS, iPadOS and macOS. */
@@ -330,7 +353,7 @@ export function unclaimedNote(manifest, host) {
  * release. Each is said when the app signs in (`signsIn`), the case the exclusions are for. */
 export function androidLinkNotes(manifest, filters, { signsIn = false, callbacks = [] } = {}) {
   const minimum = Number(manifest.host?.android?.minimumOS ?? '12'), notes = [];
-  const returns = androidAuthCallbacks(callbacks).map(c => new URL(c)).filter(url => url.protocol === 'https:');
+  const returns = androidAuthCallbacks(callbacks, manifest).map(c => new URL(c)).filter(url => url.protocol === 'https:');
   const hosts = [...new Set([...filters.map(f => f.host), ...returns.map(url => url.hostname)])];
   if (hosts.length > 1 && minimum < 12) notes.push(`App Links: below Android 12 one unverified host of ${hosts.join(', ')} leaves all of them unverified`);
   const paths = (key) => filters.flatMap((f) => f[key].map((p) => `${f.host}${p}`)), excluded = paths('exclude'), claimed = paths('claimed');

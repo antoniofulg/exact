@@ -4,14 +4,17 @@
  * change to the document. It names nothing outside itself: the JS target's dev page is given its source
  * (host/web-js/dev.mjs). */
 export function engagement(changed) {
-  const composing = new Set(), pointers = new Set(), root = document.documentElement;
+  // Each composing field, and whether its composition has written text.
+  const composing = new Map(), pointers = new Set(), root = document.documentElement;
   let touches = 0, dragging = false, pinching = false;
   const prune = () => {
-    for (const el of composing) if (!el.isConnected) composing.delete(el);
+    for (const [el, wrote] of composing) if (!el.isConnected || !wrote && (el.readOnly || el.disabled)) composing.delete(el);
     if (!composing.size) removed.disconnect();
   };
-  // A composing field that an update removes sends no `compositionend`: while one composes, a change to the
-  // document asks again.
+  // A composing field that an update removes sends no `compositionend`, nor does one disabled or made read-only
+  // before its composition writes text (Chromium), which takes none of it. One made read-only after composes on
+  // once it is editable again, and its end or its blur ends it. While one composes, a change to the document asks
+  // again.
   const removed = new MutationObserver(() => { prune(); changed(); });
   // A row the keys lifted holds no pointer (LLP 1094 D9): the reorder's glue marks the document from the lift to
   // the drop or the cancel (group-glue.js).
@@ -23,8 +26,17 @@ export function engagement(changed) {
   // node, https://html.spec.whatwg.org/multipage/dnd.html#dndevents). So each ending is heard on that element as
   // well as on the window; one that reaches both changes nothing the second time.
   const until = (e, ...types) => { for (const type of types) e.composedPath()[0].addEventListener(type, hears[type], heard); };
-  on("compositionstart", (e) => { composing.add(e.target); removed.observe(document, { childList: true, subtree: true }); });
+  const composes = (e, wrote) => {
+    composing.set(e.target, wrote);
+    removed.observe(document, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "readonly"] });
+  };
+  on("compositionstart", (e) => composes(e, false));
   on("compositionend", (e) => { composing.delete(e.target); prune(); });
+  // A composing `input` writes the composition's text. A `compositionstart` handler that takes the focus hands the
+  // composition, and its end, to the field that took it (Chromium), which hears its composing edits and no start; the
+  // field it left composes no more.
+  addEventListener("input", (e) => { if (e.isComposing && !composing.get(e.target)) { composes(e, true); changed(e); } }, heard);
+  on("blur", (e) => { composing.delete(e.target); prune(); });
   // No pointer goes down, lifts or moves unpressed during a native drag or a trackpad pinch: one that does says
   // the gesture is over.
   const over = () => { dragging = pinching = false; };

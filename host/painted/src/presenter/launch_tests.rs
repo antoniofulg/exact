@@ -281,3 +281,117 @@ fn document_refusals(p: &Presenter<NoData>) -> Vec<&str> {
         .filter_map(|line| line.find("open-file: ").map(|start| &line[start..]))
         .collect()
 }
+
+/// A data module that declares a sign-in callback endpoint, counting the
+/// times its grants are read: the app's code, when it is a Rust data crate.
+struct SignIn(Rc<Cell<usize>>);
+impl DataSource for SignIn {
+    fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+        Err(DataError::UnknownSource(name.into()))
+    }
+    fn grants(&self) -> &str {
+        self.0.set(self.0.get() + 1);
+        "auth.callback https://chat.example/app/cb"
+    }
+}
+
+/// A chat app whose route table is `routes`, its navigation root `root`,
+/// with its web mount at `https://chat.example/app/`.
+fn chat<D: DataSource>(routes: &str, root: &str, data: D) -> Presenter<D> {
+    let source = format!(
+        "{routes}component App\n  action follow(url: string)\n    nav = go(nav, url)\n  view\n    {root}\n      text top(nav).url\n"
+    );
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(&source),
+        data,
+        (400., 300.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.host.incoming_links = crate::app::IncomingLinks::from_compat(
+        r#"{"inputs":{"webMount":{"origin":"https://chat.example","base":"/app/"}}}"#,
+    );
+    p
+}
+
+const CHAT_ROUTES: &str = "routes nav\n  home \"/\"\n  chat \"/conversations/:id\"\n";
+const FOLLOWS: &str = "main navigationKey=`${top(nav).id}` navigationBack=\"back\" navigate=follow";
+
+/// A push's tap opens its `navigate` as any URL from outside does, through
+/// the app's web mount and the route table's `external=` policy, to the
+/// navigation root's `navigate`, `notfound` included: a frame of the visit
+/// at that location shows the push only when the tap keeps the location
+/// (LLP 1133.004 §9 P5).
+#[test]
+fn a_push_tap_opens_the_location_the_route_table_admits_unchanged() {
+    let routes = format!("{CHAT_ROUTES}  secret \"/secret\" external=none\n  notfound\n");
+    let mut p = chat(&routes, FOLLOWS, ());
+    assert_eq!(
+        p.open_location("https://chat.example/app/conversations/c1", 10.),
+        None
+    );
+    assert_eq!(p.host.router_op().unwrap().url, "/conversations/c1");
+    let c1 = Some("/conversations/c1".to_owned());
+    assert_eq!(
+        p.incoming_visit("https://chat.example/app/conversations/c1#m9"),
+        c1
+    );
+    assert_eq!(p.incoming_visit("/conversations/c1"), c1);
+    assert_eq!(
+        p.incoming_visit("/conversations/c2"),
+        Some("/conversations/c2".to_owned())
+    );
+    assert_eq!(
+        p.incoming_visit("https://other.example/app/conversations/c1"),
+        None
+    );
+    assert_eq!(
+        p.incoming_visit("/secret"),
+        None,
+        "the route refuses external entry"
+    );
+
+    // A location only `notfound` takes, which the root's `navigate` opens again.
+    assert_eq!(p.open_location("/missing", 20.), None);
+    assert_eq!(p.host.router_op().unwrap().url, "/missing");
+    assert_eq!(p.incoming_visit("/missing"), Some("/missing".to_owned()));
+}
+
+/// A tap that opens nothing opens no visit: with no navigation root that
+/// takes `navigate`, the reader refuses the location, and a declared sign-in
+/// callback endpoint is sign-in's, whatever route matches its path. Asking
+/// reads the endpoints declared at boot and runs none of the app's code (LLP
+/// 1133.004 §9 P5).
+#[test]
+fn a_push_whose_tap_opens_nothing_opens_no_visit() {
+    let mut p = chat(
+        CHAT_ROUTES,
+        "main navigationKey=`${top(nav).id}` navigationBack=\"back\"",
+        (),
+    );
+    assert_eq!(p.launch_at("/conversations/c1", 0.), None);
+    assert_eq!(p.host.router_op().unwrap().url, "/conversations/c1");
+    assert_eq!(p.incoming_visit("/conversations/c1"), None);
+    assert!(p.open_location("/conversations/c1", 10.).is_some());
+
+    let routes = format!("{CHAT_ROUTES}  callback \"/cb\"\n");
+    let grants_read = Rc::new(Cell::new(0));
+    let mut p = chat(&routes, FOLLOWS, SignIn(grants_read.clone()));
+    assert_eq!(p.open_location("/cb", 10.), None);
+    assert_eq!(p.host.router_op().unwrap().url, "/cb");
+    let booted = grants_read.get();
+    assert_eq!(p.incoming_visit("/cb"), Some("/cb".to_owned()));
+    assert_eq!(p.incoming_visit("https://chat.example/app/cb"), None);
+    assert_eq!(
+        p.incoming_visit("https://chat.example/app/cb?state=s1"),
+        None
+    );
+    assert_eq!(
+        grants_read.get(),
+        booted,
+        "a push in front runs no app code"
+    );
+}

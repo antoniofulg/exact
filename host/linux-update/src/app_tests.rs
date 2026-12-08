@@ -137,6 +137,7 @@ fn boot_config(compat: &str, plan: Vec<u8>, assets: PathBuf) -> Config {
         explicit: false,
         entry: None,
         selected_assets: None,
+        selected_names: Vec::new(),
         selected_dir: None,
         module: Ok(None),
         updates: None,

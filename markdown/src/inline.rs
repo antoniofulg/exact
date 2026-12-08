@@ -490,6 +490,14 @@ pub(crate) fn decode_destination(target: &str) -> Cow<'_, str> {
     Cow::Owned(decoded)
 }
 
+/// Whether a construct's syntax may hide outside the reveal. A closer that
+/// spans a line break (a link's title on the next line) stays shown, its
+/// opener with it: hidden, its break would draw an empty line. U+2028 and
+/// U+2029 break a line in a text layout too, though not in CommonMark.
+pub(crate) fn closer_hides(closer: &str) -> bool {
+    !closer.contains(['\n', '\r', '\u{2028}', '\u{2029}'])
+}
+
 impl Scanner<'_> {
     fn pos(&self, i: usize) -> usize {
         self.cs.get(i).map_or(self.end, |c| c.0)
@@ -505,10 +513,7 @@ impl Scanner<'_> {
     }
 
     fn construct(&mut self, kind: u8, outer: B, inner: B, href: Option<String>) {
-        // A closer that spans a line break (a link's title on the next line)
-        // stays shown, its opener with it: hidden, its line break would draw
-        // an empty line.
-        if !self.source[inner.end..outer.end].contains(['\n', '\r']) {
+        if closer_hides(&self.source[inner.end..outer.end]) {
             self.out
                 .hidden
                 .push((outer.start..inner.start, outer.clone()));

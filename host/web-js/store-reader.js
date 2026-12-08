@@ -8,6 +8,9 @@ import { Kept, say } from './rt.js';
 
 let opened = false;
 
+/** Whether launch opened with any granted secret (LLP 1027 D4); shared by `$baked` when a baked row reads the store. */
+export const secretsOpened = () => opened;
+
 /** `names`: the secrets the app grants (build.mjs). Called before the app runs, so it sees the store as the page
  * opened it. */
 export function install(names) {

@@ -349,6 +349,10 @@ impl<D: DataSource> Runner<D> {
         origin: u64,
         retired: &mut Retired,
     ) -> crate::held::Held {
+        if self.writes.records.is_empty() {
+            self.resources[i].overlay = None;
+            return answer.clone();
+        }
         let row = self.resource_row(i);
         let source = self.plan.str(row.source).to_string();
         let resource = self.plan.str(row.name).to_string();

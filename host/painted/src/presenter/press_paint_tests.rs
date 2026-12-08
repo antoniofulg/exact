@@ -990,3 +990,482 @@ fn active_translate_keeps_its_absolute_containing_block() {
         }
     }
 }
+
+/// Issue #3306 on the painted presenter: `:active transition` times going in
+/// and the node's own `transition` (else the platform's row) times release,
+/// matching the web's `press-scale.test.mjs` numbers and pixel shifts.
+#[test]
+fn active_transition_times_press_in_reversals_and_quick_tap_like_the_web() {
+    let source = r##"style Press
+  transition = "translate 280ms cubic-bezier(0.34, 1.56, 0.64, 1)"
+  :active
+    translate = "0px 5px"
+    transition = "translate 60ms ease-out"
+
+component Repro
+  state n = 0
+  state fast = true
+  state base_linear = false
+  state enabled_active = false
+  action hit
+    n = n + 1
+  action slow_down
+    fast = false
+  action switch_base_linear
+    base_linear = true
+  action toggle_active
+    enabled_active = !enabled_active
+  view
+    main testId="root" position="relative" width=400 height=400 background-color="#ffffff" padding="20px 24px"
+      button class=Press testId="press" press=hit width=100 height=40
+        text "Press me"
+      box class=Press testId="slab" press=hit position="absolute" left=24 top=100 width=100 height=40 background-color="#00ff00"
+      box testId="spring-in" press=hit position="absolute" left=160 top=100 width=100 height=40 transition="translate 280ms linear"
+        :active
+          translate = "0px 5px"
+          transition = "translate -exact-spring(300, 30, 1)"
+      box testId="base-only-spring" press=hit pointerdown=switch_base_linear position="absolute" left=280 top=100 width=100 height=40 transition=(base_linear ? "translate 280ms linear" : "translate -exact-spring(300, 30, 1)")
+        :active
+          translate = "0px 5px"
+      box testId="only" press=hit position="absolute" left=24 top=160 width=100 height=40 background-color="#00ff00"
+        :active
+          translate = "0px 5px"
+          transition = "translate 60ms ease-out"
+      box testId="partial" press=hit position="absolute" left=24 top=220 width=100 height=40 transition="translate 280ms linear, opacity 280ms linear"
+        :active
+          translate = "0px 5px"
+          opacity = 0.5
+          transition = "opacity 60ms linear"
+      box testId="cleared" press=slow_down position="absolute" left=24 top=280 width=100 height=40 transition="translate 280ms linear"
+        :active
+          translate = "0px 5px"
+          transition = (fast ? "translate 60ms ease-out" : none)
+      box testId="step-end" press=hit position="absolute" left=160 top=280 width=100 height=40 transition="translate 300ms linear"
+        :active
+          translate = "0px 5px"
+          transition = "translate 100ms steps(1)"
+      box testId="linear-jump" press=hit position="absolute" left=280 top=280 width=100 height=40 transition="translate 200ms linear(0 0%, 0 50%, 1 50%, 1 100%)"
+        :active
+          translate = "0px 5px"
+          transition = "translate 100ms linear"
+      box testId="enabled" press=hit position="absolute" left=160 top=220 width=100 height=40 transition="translate -exact-spring(300, 30, 1)"
+        :active
+          translate = "0px 5px"
+          transition = (enabled_active ? "translate 60ms linear" : none)
+      box testId="enable-trigger" press=toggle_active position="absolute" left=280 top=220 width=20 height=20
+      box testId="delayed-step" press=hit position="absolute" left=24 top=340 width=100 height=40 transition="translate 280ms steps(2, jump-start) 100ms"
+        :active
+          translate = "0px 5px"
+          transition = "translate 60ms linear"
+      box testId="delayed-linear" press=hit position="absolute" left=160 top=340 width=100 height=40 transition="translate 280ms linear"
+        :active
+          translate = "0px 5px"
+          transition = "translate 60ms linear(0.5 0%, 1 100%) 100ms"
+"##;
+    let mut p = boot_source(source);
+    p.frame();
+    let id_of = |p: &Presenter<()>, test_id: &str| {
+        let k = p.host().kernel();
+        k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+    };
+    let y_of = |p: &Presenter<()>, id| p.host().presented(id).press_translate[2];
+    let target = |p: &mut Presenter<()>, test_id: &str| {
+        let r = rect(p, test_id);
+        (id_of(p, test_id), (r.0 + r.2 / 2., r.1 + r.3 / 2.))
+    };
+    let settle_ms = |p: &Presenter<()>| {
+        let reply: serde_json::Value =
+            serde_json::from_str(&p.host().agent(r#"{"op":"settle"}"#)).unwrap();
+        reply["settle"].as_f64()
+    };
+
+    // 1. Issue #3306 `Press` style on a native button and a painted box:
+    //    60 ms ease-out in, 280 ms cubic-bezier(0.34, 1.56, 0.64, 1) out.
+    for (test_id, t0) in [("press", 0.), ("slab", 600.)] {
+        let id = id_of(&p, test_id);
+        let base = rect(&mut p, test_id);
+        let pt = (base.0 + base.2 / 2., base.1 + base.3 / 2.);
+        let base_top = (test_id == "slab").then(|| {
+            assert_eq!(base.1, 100.);
+            assert_eq!(pixel(&mut p, pt.0, 99.), [255, 255, 255]);
+            assert_eq!(pixel(&mut p, pt.0, 100.), [0, 255, 0]);
+            100u32
+        });
+
+        // At 30 ms into press-in, matches web's `yIn30` (3.423 px), top edge inside row +3.
+        assert!(p.pointer_down(pt.0, pt.1, t0).unwrap());
+        p.tick(t0 + 30.);
+        p.frame();
+        let y_in_30 = p.host().presented(id).press_translate[2];
+        assert!(
+            (y_in_30 - 3.423).abs() < 0.01,
+            "{test_id} y at 30ms in: {y_in_30}"
+        );
+        assert!((rect(&mut p, test_id).1 - (base.1 + y_in_30)).abs() < 1e-4);
+        if let Some(top) = base_top {
+            assert_eq!(pixel(&mut p, pt.0, (top + 2) as f32), [255, 255, 255]);
+            let edge = pixel(&mut p, pt.0, (top + 3) as f32);
+            assert!(
+                (64..=192).contains(&edge[0]) && edge[1] == 255 && edge[2] == edge[0],
+                "top edge inside row +3: {edge:?}"
+            );
+            assert_eq!(pixel(&mut p, pt.0, (top + 4) as f32), [0, 255, 0]);
+        }
+
+        // Releasing at 30 ms reverses on the 280 ms release curve, shortened to ~191.7 ms
+        // (matching web's `revTiming[0]`).
+        p.pointer_up(pt.0, pt.1, t0 + 30.).unwrap();
+        let settle = settle_ms(&p).unwrap();
+        let rev_ms = settle - (t0 + 30.);
+        assert!((rev_ms - 191.7).abs() < 0.5, "{test_id} rev_ms: {rev_ms}");
+
+        // Re-pressing early in the release reverses onto the 60 ms going-in curve,
+        // shortened by CSS Transitions 1 §3.1 (before the overshoot curve passes 1.0).
+        let early = t0 + 50.;
+        p.tick(early);
+        let y_early = p.host().presented(id).press_translate[2];
+        assert!(
+            y_early > 0. && y_early < y_in_30,
+            "{test_id} y_early: {y_early}"
+        );
+        assert!(p.pointer_down(pt.0, pt.1, early).unwrap());
+        if test_id == "slab" {
+            let re_in_ms = settle_ms(&p).unwrap() - early;
+            assert!(
+                re_in_ms > 20. && re_in_ms < 50.,
+                "{test_id} shortened going-in reversal: {re_in_ms}"
+            );
+        }
+        p.tick(early + 15.);
+        let y_mid = p.host().presented(id).press_translate[2];
+        assert!(y_mid > y_early && y_mid < 5., "{test_id} y_mid: {y_mid}");
+        // Unshortened 60 ms ease-out at 40 ms is ~4.49 px; the shortened reversal has landed.
+        p.tick(early + 40.);
+        assert!((p.host().presented(id).press_translate[2] - 5.).abs() < 1e-4);
+
+        // Full press (60 ms -> 5.0 px), then release on the full 280 ms overshoot curve:
+        // at +140 ms matches web's `yOut140` (-0.437 px), top edge overshooting into row -1.
+        p.tick(early + 100.);
+        p.frame();
+        assert!((p.host().presented(id).press_translate[2] - 5.).abs() < 1e-4);
+        p.pointer_up(pt.0, pt.1, early + 100.).unwrap();
+        p.tick(early + 240.);
+        let y_out_140 = p.host().presented(id).press_translate[2];
+        assert!(
+            (y_out_140 - -0.437).abs() < 0.01,
+            "{test_id} y at 140ms out: {y_out_140}"
+        );
+        assert!((rect(&mut p, test_id).1 - (base.1 + y_out_140)).abs() < 1e-4);
+        if let Some(top) = base_top {
+            assert_eq!(pixel(&mut p, pt.0, (top - 2) as f32), [255, 255, 255]);
+            let above = pixel(&mut p, pt.0, (top - 1) as f32);
+            assert!(
+                (64..=192).contains(&above[0]) && above[1] == 255 && above[2] == above[0],
+                "overshoot edge inside row -1: {above:?}"
+            );
+            assert_eq!(pixel(&mut p, pt.0, top as f32), [0, 255, 0]);
+        }
+        p.tick(early + 400.);
+        assert_eq!(p.host().presented(id).press_translate[2], 0.);
+        assert!(!p.host().motion());
+    }
+
+    // 1b. Spring press-in followed by a timed release shortens by the spring's sampled progress.
+    let (spring_id, spring_pt) = target(&mut p, "spring-in");
+    assert!(p.pointer_down(spring_pt.0, spring_pt.1, 1200.).unwrap());
+    p.tick(1230.);
+    p.frame();
+    let y_spring_30 = y_of(&p, spring_id);
+    assert!(
+        (y_spring_30 - 0.500).abs() < 0.01,
+        "spring-in y at 30ms: {y_spring_30}"
+    );
+    p.pointer_up(spring_pt.0, spring_pt.1, 1230.).unwrap();
+    let spring_rev_ms = settle_ms(&p).unwrap() - 1230.;
+    assert!(
+        (spring_rev_ms - 28.0).abs() < 0.5,
+        "spring-in shortened linear release: {spring_rev_ms}"
+    );
+    let spring_mid = 1230. + spring_rev_ms / 2.;
+    p.tick(spring_mid);
+    assert!(
+        (y_of(&p, spring_id) - y_spring_30 / 2.).abs() < 0.01,
+        "spring-in linear release midpoint"
+    );
+    // Re-pressing onto the spring and releasing again keeps shortening against rest.
+    assert!(p
+        .pointer_down(spring_pt.0, spring_pt.1, spring_mid)
+        .unwrap());
+    let spring_re = spring_mid + 40.;
+    p.tick(spring_re);
+    p.frame();
+    let y_spring_re = p.host().presented(spring_id).press_translate[2];
+    assert!(
+        y_spring_re > 0.2 && y_spring_re < 5.,
+        "y_spring_re: {y_spring_re}"
+    );
+    p.pointer_up(spring_pt.0, spring_pt.1, spring_re).unwrap();
+    let spring_rev2_ms = settle_ms(&p).unwrap() - spring_re;
+    assert!(
+        (spring_rev2_ms - 280. * f64::from(y_spring_re / 5.)).abs() < 1.0,
+        "spring-in second shortened release: {spring_rev2_ms} for y={y_spring_re}"
+    );
+    p.tick(spring_re + spring_rev2_ms + 10.);
+    assert_eq!(p.host().presented(spring_id).press_translate[2], 0.);
+    assert!(!p.host().motion());
+
+    // 2. `:active` alone writes `transition`: in on 60 ms ease-out, back on the platform's row.
+    let (only_id, only_pt) = target(&mut p, "only");
+    assert!(p.pointer_down(only_pt.0, only_pt.1, 1500.).unwrap());
+    p.tick(1530.);
+    assert!((p.host().presented(only_id).press_translate[2] - 3.423).abs() < 0.01);
+    p.tick(1560.);
+    p.frame();
+    p.pointer_up(only_pt.0, only_pt.1, 1560.).unwrap();
+    if cfg!(target_os = "android") || crate::paint::look::material() {
+        let settle = settle_ms(&p).unwrap();
+        assert!(
+            settle > 1600. && settle < 1700.,
+            "Compose spring settle: {settle}"
+        );
+        p.tick(1600.);
+        assert!((p.host().presented(only_id).press_translate[2] - 2.707).abs() < 0.05);
+        p.tick(settle + 10.);
+    } else if cfg!(windows) {
+        assert!((settle_ms(&p).unwrap() - 1910.).abs() < 0.5);
+        p.tick(1709.);
+        assert_eq!(p.host().presented(only_id).press_translate[2], 5.);
+        p.tick(1810.);
+        assert!((p.host().presented(only_id).press_translate[2] - 5. * 0.3884).abs() < 0.02);
+        p.tick(1920.);
+    } else {
+        assert!((settle_ms(&p).unwrap() - 1760.).abs() < 0.5);
+        p.tick(1660.);
+        assert!((p.host().presented(only_id).press_translate[2] - 5. * 0.2287).abs() < 0.02);
+        p.tick(1770.);
+    }
+    assert_eq!(p.host().presented(only_id).press_translate[2], 0.);
+    assert!(!p.host().motion());
+
+    // 3. Partial `:active transition`: uncovered `translate` lands at once going in
+    //    (never falls back to node's 280 ms list), covered `opacity` moves over 60 ms,
+    //    and both release over 280 ms.
+    let (partial_id, partial_pt) = target(&mut p, "partial");
+    assert!(p.pointer_down(partial_pt.0, partial_pt.1, 2000.).unwrap());
+    p.tick(2030.);
+    let half_in = p.host().presented(partial_id);
+    assert_eq!(half_in.press_translate[2], 5.);
+    assert!((half_in.opacity - 0.75).abs() < 1e-4);
+    p.tick(2060.);
+    p.frame();
+    p.pointer_up(partial_pt.0, partial_pt.1, 2060.).unwrap();
+    p.tick(2200.);
+    let half_out = p.host().presented(partial_id);
+    assert!((half_out.press_translate[2] - 2.5).abs() < 1e-4);
+    assert!((half_out.opacity - 0.75).abs() < 1e-4);
+    p.tick(2350.);
+    assert!(!p.host().motion());
+
+    // 4. Clearing `:active transition` to `none` falls back to the node's 280 ms list going in.
+    let (cleared_id, cleared_pt) = target(&mut p, "cleared");
+    assert!(p.pointer_down(cleared_pt.0, cleared_pt.1, 3000.).unwrap());
+    p.tick(3030.);
+    p.frame();
+    assert!((p.host().presented(cleared_id).press_translate[2] - 3.423).abs() < 0.01);
+    p.pointer_up(cleared_pt.0, cleared_pt.1, 3030.).unwrap();
+    p.tick(3400.);
+    // `press=slow_down` ran on the lift and cleared `:active transition` to `none`.
+    assert!(p.pointer_down(cleared_pt.0, cleared_pt.1, 3400.).unwrap());
+    p.tick(3430.);
+    p.frame();
+    assert!((p.host().presented(cleared_id).press_translate[2] - 5. * (30. / 280.)).abs() < 0.01);
+    p.pointer_up(cleared_pt.0, cleared_pt.1, 3430.).unwrap();
+    p.tick(3800.);
+    assert!(!p.host().motion());
+
+    let (base_only_id, base_only_pt) = target(&mut p, "base-only-spring");
+    assert!(p
+        .pointer_down(base_only_pt.0, base_only_pt.1, 3900.)
+        .unwrap());
+    p.tick(3930.);
+    p.frame();
+    let spring_value = y_of(&p, base_only_id);
+    assert!((spring_value - 0.500).abs() < 0.01);
+    p.pointer_up(base_only_pt.0, base_only_pt.1, 3930.).unwrap();
+    let base_only_end = settle_ms(&p).unwrap();
+    assert!((base_only_end - 3930. - 280. * f64::from(spring_value / 5.)).abs() < 0.01);
+    p.tick(base_only_end);
+    assert_eq!(y_of(&p, base_only_id), 0.);
+    assert!(!p.host().motion());
+
+    // The incoming list can change while a base spring release is in flight.
+    let (enabled_id, enabled_pt) = target(&mut p, "enabled");
+    let enable_trigger_id = id_of(&p, "enable-trigger");
+    assert!(p.pointer_down(enabled_pt.0, enabled_pt.1, 4000.).unwrap());
+    let settled = settle_ms(&p).unwrap() + 10.;
+    p.tick(settled);
+    p.frame();
+    assert!((p.host().presented(enabled_id).press_translate[2] - 5.).abs() < 1e-4);
+    assert!(!p.host().motion());
+    p.pointer_up(enabled_pt.0, enabled_pt.1, settled).unwrap();
+    p.tick(settled + 10.);
+    assert_eq!(
+        p.host
+            .dispatch_at(enable_trigger_id, exact_runner::Event::Press, settled + 10.),
+        None
+    );
+    let re_press_t = settled + 30.;
+    p.tick(re_press_t);
+    p.frame();
+    let y_rel_30 = y_of(&p, enabled_id);
+    assert!((y_rel_30 - 4.500).abs() < 0.01, "y={y_rel_30}");
+    assert!(p
+        .pointer_down(enabled_pt.0, enabled_pt.1, re_press_t)
+        .unwrap());
+    let enabled_re_in_ms = settle_ms(&p).unwrap() - re_press_t;
+    assert!(
+        (enabled_re_in_ms - 6.0).abs() < 0.2,
+        "ms={enabled_re_in_ms}"
+    );
+    p.tick(re_press_t + 10.);
+    p.frame();
+    assert!((y_of(&p, enabled_id) - 5.).abs() < 1e-4);
+    p.pointer_up(enabled_pt.0, enabled_pt.1, re_press_t + 10.)
+        .unwrap();
+    let release_done = settle_ms(&p).unwrap() + 10.;
+    p.tick(release_done);
+    assert!(!p.host().motion());
+
+    // Delayed step release across clock origins: before-delay (30 ms),
+    //     deadline (45 ms) and 2nd step (0 px, 60 ms) match zero-start timing.
+    let check_delayed_step =
+        |p: &mut Presenter<()>, t: f64, re_at: f64, y_before: f32, want_ms: f64| {
+            let (delay_id, delay_pt) = target(p, "delayed-step");
+            assert!(p.pointer_down(delay_pt.0, delay_pt.1, t).unwrap());
+            p.tick(t + 30.);
+            p.frame();
+            assert!((y_of(p, delay_id) - 2.5).abs() < 1e-4);
+            p.pointer_up(delay_pt.0, delay_pt.1, t + 30.).unwrap();
+            p.tick(t + re_at);
+            p.frame();
+            let y_re = y_of(p, delay_id);
+            assert!(
+                (y_re - y_before).abs() < 1e-4,
+                "t={t} re_at={re_at}: y={y_re}"
+            );
+            assert!(p.pointer_down(delay_pt.0, delay_pt.1, t + re_at).unwrap());
+            let re_in_ms = settle_ms(p).unwrap() - (t + re_at);
+            assert!(
+                (re_in_ms - want_ms).abs() < 0.2,
+                "t={t} re_at={re_at}: {re_in_ms} ms"
+            );
+            p.tick(t + re_at + want_ms / 2.);
+            assert!((y_of(p, delay_id) - (y_before + 5.) / 2.).abs() < 0.02);
+            p.tick(t + re_at + want_ms + 1.);
+            p.frame();
+            assert!((y_of(p, delay_id) - 5.).abs() < 1e-4);
+            p.pointer_up(delay_pt.0, delay_pt.1, t + re_at + want_ms + 1.)
+                .unwrap();
+            p.tick(t + re_at + want_ms + 400.);
+            assert_eq!(y_of(p, delay_id), 0.);
+            assert!(!p.host().motion());
+        };
+    for (t, re_at, y_before, want_ms) in [
+        (16_000., 130., 1.25f32, 45.),
+        (17_000., 200., 0.0f32, 60.),
+        (18_000., 60., 2.5f32, 30.),
+    ] {
+        check_delayed_step(&mut p, t, re_at, y_before, want_ms);
+    }
+
+    // 4d. A delayed `linear(0.5 0%, 1 100%) 100ms` press-in paints 2.5 px during
+    //     its delay and releasing at 30 ms returns from 2.5 px over 140 ms.
+    let (lin_id, lin_pt) = target(&mut p, "delayed-linear");
+    assert!(p.pointer_down(lin_pt.0, lin_pt.1, 19_000.).unwrap());
+    p.tick(19_030.);
+    p.frame();
+    assert!((y_of(&p, lin_id) - 2.5).abs() < 1e-4);
+    p.pointer_up(lin_pt.0, lin_pt.1, 19_030.).unwrap();
+    let lin_rel_ms = settle_ms(&p).unwrap() - 19_030.;
+    assert!((lin_rel_ms - 140.).abs() < 0.2, "got {lin_rel_ms} ms");
+    p.tick(19_100.);
+    assert!((y_of(&p, lin_id) - 1.25).abs() < 0.02);
+    p.tick(19_180.);
+    assert_eq!(y_of(&p, lin_id), 0.);
+    assert!(!p.host().motion());
+
+    // 5. Quick tap released before the first presented frame shows the pressed endpoint
+    //    (5 px) for one frame, then releases on the 280 ms overshoot curve.
+    let mut quick = boot_source(source);
+    quick.presents_pictures(true);
+    quick.set_live_clock(Some(std::rc::Rc::new(|| 0.)));
+    let (slab_id, slab_pt) = target(&mut quick, "slab");
+    assert_eq!(rect(&mut quick, "slab").1, 100.);
+    let initial = quick.display_frame().unwrap();
+    assert!(quick.display_complete(&initial));
+    assert_eq!(quick.picture_presented(initial.carried(), 0.), None);
+
+    assert!(quick.pointer_down(slab_pt.0, slab_pt.1, 0.).unwrap());
+    quick.pointer_up(slab_pt.0, slab_pt.1, 5.).unwrap();
+    let held_pic = quick.display_frame().unwrap();
+    assert!(quick.display_complete(&held_pic));
+    assert_eq!(quick.host().presented(slab_id).press_translate[2], 5.);
+    let held_rgb = |y: u32| {
+        let c = held_pic
+            .as_ref()
+            .pixel(slab_pt.0 as u32, y)
+            .unwrap()
+            .demultiply();
+        [c.red(), c.green(), c.blue()]
+    };
+    assert_eq!(held_rgb(104), [255, 255, 255]);
+    assert_eq!(held_rgb(105), [0, 255, 0]);
+
+    assert_eq!(quick.picture_presented(held_pic.carried(), 16.), None);
+    quick.tick(20.);
+    let release_pic = quick.display_frame().unwrap();
+    assert!(quick.display_complete(&release_pic));
+    assert!((settle_ms(&quick).unwrap() - 300.).abs() < 0.5);
+    quick.tick(160.);
+    let y_quick_140 = quick.host().presented(slab_id).press_translate[2];
+    assert!(
+        (y_quick_140 - -0.437).abs() < 0.01,
+        "quick tap release at +140ms: {y_quick_140}"
+    );
+    quick.tick(310.);
+    assert_eq!(quick.host().presented(slab_id).press_translate[2], 0.);
+    assert!(!quick.host().motion());
+    // Paint and scheduling agree at the exact settle deadline, including on release.
+    let mut at_end = boot_source(source);
+    let (step_id, step_pt) = target(&mut at_end, "step-end");
+    assert!(at_end.pointer_down(step_pt.0, step_pt.1, 41.).unwrap());
+    let step_end = settle_ms(&at_end).unwrap();
+    at_end.tick(step_end);
+    at_end.frame();
+    assert!(!at_end.host().motion());
+    assert_eq!(y_of(&at_end, step_id), 5.);
+    at_end.pointer_up(step_pt.0, step_pt.1, step_end).unwrap();
+    assert!((settle_ms(&at_end).unwrap() - step_end - 300.).abs() < 1e-9);
+
+    // Re-press at the repeated 50% stop of the shortened release.
+    let mut at_stop = boot_source(source);
+    let (jump_id, jump_pt) = target(&mut at_stop, "linear-jump");
+    assert!(at_stop.pointer_down(jump_pt.0, jump_pt.1, 0.).unwrap());
+    at_stop.tick(55.);
+    at_stop.frame();
+    at_stop.pointer_up(jump_pt.0, jump_pt.1, 55.).unwrap();
+    at_stop.tick(109.999);
+    assert_eq!(y_of(&at_stop, jump_id), 2.75);
+    at_stop.tick(110.);
+    assert_eq!(y_of(&at_stop, jump_id), 0.);
+    assert!(at_stop.pointer_down(jump_pt.0, jump_pt.1, 110.).unwrap());
+    assert_eq!(settle_ms(&at_stop), Some(210.));
+
+    // Exact 1,000 ms -> 1,030 ms -> 1,200 ms re-press hits the 2nd step (0 px, 60 ms).
+    quick.presents_pictures(false);
+    quick.set_live_clock(None);
+    check_delayed_step(&mut quick, 1_000., 200., 0.0, 60.);
+}
+
+#[path = "press_paint_rem_tests.rs"]
+mod rem_tests;

@@ -182,7 +182,7 @@ structs! {
     MutationDecl { name, shape, mode, refreshes, then, span }
     Param { name, ty, span }
     Action { name, params, body, span }
-    Task { name, kind, gate, key, timer, options, span }
+    Task { name, kind, gate, key, timer, literal_delay, options, span }
     Attr { name, value, span, written }
 }
 

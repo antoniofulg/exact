@@ -75,6 +75,34 @@ final class DialogHeaderSheetMacTests: XCTestCase {
         XCTAssertTrue(f.status.contains("cancels 0"), "a press of Cancel is no cancel event: \(f.status)")
     }
 
+    /// `tree --ax` (LLP 1080.002 D5) joins the title row to the heading it shows, which is hidden in the dialog,
+    /// named as the heading is: from its words, then by the text it is labelled by, read in the batch that changed
+    /// only that text.
+    func testTheTitleRowIsItsHeadingsAccessibleElement() throws {
+        let page = Self.page
+            .replacingOccurrences(of: #"id="invite-title""#, with: #"id="invite-title" testId="invite-title" aria-labelledby="invite-who""#)
+            .replacingOccurrences(of: #"button testId="open-filtered""#,
+                                  with: #"text (invited == 0 ? "" : "Invite more people") id="invite-who"\#n      button testId="open-filtered""#)
+        let f = try SheetFixture(page: page)
+        fixture = f
+        try f.press("open")
+        let heading = try f.node("invite-title")
+        XCTAssertTrue(try f.node("invite-header").isHidden, "the rows stand for the whole header")
+        func title(_ name: String, line: UInt = #line) throws {
+            let ax = try XCTUnwrap(f.session.agentInstance.accessibilityElementsTree(["ax": true, "target": Int(heading.id)])["ax"] as? [String: Any])
+            let elements = try XCTUnwrap(ax["elements"] as? [[String: Any]])
+            let title = try XCTUnwrap(elements.first { $0["id"] as? UInt32 == heading.id }, "\(elements)", line: line)
+            XCTAssertEqual(title["name"] as? String, name, line: line)
+            XCTAssertEqual(title["via"] as? String, "owner", line: line)
+            XCTAssertEqual(title["testId"] as? String, "invite-title", line: line)
+        }
+        try title("Invite people")
+        XCTAssertEqual(f.presenter.dialogs.activate(try f.node("invite-go")), true)
+        f.settle()
+        XCTAssertTrue(f.status.contains("invited 1"), f.status)
+        try title("Invite more people")
+    }
+
     func testAHeaderTheRowsDoNotStandForStaysInTheDialog() throws {
         let f = try SheetFixture(page: Self.page)
         fixture = f

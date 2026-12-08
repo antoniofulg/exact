@@ -14,6 +14,7 @@ mod caret;
 mod drop;
 mod input;
 mod instance;
+mod open_url;
 mod signals;
 mod spec;
 mod tray;
@@ -130,6 +131,7 @@ pub(super) fn run<D: DataSource + Default>(
         settings: WindowSettings::default(),
         error: None,
         closed: Rc::new(Cell::new(false)),
+        launch: Rc::default(),
     };
     let result = app.run(events);
     // Release tray, window surface, and single-instance registration while finishing presenter teardown.
@@ -192,6 +194,8 @@ struct App<'a, D: DataSource> {
     settings: WindowSettings,
     error: Option<String>,
     closed: Rc<Cell<bool>>,
+    /// Where an app the window starts gets its activation token.
+    launch: Rc<activate::Launch>,
 }
 
 /// Presenter state that persists across window surface hide/recreate cycles.
@@ -204,6 +208,8 @@ struct Session<D: DataSource> {
 
 /// Active window surface and its display-bound helpers.
 struct SurfaceView {
+    /// A Wayland window's `xdg_activation_v1`; none on X11.
+    activation: Option<Rc<activate::Activation>>,
     access: accessibility::Access,
     output_surface: Option<Arc<dyn ObjectData>>,
     surface: softbuffer::Surface<Rc<Window>, Rc<Window>>,
@@ -307,6 +313,10 @@ impl<D: DataSource + Default> App<'_, D> {
         let drops = wayland
             .then(|| drop::Drops::new(&window, self.proxy.clone()))
             .flatten();
+        let activation = wayland.then(|| Rc::new(activate::Activation::new(window.clone())));
+        if let Some(activation) = activation.as_ref() {
+            self.launch.set_activation(activation);
+        }
         // Input methods are not claimed on X11; leave winit's IME off there (LLP 1015 §7).
         let mut input = input::Input::default();
         input.ime_disabled = !wayland;
@@ -315,6 +325,7 @@ impl<D: DataSource + Default> App<'_, D> {
         }
         window.request_redraw();
         Ok(SurfaceView {
+            activation,
             access,
             output_surface,
             surface,
@@ -386,6 +397,10 @@ impl<D: DataSource + Default> App<'_, D> {
             presenter.set_lifter(drops.lifter());
         }
         if !self.config.agent {
+            let launch = self.launch.clone();
+            presenter.set_url_opener_later(move |url, answer| {
+                open_url::open(url, launch.token().as_deref(), answer);
+            });
             presenter.place_status_items();
             let mut tray = tray::TrayHost::new(
                 self.app_id.clone(),
@@ -467,7 +482,7 @@ impl<D: DataSource + Default> App<'_, D> {
         let token = self.lifecycle.pending_token.take(Instant::now());
         debug_assert!(self.backend != WindowBackend::X11 || token.is_none());
         if let Some(view) = self.view.as_ref() {
-            activate::activate_existing_window(&view.window, token);
+            activate::activate_existing_window(&view.window, view.activation.as_deref(), token);
             view.window.request_redraw();
             return;
         }
@@ -741,7 +756,9 @@ impl<D: DataSource + Default> ApplicationHandler<Event> for App<'_, D> {
                     if let Some(session) = self.session.as_mut() {
                         warn(session.presenter.advance(now));
                         let host_now = session.presenter.host().now();
-                        session.presenter.status_press(node, host_now);
+                        session
+                            .presenter
+                            .person(host_now, |p| p.status_press(node, host_now, false));
                     }
                 }
                 return;
@@ -750,7 +767,9 @@ impl<D: DataSource + Default> ApplicationHandler<Event> for App<'_, D> {
                 if let Some(session) = self.session.as_mut() {
                     warn(session.presenter.advance(now));
                     let host_now = session.presenter.host().now();
-                    session.presenter.status_menu_invoke(node, action, host_now);
+                    session
+                        .presenter
+                        .person(host_now, |p| p.status_menu_invoke(node, action, host_now));
                 }
                 self.handle_status_exit(events, now);
                 return;
@@ -784,6 +803,7 @@ impl<D: DataSource + Default> ApplicationHandler<Event> for App<'_, D> {
                         &view.window,
                         session.title.caption(&self.app_name),
                         event.window_event,
+                        now,
                     );
                 }
                 return;
@@ -796,8 +816,14 @@ impl<D: DataSource + Default> ApplicationHandler<Event> for App<'_, D> {
                             pointed,
                             modifiers,
                         } => {
-                            if matches!(pointed, drop::Pointed::Button { pressed: true, .. }) {
+                            if let drop::Pointed::Button {
+                                serial,
+                                pressed: true,
+                                ..
+                            } = pointed
+                            {
                                 session.caret.restart(now);
+                                self.launch.pressed(drop::Press { seat, serial });
                             }
                             warn(session.presenter.advance(now));
                             let host_now = session.presenter.host().now();

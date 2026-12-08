@@ -22,8 +22,8 @@ pub(crate) enum Phase {
 pub(crate) struct Touches {
     held: Option<(u64, PointerKind, (f32, f32))>,
     pinch: Option<Pinch>,
-    /// Every finger and pen down, the contact's or not.
-    down: Vec<u64>,
+    /// Every finger and pen down, the contact's or not, with its device.
+    down: Vec<(u64, PointerKind)>,
     #[cfg(windows)]
     ends: std::rc::Rc<std::cell::RefCell<NativeEnds>>,
 }
@@ -60,22 +60,34 @@ impl Touches {
         now: f64,
         pen: impl FnOnce() -> bool,
     ) -> bool {
+        let kind = if phase == Phase::Started && pen() {
+            PointerKind::Pen
+        } else {
+            PointerKind::Touch
+        };
         match phase {
-            Phase::Started => self.down.push(id),
+            Phase::Started => {
+                self.down.retain(|(d, _)| *d != id);
+                p.set_window_contacts(&self.down, self.held.map(|h| h.0));
+                self.down.push((id, kind));
+            }
             Phase::Moved => {}
-            Phase::Ended | Phase::Cancelled => self.down.retain(|down| *down != id),
+            Phase::Ended | Phase::Cancelled => self.down.retain(|(d, _)| *d != id),
         }
         // Said before the routing below, which follows one contact: a
         // replacement waits for every finger and pen (LLP 1029.000.002 D9).
         if phase != Phase::Moved {
             p.set_touching(!self.down.is_empty());
         }
-        let went_down = self.route(p, (id, phase), at, now, pen);
+        let went_down = self.route(p, (id, phase), at, now, kind);
         // A cancelled touch has no up, and after a second finger took the
         // contact neither lift is routed: the press the presenter heard
         // ends with the last of them.
-        if phase != Phase::Moved && self.down.is_empty() {
-            p.pointer_released();
+        if phase != Phase::Moved {
+            p.set_window_contacts(&self.down, self.held.map(|h| h.0));
+            if self.down.is_empty() {
+                p.touches_released();
+            }
         }
         went_down
     }
@@ -86,7 +98,7 @@ impl Touches {
         (id, phase): (u64, Phase),
         (x, y): (f32, f32),
         now: f64,
-        pen: impl FnOnce() -> bool,
+        started: PointerKind,
     ) -> bool {
         let action = match phase {
             Phase::Started => 0,
@@ -94,7 +106,7 @@ impl Touches {
             Phase::Moved => 2,
             Phase::Cancelled => 3,
         };
-        let pen = phase == Phase::Started && pen();
+        let pen = phase == Phase::Started && started == PointerKind::Pen;
         if !pen {
             match p.transform_finger((id, (x, y)), None, action, now, now) {
                 Ok(true) => return false,
@@ -113,13 +125,8 @@ impl Touches {
         }
         let kind = match (phase, self.held) {
             (Phase::Started, None) => {
-                let kind = if pen {
-                    PointerKind::Pen
-                } else {
-                    PointerKind::Touch
-                };
-                self.held = Some((id, kind, (x, y)));
-                kind
+                self.held = Some((id, started, (x, y)));
+                started
             }
             (Phase::Started, Some((first, kind, at))) => {
                 p.set_pointer_kind(kind);
@@ -208,11 +215,20 @@ impl Touches {
             p.zoom_pinch_ended(pinch.container);
         }
         let _ = p.pointer_abandoned(now);
+        p.set_window_contacts(&self.down, None);
     }
 
     /// Whether a finger or a pen is down.
     pub(crate) fn any_down(&self) -> bool {
         !self.down.is_empty()
+    }
+
+    /// Handle `WM_MOUSELEAVE` / `WindowEvent::CursorLeft`: leave active mouse drags
+    /// and touchscreen/pen contacts intact.
+    pub(crate) fn cursor_left<D: DataSource>(&self, p: &mut Presenter<D>, buttons: u32, now: f64) {
+        if buttons == 0 && !self.any_down() {
+            let _ = p.pointer_lost(now);
+        }
     }
 
     /// Lets go of each finger or pen that `down` says is no longer in
@@ -225,10 +241,11 @@ impl Touches {
         if self.down.is_empty() {
             return;
         }
-        self.down.retain(|id| down(*id));
+        self.down.retain(|(id, _)| down(*id));
+        p.set_window_contacts(&self.down, self.held.map(|h| h.0));
         if self.down.is_empty() {
             p.set_touching(false);
-            p.pointer_released();
+            p.touches_released();
         }
     }
 
@@ -314,7 +331,7 @@ impl Touches {
         // A real capture loss may have no following up.
         let ends = std::mem::take(&mut self.ends.borrow_mut().pending);
         for (id, phase) in ends {
-            if phase == Phase::Cancelled && self.down.contains(&id) {
+            if phase == Phase::Cancelled && self.down.iter().any(|&(down, _)| down == id) {
                 let at = self
                     .held
                     .filter(|(held, _, _)| *held == id)
@@ -645,6 +662,217 @@ mod tests {
         assert!(
             matches!(zoom, Some(Value::Number(z)) if (z - 2.).abs() < 1e-4),
             "{zoom:?}"
+        );
+    }
+
+    #[test]
+    fn third_touch_while_another_stays_down_is_not_primary() {
+        let source = r#"component App
+  state seen = ""
+  action note(tag: string, e: PointerEvent)
+    seen = `${seen} ${tag}:${e.pointerType}=${e.isPrimary}`
+  view
+    column width=400 height=300
+      box pointerdown=note("d") pointerup=note("u") pointercancel=note("c") testId="a" width=150 height=100
+      box testId="bg" width=150 height=100
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        let (mut p, warning) = Presenter::boot_with(
+            &plan,
+            (),
+            (400., 300.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(warning.is_none());
+        let mut t = Touches::default();
+        // Touch 1 down on `a` (primary), Touch 2 down on `bg` cancels Touch 1.
+        t.contact(&mut p, (1, Phase::Started), (50., 50.), 1., || false);
+        t.contact(&mut p, (2, Phase::Started), (50., 150.), 2., || false);
+        // Touch 1 lifts while Touch 2 remains held; even if CursorLeft calls pointer_lost,
+        // Touch 3 on `a` must resync `other_fingers` from `self.down` and stay secondary.
+        t.contact(&mut p, (1, Phase::Ended), (50., 50.), 3., || false);
+        p.pointer_lost(3.5).unwrap();
+        t.contact(&mut p, (3, Phase::Started), (50., 50.), 4., || false);
+        t.contact(&mut p, (2, Phase::Ended), (50., 150.), 5., || false);
+        t.contact(&mut p, (3, Phase::Ended), (50., 50.), 6., || false);
+        // Once every touch has lifted, Touch 4 is primary again.
+        t.contact(&mut p, (4, Phase::Started), (50., 50.), 7., || false);
+        t.contact(&mut p, (4, Phase::Ended), (50., 50.), 8., || false);
+        let seen = p
+            .host()
+            .runner()
+            .slot("seen")
+            .and_then(|v| v.as_str())
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            seen,
+            " d:touch=true c:touch=true d:touch=false u:touch=false d:touch=true u:touch=true"
+        );
+    }
+
+    #[test]
+    fn finger_lift_during_mouse_press_preserves_mouse_replacement_hold() {
+        let source = r#"component App
+  state log = ""
+  action pressed(e: MouseEvent)
+    log = `${log}${e.detail}:${e.pointerType};`
+  view
+    column width=300 height=200
+      button "Go" press=pressed testId="btn" width=200 height=80
+"#;
+        let plan = contract::compile(source).unwrap().encode();
+        let (mut p, warning) = Presenter::boot_with(
+            &plan,
+            (),
+            (300., 200.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(warning.is_none());
+        p.frame();
+        let mut t = Touches::default();
+        // Finger down -> mouse down -> finger lifts: mouse press stays held across reload.
+        t.contact(&mut p, (1, Phase::Started), (50., 40.), 10., || false);
+        p.set_pointer_kind(PointerKind::Mouse);
+        p.pointer_down_with_clicks(50., 40., 20., 1).unwrap();
+        t.contact(&mut p, (1, Phase::Ended), (50., 40.), 30., || false);
+        assert_eq!(
+            p.host().runner().slot("log").and_then(|v| v.as_str()),
+            Some("")
+        );
+        assert_eq!(
+            p.reload(&plan, ()).unwrap(),
+            exact_painted::presenter::ReloadResult::Held("pointer")
+        );
+        p.set_pointer_kind(PointerKind::Mouse);
+        p.pointer_up(50., 40., 40.).unwrap();
+        assert_eq!(
+            p.host().runner().slot("log").and_then(|v| v.as_str()),
+            Some("1:mouse;")
+        );
+        assert_eq!(
+            p.reload(&plan, ()).unwrap(),
+            exact_painted::presenter::ReloadResult::Applied(None)
+        );
+        // Same if `Touches::prune` drops a vanished finger while the mouse stays down.
+        t.contact(&mut p, (2, Phase::Started), (50., 40.), 50., || false);
+        p.set_pointer_kind(PointerKind::Mouse);
+        p.pointer_down_with_clicks(50., 40., 60., 1).unwrap();
+        t.prune(&mut p, |_| false);
+        assert_eq!(
+            p.reload(&plan, ()).unwrap(),
+            exact_painted::presenter::ReloadResult::Held("pointer")
+        );
+        p.set_pointer_kind(PointerKind::Mouse);
+        p.pointer_up(50., 40., 70.).unwrap();
+        assert_eq!(
+            p.host().runner().slot("log").and_then(|v| v.as_str()),
+            Some("1:mouse;1:mouse;")
+        );
+    }
+
+    #[test]
+    fn mouse_move_during_transform_pinch_does_not_drop_moves_or_release() {
+        let src = r#"component App
+  state scale = 1
+  state ends = 0
+  state log = ""
+  action geometry(w: number, h: number, pw: number, ph: number)
+    ends = ends
+  action release(x: number, y: number, s: number, vx: number, vy: number, vs: number)
+    scale = s
+    ends = ends + 1
+  action over(h: bool)
+    log = `${log}h(${h});`
+  action pm(e: PointerEvent)
+    log = `${log}pm(${e.pointerType});`
+  view
+    column width=400 height=400
+      box width=300 height=300 overflow="hidden" box-sizing="border-box"
+        box id="image" width="100%" height="100%" box-sizing="border-box" translate="0px 0px" scale=1
+          box transformDragFor="image" transformgeometry=geometry transformrelease=release touch-action="none" width=300 height=300
+      box hover=over pointermove=pm testId="hov" width=300 height=80
+"#;
+        let plan = contract::compile(src).unwrap().encode();
+        let (mut p, _) = Presenter::boot_with(
+            &plan,
+            (),
+            (400., 400.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        p.frame();
+        let mut t = Touches::default();
+        t.contact(&mut p, (1, Phase::Started), (100., 150.), 10., || false);
+        t.contact(&mut p, (2, Phase::Started), (200., 150.), 20., || false);
+        // Interleaved mouse move sets `pointer_kind = Mouse` before pinch moves and lifts.
+        p.set_pointer_kind(PointerKind::Mouse);
+        p.pointer_move(10., 10., 25.).unwrap();
+        t.contact(&mut p, (1, Phase::Moved), (50., 150.), 30., || false);
+        t.contact(&mut p, (2, Phase::Moved), (250., 150.), 40., || false);
+        t.contact(&mut p, (1, Phase::Ended), (50., 150.), 50., || false);
+        t.contact(&mut p, (2, Phase::Ended), (250., 150.), 60., || false);
+        assert_eq!(p.host().runner().slot("ends"), Some(&Value::Number(1.)));
+        assert_eq!(p.host().runner().slot("scale"), Some(&Value::Number(2.)));
+        assert!(p.contact_position().is_none());
+        // Mouse hover and free pointermove work normally once the pinch ends.
+        p.set_pointer_kind(PointerKind::Mouse);
+        p.pointer_move(50., 340., 70.).unwrap();
+        assert_eq!(
+            p.host().runner().slot("log").and_then(|v| v.as_str()),
+            Some("h(true);pm(mouse);")
+        );
+    }
+
+    #[test]
+    fn mouse_leave_without_mouse_buttons_preserves_active_touchscreen_contact() {
+        let src = r#"component App
+  state log = ""
+  action press(e: MouseEvent)
+    log = `${log}p(${e.detail}:${e.pointerType});`
+  action up(e: PointerEvent)
+    log = `${log}u(${e.pointerType});`
+  action cancel(e: PointerEvent)
+    log = `${log}c(${e.pointerType});`
+  view
+    column width=200 height=120
+      button "Hit" press=press pointerup=up pointercancel=cancel width=200 height=80
+"#;
+        let plan = contract::compile(src).unwrap().encode();
+        let (mut p, _) = Presenter::boot_with(
+            &plan,
+            (),
+            (200., 120.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        p.frame();
+        let mut t = Touches::default();
+        t.contact(&mut p, (1, Phase::Started), (50., 40.), 10., || false);
+        // Mouse leaves the window with no mouse button held while the finger is down.
+        t.cursor_left(&mut p, 0, 15.);
+        assert_eq!(
+            p.reload(&plan, ()).unwrap(),
+            exact_painted::presenter::ReloadResult::Held("pointer")
+        );
+        t.contact(&mut p, (1, Phase::Ended), (50., 40.), 20., || false);
+        assert_eq!(
+            p.host().runner().slot("log").and_then(|v| v.as_str()),
+            Some("u(touch);p(1:touch);")
+        );
+        assert_eq!(
+            p.reload(&plan, ()).unwrap(),
+            exact_painted::presenter::ReloadResult::Applied(None)
         );
     }
 }

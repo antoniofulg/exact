@@ -28,10 +28,11 @@ class HostedTouchTest {
     @Implements(ExactView::class)
     class Reader : org.robolectric.shadows.ShadowView() {
         @Implementation(methodName = "ask\$canvas")
-        fun ask(x: Float, y: Float, then: (IntArray) -> Unit) {
+        fun ask(x: Float, y: Float, tool: Int, then: (IntArray) -> Unit) {
             val main = android.os.Handler(android.os.Looper.getMainLooper())
+            val words = Engine.reply.copyOf()
             Engine.asksPending.addLast {
-                val answer = Native.under(x, y)
+                val answer = Engine.readUnder(x, y, words)
                 val deliver = { then(answer) }
                 if (Engine.deferReplies) Engine.replies.addLast(deliver) else Engine.asksPending.addLast(deliver)
             }
@@ -44,6 +45,7 @@ class HostedTouchTest {
         companion object {
             var reply = intArrayOf()
             var beforeReply: (() -> Unit)? = null
+            var onDown: (() -> Unit)? = null
             var deferReplies = false
             val replies = ArrayDeque<() -> Unit>()
             val asksPending = ArrayDeque<() -> Unit>()
@@ -63,20 +65,21 @@ class HostedTouchTest {
             var takesLongPress = false
             var asks = 0
             @Implementation @JvmStatic fun __staticInitializer__() {}
-            @Implementation @JvmStatic fun under(x: Float, y: Float): IntArray {
+            @Implementation @JvmStatic fun under(x: Float, y: Float, tool: Int): IntArray = readUnder(x, y, reply.copyOf())
+            fun readUnder(x: Float, y: Float, answer: IntArray): IntArray {
                 asks++
-                val answer = reply.copyOf()
-                val at = 3 + 11 * answer[1] + (if (answer[0] and 32 != 0) 5 else 0)
+                val at = 3 + 11 * answer[1] + (if (TouchPolicy.decode(answer[0]).hasNestedSheet) 5 else 0)
                 val left = Float.fromBits(answer[at + 1]); val top = Float.fromBits(answer[at + 2])
                 if (x < left || y < top || x >= left + Float.fromBits(answer[at + 3]) ||
                     y >= top + Float.fromBits(answer[at + 4])) answer[at] = 0
                 beforeReply?.also { beforeReply = null }?.invoke()
                 return answer
             }
-            @Implementation @JvmStatic fun touch(action: Int, x: Float, y: Float, tool: Int, at: Long): IntArray? {
+            @Implementation @JvmStatic fun touch(action: Int, x: Float, y: Float, tool: Int, at: Long, crossing: Int): IntArray? {
                 touches.add(action)
+                if (action == 0) onDown?.also { onDown = null }?.invoke()
                 samples.add(y to at)
-                if (action == 4 && takesLongPress) reply[3 + 11 * reply[1] + (if (reply[0] and 32 != 0) 5 else 0) + 7]++
+                if (action == 4 && takesLongPress) reply[3 + 11 * reply[1] + (if (TouchPolicy.decode(reply[0]).hasNestedSheet) 5 else 0) + 7]++
                 return null
             }
             @Implementation @JvmStatic fun finger(action: Int, id: Int, x: Float, y: Float, tool: Int, at: Long, peer: Int, peerX: Float, peerY: Float) {
@@ -116,6 +119,7 @@ class HostedTouchTest {
         var canScroll: (Boolean, Int) -> Boolean = { _, _ -> false },
         /** The view is a frame's WebView, which never asks its parent not to intercept. */
         web: Boolean = false,
+        disallowOnMove: Boolean = false,
     ) {
         init {
             // ShadowVelocityTracker.clear leaves coordinates in its history, and hasPointer still reads them.
@@ -148,6 +152,7 @@ class HostedTouchTest {
                 override fun canScrollHorizontally(direction: Int) = canScroll(true, direction)
                 override fun onTouchEvent(e: MotionEvent): Boolean {
                     if (disallow && e.actionMasked == MotionEvent.ACTION_DOWN) parent.requestDisallowInterceptTouchEvent(true)
+                    if (disallowOnMove && e.actionMasked == MotionEvent.ACTION_MOVE) parent.requestDisallowInterceptTouchEvent(true)
                     events.add(e.actionMasked); points.add(e.x to e.y)
                     pointers.add((0 until e.pointerCount).map { e.getPointerId(it) })
                     pointerPoints.add((0 until e.pointerCount).map { e.getX(it) to e.getY(it) })
@@ -164,10 +169,10 @@ class HostedTouchTest {
         val parent = FrameLayout(activity).also { it.addView(natives); it.addView(view) }
         init {
             Engine.samples.clear()
-            Engine.touches.clear(); Engine.scrolls.clear(); Engine.deltas.clear(); Engine.fingers.clear(); Engine.takesLongPress = false; Engine.asks = 0; Engine.beforeReply = null
+            Engine.touches.clear(); Engine.scrolls.clear(); Engine.deltas.clear(); Engine.fingers.clear(); Engine.takesLongPress = false; Engine.asks = 0; Engine.beforeReply = null; Engine.onDown = null
             Engine.fingerPoints.clear(); Engine.deferReplies = false; Engine.replies.clear(); Engine.asksPending.clear(); Engine.flushing = false
             natives.ensure(7, 2, 200, 300, "{\"module\":\"test-map\",\"slot\":2,\"generation\":3}", 0)
-            Engine.reply = intArrayOf(claims or (if (sheet) 32 else 0), if (scroller) 1 else 0, 0) +
+            Engine.reply = intArrayOf(claims or (if (sheet) TouchPolicy.NESTED_SHEET else 0), if (scroller) 1 else 0, 0) +
                 (if (scroller) intArrayOf(9, axis, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 300f.toBits(), 600f.toBits()) else intArrayOf()) +
                 (if (sheet) intArrayOf(4, 1, 0, 0, 400f.toBits()) else intArrayOf()) +
                 intArrayOf(7, 10f.toBits(), 20f.toBits(), 200f.toBits(), 300f.toBits(), 2, 3, 0, 0, 0, 10f.toBits(), 20f.toBits(), 0)
@@ -794,20 +799,105 @@ class HostedTouchTest {
     }
 
     @Test fun aClaimedExactAxisKeepsTheGestureAndAnUnclaimedAxisReachesTheMap() {
-        for (axis in listOf(1, 2)) {
+        for (axis in listOf(TouchPolicy.X, TouchPolicy.Y)) {
             val f = Fixture(scroller = true, claims = axis, axis = 1, disallow = true)
             f.touch(0); f.touch(2, x = 150f, time = 120); f.touch(1, x = 150f, time = 140)
-            assertEquals(if (axis == 1) listOf(0, 3) else listOf(0, 2, 1), f.events)
-            assertEquals(if (axis == 1) listOf(0, 2, 1) else listOf(0, 3), Engine.touches)
+            assertEquals(if (axis == TouchPolicy.X) listOf(0, 3) else listOf(0, 2, 1), f.events)
+            assertEquals(if (axis == TouchPolicy.X) listOf(0, 2, 1) else listOf(0, 3), Engine.touches)
             assertTrue(Engine.deltas.isEmpty())
         }
     }
 
-    /** Claims 6: the hit reply on a sheet where the up-and-down claim is the sheet's drag alone. The sheet intercepts
-     * as BottomSheetBehavior does, so a view that disallowed interception keeps the drag (expo/exact#736). */
+    @Test fun pointerDownChangesOnlyTheNextContactsDirectionalPolicy() {
+        val f = Fixture(claims = TouchPolicy.UP, scroller = true)
+        Engine.onDown = { Engine.reply[0] = TouchPolicy.DOWN }
+        f.touch(0)
+        f.touch(2, y = 160f, time = 110)
+        f.touch(1, y = 160f, time = 120)
+        assertEquals(listOf(0, 3), f.events)
+        assertEquals(listOf(0, 2, 1), Engine.touches)
+
+        Engine.touches.clear()
+        f.touch(0, time = 160)
+        f.touch(2, y = 160f, time = 180)
+        f.touch(1, y = 160f, time = 200)
+        assertEquals(listOf(0, 3), Engine.touches)
+    }
+
+    @Test fun anUnownedHorizontalCrossingLeavesAnExactVerticalClaimOpen() {
+        val f = Fixture(claims = TouchPolicy.LEFT or TouchPolicy.DOWN, scroller = true)
+        f.touch(0)
+        f.touch(2, x = 40f, time = 110)
+        f.touch(2, x = 160f, time = 120)
+        f.touch(2, x = 160f, y = 40f, time = 130)
+        f.touch(1, x = 160f, y = 40f, time = 140)
+        assertEquals(listOf(0, 2, 2, 3), f.events)
+        assertEquals(listOf(0, 2, 1), Engine.touches)
+    }
+
+    @Test fun admittingAHostedViewAtTheCrossingDisarmsTheExactLongPress() {
+        val f = Fixture(claims = TouchPolicy.LEFT, scroller = true)
+        Engine.takesLongPress = true
+        Engine.reply[Engine.reply.lastIndex] = 7
+        f.controller.setup()
+        f.activity.setContentView(f.parent)
+        f.touch(0)
+        f.touch(2, x = 40f, time = 110)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper()).idleFor(
+            java.time.Duration.ofMillis(android.view.ViewConfiguration.getLongPressTimeout().toLong() + 1))
+        assertFalse(Engine.touches.contains(4))
+        assertEquals(listOf(0, 2), f.events)
+        f.controller.pause().stop().destroy()
+    }
+
+    @Test fun aWebViewCanKeepThePerpendicularDragAfterAnUnownedCrossing() {
+        for (batched in listOf(false, true)) {
+            val f = Fixture(claims = TouchPolicy.LEFT, scroller = true, web = true,
+                canScroll = { sideways, _ -> !sideways })
+            f.touch(0)
+            if (batched) {
+                val e = MotionEvent.obtain(100, 110, MotionEvent.ACTION_MOVE, 40f, 100f, 0)
+                try {
+                    e.addBatch(120, 40f, 70f, 1f, 1f, 0)
+                    assertTrue(f.view.dispatchTouchEvent(e))
+                    f.flush()
+                } finally { e.recycle() }
+            } else {
+                f.touch(2, x = 40f, time = 110)
+                f.touch(2, x = 40f, y = 70f, time = 120)
+            }
+            f.touch(1, x = 40f, y = 70f, time = 140)
+            assertEquals(if (batched) listOf(0, 2, 1) else listOf(0, 2, 2, 1), f.events)
+            assertEquals(listOf(0, 3), Engine.touches)
+            assertTrue(Engine.deltas.isEmpty())
+            f.view.running(false, false)
+        }
+    }
+
+    @Test fun aHostedViewHearsEarlierMovesInABatchBeforeThePageIntercepts() {
+        for (keeps in listOf(false, true)) {
+            val f = Fixture(claims = TouchPolicy.LEFT, scroller = true, disallowOnMove = keeps)
+            f.touch(0)
+            val e = MotionEvent.obtain(100, 110, MotionEvent.ACTION_MOVE, 40f, 100f, 0)
+            try {
+                e.addBatch(120, 40f, 40f, 1f, 1f, 0)
+                assertTrue(f.view.dispatchTouchEvent(e))
+                f.flush()
+            } finally { e.recycle() }
+            assertEquals(listOf(0, 2, if (keeps) 2 else 3), f.events)
+            assertEquals(listOf(100L, 110L, if (keeps) 120L else 110L), f.times)
+            assertEquals(30f to 80f, f.points[1])
+            assertEquals(if (keeps) 0f else 60f - f.slop, Engine.scrolls.sum(), 0.01f)
+            f.view.running(false, false)
+        }
+    }
+
+    /** Sheet-only vertical claim (`Y or SHEET`): the hit reply on a sheet where the up-and-down claim is the sheet's
+     * drag alone. The sheet intercepts as BottomSheetBehavior does, so a view that disallowed interception keeps the
+     * drag (expo/exact#736). */
     @Test fun inASheetAViewDisallowingInterceptionKeepsAVerticalDrag() {
         for (late in listOf(false, true)) for (context in listOf(false, true)) {
-            val f = Fixture(claims = 6, disallow = true)
+            val f = Fixture(claims = TouchPolicy.Y or TouchPolicy.SHEET, disallow = true)
             if (context) Engine.reply[Engine.reply.lastIndex] = 7
             val moves = {
                 f.touch(2, y = 60f, time = 120)
@@ -826,26 +916,26 @@ class HostedTouchTest {
     @Test fun aSheetTakesAVerticalDragFromAViewThatAllowsInterception() {
         // A view that takes the down and asks nothing of its parents is cancelled, and the sheet hears the drag.
         for (context in listOf(false, true)) {
-            val taken = Fixture(claims = 6)
+            val taken = Fixture(claims = TouchPolicy.Y or TouchPolicy.SHEET)
             if (context) Engine.reply[Engine.reply.lastIndex] = 7
             taken.touch(0); taken.touch(2, y = 60f, time = 120); taken.touch(2, y = 20f, time = 140); taken.touch(1, y = 20f, time = 160)
             assertEquals("context=$context", listOf(0, 3), taken.events)
             assertEquals(listOf(0, 2, 2, 1), Engine.touches)
         }
         // One that declines the down hears nothing more.
-        val declined = Fixture(claims = 6, accepts = false)
+        val declined = Fixture(claims = TouchPolicy.Y or TouchPolicy.SHEET, accepts = false)
         declined.touch(0); declined.touch(2, y = 60f, time = 120); declined.touch(1, y = 60f, time = 140)
         assertEquals(listOf(0), declined.events)
         assertEquals(listOf(0, 2, 1), Engine.touches)
         // A drag sideways is the view's, as the sheet does not move that way.
-        val across = Fixture(claims = 6)
+        val across = Fixture(claims = TouchPolicy.Y or TouchPolicy.SHEET)
         across.touch(0); across.touch(2, x = 150f, time = 120); across.touch(1, x = 150f, time = 140)
         assertEquals(listOf(0, 2, 1), across.events)
         assertEquals(listOf(0, 3), Engine.touches)
     }
 
     @Test fun anExactGesturesVerticalClaimInASheetIsNotTheViewsToDisallow() {
-        val f = Fixture(claims = 2, disallow = true)
+        val f = Fixture(claims = TouchPolicy.Y, disallow = true)
         f.touch(0); f.touch(2, y = 60f, time = 120); f.touch(1, y = 60f, time = 140)
         assertEquals(listOf(0, 3), f.events)
         assertEquals(listOf(0, 2, 1), Engine.touches)
@@ -944,10 +1034,10 @@ class HostedTouchTest {
     /** A long press exact2 takes on the page (its menu's, or a drag's that lifts as the finger moves on, LLP 1094.000
      * D7) keeps the rest of the contact from the scroller under it: the move along its axis reaches exact2 and nothing
      * scrolls. One exact2 does not take leaves the move to the scroller. On a transform a second finger may pair with
-     * (bit 9), or in a nested sheet, the answer's words are where production reads them. */
+     * ([TouchPolicy.PINCHES]), or in a nested sheet, the answer's words are where production reads them. */
     @Test fun aLongPressExactTakesKeepsTheRestOfTheContactFromAScroller() {
         for (takes in listOf(false, true)) for (pairs in listOf(false, true)) for (sheet in listOf(false, true)) {
-            val f = Fixture(scroller = true, claims = if (pairs) 512 else 0, sheet = sheet)
+            val f = Fixture(scroller = true, claims = if (pairs) TouchPolicy.PINCHES else 0, sheet = sheet)
             f.controller.setup()
             f.activity.setContentView(f.parent)
             f.parent.layout(0, 0, 600, 800)
@@ -1084,7 +1174,7 @@ class HostedTouchTest {
     }
 
     @Test fun anExactLongPressWinsBeforeANativeLongClickEvenWithADelayedReply() {
-        for (takes in listOf(false, true)) for (claims in listOf(0, 1)) {
+        for (takes in listOf(false, true)) for (claims in listOf(0, TouchPolicy.X)) {
             val f = Fixture(longClickable = true, scroller = true, claims = claims)
             f.controller.setup()
             f.activity.setContentView(f.parent)
@@ -1114,7 +1204,7 @@ class HostedTouchTest {
     }
 
     @Test fun aStationaryNativeLongClickWorksInsideASwipeableRow() {
-        for (claims in listOf(0, 1, 2)) for (nested in listOf(false, true)) {
+        for (claims in listOf(0, TouchPolicy.X, TouchPolicy.Y)) for (nested in listOf(false, true)) {
             val f = Fixture(longClickable = true, clickable = true, scroller = true, claims = claims, nested = nested)
             f.controller.setup()
             f.activity.setContentView(f.parent)
@@ -1137,7 +1227,7 @@ class HostedTouchTest {
 
     @Test fun aHeldNativeButtonStillYieldsToAnExactSwipe() {
         for (context in listOf(false, true)) {
-            val f = Fixture(clickable = true, scroller = true, claims = 1)
+            val f = Fixture(clickable = true, scroller = true, claims = TouchPolicy.X)
             f.controller.setup()
             f.activity.setContentView(f.parent)
             f.parent.layout(0, 0, 600, 800)
@@ -1173,7 +1263,7 @@ class HostedTouchTest {
     }
 
     @Test fun nonFiniteMoveLeavesActiveHostedContactInPlace() {
-        val f = Fixture(scroller = false, claims = 1)
+        val f = Fixture(scroller = false, claims = TouchPolicy.X)
         f.controller.setup(); f.activity.setContentView(f.parent)
         try {
             f.touch(MotionEvent.ACTION_DOWN)
@@ -1200,7 +1290,7 @@ class HostedTouchTest {
     }
 
     @Test fun nonFiniteYMoveDoesNotAwardHorizontalClaimToPage() {
-        val f = Fixture(claims = 1)
+        val f = Fixture(claims = TouchPolicy.X)
         f.controller.setup(); f.activity.setContentView(f.parent)
         try {
             f.touch(MotionEvent.ACTION_DOWN, x = 100f, y = 100f, time = 100)
@@ -1217,7 +1307,7 @@ class HostedTouchTest {
     }
 
     @Test fun nonFiniteYMoveOnPendingCandidateKeepsVerticalPageClaim() {
-        val f = Fixture(claims = 2)
+        val f = Fixture(claims = TouchPolicy.Y)
         f.controller.setup(); f.activity.setContentView(f.parent)
         try {
             Engine.reply[Engine.reply.lastIndex] = 7
@@ -1231,7 +1321,7 @@ class HostedTouchTest {
     }
 
     private fun secondPointerCancelsContextMenu(late: Boolean) {
-        val f = Fixture(claims = 1, scroller = true)
+        val f = Fixture(claims = TouchPolicy.X, scroller = true)
         f.controller.setup()
         f.activity.setContentView(f.parent)
         f.parent.layout(0, 0, 600, 800)
@@ -1286,7 +1376,7 @@ class HostedTouchTest {
     }
 
     @Test fun aSecondPointerDuringTheLongPressReplyPreemptsTheMenu() {
-        val f = Fixture(claims = 1, scroller = true)
+        val f = Fixture(claims = TouchPolicy.X, scroller = true)
         f.controller.setup(); f.activity.setContentView(f.parent)
         Engine.reply[Engine.reply.lastIndex] = 7
         Engine.takesLongPress = true
@@ -1325,7 +1415,7 @@ class HostedTouchTest {
     }
 
     @Test fun aSecondPointerOverridesAnAlreadyDispatchedLongPressReply() {
-        val f = Fixture(claims = 1, scroller = true)
+        val f = Fixture(claims = TouchPolicy.X, scroller = true)
         f.controller.setup(); f.activity.setContentView(f.parent)
         Engine.reply[Engine.reply.lastIndex] = 7
         Engine.takesLongPress = true

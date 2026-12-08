@@ -10,9 +10,13 @@ pub(super) mod closed;
 mod inert_commit_tests;
 #[path = "scroll_overflow.rs"]
 pub(crate) mod scroll_overflow;
+pub(super) use scroll_overflow::document_extent;
+use scroll_overflow::emits_document_extent;
 #[path = "separator.rs"]
 pub(super) mod separator;
-use scroll_overflow::scaled_content;
+#[cfg(test)]
+#[path = "layout_slack_tests.rs"]
+mod slack_tests;
 
 /// The props `emit_layout` derives from a node's layout, not its author's.
 pub(super) const DERIVED_PROPS: [&str; 9] = [
@@ -194,6 +198,7 @@ impl<D: DataSource> Host<D> {
             !receipt.updated.is_empty() || !receipt.flow_changed.is_empty();
         self.pending_layout
             .extend(receipt.updated.iter().chain(&receipt.flow_changed).copied());
+        self.queue_transformed_scrollers(receipt.updated.iter().copied());
         self.pending_restyle
             .extend(receipt.restyled.iter().copied());
         self.svg
@@ -267,53 +272,55 @@ impl<D: DataSource> Host<D> {
         {
             self.layout_calls += 1;
         }
-        self.sync_height_owner()?;
-        self.sync_height_motion()?;
-        self.height_presented.clear();
-        let epoch = self.runner.kernel().epoch();
-        self.height_presented
-            .extend(
+        let (w, h) = self.viewport;
+        // Re-lay out at most twice when `align-content: end` slack spacers move:
+        // once for a nested inner list, once for its enclosing list (LLP 1010 §6.5).
+        for pass in 0..3 {
+            self.sync_height_owner()?;
+            self.sync_height_motion()?;
+            let epoch = self.runner.kernel().epoch();
+            self.height_presented.clear();
+            self.height_presented.extend(
                 self.height_sampling
                     .iter()
-                    .map(|(node, px)| exact_kernel::PresentedHeight {
-                        node: *node,
-                        px: *px,
-                        epoch,
-                    }),
+                    .map(|&(node, px)| exact_kernel::PresentedHeight { node, px, epoch }),
             );
-        let (w, h) = self.viewport;
-        for root in self.runner.roots() {
-            // A miss has filled its cache on main before returning. Re-run
-            // silently, collecting both receipts so a final unchanged frame
-            // still replaces the provisional geometry the presenter never saw.
-            for attempt in 0..3 {
-                let before = self.runner.kernel().provisional_layouts();
-                if self.content_region.is_some() {
-                    self.region_layout(root, Offer::definite(w, h), batch)?;
-                } else {
-                    self.runner.count_kernel_layout();
-                    let receipt = self
-                        .runner
-                        .kernel_mut()
-                        .compute_layout_presented(
-                            root,
-                            Offer::definite(w, h),
-                            &self.height_presented,
-                        )
-                        .map_err(|e| format!("layout: {e:?}"))?;
-                    self.runner.report_flow_skipped(&receipt.flow_skipped);
-                    self.runner
-                        .report_fragment_skipped(&receipt.fragment_skipped);
-                    self.runner.moved(&receipt.changed);
-                    self.record_layout(&receipt);
+            for root in self.runner.roots() {
+                // A miss has filled its cache on main before returning. Re-run
+                // silently, collecting both receipts so a final unchanged frame
+                // still replaces the provisional geometry the presenter never saw.
+                for attempt in 0..3 {
+                    let before = self.runner.kernel().provisional_layouts();
+                    if self.content_region.is_some() {
+                        self.region_layout(root, Offer::definite(w, h), batch)?;
+                    } else {
+                        self.runner.count_kernel_layout();
+                        let receipt = self
+                            .runner
+                            .kernel_mut()
+                            .compute_layout_presented(
+                                root,
+                                Offer::definite(w, h),
+                                &self.height_presented,
+                            )
+                            .map_err(|e| format!("layout: {e:?}"))?;
+                        self.runner.report_flow_skipped(&receipt.flow_skipped);
+                        self.runner
+                            .report_fragment_skipped(&receipt.fragment_skipped);
+                        self.runner.moved(&receipt.changed);
+                        self.record_layout(&receipt);
+                    }
+                    batch.layout_provisional = self.runner.kernel().provisional_layouts() != before;
+                    if !batch.layout_provisional {
+                        break;
+                    }
+                    if attempt == 2 {
+                        return Err("layout: field chrome remained provisional after three passes; batch refused before presentation".into());
+                    }
                 }
-                batch.layout_provisional = self.runner.kernel().provisional_layouts() != before;
-                if !batch.layout_provisional {
-                    break;
-                }
-                if attempt == 2 {
-                    return Err("layout: field chrome remained provisional after three passes; batch refused before presentation".into());
-                }
+            }
+            if pass == 2 || !self.sync_laid_out_slack(batch)? {
+                break;
             }
         }
         if !self.pending_restyle.is_empty() {
@@ -447,7 +454,11 @@ impl<D: DataSource> Host<D> {
             let rel = relative(node.frame, parent);
             let overflow = style::effective_overflow(&node);
             visited = true;
-            let content = (overflow != (Overflow::Visible, Overflow::Visible))
+            let root_extent = node.parent.is_none()
+                && node.props.str(PropId::SemanticTag) != Some("dialog")
+                && node.props.str(PropId::Popover).is_none()
+                && emits_document_extent(overflow);
+            let content = (!root_extent && overflow != (Overflow::Visible, Overflow::Visible))
                 .then(|| content_extent(&node, kernel));
             if node.node_type == NodeType::TextInput {
                 for (name, hint) in [
@@ -647,20 +658,18 @@ impl<D: DataSource> Host<D> {
             return self.layout(batch);
         }
         if !self.height_layout_if_needed(batch)? && committed {
+            if self.sync_laid_out_slack(batch)? {
+                return self.layout(batch);
+            }
             self.judge_list_moves();
             self.emit_collections(batch)?;
         }
         Ok(())
     }
 
-    /// The lists' metadata, when it moved, after the runner has measured the
-    /// rows this layout settled (LLP 1010 §6.5).
+    /// The lists' metadata, when it moved, after `sync_laid_out_slack` has
+    /// measured the rows this layout settled (LLP 1010 §6.5).
     pub(super) fn emit_collections(&mut self, batch: &mut Batch) -> Result<(), String> {
-        if !self.native_mode() {
-            self.runner
-                .measure_laid_out_rows()
-                .map_err(|e| format!("{e:?}"))?;
-        }
         let mut heads = self.runner.collections_shallow();
         #[cfg(target_os = "macos")]
         self.publish_section_tables(batch, &heads)?;
@@ -699,10 +708,11 @@ impl<D: DataSource> Host<D> {
 }
 
 impl<D: DataSource> Host<D> {
-    /// Each root that does not clip publishes its `document_extent` as its
-    /// content, which the presenter's document scrolls: measured whenever
-    /// anything was laid out anew, since a box deep below a root may have
-    /// moved without the root.
+    /// Each root that leaves at least one axis visible (neither scrolling nor
+    /// clipping both axes) publishes its `document_extent` as its content,
+    /// which the presenter's document scrolls: measured whenever anything was
+    /// laid out anew, since a box deep below a root may have moved without the
+    /// root.
     fn emit_extents(&mut self, laid_out: bool, batch: &mut Batch) {
         if !laid_out && !self.layout_withheld {
             return;
@@ -716,12 +726,12 @@ impl<D: DataSource> Host<D> {
             .filter(|n| {
                 n.props.str(PropId::SemanticTag) != Some("dialog")
                     && n.props.str(PropId::Popover).is_none()
-                    && style::effective_overflow(n) == (Overflow::Visible, Overflow::Visible)
+                    && emits_document_extent(style::effective_overflow(n))
             })
             .map(|n| (n.id, document_extent(&n, kernel)))
             .collect();
-        for (id, (w, h)) in extents {
-            let c = (0.0, 0.0, w, h);
+        for (id, [x0, y0, x1, y1]) in extents {
+            let c = (x0, y0, x1 - x0, y1 - y0);
             let m = self.mirror.entry(id).or_default();
             if self.layout_withheld || m.content != Some(c) {
                 m.content = Some(c);
@@ -788,44 +798,6 @@ pub(super) fn published_content_box(
             padding: Some(padding),
         },
     )
-}
-
-/// What a root that does not clip adds to the document: its border box and
-/// every laid-out box below it, down to a box that clips or scrolls (whose
-/// own box counts, not what it holds), as a browser's viewport scrolls the
-/// root element's overflow (CSS Overflow 3 §2.2). The root's end padding is
-/// not added: the viewport is the scroll container, not the root. A box in
-/// another containing block, the top layer, an `svg`'s inside and the head
-/// are elsewhere. Scaled descendants include their transformed overflow and
-/// original border boxes. The presenter projects the root's own transform.
-pub(super) fn document_extent(root: &NodeRef<'_>, kernel: &Kernel) -> (f32, f32) {
-    if let Some(size) = scaled_content(root, kernel, false) {
-        return size;
-    }
-    let (x0, y0) = (root.frame.x, root.frame.y);
-    let (mut w, mut h) = (root.frame.width, root.frame.height);
-    let mut below = root.children();
-    while let Some(id) = below.pop() {
-        let Some(c) = kernel.node(id) else { continue };
-        let elsewhere = kernel.host_block(id).is_some()
-            || c.fixed_containing_block() == Some(exact_kernel::FixedContainingBlock::Viewport)
-            || c.node_type.is_svg_element()
-            || c.node_type.is_metadata()
-            || c.props.str(PropId::SemanticTag) == Some("dialog")
-            || c.props.str(PropId::Popover).is_some();
-        if elsewhere {
-            continue;
-        }
-        // An empty box adds nothing, as Chromium's rectangle union skips one; what it holds may.
-        if c.frame.width > 0.0 && c.frame.height > 0.0 {
-            w = w.max(c.frame.x - x0 + c.frame.width);
-            h = h.max(c.frame.y - y0 + c.frame.height);
-        }
-        if style::effective_overflow(&c) == (Overflow::Visible, Overflow::Visible) {
-            below.extend(c.children());
-        }
-    }
-    (w, h)
 }
 
 #[cfg(test)]

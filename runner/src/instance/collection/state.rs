@@ -18,8 +18,14 @@ impl ListState for Collection {
     fn contains(&self, view: ViewId) -> bool {
         Collection::contains(self, view)
     }
-    fn row_by_wrapper(&self, view: ViewId) -> Option<(&Frame, &[Child])> {
-        Collection::row_by_wrapper(self, view).map(|row| (&row.frame, row.roots.as_slice()))
+    fn row_by_wrapper(&self, view: ViewId) -> Option<(RegionsId, &Frame, &[Child])> {
+        Collection::row_by_wrapper(self, view)
+            .map(|row| (self.region, &row.frame, row.roots.as_slice()))
+    }
+    fn row_at(&self, region: RegionsId, pos: usize) -> Option<Option<(ViewId, &[Child])>> {
+        let m = (self.region == region).then_some(self.mounted.as_slice())?;
+        let i = m.binary_search_by_key(&pos, |r| r.position).ok();
+        Some(i.map(|i| (m[i].wrapper, &m[i].row.roots[..])))
     }
     fn site(&self, view: ViewId, path: &mut Vec<InstanceStep>) -> Option<(NodesId, u32)> {
         Collection::site(self, view, path)

@@ -35,6 +35,8 @@ package struct RegionTextRun: Sendable {
     package let inlineEnd: CGFloat
     package let cloneEdges: InlineCloneEdges
     package let color: CGColor
+    /// CSS `visibility: hidden` / `collapse` on this run (`Run.hidden`).
+    package let hidden: Bool
     /// `Run.fixedInk`: its colour is one its author fixed.
     package let fixedInk: Bool
     package let underline: Bool
@@ -112,6 +114,7 @@ package final class RegionTextSource: Sendable {
                                  letterSpacing: run.letterSpacing, inlineStart: run.inlineStart, inlineEnd: run.inlineEnd,
                                  cloneEdges: run.cloneEdges,
                                  color: TextEngine.color(run.color ?? spec.color).cgColor,
+                                 hidden: run.hidden,
                                  fixedInk: run.fixedInk && run.color != nil,
                                  underline: nativeUnderline,
                                  strike: nativeStrike,
@@ -182,7 +185,7 @@ package final class RegionTextSource: Sendable {
 
     package func link(at index: Int) -> String? {
         guard let run = runs(overlapping: NSRange(location: index, length: 1)).first,
-              !run.href.isEmpty else { return nil }
+              !run.hidden, !run.href.isEmpty else { return nil }
         return run.href
     }
 
@@ -199,6 +202,7 @@ package final class RegionTextSource: Sendable {
             if let icon = run.icon { attributes[.exactAtomIcon] = icon }
             if let background = run.background { attributes[.exactBackground] = background }
             if run.letterSpacing != 0 { attributes[.kern] = run.letterSpacing }
+            if run.hidden { attributes[.exactHidden] = true }
             if run.fixedInk { attributes[.exactFixedInk] = true }
             if run.icon == nil, run.underline { attributes[.underlineStyle] = NSUnderlineStyle.single.rawValue }
             if run.icon == nil, run.strike { attributes[.strikethroughStyle] = NSUnderlineStyle.single.rawValue }

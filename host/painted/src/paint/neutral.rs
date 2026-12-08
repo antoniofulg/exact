@@ -7,7 +7,8 @@
 use super::look::{self, fade, role};
 use super::{border, Backend, Rect4, Shape};
 use exact_kernel::generated::metric;
-use exact_kernel::{Direction, NodeRef, PropId, StyleId};
+use exact_kernel::style::sides::FAMILIES;
+use exact_kernel::{BorderStyle, Dimension, Direction, NodeRef, PropId, StyleId};
 use tiny_skia::Transform;
 
 /// A control's font size: what the look's `em` lengths are of.
@@ -278,19 +279,10 @@ fn field_ground(own: &str, dark: bool) -> [u8; 4] {
     }
 }
 
-/// What a field draws under its text: the field's ground inside the
-/// control's line, with a control's corners. Disabled, the raised ground
-/// inside a divider; marked invalid, the line is the red.
-pub(super) fn field(
-    backend: &mut dyn Backend,
-    node: &NodeRef<'_>,
-    rect: Rect4,
-    ts: Transform,
-    dark: bool,
-) -> Shape {
-    let em = em(node);
-    let shape = Shape::new(rect, [look::px(metric::CONTROL_RADIUS, em); 4]);
-    let (ground, line) = if disabled(node) {
+/// A field's ground and line: disabled, the raised ground inside a
+/// divider; marked invalid, the line is the red.
+fn field_paint(node: &NodeRef<'_>, dark: bool) -> ([u8; 4], [u8; 4]) {
+    if disabled(node) {
         (
             field_ground("-exact-secondary-background", dark),
             role("-exact-separator", dark),
@@ -299,20 +291,72 @@ pub(super) fn field(
         (field_ground(GROUND, dark), role("-exact-system-red", dark))
     } else {
         (field_ground(GROUND, dark), look::line(dark))
-    };
-    // A ground the author wrote (a class's included) is painted under the
-    // chrome already, as the web's inline row beats its sheet.
-    if !node.style.written.has(StyleId::BackgroundColor) {
-        backend.fill(&shape, ground, ts);
     }
-    edge(
-        backend,
-        &shape,
-        look::px(metric::CONTROL_LINE, em),
-        line,
-        ts,
-    );
-    shape
+}
+
+impl super::BoxPaint {
+    /// A native field ([`super::control::neutral_field`]) under its author's
+    /// rows, as the web's sheet draws it (`host/web/index.html`, "Fields and
+    /// `select`"): a control's corners, the field's ground and solid sides in
+    /// its line's colour, each longhand the author writes winning. It comes
+    /// before the field's looks, which recolour a side as they do a border.
+    pub(super) fn field_sheet(mut self, node: &NodeRef<'_>, dark: bool) -> Self {
+        if !super::control::neutral_field(node) {
+            return self;
+        }
+        let (s, (ground, line)) = (node.style, field_paint(node, dark));
+        let radius = Dimension::Points(look::px(metric::CONTROL_RADIUS, em(node)));
+        let authored = s.border_colors(node.computed_row(StyleId::TextColor, |s| s.text_color));
+        // `FAMILIES` 3, 4 and 8: border styles and colours, and corner radii.
+        for side in 0..4 {
+            let written = |family: usize| s.written.has(FAMILIES[family][side]);
+            if !written(8) {
+                self.radii[side] = radius.clone();
+            }
+            if !written(3) {
+                self.styles[side] = BorderStyle::Solid;
+            }
+            self.colors[side] = match written(4) {
+                true => super::rgba(authored[side].resolve(dark)),
+                false => line,
+            };
+        }
+        if !s.written.has(StyleId::BackgroundColor) {
+            self.background = ground;
+        }
+        self
+    }
+
+    /// The box painted, a native field's sides at their own widths: the
+    /// author's, none where the style is `none` or `hidden`, else the line's.
+    /// The line is within the field's layout size (`presenter/control.rs`),
+    /// so only painting takes these widths, never the box's geometry.
+    pub(super) fn paint_field(
+        &mut self,
+        node: &NodeRef<'_>,
+        backend: &mut dyn Backend,
+        geometry: &super::BoxGeometry,
+        ts: Transform,
+    ) {
+        let layout = self.widths;
+        if super::control::neutral_field(node) {
+            let s = node.style;
+            let own = [
+                s.border_width_top,
+                s.border_width_right,
+                s.border_width_bottom,
+                s.border_width_left,
+            ];
+            let line = look::px(metric::CONTROL_LINE, em(node));
+            self.widths = std::array::from_fn(|side| match self.styles[side] {
+                BorderStyle::None | BorderStyle::Hidden => 0.0,
+                _ if s.written.has(FAMILIES[2][side]) => own[side].max(0.0), // border widths
+                _ => line,
+            });
+        }
+        self.paint(backend, geometry, ts);
+        self.widths = layout;
+    }
 }
 
 /// A field's ink: the design's FieldText (the label's where it doesn't

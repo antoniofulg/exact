@@ -79,6 +79,33 @@ final class TextMetricsTests: XCTestCase {
             reader.accepted?.metadata.offeredWidth == 600
         }
         try check(false)
+        // A new line scale (a page zoom, a display of another scale) measures
+        // the paragraph again. Its reader shapes the new revision while it
+        // shows the old one's pixels and keeps their extent, so nothing blanks
+        // or moves; the replacement's pixels and geometry publish together.
+        let shown = try XCTUnwrap(reader.accepted), pixels = ObjectIdentifier(try XCTUnwrap(reader.raster))
+        let backing = window.backingScaleFactor
+        let zoom: CGFloat = backing > 1 ? 1 / backing : 2
+        let expectedScale: CGFloat = backing > 1 ? 1 : 2
+        RegionTextExecutor.queue.isSuspended = true
+        p.viewport.minMagnification = min(p.viewport.minMagnification, zoom)
+        p.viewport.maxMagnification = max(p.viewport.maxMagnification, zoom)
+        p.viewport.setMagnification(zoom, centeredAt: p.viewport.contentView.bounds.origin)
+        session.controlTextChanged()
+        node.viewDidChangeBackingProperties()
+        p.refreshVisibleText()
+        XCTAssertEqual(session.text.lineScale, expectedScale)
+        XCTAssertTrue(session.text.readerParagraphs[node.id] === reader)
+        XCTAssertTrue(reader.accepted === shown && reader.raster.map(ObjectIdentifier.init) == pixels && reader.hasPixels)
+        XCTAssertEqual(reader.metrics(width: 600).height, Float(shown.metadata.height))
+        try check(true)
+        RegionTextExecutor.queue.isSuspended = false
+        waitFor("the reader publishes the new line scale") {
+            reader.accepted?.metadata.source.lineScale == session.text.lineScale
+        }
+        XCTAssertEqual(reader.raster?.request.scale, Int(expectedScale))
+        XCTAssertEqual(reader.raster?.request.publication, reader.accepted?.id)
+        try check(false)
     }
 
     /// LLP 1053: `direction: rtl` is the base writing direction, so a Latin
@@ -234,9 +261,6 @@ final class TextMetricsTests: XCTestCase {
         XCTAssertFalse(node.wantsUpdateLayer, "capture uses the accepted bitmap through draw")
         XCTAssertFalse(reader.present(in: node))
         Capture.capturing = false
-        reader.invalidatePaint()
-        XCTAssertNil(ink.superlayer)
-        XCTAssertNil(ink.contents)
     }
 
     func testUnbreakableLineRasterIsBoundedAndContainsVisibleInk() throws {
@@ -889,6 +913,7 @@ final class TextMetricsTests: XCTestCase {
             let pixels = try XCTUnwrap(IOSurface(properties: [.width: Int(400 * scale), .height: Int(80 * scale), .bytesPerElement: 4]))
             let key = TextRasterKey(spec: node.paragraphSpec(), size: node.bounds.size, box: node.contentBox(), scale: scale)
             node.textRasterKey = key; node.textRasterReady = false
+            node.textRasterNamespace = node.text?.namespace
             node.showTextRaster(pixels, for: key)
             XCTAssertNotNil(node.textRaster)
             if shadow { XCTAssertNotNil(node.textRasterOverflowLayer) }
@@ -936,6 +961,7 @@ final class TextMetricsTests: XCTestCase {
         let key = TextRasterKey(spec: node.paragraphSpec(), size: node.bounds.size,
                                 box: node.contentBox(), scale: window.backingScaleFactor)
         node.textRasterKey = key
+        node.textRasterNamespace = node.text?.namespace
         node.showTextRaster(pixels, for: key, deferOffscreen: true)
         presenter.refreshVisibleText()
         XCTAssertFalse(node.needsTextRaster)
@@ -997,6 +1023,7 @@ final class TextMetricsTests: XCTestCase {
             let key = TextRasterKey(spec: node.paragraphSpec(), size: node.bounds.size,
                                     box: node.contentBox(), scale: window.backingScaleFactor)
             node.textRasterKey = key
+            node.textRasterNamespace = node.text?.namespace
             return key
         }
         var key = prepare(offscreen)

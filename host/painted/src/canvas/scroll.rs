@@ -130,7 +130,10 @@ impl Painted {
         scale: f32,
         reader_only: bool,
     ) -> Option<Vec<u32>> {
-        if p.reader_selection_active() || (reader_only && !p.reader_moves_stand()) {
+        if p.reader_selection_active()
+            || (p.hover_point().is_some() && !p.held_down())
+            || (reader_only && !p.reader_moves_stand())
+        {
             return None;
         }
         p.scroll_timelines();
@@ -162,12 +165,14 @@ impl Painted {
 impl<D: DataSource + Default> CanvasHost<D> {
     /// What is under a point of the view (pixels), for the reader to decide
     /// what a drag from there is: the scrollers, innermost first, and the
-    /// axes the presenter's own gestures claim
+    /// physical scroll directions the presenter's gestures claim
     /// ([`crate::presenter::Presenter::reader_under`] has the words); then
     /// the module under it (thirteen words), and each of those scrollers'
     /// snap ([`crate::presenter::Presenter::reader_snaps`]).
-    pub fn under(&mut self, x: f32, y: f32) -> Vec<i32> {
-        let mut words = self.p.reader_under_and_module(x, y, self.scale);
+    pub fn under(&mut self, x: f32, y: f32, tool: i32) -> Vec<i32> {
+        let mut words =
+            self.p
+                .reader_under_and_module(x, y, self.scale, super::input::pointer_kind(tool));
         let ids: Vec<_> = (0..words[1] as usize)
             .map(|k| words[3 + 11 * k] as exact_kernel::ViewId)
             .collect();
@@ -196,13 +201,15 @@ impl<D: DataSource + Default> CanvasHost<D> {
 
     /// The native drag's sheet position and release velocity, in window pixels.
     pub fn sheet_drag(&mut self, index: u32, generation: u32, top: f32, release: Option<f32>) {
-        let now = self.now();
-        self.p.reader_sheet_drag(
-            exact_kernel::NodeKey { index, generation },
-            top / self.scale,
-            release.map(|velocity| velocity / self.scale),
-            now,
-        );
+        let (now, scale) = (self.now(), self.scale);
+        self.p.person(now, |p| {
+            p.reader_sheet_drag(
+                exact_kernel::NodeKey { index, generation },
+                top / scale,
+                release.map(|velocity| velocity / scale),
+                now,
+            );
+        });
     }
 
     /// The reader moved scroller `id` by (`dx`, `dy`) pixels, knowing
@@ -213,7 +220,9 @@ impl<D: DataSource + Default> CanvasHost<D> {
         let s = self.scale;
         self.p.hold_collections(self.prefetching);
         let at = self.now();
-        let went = self.p.reader_sample_at(id, (dx / s, dy / s), rev, at);
+        let went = self
+            .p
+            .person(at, |p| p.reader_sample_at(id, (dx / s, dy / s), rev, at));
         self.p.hold_collections(false);
         let Some((_, down)) = went else {
             return;
@@ -232,9 +241,12 @@ impl<D: DataSource + Default> CanvasHost<D> {
     /// The reader's finger began dragging scroller `id`: its
     /// `scrolldragstart` ([`crate::presenter::Presenter::reader_drag_began`]).
     pub fn drag_began(&mut self, id: u32) {
-        if let Some(error) = self.p.reader_drag_began(id) {
-            self.p.host_mut().log(error);
-        }
+        let now = self.now();
+        self.p.person(now, |p| {
+            if let Some(error) = p.reader_drag_began(id) {
+                p.host_mut().log(error);
+            }
+        });
     }
 
     /// The finger let go of scroller `id`: the platform's velocity
@@ -249,12 +261,14 @@ impl<D: DataSource + Default> CanvasHost<D> {
         rest: Option<(f32, f32)>,
         flings: bool,
     ) {
-        let s = self.scale;
+        let (now, s) = (self.now(), self.scale);
         let velocity = ((vx / s) as f64, (vy / s) as f64);
         let rest = rest.map(|(x, y)| (x / s, y / s));
-        if let Some(error) = self.p.reader_drag_ended(id, velocity, rest, flings) {
-            self.p.host_mut().log(error);
-        }
+        self.p.person(now, |p| {
+            if let Some(error) = p.reader_drag_ended(id, velocity, rest, flings) {
+                p.host_mut().log(error);
+            }
+        });
     }
 
     /// The fling the reader threw from its drag of scroller `id` stopped
@@ -266,42 +280,45 @@ impl<D: DataSource + Default> CanvasHost<D> {
     /// The reader's pull to refresh of scroller `id` was let go past its
     /// threshold ([`crate::presenter::Presenter::reader_refresh`]).
     pub fn refresh(&mut self, id: u32) {
-        if let Some(error) = self.p.reader_refresh(id) {
-            self.p.host_mut().log(error);
-        }
+        let now = self.now();
+        self.p.person(now, |p| {
+            if let Some(error) = p.reader_refresh(id) {
+                p.host_mut().log(error);
+            }
+        });
     }
 
     /// The reader's pinch of zoomable scroller `id` (LLP 1057.001.000 §5):
     /// `phase` 0 began, 1 scaled by `factor` while its focal point moved
     /// from `from` to `to`, 2 ended; in pixels.
     pub fn zoom(&mut self, id: u32, phase: i32, factor: f32, from: (f32, f32), to: (f32, f32)) {
-        let s = self.scale;
-        match phase {
-            0 => self.p.zoom_pinch_began(id),
-            1 => self
-                .p
-                .zoom_pinched(id, factor, (from.0 / s, from.1 / s), (to.0 / s, to.1 / s)),
-            _ => self.p.zoom_pinch_ended(id),
-        }
+        let (now, s) = (self.now(), self.scale);
+        self.p.person(now, |p| match phase {
+            0 => p.zoom_pinch_began(id),
+            1 => p.zoom_pinched(id, factor, (from.0 / s, from.1 / s), (to.0 / s, to.1 / s)),
+            _ => p.zoom_pinch_ended(id),
+        });
     }
 
     /// The reader's double tap at (`x`, `y`) pixels: `phase` 0 its second
     /// tap came down, 1 it lifted ([`crate::presenter::Presenter::zoom_tap_down`],
     /// [`crate::presenter::Presenter::zoom_double_tap`]).
     pub fn zoom_tap(&mut self, phase: i32, x: f32, y: f32) {
-        let at = (x / self.scale, y / self.scale);
-        if phase == 0 {
-            self.p.zoom_tap_down(at);
-        } else {
-            self.p.zoom_double_tap(at);
-        }
+        let (now, at) = (self.now(), (x / self.scale, y / self.scale));
+        self.p.person(now, |p| {
+            if phase == 0 {
+                p.zoom_tap_down(at);
+            } else {
+                p.zoom_double_tap(at);
+            }
+        });
     }
 
     /// A wheel with `ctrl` held at (`x`, `y`) pixels, `dy` points toward
     /// the end: a trackpad's or a mouse's pinch, about the pointer.
     pub fn zoom_wheel(&mut self, x: f32, y: f32, dy: f32) {
-        let s = self.scale;
-        self.p.wheel_zoom(x / s, y / s, dy);
+        let (now, s) = (self.now(), self.scale);
+        self.p.person(now, |p| p.wheel_zoom(x / s, y / s, dy));
     }
 
     /// The delivered recording's scale followed by the scroller statement
@@ -398,6 +415,10 @@ pub(super) fn encode_groups(groups: &[(ViewId, (f32, f32))]) -> Option<Vec<i32>>
             .collect()
     })
 }
+
+#[cfg(test)]
+#[path = "scroll_anchor_tests.rs"]
+mod anchor_tests;
 
 #[cfg(test)]
 #[path = "scroll_timeline_tests.rs"]
@@ -605,11 +626,11 @@ component App
         p.tap(toggle).unwrap();
         let mut ops = paint(&mut p);
         assert!(!layer::ALIVE.with(|a| a.borrow().is_empty()));
-        tracks.send(&p, 0, &mut ops);
+        tracks.send(&p, 0, &[], &mut ops);
         p.tap(toggle).unwrap();
         let mut ops = paint(&mut p);
         assert!(layer::ALIVE.with(|a| a.borrow().is_empty()));
-        tracks.send(&p, 0, &mut ops);
+        tracks.send(&p, 0, &[], &mut ops);
         let epoch = p.host().lowered_epoch();
         assert!(epoch > 0);
 
@@ -618,7 +639,7 @@ component App
         paint(&mut p);
         assert!(layer::ALIVE.with(|a| a.borrow().is_empty()));
         let mut tracks = Vec::new();
-        adopted.send(&p, 0, &mut tracks);
+        adopted.send(&p, 0, &[], &mut tracks);
         assert!(tracks.is_empty());
         assert_eq!(adopted.epoch, epoch);
     }
@@ -1363,5 +1384,104 @@ component App
         }
         assert_eq!(tops, [0., 53., 107., 160.]);
         assert_eq!(heights, [53., 54., 53., 53.]);
+    }
+
+    #[test]
+    fn a_held_part_prevents_shift_without_paint_before_display_and_off_margin() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::Duration;
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let dir = std::env::temp_dir().join(format!(
+            "exact-scroll-part-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = tiny_skia::Pixmap::new(4000, 3000)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        std::fs::write(dir.join("photo.png"), bytes).unwrap();
+        let source = r#"component App
+  state width = 2048
+  state height = 1536
+  action zoom
+    width = 6400
+    height = 4800
+  view
+    scroll testId="stage" width=1280 height=800 press=zoom
+      image "photo.png" testId="photo" width=width height=height flex-shrink=0 object-fit="contain"
+"#;
+        let (mut p, error) = Presenter::boot_with(
+            &crate::test_plan(source),
+            (),
+            (1280., 800.),
+            1.,
+            dir.clone(),
+            PainterChoice::Canvas,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        // Settle the ordinary 2,048 px decode first with no part requested.
+        for _ in 0..3 {
+            paint(&mut p);
+            p.wait_images(Duration::from_secs(30));
+        }
+        let stage = named(&p, "stage");
+        let photo = named(&p, "photo");
+        assert!(p.images_mut().bitmaps.contains_key(&photo) && !p.images_mut().has_parts());
+        // Zoom to 4× and paint Frame 1: Frame 1 paints the ordinary 2,048 px decode while
+        // its post-paint sync queues the 4,000 px part (`v.sharp.held` is still `None`).
+        p.tap(stage).unwrap();
+        paint(&mut p);
+        assert!(p.images_mut().has_parts() && !p.images_mut().shows_part());
+        let mut painted =
+            Painted::capture(&p).expect("Frame 1 painted ordinary while part decodes");
+        // Wait until the 4,000 px part reaches Ready, then take it in poll_images (before paint).
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            let seq = p.images_mut().session().session_sequence();
+            if p.images_mut().stats().ready > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "4,000 px part did not finish decoding"
+            );
+            p.images_mut()
+                .session()
+                .wait_session_since(seq, Duration::from_millis(50));
+        }
+        p.poll_images();
+        assert!(p.dirty() && !p.images_mut().shows_part());
+        assert!(
+            painted.shift(&mut p, None, 1., false).is_none(),
+            "shift must return None once poll_images holds a newly decoded part"
+        );
+        assert!(
+            p.dirty(),
+            "shift must not clear dirty before display_frame paints the held part"
+        );
+        assert!(
+            Painted::capture(&p).is_none(),
+            "capture must refuse while a held part awaits show_parts"
+        );
+        // Painting Frame 2 now displays the sharp 4,000 px part.
+        paint(&mut p);
+        assert!(
+            p.images_mut().shows_part() && !p.images_mut().bitmaps[&photo].crop().whole(),
+            "Frame 2 must paint the decoded sharp part"
+        );
+        // Simulate an off-margin fallback to ordinary while the part remains held:
+        // `capture` and `shift` must still return None so scrolling back repaints the part.
+        let empty = exact_kernel::Kernel::with_monospace();
+        let walk = crate::paint::reveal_walk::RevealWalk::default();
+        p.images_mut()
+            .show_parts(&empty, &walk, (1280., 800.), |_| false);
+        assert!(!p.images_mut().shows_part() && p.images_mut().has_parts());
+        assert!(Painted::capture(&p).is_none());
+        assert!(painted.shift(&mut p, None, 1., false).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

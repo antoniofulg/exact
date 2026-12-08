@@ -1,6 +1,6 @@
 // The request headers that choose a representation (Accept-Encoding, RFC 9110 §12.5.3;
 // If-None-Match, §13.1.2) and the encoded variants `serve` keeps of a response body.
-import { brotliCompress, constants as zlib, gzip } from 'node:zlib';
+import { brotliCompress, brotliCompressSync, constants as zlib, gzip, gzipSync } from 'node:zlib';
 import { createHash } from 'node:crypto';
 
 // Compressed representations for the production server (`serve.mjs` itself;
@@ -62,6 +62,20 @@ export const isDevAsset = route => /^\/(assets|deck)\//.test(route) && !/\.html?
 export function byteRange(req) {
   const range = req.method !== 'HEAD' && !req.headers['if-range'] && /^bytes=(\d*)-(\d*)$/.exec(req.headers.range ?? '');
   return range && (range[1] || range[2]) ? range : null;
+}
+
+// A request URL changes a prebuilt page's link destinations. Encode those bytes
+// once for the visit so tracking queries cannot fill the static cache.
+export function fileEncoding(req, compression, digest, body, visit) {
+  if (!compression) return null;
+  const accepted = byteRange(req) ? null : acceptedEncodings(req.headers['accept-encoding']);
+  if (!visit) void compression.warm(digest, body);
+  return ['br', 'gzip'].find(name => accepted?.has(name) && (visit || compression.get(digest, name)));
+}
+
+export function compressPage(body, encoding) {
+  if (encoding === 'br') return brotliCompressSync(body, { params: { [zlib.BROTLI_PARAM_QUALITY]: 5 } });
+  return encoding === 'gzip' ? gzipSync(body) : body;
 }
 
 /** Serve a dev-server response: author assets get `ETag` + `Cache-Control: no-cache` with `304` on `If-None-Match`

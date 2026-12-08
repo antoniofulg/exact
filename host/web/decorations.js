@@ -89,9 +89,12 @@ export function install(textarea, log = () => {}) {
     delete textarea.exactDecorations;
   }
   const options = { signal: stop.signal };
-  textarea.addEventListener('input', () => { if (!composing) sync(); }, options);
+  // A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+  // (Chromium), which hears its composing edits and no start; the field it left composes no more.
+  textarea.addEventListener('input', e => { if (e.isComposing) composing = true; else if (!composing) sync(); }, options);
   textarea.addEventListener('compositionstart', () => { composing = true; }, options);
   textarea.addEventListener('compositionend', () => { composing = false; sync(); }, options);
+  textarea.addEventListener('blur', () => { if (composing) { composing = false; sync(); } }, options);
   const observer = new MutationObserver(sync);
   observer.observe(textarea, { attributes: true, attributeFilter: ['data-decorations', 'data-decoration-styles'] });
   sync();

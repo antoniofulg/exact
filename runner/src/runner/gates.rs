@@ -32,7 +32,7 @@ struct DeadlineInputs {
     waits: WaitKinds,
     takeover: Option<f64>,
     stopped: bool,
-    other: [Option<f64>; 18],
+    other: [Option<f64>; 19],
 }
 
 impl<D: DataSource> Runner<D> {
@@ -82,33 +82,16 @@ impl<D: DataSource> Runner<D> {
         let audio = self.seams.audio;
         audio.sequence_step(self)?;
         let mut seen = Vec::new();
-        for (i, row) in self.plan.timers.iter().enumerate() {
+        for i in 0..self.plan.timers.len() {
+            let row = &self.plan.timers[i];
             if row.owner.is_some() || (!row.gated && !row.keyed) {
                 continue;
             }
-            let on = self
-                .eval(row.gate, &[], &[])
-                .map_err(|e| e.evaluated(|| format!("task {:?} gate", self.plan.str(row.name))))?
-                == Value::Bool(true);
-            let key = if row.keyed && on {
-                let value = self.eval(row.key, &[], &[]).map_err(|e| {
-                    e.evaluated(|| format!("task {:?} key", self.plan.str(row.name)))
-                })?;
-                match crate::instance::key_text(&value) {
-                    Some(k) => Some(k),
-                    None => {
-                        return Err(RunnerError::TaskKey {
-                            task: self.plan.str(row.name).to_string(),
-                        })
-                    }
-                }
-            } else {
-                None
-            };
-            seen.push((i, on, key));
+            let (on, key, delay) = self.task_gate(i, &[])?;
+            seen.push((i, on, key, delay));
         }
-        for (i, on, key) in seen {
-            self.arm_task(i, on, key);
+        for (i, on, key, delay) in seen {
+            self.arm_task(i, on, key, delay);
         }
         Ok(())
     }
@@ -185,7 +168,7 @@ impl<D: DataSource> Runner<D> {
         due
     }
 
-    fn timer_deadline(&self, stopped: bool, other: [Option<f64>; 18]) -> Option<f64> {
+    fn timer_deadline(&self, stopped: bool, other: [Option<f64>; 19]) -> Option<f64> {
         self.timers
             .iter()
             .enumerate()
@@ -237,11 +220,13 @@ impl<D: DataSource> Runner<D> {
             .reduce(f64::min)
     }
 
-    fn other_timer_inputs(&self) -> [Option<f64>; 18] {
+    fn other_timer_inputs(&self) -> [Option<f64>; 19] {
         [
             self.wake_due(),
             // An input held behind a change action's receipt (`inputs.rs`).
             self.held_input_due(),
+            // A scripted source refresh buffered by `answerSource` (`time.rs`).
+            self.announced.has_source().then_some(self.now_ms),
             self.call_due(),
             self.presence_due_ms(),
             // A resource a turn over its budget refused, asked again (`overrun.rs`).

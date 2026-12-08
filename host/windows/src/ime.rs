@@ -93,6 +93,13 @@ impl InputMethod {
                     presenter.ime_begin(target);
                 }
             }
+            // An empty preedit clears an open composition and begins none:
+            // Winit sends one after a result and before a commit.
+            Ime::Preedit(text, cursor) if text.is_empty() => {
+                if self.session.is_some() {
+                    presenter.ime_preedit(&text, cursor);
+                }
+            }
             Ime::Preedit(text, cursor) => {
                 if self
                     .session

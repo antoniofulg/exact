@@ -105,6 +105,12 @@ fn each_refused_form_names_an_edit_that_compiles() {
             "a < b",
         ),
         (
+            "s.normalize(\"NFD\")",
+            "syntax-method-call",
+            "`foldAccents(s)`",
+            "foldAccents(s)",
+        ),
+        (
             "String(n)",
             "type-refused-idiom",
             "`x.toString()`",

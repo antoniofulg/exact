@@ -25,8 +25,8 @@ extension TextEngine {
     /// (`text-align-last: auto`). Indices stay the source's, so hit testing,
     /// selection and later layouts read the same ranges. The reader diary
     /// found both missing only on Apple.
-    package static func finishedLine(_ line: CTLine, source: NSAttributedString, range: CFRange, justify width: Double?) -> CTLine {
-        let line = placingRooms(inkedSoftHyphen(line, source: source, range: range), source: source, range: range)
+    package static func finishedLine(_ line: CTLine, source: NSAttributedString, range: CFRange, justify width: Double?, offset: Double = 0) -> CTLine {
+        let line = placingRooms(inkedSoftHyphen(line, source: source, range: range, offset: offset), source: source, range: range)
         return width.map { justified(line, source: source, range: range, width: $0) } ?? line
     }
 
@@ -38,24 +38,71 @@ extension TextEngine {
     /// (rule 4). §8.2 counts conditionally hanging spaces in a max-content
     /// size, so a `pre-wrap` "Say " is as wide as "Say" and its space, as
     /// Chrome measures it. `pre`'s (4) count.
-    package static func uncountedTrailingWidth(_ line: CTLine, whiteSpace: Int, source: NSAttributedString, room: CGFloat) -> CGFloat {
+    package static func uncountedTrailingWidth(_ line: CTLine, whiteSpace: Int, source: NSAttributedString, room: CGFloat,
+                                             keepsZeroWidth: ((Int) -> Bool)? = nil) -> CGFloat {
         // The start room of a run the next line starts with (`exactBreakRoom`),
         // less the room drawn left of its glyphs, which it counts (`leftRoom`).
         let range = CTLineGetStringRange(line)
-        return trailingSpaces(line, whiteSpace: whiteSpace, source: source, room: room)
+        return trailingSpaces(line, whiteSpace: whiteSpace, source: source, room: room, keepsZeroWidth: keepsZeroWidth)
             + breakRoom(endingAt: range.location + range.length, in: source) - leftRoom(line)
     }
 
-    private static func trailingSpaces(_ line: CTLine, whiteSpace: Int, source: NSAttributedString, room: CGFloat) -> CGFloat {
+    private static func trailingSpaces(_ line: CTLine, whiteSpace: Int, source: NSAttributedString, room: CGFloat,
+                                       keepsZeroWidth: ((Int) -> Bool)? = nil) -> CGFloat {
         if whiteSpace == 4 { return 0 }
-        let trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(line))
-        guard whiteSpace == 1 else { return trailing }
+        var trailing = CGFloat(CTLineGetTrailingWhitespaceWidth(line))
+        if trailing == 0 { return 0 }
         let range = CTLineGetStringRange(line), end = range.location + range.length, text = source.string as NSString
+        // An edge-bearing U+200B has no glyph in CoreText, so CoreText's
+        // trailing-whitespace scan can cross it into a space before it. Only
+        // glyphs strictly after that U+200B hang at the line's end.
+        if end > range.location, end <= text.length {
+            var i = end
+            while i > range.location {
+                let ch = text.character(at: i - 1)
+                if forcedBreak(ch) || hangingSpace(ch) { i -= 1; continue }
+                if ch == 0x200B {
+                    let kept = keepsZeroWidth?(i - 1) ?? (
+                        (source.attribute(.exactRoomRun, at: i - 1, effectiveRange: nil) as? InlineRoomRun)
+                            .map { hasOwnEdge($0, at: i - 1, length: text.length) } ?? false
+                    )
+                    if kept {
+                        trailing = min(trailing, trailingGlyphWidth(line, from: i))
+                        break
+                    }
+                    i -= 1; continue
+                }
+                break
+            }
+        }
+        guard whiteSpace == 1 else { return trailing }
         guard end > 0, end <= text.length else { return trailing }
         if end < text.length {
             guard let last = Unicode.Scalar(text.character(at: end - 1)), CharacterSet.newlines.contains(last) else { return trailing }
         }
         return min(trailing, max(0, CGFloat(CTLineGetTypographicBounds(line, nil, nil, nil)) - room))
+    }
+
+    private static func trailingGlyphWidth(_ line: CTLine, from cut: Int) -> CGFloat {
+        var width: CGFloat = 0
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let count = CTRunGetGlyphCount(run)
+            guard count > 0 else { continue }
+            var indices = [CFIndex](repeating: 0, count: count)
+            var advances = [CGSize](repeating: .zero, count: count)
+            CTRunGetStringIndices(run, CFRange(), &indices)
+            CTRunGetAdvances(run, CFRange(), &advances)
+            for k in 0..<count where indices[k] >= cut { width += advances[k].width }
+        }
+        return width
+    }
+
+    private static func hasOwnEdge(_ run: InlineRoomRun, at i: Int, length: Int) -> Bool {
+        if run.start != 0 && run.range.location == i { return true }
+        if run.end != 0 && NSMaxRange(run.range) == i + 1 { return true }
+        guard !run.clone.isEmpty else { return false }
+        if i > 0, (i == run.range.location ? run.clone.joinStart : run.clone.start) != 0 { return true }
+        return i + 1 < length && (i + 1 == NSMaxRange(run.range) ? run.clone.joinEnd : run.clone.end) != 0
     }
 
     /// The part of a line's trailing white space that its width counts
@@ -64,7 +111,7 @@ extension TextEngine {
         max(0, CGFloat(CTLineGetTrailingWhitespaceWidth(line)) - trailingSpaces(line, whiteSpace: whiteSpace, source: source, room: room))
     }
 
-    package static func inkedSoftHyphen(_ line: CTLine, source: NSAttributedString, range: CFRange) -> CTLine {
+    package static func inkedSoftHyphen(_ line: CTLine, source: NSAttributedString, range: CFRange, offset: Double = 0) -> CTLine {
         let end = range.location + range.length
         guard range.length > 0, end <= source.length,
               (source.string as NSString).character(at: end - 1) == 0xAD else { return line }
@@ -72,7 +119,8 @@ extension TextEngine {
         // SHY becomes ink (the exclusion path's rule, TextFlow).
         let visible = NSMutableAttributedString(attributedString: source.attributedSubstring(from: NSRange(location: 0, length: end)))
         visible.replaceCharacters(in: NSRange(location: end - 1, length: 1), with: "-")
-        return CTTypesetterCreateLine(CTTypesetterCreateWithAttributedString(visible), range)
+        let typesetter = CTTypesetterCreateWithAttributedString(visible)
+        return offset != 0 ? CTTypesetterCreateLineWithOffset(typesetter, range, offset) : CTTypesetterCreateLine(typesetter, range)
     }
 
     package static func justified(_ line: CTLine, source: NSAttributedString, range: CFRange, width: Double) -> CTLine {
@@ -220,6 +268,21 @@ extension TextEngine {
     }
 }
 
+/// One styled run: what changes glyph metrics.
+extension Run {
+    /// This run at `scale` of its size, in the kernel's f32 arithmetic
+    /// (`TextStyle::scaled`, LLP 1116.001 D1.4: a fitted paragraph).
+    package func scaled(_ scale: Float) -> Run {
+        guard scale != 1 else { return self }
+        var run = self
+        run.size = CGFloat(Float(size) * scale)
+        run.lineHeight = lineHeight.map { CGFloat(Float($0) * scale) }
+        run.letterSpacing = CGFloat(Float(letterSpacing) * scale)
+        // Its boxes' room and reach come from the kernel at its scale.
+        return run
+    }
+}
+
 /// Where each line of a paragraph starts, from its start edge (which a
 /// right-to-left base puts on the right): CSS `text-indent` on the first line, and a Markdown
 /// list item's head indent on each of its lines, the first one's less the
@@ -249,9 +312,10 @@ package struct LineInsets {
         edgeStarts = Self.edgeStarts(spec.runs)
         cloneSpans = Self.cloneSpans(spec.runs)
         if spec.natural { bases = TextEngine.naturalBases(spec.runs.map(\.text).joined(), fallback: spec.direction) }
-        guard spec.runs.contains(where: { $0.indent != 0 }) else { return }
+        guard spec.runs.contains(where: { $0.indent != 0 || $0.continuationIndent != 0 }) else { return }
         var open: (start: Int, first: CGFloat, rest: CGFloat)?
         var at = 0
+        var pendingCR = false
         func close(_ end: Int) {
             if let p = open, p.first != 0 || p.rest != 0 { heads.append((p.start, end, p.first, p.rest)) }
             open = nil
@@ -259,28 +323,43 @@ package struct LineInsets {
         for run in spec.runs {
             var offset = at
             for unit in run.text.utf16 {
+                if pendingCR {
+                    pendingCR = false
+                    if unit == 0x0A {
+                        offset += 1
+                        close(offset)
+                        continue
+                    }
+                    close(offset)
+                }
                 if open == nil {
                     // A paragraph takes its indent from its first run.
                     let hung = run.hang && offset == at ? marker(CFRange(location: at, length: run.text.utf16.count)) : 0
-                    open = (offset, run.indent - hung, run.indent)
+                    open = (offset, run.indent - hung, run.indent + run.continuationIndent)
                 }
                 offset += 1
-                if unit == 0x0A { close(offset) }
+                if unit == 0x0D { pendingCR = true }
+                else if TextEngine.paragraphBreak(unit) { close(offset) }
             }
             at = offset
         }
         close(at)
     }
 
+    /// The paragraph head inset at UTF-16 `location`: `first` at a paragraph's
+    /// start, `rest` (indent + continuationIndent) on its continuation lines.
+    package func headInset(at location: Int) -> CGFloat {
+        var lo = 0, hi = heads.count
+        while lo < hi { let mid = (lo + hi) / 2; if heads[mid].start <= location { lo = mid + 1 } else { hi = mid } }
+        guard lo > 0, location < heads[lo - 1].end else { return 0 }
+        return location == heads[lo - 1].start ? heads[lo - 1].first : heads[lo - 1].rest
+    }
+
     /// The inset of the line that starts at UTF-16 `location`: how far
     /// right its start moves (`left`) and how much room it gives (`width`).
     package func at(_ location: Int) -> (left: CGFloat, width: CGFloat) {
         var width: CGFloat = location == 0 ? textIndent : (edgeStarts[location] ?? 0) + cloneStart(at: location)
-        var lo = 0, hi = heads.count
-        while lo < hi { let mid = (lo + hi) / 2; if heads[mid].start <= location { lo = mid + 1 } else { hi = mid } }
-        if lo > 0, location < heads[lo - 1].end {
-            width += location == heads[lo - 1].start ? heads[lo - 1].first : heads[lo - 1].rest
-        }
+        width += headInset(at: location)
         return (rtl(at: location) ? 0 : width, width)
     }
 
@@ -685,7 +764,18 @@ extension Spec {
             $0.opacity.isEmpty && !$0.hidden && !$0.fixedInk && ($0.color == nil || $0.color == color) && $0.decoration.isEmpty
                 && $0.decorationSpec.underline == nil && $0.decorationSpec.strike == nil && $0.background == nil
                 && $0.border == nil && $0.outerBackgrounds.isEmpty && $0.box == nil && $0.atomIcon == nil
-                && $0.shadow == nil && $0.stroke == nil && $0.href.isEmpty
+                && $0.shadow == nil && $0.stroke == nil && $0.href.isEmpty && $0.baselineOffset == 0 && !$0.ignoresStrut
         }
+    }
+
+    /// Whether the run covering UTF-16 `location` clears the document strut's
+    /// authored `line-height` (a Markdown editor heading paragraph).
+    package func ignoresStrut(at location: Int, runEnds: [Int]) -> Bool {
+        var first = 0, last = runEnds.count
+        while first < last {
+            let middle = first + (last - first) / 2
+            if runEnds[middle] <= location { first = middle + 1 } else { last = middle }
+        }
+        return first < runs.count && runs[first].ignoresStrut
     }
 }

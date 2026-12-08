@@ -85,7 +85,7 @@ final class SheetScrollPan: TimedPan, SheetScrollGesture {
     }
 
     private func canResize(_ target: NodeView, expanding: Bool) -> Bool {
-        let height = target.bounds.height
+        let height = target.laidOutBox.height
         if expanding { return height < (limit("max_height", of: target) ?? .infinity) }
         return height > (limit("min_height", of: target) ?? 0)
     }
@@ -164,7 +164,7 @@ final class SheetScrollPan: TimedPan, SheetScrollGesture {
                 owner.heightHold = hold
             }
             guard let hold else { return }
-            let before = target.bounds.height
+            let before = target.laidOutBox.height
             let displacement = hold.mapping.base - Double(before + offered)
             guard hold.move(downward: displacement, time: time) else {
                 hold.cancel()
@@ -172,7 +172,7 @@ final class SheetScrollPan: TimedPan, SheetScrollGesture {
                 self.binding = nil
                 return
             }
-            spent = target.bounds.height - before
+            spent = target.laidOutBox.height - before
             if abs(spent) > 0.001 {
                 movedSheet = true
                 if let scroll = port as? ScrollView, scroll.snapPages { scroll.isPagingEnabled = false }

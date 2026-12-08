@@ -51,6 +51,8 @@ fn what_no_placement_could_move_is_refused() {
         ("      column id=\"a\" navigationKey=\"r\"\n      box portal=\"a\"\n", "lower-portal-target"),
         // An empty popover is a popover; a table's and a grouped list's parts are slots.
         ("      box popover=\"\" id=\"m\" portal=\"a\"\n      box id=\"a\"\n", "lower-portal-mover"),
+        ("      box popover=(on ? \"auto\" : \"manual\") id=\"m\" portal=\"a\"\n      box id=\"a\"\n", "lower-portal-mover"),
+        ("      box id=\"a\" popover=some(\"manual\")\n      box portal=\"a\"\n", "lower-portal-target"),
         ("      table\n        tr portal=\"a\"\n          td\n            text \"1\"\n      box id=\"a\"\n", "lower-portal-mover"),
         ("      list\n        section\n          row portal=\"a\"\n            text \"1\"\n      box id=\"a\"\n", "lower-portal-mover"),
         ("      box role=\"tab\" portal=\"a\"\n      box id=\"a\"\n", "lower-portal-mover"),
@@ -91,8 +93,17 @@ fn what_placement_decides_compiles() {
         // the mover's `if` is never beside it, so the mover hides.
         "      for x in [1, 2] key=x\n        box portal=\"p\"\n          if x == 1\n            box id=\"p\"\n",
         "      if on\n        box portal=\"a\"\n      else\n        button id=\"a\"\n          text \"Go\"\n",
+        // An `if` inside a `for` takes each arm in some row: another row's
+        // box, first in declaration order, receives this row's mover.
+        "      for x in [1, 2] key=x\n        if x == 1\n          box id=\"a\"\n        else\n          box portal=\"a\"\n      text \"Later\" id=\"a\"\n",
         // HTML inside an svg's foreignObject is boxes again.
         "      svg width=10 height=10\n        foreignObject width=10 height=10\n          column\n            box portal=\"a\"\n      box id=\"a\"\n",
+        // A toolbar's spacer is a plain box, and a box whose popover is `none`
+        // or optional can receive moved content.
+        "      row role=\"toolbar\"\n        spacer id=\"a\"\n      box portal=\"a\"\n",
+        "      box id=\"a\" popover=none\n      box portal=\"a\"\n",
+        "      box id=\"a\" popover=(on ? some(\"auto\") : none)\n      box portal=\"a\"\n",
+        "      box popover=none portal=\"a\"\n      box id=\"a\"\n",
     ] {
         assert_eq!(refusal(view), None, "{view}");
     }
@@ -440,7 +451,7 @@ fn a_whole_table_moves_and_a_long_chain_parks_past_the_depth_limit() {
 }
 
 #[test]
-fn a_route_headers_bar_item_is_refused_and_a_foreign_object_box_receives() {
+fn a_route_headers_bar_item_is_refused_and_a_foreign_object_box_and_a_spacer_receive() {
     let source = r#"routes nav
   tab home "/"
 
@@ -463,6 +474,12 @@ component App
         "component App\n  view\n    column\n      svg width=10 height=10\n        foreignObject width=10 height=10\n          box id=\"d\" testId=\"d\"\n      box portal=\"d\" testId=\"m\"\n",
     );
     assert_eq!(parent(&r, view(&r, "m").unwrap()), view(&r, "d"));
+    let r = boot(
+        "component App\n  view\n    column\n      row role=\"toolbar\"\n        spacer id=\"d\" testId=\"d\"\n      box portal=\"d\" testId=\"m\"\n",
+    );
+    assert_eq!(parent(&r, view(&r, "m").unwrap()), view(&r, "d"));
+    let vocab = contract_lower::vocab::accepts(PropId::Portal).expect("portal vocab");
+    assert!(vocab.contains("spacer"), "{vocab}");
 }
 
 #[test]

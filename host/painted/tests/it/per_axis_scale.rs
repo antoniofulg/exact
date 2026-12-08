@@ -134,7 +134,7 @@ fn per_axis_scale_motion_and_press_keep_y_only_changes() {
 }
 
 #[test]
-fn scroll_extent_ignores_translate_rotate_and_press_but_tracks_scale_holds() {
+fn scroll_extent_tracks_css_transforms_and_scale_holds() {
     use exact_motion::{HoldEnd, Property, Value};
     let source = r#"component App
   state n = 0
@@ -158,12 +158,20 @@ fn scroll_extent_ignores_translate_rotate_and_press_but_tracks_scale_holds() {
     };
     let baseline = extent(&mut boot(source));
     assert_eq!(baseline, (40., 280.));
-    for row in ["translate=\"50px 70px\"", "rotate=45"] {
+    for (row, chrome_extent) in [
+        ("translate=\"50px 70px\"", (210., 470.)),
+        ("rotate=45", (163., 375.)),
+    ] {
         let mut p = boot(&source.replace(
             "width=100 height=100 press",
             &format!("width=100 height=100 {row} press"),
         ));
-        assert_eq!(extent(&mut p), baseline, "{row}");
+        let (x, y) = extent(&mut p);
+        assert_eq!(
+            ((x + 120.).round(), (y + 120.).round()),
+            chrome_extent,
+            "{row}"
+        );
     }
     let mut p = boot(source);
     let child = id(&p, "child");

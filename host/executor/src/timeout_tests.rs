@@ -162,6 +162,27 @@ fn a_deadline_out_of_range_or_on_work_that_is_not_http_is_refused() {
         streams.run(job(3, stream), None),
         Err("a stream has no timeout".into())
     );
+    // Storage a linked source's `Storage` hands on as asked, since a rule refuses it (exact-data-host).
+    for (n, storage, why) in [
+        (
+            4,
+            Request::storage(vec![]).timeout(10),
+            "only HTTP takes a timeout",
+        ),
+        (
+            5,
+            Request::storage(vec![]).timeout(10).keepalive(),
+            "only HTTP takes a timeout",
+        ),
+        (
+            6,
+            Request::storage(vec![]).keepalive(),
+            "keepalive: only HTTP takes keepalive",
+        ),
+    ] {
+        let (core, _, _) = setup();
+        assert_eq!(core.run(job(n, storage), None), Err(why.into()));
+    }
     assert!(fixture.state.lock().unwrap().2.is_empty());
     assert_eq!(
         Request::native(vec![]).timeout(10).timeout_refusal(),
@@ -170,6 +191,47 @@ fn a_deadline_out_of_range_or_on_work_that_is_not_http_is_refused() {
     let mut stream = Request::get("https://example.test/events").timeout(10);
     stream.stream = true;
     assert_eq!(stream.timeout_refusal(), Some("a stream has no timeout"));
+}
+
+#[test]
+fn keepalive_is_validated_and_accepted_as_noop_up_to_64_kib() {
+    let (core, fixture, woke) = setup();
+    let mut ok = Request::post_json("https://example.test/beacon", "");
+    ok.body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES];
+    core.run(job(1, ok.keepalive().timeout(5_000)), None)
+        .unwrap();
+    let outcomes = collect(&core, &woke, 1);
+    assert!(matches!(&outcomes[0], (1, Outcome::Response(r)) if r.body == b"done"));
+    assert_eq!(fixture.state.lock().unwrap().2.len(), 1);
+
+    let (refused_over, f1, _) = setup();
+    let mut over = Request::post_json("https://example.test/beacon", "");
+    over.body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES + 1];
+    assert_eq!(
+        refused_over.run(job(2, over.keepalive()), None),
+        Err("keepalive: request body exceeds 64 KiB".into())
+    );
+    let (refused_stream, f2, _) = setup();
+    let exact_runner::Answer::Later(stream) =
+        exact_runner::Answer::stream(Request::get("https://example.test/events").keepalive())
+    else {
+        unreachable!()
+    };
+    assert_eq!(
+        refused_stream.run(job(3, stream), None),
+        Err("keepalive: a stream cannot use keepalive".into())
+    );
+    let (refused_scheme, f3, _) = setup();
+    assert_eq!(
+        refused_scheme.run(
+            job(4, Request::get("ftp://example.test/x").keepalive()),
+            None
+        ),
+        Err("keepalive: only HTTP takes keepalive".into())
+    );
+    for f in [f1, f2, f3] {
+        assert!(f.state.lock().unwrap().2.is_empty());
+    }
 }
 
 /// The platform transport (URLSession on Apple) against servers that never

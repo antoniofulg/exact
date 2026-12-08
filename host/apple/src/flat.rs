@@ -191,6 +191,8 @@ impl<D: DataSource> Host<D> {
         let mut stack = Vec::new();
         let mut candidates = Vec::new();
         let mut next_lists = IdSet::default();
+        // Unconsumed paint-order results must not be overwritten by a partial walk.
+        self.flat.order_all_dirty |= self.flat.order.take().is_some();
         let full_scan = self.flat.potentials.is_empty()
             || self.flat.order_all_dirty
             || self.flat.order_increments >= ORDER_FULL_EVERY;

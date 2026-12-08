@@ -1137,7 +1137,7 @@ pub type ExactHatches = AppHatches;
       const shells = ['linux', 'windows'].map(kind => resolve(dir, '.exact/shells', kind, 'build.rs')).filter(existsSync);
       if (!existsSync(resolve(dir, 'linux'))) for (const file of shells) writeFileSync(file, readFileSync(file));
       else if (/\brust_hatch(es|_entry)\b/.test(text)) writeFileSync(build, text);
-      else todo.push(`${build}: include the hatches in the app's Linux crate, as apps/native-fixture/linux/build.rs does\n    contract::native::rust_hatch_entry(&app_dir, &manifest, &target) gives the entry's text and the run call its main makes`);
+      else todo.push(`${build}: include the hatches in the app's Linux crate, as apps/native-fixture/linux/build.rs does\n    contract::native::rust_hatch_entry(&app_dir, &manifest, &target, host, &compat.inputs) gives the entry's text and the run call its main makes`);
     }
     if (scope === 'element') {
       mark(main, '// exact:functions', `/// The \`${word}\` hatch: built (\`element.is_new()\`) and changed (a \`data-*\` word or the box's size moved).
@@ -1278,7 +1278,7 @@ const TOPICS = {
   svg: 'Recipe: theme: colours, light and dark, icons',
   'safe area': 'Declarations',
   // A module's `func call`; the tools recipe's title says "calls" of tool lines, which `docs tool` finds.
-  call: 'Answer a native call in Swift or Kotlin',
+  call: 'Recipe: answer a native call in Swift or Kotlin',
   // Said densely in passing elsewhere: the declared sources' bullets, a native module's `later(…)`.
   optimistic: 'Optimistic writes: the overlay', later: 'Rust data sources',
   font: 'Recipe: app.json, assets and modules', image: 'Recipe: app.json, assets and modules',

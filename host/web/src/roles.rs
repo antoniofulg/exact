@@ -9,7 +9,7 @@ use exact_kernel::{NodeFacts, PropId, PropValue, ViewId, ARIA_ROLES};
 /// single select's `combobox` (a restated one makes an accessibility checker
 /// demand `aria-expanded`, which the native control never carries). `attr`
 /// reads the element's other attributes. The JS target applies the same rule
-/// to the attributes it writes ahead of time (host/web-js/src/rows.rs).
+/// ahead of time (host/web-js/src/rows.rs) and for bound roles (host/web-js/tree.js).
 pub fn implicit_role<'a>(
     element: &str,
     attr: impl Fn(&str) -> Option<&'a str>,
@@ -75,24 +75,33 @@ pub(super) fn menu_for_children(node: &NodeFacts<'_>, tag: &str, menu: bool) -> 
             && !native_menu_item(node, tag)
 }
 
-fn row_role(node: &NodeFacts<'_>, in_button: bool, menu: bool) -> (Option<&'static str>, bool) {
-    let tag = tag_of(node, in_button);
-    let written = node.props.str(PropId::AccessibilityRole);
-    let implicit = implicit_role(tag, |name| match name {
+fn implicit_role_of(node: &NodeFacts<'_>, tag: &str) -> Option<&'static str> {
+    implicit_role(tag, |name| match name {
         "type" => node.props.str(PropId::Type),
         "href" => node.props.link(),
         _ => None,
-    });
-    let menu_item =
-        menu && native_menu_item(node, tag) && (written.is_none() || written == implicit);
-    let role = if menu_item {
-        Some("menuitem")
-    } else {
-        role(node)
-            .or(implicit)
-            .or_else(|| (tag == "article").then_some("article"))
-    };
-    (role, menu_item)
+    })
+}
+
+/// Whether the web makes the element `tag` a `menuitem`: a native item of
+/// the menu it is in whose role is its own (lists.js `writeMenuItemRole`).
+/// The served page carries it, so a position written on the item means
+/// what it says before menu-rows.js loads.
+pub(super) fn menu_item(node: &NodeFacts<'_>, tag: &str, in_menu: bool) -> bool {
+    let written = node.props.str(PropId::AccessibilityRole);
+    in_menu
+        && native_menu_item(node, tag)
+        && (written.is_none() || written == implicit_role_of(node, tag))
+}
+
+fn row_role(node: &NodeFacts<'_>, in_button: bool, menu: bool) -> Option<&'static str> {
+    let tag = tag_of(node, in_button);
+    if menu_item(node, tag, menu) {
+        return Some("menuitem");
+    }
+    role(node)
+        .or(implicit_role_of(node, tag))
+        .or_else(|| (tag == "article").then_some("article"))
 }
 
 fn named_swipe_content<'a>(
@@ -132,56 +141,43 @@ fn role_bearer(
     wrapper: ViewId,
     owner_role: Option<&str>,
     wrapper_role: &str,
-    row: Option<(ViewId, (Option<&str>, bool))>,
-    swipe: Option<(ViewId, (Option<&str>, bool))>,
+    row: Option<(ViewId, Option<&str>)>,
+    swipe: Option<(ViewId, Option<&str>)>,
 ) -> Option<ViewId> {
     if wrapper_role == "listitem" {
         return Some(wrapper);
     }
-    let roles: &[&str] = match owner_role? {
-        "list" | "directory" => &["listitem"],
-        "listbox" => &["option"],
-        "menu" | "menubar" => &["menuitem", "menuitemcheckbox", "menuitemradio"],
-        "grid" => &["row"],
-        "tablist" => &["tab"],
-        "radiogroup" => &["radio"],
-        "feed" => &["article"],
-        _ => return None,
-    };
+    let roles = exact_kernel::props::list_item_roles(owner_role?);
     [row, swipe]
         .into_iter()
         .flatten()
-        .find_map(|(id, (r, _))| r.is_some_and(|r| roles.contains(&r)).then_some(id))
+        .find_map(|(id, r)| r.is_some_and(|r| roles.contains(&r)).then_some(id))
 }
 
 const POSITION_ATTRS: [&str; 2] = ["aria-posinset", "aria-setsize"];
 type Attr = (String, Option<String>);
 
+/// A virtualized row's position, for the element that bears it.
 #[derive(Clone, Copy)]
 pub(super) struct RowProjection {
-    menu_item: Option<ViewId>,
-    position: Option<(ViewId, i64, i64)>,
+    bearer: ViewId,
+    position: i64,
+    count: i64,
 }
 
 impl RowProjection {
-    pub(super) fn apply(mut self, id: ViewId, attrs: &mut Vec<Attr>) -> Option<Self> {
-        if self.menu_item == Some(id) {
-            debug_assert!(!attrs.iter().any(|(name, _)| name == "role"));
-            attrs.push(("role".into(), Some("menuitem".into())));
-            attrs.push(("data-exact-menuitem".into(), None));
-            self.menu_item = None;
+    /// Writes the position on `id` when it bears it; the projection is still
+    /// owed to a descendant otherwise.
+    pub(super) fn apply(self, id: ViewId, attrs: &mut Vec<Attr>) -> Option<Self> {
+        if self.bearer != id {
+            return Some(self);
         }
-        if let Some((view, position, count)) = self.position {
-            if view == id {
-                attrs.retain(|(name, _)| !POSITION_ATTRS.contains(&name.as_str()));
-                for (name, value) in POSITION_ATTRS.into_iter().zip([position, count]) {
-                    attrs.push((name.into(), Some(value.to_string())));
-                }
-                attrs.push(("data-exact-list-position".into(), None));
-                self.position = None;
-            }
+        attrs.retain(|(name, _)| !POSITION_ATTRS.contains(&name.as_str()));
+        for (name, value) in POSITION_ATTRS.into_iter().zip([self.position, self.count]) {
+            attrs.push((name.into(), Some(value.to_string())));
         }
-        (self.menu_item.is_some() || self.position.is_some()).then_some(self)
+        attrs.push(("data-exact-list-position".into(), None));
+        None
     }
 }
 
@@ -228,22 +224,20 @@ pub(super) fn virtual_row(
             row_role(&content, content_in_button, content_menu),
         ))
     });
-    let menu_item = row_info
-        .and_then(|(id, (_, item))| item.then_some(id))
-        .or_else(|| swipe_info.and_then(|(id, (_, item))| item.then_some(id)));
-    let position = match (
+    match (
         wrapper.props.get(PropId::AccessibilityPosInSet),
         wrapper.props.get(PropId::AccessibilitySetSize),
     ) {
         (Some(PropValue::Int(position)), Some(PropValue::Int(count))) => {
             debug_assert!((1..=*count).contains(position));
-            role_bearer(wrapper.id, owner_role, wrapper_role, row_info, swipe_info)
-                .map(|view| (view, *position, *count))
+            role_bearer(wrapper.id, owner_role, wrapper_role, row_info, swipe_info).map(|bearer| {
+                RowProjection {
+                    bearer,
+                    position: *position,
+                    count: *count,
+                }
+            })
         }
         _ => None,
-    };
-    (menu_item.is_some() || position.is_some()).then_some(RowProjection {
-        menu_item,
-        position,
-    })
+    }
 }

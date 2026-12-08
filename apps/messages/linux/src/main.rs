@@ -6,6 +6,6 @@ fn embedded_data() -> ExactEmbeddedData {
     exact_js::Module::new(APP_BYTECODE, APP, GRANTS).placed(TYPESCRIPT_PLACEMENT)
 }
 include!(concat!(env!("OUT_DIR"), "/logic.rs"));
-fn main() {
-    std::process::exit(exact_linux::run::<AppData>(PLAN, COMPAT));
-}
+include!(concat!(env!("OUT_DIR"), "/packages.rs"));
+include!(concat!(env!("OUT_DIR"), "/hatches.rs"));
+include!(concat!(env!("OUT_DIR"), "/linux.rs"));

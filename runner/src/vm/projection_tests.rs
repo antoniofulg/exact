@@ -55,6 +55,8 @@ fn row_projections_match_the_machine_values_traps_and_reused_storage() {
             traversal: None,
             lists: None,
             format: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fold_accents: None,
             geometry: None,
             slots: &[],
             derives: &[],
@@ -229,6 +231,8 @@ fn projected_string_defaults_match_both_branches_and_all_refusals() {
                 traversal: None,
                 lists: None,
                 format: None,
+                #[cfg(not(target_arch = "wasm32"))]
+                fold_accents: None,
                 geometry: None,
                 slots: &[],
                 derives: &[],
@@ -457,6 +461,8 @@ fn prepared_conditionals_preserve_branch_laziness_argument_order_and_traps() {
                     traversal: None,
                     lists: None,
                     format: None,
+                    #[cfg(not(target_arch = "wasm32"))]
+                    fold_accents: None,
                     geometry: None,
                     slots: &[],
                     derives: &[],

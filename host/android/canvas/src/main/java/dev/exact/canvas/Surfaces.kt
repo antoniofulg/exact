@@ -37,7 +37,7 @@ import java.nio.IntBuffer
 @SuppressLint("ViewConstructor")
 internal class Pane(
     context: Context, private val faces: HashMap<List<Int>, Font>,
-    private val touch: (Int, Float, Float) -> Unit, private val key: ((Int) -> Unit)?,
+    private val touch: (Int, Float, Float, Int) -> Unit, internal var key: ((Int) -> Unit)?,
     private val picture: (Int, Int, Int) -> Bitmap = { id, w, h -> makePicture(id, w, h, false) },
 ) : View(context) {
     private val fonts = HashMap<Int, Font>()
@@ -47,8 +47,6 @@ internal class Pane(
     private val walker = Structure()
     /** The corner radius of the surface's container, in pixels: the shape its window's shadow is cast from. */
     var radius = 0f
-    /** Escape in a window that does not take it itself (a popup's): dismiss it. */
-    var escape: (() -> Unit)? = null
     /** Called once, when the surface's first frame has been drawn and committed, with when each happened in
      * milliseconds after [since] (`x_log_surfaces=1`). */
     var first: ((Long, Long) -> Unit)? = null
@@ -132,6 +130,11 @@ internal class Pane(
         if (drawn == 0L) drawn = SystemClock.uptimeMillis()
     }
 
+    private fun activeTools(e: MotionEvent): Int {
+        val lifted = if (e.actionMasked == MotionEvent.ACTION_POINTER_UP) e.actionIndex else -1
+        return (0 until e.pointerCount).fold(0) { m, i -> if (i == lifted) m else m or Exact.toolBit(e.getToolType(i)) }
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(e: MotionEvent): Boolean {
         // One press, from the first finger's down ([MotionEvent.ACTION_DOWN]) to the last one's lift
@@ -143,7 +146,7 @@ internal class Pane(
             else -> return true
         }
         if (action == 1) Exact.touched = e.eventTime
-        touch(action, e.x, e.y)
+        touch(action, e.x, e.y, when (action) { 0, 1 -> e.getToolType(e.actionIndex); 2 -> activeTools(e); else -> 0 })
         return true
     }
 
@@ -157,7 +160,7 @@ internal class Pane(
             KeyEvent.KEYCODE_DPAD_UP -> Surfaces.UP; KeyEvent.KEYCODE_DPAD_DOWN -> Surfaces.DOWN
             KeyEvent.KEYCODE_DPAD_LEFT -> Surfaces.LEFT; KeyEvent.KEYCODE_DPAD_RIGHT -> Surfaces.RIGHT
             KeyEvent.KEYCODE_SPACE -> Surfaces.SPACE
-            KeyEvent.KEYCODE_ESCAPE -> { val leave = escape ?: return super.onKeyDown(keyCode, event); leave(); return true }
+            KeyEvent.KEYCODE_ESCAPE -> if (event.repeatCount > 0) return true else Surfaces.ESCAPE
             else -> return super.onKeyDown(keyCode, event)
         }
         tell(key)
@@ -165,8 +168,10 @@ internal class Pane(
     }
 }
 
-/** On API 32 and earlier the popup decor calls dismiss for a tracked Back or an outside
- * touch. Outside touches and our own closes go straight to the window. */
+/** On API 32 and earlier the popup decor calls dismiss for Back, Escape or an outside
+ * touch; on API 33+, Back uses OnBackInvokedDispatcher and outside touches use the touch
+ * interceptor, so framework dismiss() calls are hardware Escape. Outside touches and our
+ * own closes call [close] straight to the window. */
 private class MenuWindow(activity: ExactActivity, private val pane: Pane) : PopupWindow(activity) {
     override fun dismiss() {
         val back = pane.legacyBack
@@ -213,7 +218,14 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
     val open: Boolean get() = shown != null
 
     /** One surface as it shows: its window, and whether exact2 already knows it is going. */
-    private class Shown(val serial: Int, val pane: Pane, val dialog: Dialog?, val popup: MenuWindow?, val cancellable: Boolean) {
+    private class Shown(
+        val serial: Int,
+        val pane: Pane,
+        val dialog: Dialog?,
+        val popup: MenuWindow?,
+        val cancellable: Boolean,
+        val outsideDismisses: Boolean,
+    ) {
         var removeBack: (() -> Unit)? = null
         var removeBarAttach: (() -> Unit)? = null
         var barsHidden: Boolean? = null
@@ -253,7 +265,7 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
         val radius = java.lang.Float.intBitsToFloat(w[at + 7]); val elevation = java.lang.Float.intBitsToFloat(w[at + 8])
         val now = shown
         if (what == CLOSED) { if (now?.serial == serial) close(now); return }
-        if (activity.moduleOwners?.hasWindow(serial) == false) return
+        if ((what == ALERT || flags and BACK_DISMISSES != 0) && activity.moduleOwners?.hasWindow(serial) == false) return
         // One surface at a time: another one's window goes before this one's comes.
         if (now != null && now.serial != serial) close(now)
         val stream = IntBuffer.wrap(w, at + 10, w[at + 9]).slice()
@@ -271,7 +283,7 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
     }
 
     private fun open(serial: Int, what: Int, flags: Int, frame: IntArray, radius: Float, elevation: Float, stream: IntBuffer) {
-        val pane = Pane(activity, faces, { action, x, y -> Exact.surface(serial, action, x, y) }, { key -> Exact.surface(serial, key, 0f, 0f) }) { id, w, h -> picture(id, w, h) }
+        val pane = Pane(activity, faces, { action, x, y, tool -> Exact.surface(serial, action, x, y, tool) }, { key -> Exact.surface(serial, key, 0f, 0f) }) { id, w, h -> picture(id, w, h) }
         pane.radius = radius
         if (log) {
             val asked = SystemClock.uptimeMillis() - Exact.touched
@@ -354,7 +366,7 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
                 dialog.setCanceledOnTouchOutside(outsideDismisses)
                 dialog.setOnCancelListener { dismissed(serial) }
                 known?.headline?.let { dialog.window?.setTitle(it) }
-                Shown(serial, pane, dialog, null, flags and BACK_DISMISSES != 0).also { s ->
+                Shown(serial, pane, dialog, null, flags and BACK_DISMISSES != 0, outsideDismisses).also { s ->
                     // Queue bar appearance and immersive visibility before show() so registration carries them atomically.
                     activity.bars?.let { applyDialogBars(s, it) }
                     dialog.show()
@@ -379,10 +391,10 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
                     else -> R.style.ExactMenu_BottomEnd
                 }
                 // Focusable: Back goes to it and the page under it takes no touch; a tap outside dismisses it.
+                val outsideDismisses = flags and OUTSIDE_DISMISSES != 0
                 popup.isFocusable = true
-                popup.isOutsideTouchable = flags and OUTSIDE_DISMISSES != 0
-                pane.escape = popup::close
-                val s = Shown(serial, pane, null, popup, true)
+                popup.isOutsideTouchable = outsideDismisses
+                val s = Shown(serial, pane, null, popup, flags and BACK_DISMISSES != 0, outsideDismisses)
                 popup.setOnDismissListener { if (!s.quiet) dismissed(serial) }
                 // A request in the boot's handoff can come before the root has a window to show it from: it shows once
                 // the root is attached, where its frame is then, and is refused there as [told] refuses one.
@@ -409,25 +421,37 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
 
     fun connectBack() {
         val s = shown ?: return
-        val owners = activity.moduleOwners ?: return
-        if (!s.cancellable || s.removeBack != null) return
-        if (Build.VERSION.SDK_INT < 33) {
-            s.pane.legacyBack = {
-                Exact.backHandoff?.flush()
-                if (owners.hasWindow(s.serial)) owners.receiveBack() else if (shown === s) close(s)
-            }
-            s.popup?.setTouchInterceptor { decor, event ->
+        if (s.removeBack != null) return
+        val tracked = s.dialog != null || s.cancellable
+        s.popup?.let { popup ->
+            popup.setTouchInterceptor { decor, event ->
                 val outside = event.action == MotionEvent.ACTION_OUTSIDE || event.action == MotionEvent.ACTION_DOWN &&
                     (event.x < 0 || event.y < 0 || event.x >= decor.width || event.y >= decor.height)
-                if (outside) s.popup.close()
+                if (outside && s.outsideDismisses) popup.close()
                 outside
             }
+        }
+        val onBack: () -> Unit = {
+            val owners = activity.moduleOwners
+            if (owners != null) {
+                Exact.backHandoff?.flush()
+                if (!tracked || owners.hasWindow(s.serial)) owners.receiveBack() else if (shown === s) close(s)
+            } else {
+                activity.back()
+            }
+        }
+        if (Build.VERSION.SDK_INT < 33) {
+            s.pane.legacyBack = onBack
         } else {
+            // PopupDecorView intercepts hardware Escape before Pane.onKeyDown and calls
+            // PopupWindow.dismiss(); Back and outside taps do not go through dismiss() on API 33+.
+            if (s.popup != null) s.pane.legacyBack = { s.pane.key?.invoke(ESCAPE) }
+            val active = { shown === s && (!tracked || activity.moduleOwners?.hasWindow(s.serial) != false) }
             // A popup's decor installs its own callback on attach, before its children attach.
-            if (s.pane.isAttachedToWindow) activity.backSurface(s.pane.findOnBackInvokedDispatcher()) { shown === s && owners.hasWindow(s.serial) }
+            if (s.pane.isAttachedToWindow) activity.backSurface(s.pane.findOnBackInvokedDispatcher(), active)
             else s.pane.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
-                    if (shown === s) activity.backSurface(v.findOnBackInvokedDispatcher()) { shown === s && owners.hasWindow(s.serial) }
+                    if (shown === s) activity.backSurface(v.findOnBackInvokedDispatcher(), active)
                     v.removeOnAttachStateChangeListener(this)
                 }
                 override fun onViewDetachedFromWindow(v: View) {}
@@ -549,6 +573,7 @@ internal class Surfaces(private val activity: ExactActivity, private val root: V
         const val LEFT = 21
         const val RIGHT = 22
         const val SPACE = 23
+        const val ESCAPE = 24
         /** Material 3's scrim under a dialog: its `scrim` role at 32%. */
         const val SCRIM = 0.32f
     }

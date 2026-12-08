@@ -99,7 +99,26 @@ impl<D: DataSource> Presenter<D> {
         }
         let from = self.commands.len();
         if let Some(view) = listener {
-            let picked = files.into_iter().map(file_drop::picked_document).collect();
+            let had_files = !files.is_empty();
+            let picked: Vec<_> = files
+                .into_iter()
+                .filter_map(|path| match exact_data::documents::size(&path, 0) {
+                    Ok(s) => Some(exact_runner::Picked::from_document(path, s.bytes, s.folder)),
+                    Err(why) => {
+                        self.host
+                            .log(format!("paste: {path}: size could not be read: {why}"));
+                        None
+                    }
+                })
+                .collect();
+            if kind == EventKind::Paste
+                && had_files
+                && picked.is_empty()
+                && text.as_deref().unwrap_or("").is_empty()
+            {
+                self.host.log("paste: no file could be opened");
+                return None;
+            }
             let error = self.host.dispatch_at(
                 view,
                 Event::Clipboard(kind, text.clone().unwrap_or_default(), picked),
@@ -497,8 +516,10 @@ pub(super) mod tests {
         let source = r#"component App
   state pasted = ""
   state pastedText = ""
+  state pastes = 0
   action onPaste(e: ClipboardEvent)
-    pasted = e.files.join("|")
+    pastes = pastes + 1
+    pasted = e.files.map(f => `${f.path}|${f.name}|${f.type}|${f.size}`).join(";")
     pastedText = e.text
   view
     column paste=onPaste width=300 height=200
@@ -526,7 +547,7 @@ pub(super) mod tests {
             panic!("expected paste event, got {:?}", p.host.last_event);
         };
         assert_eq!(text, "caption");
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 1);
         assert_eq!(
             (
                 files[0].path.as_str(),
@@ -548,21 +569,40 @@ pub(super) mod tests {
             )
         );
         assert_eq!(
-            (
-                files[1].path.as_str(),
-                files[1].name.as_str(),
-                files[1].mime.as_str(),
-                files[1].size_unread(),
-            ),
-            (other_doc.as_str(), "other.txt", "text/plain", true)
-        );
-        assert_eq!(
             p.host.runner().slot("pasted"),
-            Some(&exact_runner::Value::str(&format!("{doc}|{other_doc}")))
+            Some(&exact_runner::Value::str(&format!(
+                "{doc}|clip.png|image/png|17"
+            )))
         );
         assert_eq!(
             p.host.runner().slot("pastedText"),
             Some(&exact_runner::Value::str("caption"))
+        );
+        assert!(
+            p.host
+                .runner()
+                .journal()
+                .any(|l| l.contains(&other_doc) && l.contains("size could not be read")),
+            "{:?}",
+            p.host.runner().journal().collect::<Vec<_>>()
+        );
+        // Pasting only an unreadable file with no text journals and skips dispatch.
+        p.set_clipboard(Box::new(WithFiles {
+            text: None,
+            files: vec![other_doc.clone()],
+        }));
+        chord(&mut p, "v");
+        assert_eq!(
+            p.host.runner().slot("pastes"),
+            Some(&exact_runner::Value::Number(1.0))
+        );
+        assert!(
+            p.host
+                .runner()
+                .journal()
+                .any(|l| l.contains("paste: no file could be opened")),
+            "{:?}",
+            p.host.runner().journal().collect::<Vec<_>>()
         );
         exact_data::documents::forget(other_owner);
     }

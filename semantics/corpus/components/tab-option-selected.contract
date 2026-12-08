@@ -1,0 +1,36 @@
+component App
+  state key = "b"
+  state empty = ""
+  state optA: option<bool> = none
+  state optB: option<bool> = some(true)
+  action selectA
+    optA = some(true)
+    optB = none
+    key = "a"
+  action selectB
+    optA = none
+    optB = some(true)
+    key = "b"
+  view
+    main navigationKey=key navigationBack="back"
+      row role="tablist"
+        button "Empty" role="tab" aria-controls=empty testId="tab-empty"
+        button "A" role="tab" aria-controls="panel-a" aria-selected=optA press=selectA testId="tab-a"
+        button "B" role="tab" aria-controls="panel-b" aria-selected=optB press=selectB testId="tab-b"
+      column role="tabpanel" id=empty
+        column navigationKey="empty"
+          text "Empty" testId="content-empty"
+      column role="tabpanel" id="panel-a"
+        column navigationKey="a"
+          text "A" testId="content-a"
+      column role="tabpanel" id="panel-b"
+        column navigationKey="b"
+          text "B" testId="content-b"
+
+test "optional aria-selected some(true) selects its panel, none leaves it unselected, and empty aria-controls never pairs with empty id"
+  expect tree has "content-empty"
+  expect tree missing "content-a"
+  expect tree has "content-b"
+  tap "tab-a"
+  expect tree has "content-a"
+  expect tree has "content-b"

@@ -363,7 +363,7 @@ fn boot_roster_resolves_first_turn_authenticate_send_once() {
 }
 
 #[test]
-fn compiled_battery_and_substitute_rows_are_adopted_when_not_routed_to_implementation() {
+fn boot_roster_substitute_rows_answer_synchronously_without_adopting_stale_initial() {
     let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
     let number = b.primitive(TypeKind::Number);
     let string = b.primitive(TypeKind::String);
@@ -443,11 +443,12 @@ fn compiled_battery_and_substitute_rows_are_adopted_when_not_routed_to_implement
 
     assert!(
         !r.has_pending(),
-        "substitute rows must adopt compiled values immediately"
+        "boot-roster substitute rows must settle synchronously from their substitute"
     );
-    assert_eq!(r.resource("battery"), Some(&Value::Number(0.85)));
-    assert_eq!(r.resource("web"), Some(&Value::str("baked-web")));
-    assert_eq!(r.resource("calls"), Some(&Value::str("baked-calls")));
+    assert_eq!(r.resource("battery"), Some(&Value::Number(0.5)));
+    assert_eq!(r.resource("web"), Some(&Value::str("sub")));
+    // Runner-kept `listed` starts empty rather than adopting stale compiled `"baked-calls"`.
+    assert_eq!(r.resource("calls"), Some(&Value::str("")));
 }
 
 #[test]
@@ -720,7 +721,7 @@ fn bind_adding_name_announces_only_what_boot_did_not_route() {
             reply.send(json_outcome(&json!(val)));
         })));
 
-    // Boot asked localAuthStatus and adopted baked getBattery.
+    // Boot asked localAuthStatus and answered unbound getBattery from its substitute.
     assert_eq!(r.resource("battery"), Some(&Value::str("50%")));
     pump(&mut r);
     assert_eq!(*calls.lock().unwrap(), vec!["localAuthStatus"]);
@@ -1285,4 +1286,187 @@ fn no_boot_roster_empty_bind_keeps_settled_value() {
         "empty bind on a no-roster runner must keep the settled value"
     );
     assert_eq!(calls.lock().unwrap().len(), 1);
+}
+
+#[test]
+fn unbound_linux_get_battery_paints_substitute_before_data_ready_and_pump() {
+    let build = || {
+        let mut b = PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1);
+        let number = b.primitive(TypeKind::Number);
+        let boolean = b.primitive(TypeKind::Bool);
+        let string = b.primitive(TypeKind::String);
+        let battery_ty = b.record("Battery", &[("level", number), ("charging", boolean)]);
+        let battery_src = b.source("getBattery", &[], battery_ty);
+        b.module(
+            battery_src,
+            ("device", "@exact/device"),
+            "getBattery",
+            false,
+            false,
+            "never",
+            "",
+            &json!({ "default": { "level": 1, "charging": true } }).to_string(),
+        );
+        let auth_src = b.source("localAuthStatus", &[], string);
+        b.module(
+            auth_src,
+            ("local-auth", "@exact/local-auth"),
+            "localAuthStatus",
+            false,
+            false,
+            "never",
+            "",
+            &json!({ "default": "sub" }).to_string(),
+        );
+        let fallback = Value::record(vec![Value::Number(-1.0), Value::Bool(false)]);
+        let battery_res = b.resource("battery", "getBattery", &[], battery_ty, None);
+        b.set_resource_placeholder_value(battery_res, &fallback);
+        let auth_res = b.resource("status", "localAuthStatus", &[], string, None);
+
+        let space = b.str(" ");
+        let mut battery_expr = Asm::new();
+        battery_expr
+            .load_resource(battery_res)
+            .field(0)
+            .call(exact_plan::Stdlib::ToString)
+            .str(space)
+            .simple(Opcode::Concat)
+            .load_resource(battery_res)
+            .field(1)
+            .call(exact_plan::Stdlib::ToString)
+            .simple(Opcode::Concat);
+        let battery_code = b.code(battery_expr);
+        let mut status_expr = Asm::new();
+        status_expr.load_resource(auth_res);
+        let status_code = b.code(status_expr);
+        let mut battery_pending_expr = Asm::new();
+        battery_pending_expr
+            .pending_resource(battery_res)
+            .call(exact_plan::Stdlib::ToString);
+        let battery_pending_code = b.code(battery_pending_expr);
+        let mut status_pending_expr = Asm::new();
+        status_pending_expr
+            .pending_resource(auth_res)
+            .call(exact_plan::Stdlib::ToString);
+        let status_pending_code = b.code(status_pending_expr);
+
+        let root = b.node(NodeType::View as u8, None, None, 0, &[], &[], None);
+        for (tid, expr) in [
+            ("battery", battery_code),
+            ("status", status_code),
+            ("battery-pending", battery_pending_code),
+            ("status-pending", status_pending_code),
+        ] {
+            let tid_expr = b.constant(&Value::str(tid));
+            b.node(
+                NodeType::Text as u8,
+                Some(root),
+                None,
+                0,
+                &[
+                    BindingsRow {
+                        kind: BindingKind::Prop,
+                        id: PropId::Text as u16,
+                        expr,
+                        written: false,
+                    },
+                    BindingsRow {
+                        kind: BindingKind::Prop,
+                        id: PropId::TestId as u16,
+                        expr: tid_expr,
+                        written: false,
+                    },
+                ],
+                &[],
+                None,
+            );
+        }
+        b.finish().unwrap()
+    };
+
+    // Unbound Linux `getBattery()` routes to Substitute while `local-auth` is bound (Real).
+    // With deferred data activation (`StubData::unready()`), frame 1 before `data_ready()` /
+    // `pump()` must paint `"1 true"` (the substitute), never `"-1 false"` (the `else empty(...)`
+    // placeholder), while the bound `localAuthStatus()` stays pending.
+    let launch = Launch {
+        module_target: Some("linux"),
+        bound_extensions: vec!["local-auth".into()],
+        ..Launch::NONE
+    };
+    let data = StubData::unready();
+    let ready = data.ready.clone();
+    let mut r = launching_with(launch, || {
+        Runner::boot(
+            build(),
+            data,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap()
+    });
+    assert_eq!(text_of(&r, "battery"), "1 true");
+    assert_eq!(text_of(&r, "battery-pending"), "false");
+    assert_eq!(text_of(&r, "status"), "");
+    assert_eq!(text_of(&r, "status-pending"), "true");
+
+    r.native_slot().host_packages(Some(Arc::new(|_, reply| {
+        reply.send(json_outcome(&json!("granted")));
+    })));
+    ready.store(true, Ordering::Relaxed);
+    r.data_ready().unwrap();
+    pump(&mut r);
+    assert_eq!(text_of(&r, "battery"), "1 true");
+    assert_eq!(text_of(&r, "battery-pending"), "false");
+    assert_eq!(text_of(&r, "status"), "granted");
+    assert_eq!(text_of(&r, "status-pending"), "false");
+    assert!(!r.has_pending());
+
+    // A known empty Linux roster (`boot_roster: true`, empty extension lists) with deferred
+    // data activation must paint `getBattery()` substitute (`"1 true"`) on frame 1 before
+    // `data_ready()` / `pump()`, never `"-1 false"`.
+    let empty_roster = launching_with(
+        Launch {
+            module_target: Some("linux"),
+            boot_roster: true,
+            ..Launch::NONE
+        },
+        || {
+            Runner::boot(
+                build(),
+                StubData::unready(),
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap()
+        },
+    );
+    assert_eq!(text_of(&empty_roster, "battery"), "1 true");
+    assert_eq!(text_of(&empty_roster, "battery-pending"), "false");
+    assert_eq!(text_of(&empty_roster, "status"), "sub");
+    assert_eq!(text_of(&empty_roster, "status-pending"), "false");
+
+    // Without a boot roster (even with `module_target` set), `getBattery` stays on its
+    // placeholder until `data_ready()`.
+    for launch in [
+        Launch::NONE,
+        Launch {
+            module_target: Some("linux"),
+            ..Launch::NONE
+        },
+    ] {
+        let no_roster = launching_with(launch, || {
+            Runner::boot(
+                build(),
+                StubData::unready(),
+                Kernel::with_monospace(),
+                Default::default(),
+                "/",
+            )
+            .unwrap()
+        });
+        assert_eq!(text_of(&no_roster, "battery"), "-1 false");
+        assert_eq!(text_of(&no_roster, "battery-pending"), "true");
+    }
 }

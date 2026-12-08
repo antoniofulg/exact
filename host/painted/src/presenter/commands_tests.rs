@@ -296,3 +296,109 @@ component App
         assert_eq!((p.boxes_page.1, p.page.1), (expected, expected), "{input}");
     }
 }
+
+/// Refocusing an already-focused hosted field with a different `preventScroll`
+/// flag must not queue a fresh `Request::Keyboard` (which would reopen a
+/// dismissed Android IME); transferring focus to another hosted field carries
+/// the flag on that request (expo/exact#2782).
+#[test]
+fn hosted_keyboard_request_deduplicates_on_editing_and_field_only() {
+    struct Metrics;
+    impl crate::fields::FieldMetrics for Metrics {
+        fn measure(
+            &self,
+            face: &crate::fields::FieldFace,
+            _: &str,
+            width: Option<f32>,
+        ) -> [f32; 3] {
+            [width.unwrap_or(100.0), face.size * 1.25, face.size]
+        }
+    }
+    let metrics: &'static Metrics = Box::leak(Box::new(Metrics));
+    let _hosted = crate::fields::host_here(metrics, 1.0);
+    const FIELDS: &str = r#"component App
+  action focusA
+    focus("a")
+  action focusAQuiet
+    focus("a", preventScroll=true)
+  action focusBQuiet
+    focus("b", preventScroll=true)
+  action focusCQuietThenDefault
+    focus("c", preventScroll=true)
+    focus("c")
+  action focusDDefaultThenQuiet
+    focus("d")
+    focus("d", preventScroll=true)
+  view
+    column width=300 height=400
+      button "A" press=focusA testId="goA" height=30
+      button "A quiet" press=focusAQuiet testId="goAQuiet" height=30
+      button "B quiet" press=focusBQuiet testId="goBQuiet" height=30
+      button "C" press=focusCQuietThenDefault testId="goC" height=30
+      button "D" press=focusDDefaultThenQuiet testId="goD" height=30
+      input id="a" testId="a" value="" width=200 height=30
+      input id="b" testId="b" value="" width=200 height=30
+      input id="c" testId="c" value="" width=200 height=30
+      input id="d" testId="d" value="" width=200 height=30
+"#;
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(FIELDS),
+        (),
+        (300., 400.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.serve_requests();
+    let view_id = |p: &Presenter<()>, name: &str| {
+        let kernel = p.host().kernel();
+        kernel
+            .node_by_key(kernel.find_by_test_id(name)[0])
+            .unwrap()
+            .id
+    };
+    let (a, b, c, d) = (
+        view_id(&p, "a"),
+        view_id(&p, "b"),
+        view_id(&p, "c"),
+        view_id(&p, "d"),
+    );
+    let take_keyboard = |p: &mut Presenter<()>| {
+        p.tell_shell();
+        let reqs: Vec<_> = p
+            .requests
+            .queued
+            .iter()
+            .filter_map(|(_, r)| match r {
+                Request::Keyboard(kind, field, prevent) => Some((*kind, *field, *prevent)),
+                _ => None,
+            })
+            .collect();
+        let _ = p.take_requests();
+        reqs
+    };
+    let _ = take_keyboard(&mut p);
+
+    tap(&mut p, "goA");
+    assert_eq!(take_keyboard(&mut p), [(1, a, false)]);
+
+    // Simulate dismissing the IME while `a` keeps focus; flipping preventScroll on `a`
+    // must not queue another Keyboard request.
+    tap(&mut p, "goAQuiet");
+    assert_eq!(take_keyboard(&mut p), []);
+    tap(&mut p, "goA");
+    assert_eq!(take_keyboard(&mut p), []);
+
+    // Transferring focus to `b` queues one Keyboard request carrying `preventScroll=true`.
+    tap(&mut p, "goBQuiet");
+    assert_eq!(take_keyboard(&mut p), [(1, b, true)]);
+
+    // A same-turn no-op `focus(id)` after `focus(id, preventScroll=true)` preserves the
+    // `preventScroll=true` from the call that moved focus; the reverse preserves `false`.
+    tap(&mut p, "goC");
+    assert_eq!(take_keyboard(&mut p), [(1, c, true)]);
+    tap(&mut p, "goD");
+    assert_eq!(take_keyboard(&mut p), [(1, d, false)]);
+}

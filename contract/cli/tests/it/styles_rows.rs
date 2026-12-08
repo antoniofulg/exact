@@ -1337,20 +1337,21 @@ component App
         "component App\n  view\n    column\n      column popover=\"auto\" left=14 right=14 top=\"anchor(bottom)\"\n",
     )
     .unwrap();
-    // Web-only manifest: no style-undrawn warning.
-    std::fs::write(
-        dir.join("app.json"),
+    // Web-only and painted manifests (Linux, Windows, Android): no style-undrawn warning.
+    for manifest in [
         r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"web":{}}}"#,
-    )
-    .unwrap();
-    let (res, warnings) = contract::compile_path_all_warned(&app, false);
-    assert!(res.is_ok(), "{:?}", res.err());
-    assert!(
-        !warnings.iter().any(|w| w.id == "style-undrawn"),
-        "{warnings:?}"
-    );
+        r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"linux":{},"windows":{},"android":{}}}"#,
+    ] {
+        std::fs::write(dir.join("app.json"), manifest).unwrap();
+        let (res, warnings) = contract::compile_path_all_warned(&app, false);
+        assert!(res.is_ok(), "{:?}", res.err());
+        assert!(
+            !warnings.iter().any(|w| w.id == "style-undrawn"),
+            "{manifest}: {warnings:?}"
+        );
+    }
     // Cross-platform manifest: emits LLP 1159.000 `style-undrawn` from schema `hosts`
-    // for ios, tvos, macos, linux, android, windows (not web).
+    // for ios, tvos, macos (not web, linux, windows, or android).
     std::fs::write(
         dir.join("app.json"),
         r#"{"app":{"id":"com.example.anchor","name":"T"},"host":{"web":{},"ios":{},"tvos":{},"linux":{},"android":{},"macos":{},"windows":{}}}"#,
@@ -1364,11 +1365,15 @@ component App
         .collect();
     assert_eq!(host_warns.len(), 1, "{warnings:?}");
     let msg = &host_warns[0].message;
-    for host in ["ios", "tvos", "macos", "linux", "windows", "android"] {
+    for host in ["ios", "tvos", "macos"] {
         assert!(msg.contains(host), "missing {host} in {msg}");
     }
     assert!(
-        msg.contains("contract vocab top") && !msg.contains("host.web"),
+        msg.contains("contract vocab top")
+            && !msg.contains("host.web")
+            && !msg.contains("linux")
+            && !msg.contains("windows")
+            && !msg.contains("android"),
         "unexpected message: {msg}"
     );
     let _ = std::fs::remove_dir_all(&dir);

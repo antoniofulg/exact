@@ -79,6 +79,7 @@ package final class FieldSelections {
         presenter.onInput?(id, value)
     }
     var inputDetails: [UInt32: FieldInput] = [:]
+    package func clearInputDetails(_ id: UInt32) { inputDetails[id] = nil }
     /// The person's edit each field's `input` is still to come for, which its dispatch ends (`shouldEdit`).
     var editActs: [UInt32: PersonAct] = [:]
     var editIntent: [UInt32: String] = [:]
@@ -99,7 +100,7 @@ package final class FieldSelections {
     private var quiet = 0
     /// Fields a `setRangeText` is editing through their editor's own
     /// change: no `beforeinput` and no `maxlength` apply to it.
-    var replacing: Set<UInt32> = []
+    package var replacing: Set<UInt32> = []
     #if os(macOS)
     /// The field a press focused, by the press's timestamp, with the
     /// selection a script set from that focus on (`pressing`).
@@ -374,6 +375,18 @@ package final class FieldSelections {
         last[node.id] = selection
     }
 
+    #if os(iOS) || os(tvOS)
+    /// Restore a selection a script set during a focusing press after UIKit
+    /// placed its tap caret, keeping `last` and `scripted` aligned.
+    func restoreScripted(_ node: NodeView, _ selection: FieldSelection) {
+        if node.liveSelection != selection.range {
+            quietly { _ = node.showSelection(selection.range) }
+        }
+        last[node.id] = selection
+        scripted[node.id] = selection
+    }
+    #endif
+
     #if os(macOS)
     /// The event the field took the focus in, when it is a press: for that
     /// press's `pressing` (the window makes a pressed view first responder
@@ -397,7 +410,7 @@ package final class FieldSelections {
         track()
         guard let focus = pressFocus.removeValue(forKey: node.id), focus.press == event.timestamp, let s = focus.selection,
               presenter.views[node.id] === node, let live = node.liveSelection, live.length == 0, !s.same(FieldSelection(live)) else { return }
-        quietly { _ = node.showSelection(s.range) }
+        quietly { _ = node.showSelection(s.range, scripted: true) }
         last[node.id] = s
         scripted[node.id] = s
     }
@@ -412,10 +425,22 @@ package final class FieldSelections {
         scripted[node.id] = s
         last[node.id] = s
         quietly {
-            if node.showSelection(s.range), node.editingField { pending[node.id] = nil } else { pending[node.id] = s }
+            if node.showSelection(s.range, scripted: true, direction: s.direction), node.editingField { pending[node.id] = nil } else { pending[node.id] = s }
         }
-        // What a format applies to while the editor has no focus.
-        if Self.markdown(node) { (node.textArea as? TextArea)?.markup?.bookmark = s.range }
+        // What a format applies to while the editor has no focus, and the
+        // editor's accepted range/direction after hidden-destination placement.
+        if Self.markdown(node) {
+            if let live = node.liveSelection {
+                let accepted = FieldSelection(start: live.location, end: NSMaxRange(live), direction: live.length == 0 ? "none" : s.direction)
+                last[node.id] = accepted
+                #if os(macOS)
+                if pressFocus[node.id] != nil { pressFocus[node.id]?.selection = accepted }
+                #endif
+                (node.textArea as? TextArea)?.markup?.bookmark = live
+            } else {
+                (node.textArea as? TextArea)?.markup?.bookmark = s.range
+            }
+        }
         if !again && notify { select(node, s) }
     }
 
@@ -477,6 +502,8 @@ package final class FieldSelections {
         #if os(macOS)
         pressFocus.removeAll()
         pressed.removeAll()
+        #else
+        WindowPresses.shared.reset(self)
         #endif
     }
 }
@@ -626,15 +653,19 @@ extension NodeView {
         #if os(macOS)
         oneUndoStep(manager) {
             f.breakUndoCoalescing()
-            if let edit { f.insertText(edit.text, replacementRange: edit.range) }
+            if let edit {
+                editor.carryingFrozenReveal(through: edit, filtered: false) { f.insertText(edit.text, replacementRange: edit.range) }
+            }
             f.setSelectedRange(selection)
         }
         f.breakUndoCoalescing()
         #else
         oneUndoStep(manager) {
             if let edit {
-                f.selectedRange = edit.range
-                f.insertText(edit.text)
+                editor.carryingFrozenReveal(through: edit, filtered: false) {
+                    f.selectedRange = edit.range
+                    f.insertText(edit.text)
+                }
             }
             f.selectedRange = selection
         }
@@ -684,8 +715,14 @@ extension NodeView {
         if let textArea { return textArea.window?.firstResponder === textArea }
         return selectionEditor != nil
     }
-    func showSelection(_ range: NSRange) -> Bool {
+    /// `scripted`: the selection is a script's (`setSelectionRange`), which
+    /// a press under way then keeps.
+    func showSelection(_ range: NSRange, scripted: Bool = false, direction: String = "none") -> Bool {
         guard let editor = selectionEditor, NSMaxRange(range) <= (editor.string as NSString).length else { return false }
+        let area = editor as? TextArea, was = area?.settingScriptSelection ?? false
+        area?.settingScriptSelection = true
+        defer { area?.settingScriptSelection = was }
+        if scripted, area?.markup?.pressing == true { area?.scriptedDuringPress = true }
         editor.setSelectedRange(range)
         return true
     }
@@ -696,10 +733,32 @@ extension NodeView {
         return NSRange(location: field.offset(from: field.beginningOfDocument, to: r.start), length: field.offset(from: r.start, to: r.end))
     }
     var editingField: Bool { textArea?.isFirstResponder ?? selectionField?.isFirstResponder ?? false }
-    func showSelection(_ range: NSRange) -> Bool {
+    /// `scripted`: the selection is a script's (`setSelectionRange`), which
+    /// a press under way then keeps.
+    func showSelection(_ range: NSRange, scripted: Bool = false, direction: String = "none") -> Bool {
         if let textArea {
             guard NSMaxRange(range) <= (textArea.text as NSString).length else { return false }
+            let area = textArea as? TextArea, was = area?.settingScriptSelection ?? false
+            area?.settingScriptSelection = true
+            defer { area?.settingScriptSelection = was }
             textArea.selectedRange = range
+            if let area, let editor = area.markup, !editor.applying, !editor.styling, area.markedTextRange == nil {
+                // Ensure hidden-destination placement runs even when UIKit skips the delegate because `selectedRange` did not change.
+                let live = area.selectedRange
+                let placed = editor.place(live, from: nil, in: area.textStorage, press: false)
+                if placed != live {
+                    area.markupSelection = placed
+                    area.markupLength = area.textStorage.length
+                    area.selectedRange = placed
+                }
+            }
+            if scripted, let area, area.markup?.pressing == true {
+                let accepted = textArea.selectedRange
+                area.focusingTapPlacedCaret = false
+                area.scriptedDuringPress = ScriptedPressSelection(
+                    FieldSelection(start: accepted.location, end: NSMaxRange(accepted), direction: accepted.length == 0 ? "none" : direction)
+                )
+            }
             return true
         }
         guard let field = selectionField, field.isFirstResponder, let start = field.position(from: field.beginningOfDocument, offset: range.location),
@@ -720,3 +779,286 @@ extension Presenter {
         }
     }
 }
+
+#if os(iOS) || os(tvOS)
+/// Tracks active touch presses and deferred Markdown blur collapses per
+/// `UIWindow` across every Exact session sharing that window.
+final class WindowPresses {
+    nonisolated(unsafe) static let shared = WindowPresses()
+    private let pressingAreas = NSHashTable<TextArea>.weakObjects()
+    private var pressHolds: [ObjectIdentifier: TouchPressHold] = [:]
+    private let deferredBlurs = NSHashTable<TextArea>.weakObjects()
+
+    func addPressingArea(_ area: TextArea) { pressingAreas.add(area) }
+    func removePressingArea(_ area: TextArea) { pressingAreas.remove(area) }
+    func register(hold: TouchPressHold) { pressHolds[ObjectIdentifier(hold)] = hold }
+    func unregister(hold: TouchPressHold, in window: UIWindow?) {
+        pressHolds.removeValue(forKey: ObjectIdentifier(hold))
+        flushDeferredBlurs(in: window)
+    }
+    func addDeferredBlur(_ area: TextArea) { deferredBlurs.add(area) }
+    func removeDeferredBlur(_ area: TextArea) { deferredBlurs.remove(area) }
+    /// Whether a press is down in `window` other than `area`'s own: a touch
+    /// anywhere in it, a native control's included, as the window or a
+    /// session's viewport heard it (`ReplacementQueue.touches`), or a press
+    /// one of the trackers below holds, which also covers views outside the
+    /// viewports and a gesture that took a touch.
+    func hasActivePress(in window: UIWindow?, excluding area: TextArea? = nil) -> Bool {
+        if let window {
+            for touch in ExactApp.shared.replacements.touches.allObjects
+            where touch.window === window && touch.phase != .ended && touch.phase != .cancelled {
+                if let area, let view = touch.view, view.isDescendant(of: area) { continue }
+                return true
+            }
+        }
+        for other in pressingAreas.allObjects {
+            if !other.hasLiveTouchPress() { pressingAreas.remove(other); continue }
+            if other === area { continue }
+            if other.activePressWindow !== window { continue }
+            return true
+        }
+        for (key, hold) in pressHolds {
+            if !hold.hasLivePress() { pressHolds.removeValue(forKey: key); continue }
+            if let area, let scope = hold.scope, scope.isDescendant(of: area) { continue }
+            if (hold.pressWindow ?? hold.scope?.window) !== window { continue }
+            return true
+        }
+        return false
+    }
+    /// Ends the holds of presses on `view` or inside it, which has left the
+    /// window or the map, and of any whose view left its window.
+    func cancelHolds(under view: UIView) {
+        guard !pressHolds.isEmpty else { return }
+        let stale = pressHolds.values.filter { hold in
+            let detached = hold.pressWindow != nil && hold.scope?.window !== hold.pressWindow
+            return detached || hold.scope?.isDescendant(of: view) == true
+        }
+        for hold in stale { hold.cancel() }
+    }
+    /// A touch of `event` ended or was cancelled. On the next turn, once
+    /// UIKit has delivered the lift, a text area's press in its window whose
+    /// touches all ended unheard by the field (a menu took the tap) ends as a
+    /// lift the field heard would end it, and the blurs deferred there
+    /// collapse if no press is left. The window hears every touch's end, so
+    /// neither waits for a lift a view or a recognizer did not hear.
+    func touchesLifted(in event: UIEvent) {
+        guard deferredBlurs.count > 0 || pressingAreas.count > 0 else { return }
+        var windows: [UIWindow] = []
+        for touch in event.allTouches ?? [] where touch.phase == .ended || touch.phase == .cancelled {
+            if let window = touch.window, !windows.contains(where: { $0 === window }) { windows.append(window) }
+        }
+        guard !windows.isEmpty else { return }
+        DispatchQueue.main.async {
+            for window in windows {
+                for area in self.pressingAreas.allObjects where area.activePressWindow === window { area.pressLiftedUnheard() }
+                self.flushDeferredBlurs(in: window)
+            }
+        }
+    }
+    func flushDeferredBlurs(in window: UIWindow?) {
+        guard !hasActivePress(in: window) else { return }
+        for area in deferredBlurs.allObjects where (area.deferredBlurWindow ?? area.window) === window {
+            area.flushDeferredBlur()
+        }
+    }
+    func reset(_ fields: FieldSelections) {
+        var affectedWindows: [UIWindow?] = []
+        let record = { (window: UIWindow?) in
+            if !affectedWindows.contains(where: { $0 === window }) { affectedWindows.append(window) }
+        }
+        for area in pressingAreas.allObjects where area.owner?.presenter?.fieldSelections === fields {
+            record(area.activePressWindow)
+            pressingAreas.remove(area)
+        }
+        let holds = pressHolds.values.filter { $0.fields === fields }
+        for hold in holds {
+            record(hold.pressWindow ?? hold.scope?.window)
+            hold.cancel()
+        }
+        for area in deferredBlurs.allObjects where area.owner?.presenter?.fieldSelections === fields {
+            deferredBlurs.remove(area)
+        }
+        for window in affectedWindows {
+            flushDeferredBlurs(in: window)
+        }
+    }
+}
+
+/// Tracks active touches and taking gestures on a non-`TextArea` view
+/// (`TextField` or a `PointerRecognizer` contact) so a focused content-sized
+/// Markdown field defers blur collapse until the touch or its gesture ends.
+final class TouchPressHold: NSObject {
+    weak var fields: FieldSelections?
+    weak var scope: UIView?
+    private(set) weak var pressWindow: UIWindow?
+    private var earlyTouches = NSHashTable<UITouch>.weakObjects()
+    private var viewTouches = NSHashTable<UITouch>.weakObjects()
+    private var heldBy: [UIGestureRecognizer] = []
+    private var generation: UInt64 = 0
+    private var endPending = false
+    /// Whether the press has held a `UITouch` (see `TextArea.pressSawTouch`).
+    private var sawTouch = false
+    private(set) var active = false
+
+    init(fields: FieldSelections?, scope: UIView?) {
+        self.fields = fields
+        self.scope = scope
+    }
+    deinit {
+        for g in heldBy { g.removeTarget(self, action: #selector(gestureChanged(_:))) }
+    }
+    func earlyBegan(_ touch: UITouch, fields: FieldSelections?, scope: UIView?) {
+        if let fields { self.fields = fields }
+        if let scope { self.scope = scope }
+        if let window = touch.window ?? self.scope?.window { pressWindow = window }
+        endPending = false
+        generation &+= 1
+        active = true
+        sawTouch = true
+        earlyTouches.add(touch)
+        WindowPresses.shared.register(hold: self)
+    }
+    func earlyEnded(_ touch: UITouch) {
+        earlyTouches.remove(touch)
+        guard active else { return }
+        attachGestures(from: [touch])
+        pruneFinishedGestures()
+        if !heldBy.isEmpty || hasLiveTouch(excluding: [], event: nil) {
+            endPending = false
+            return
+        }
+        scheduleEnd()
+    }
+    func viewBegan(_ touches: Set<UITouch>, fields: FieldSelections?, scope: UIView?) {
+        let newPress = !active || endPending
+        if let fields { self.fields = fields }
+        if let scope { self.scope = scope }
+        if let window = touches.first?.window ?? self.scope?.window { pressWindow = window }
+        endPending = false
+        generation &+= 1
+        active = true
+        if newPress { sawTouch = false }
+        for touch in touches where touch.view == nil || scope == nil || touch.view?.isDescendant(of: scope!) == true {
+            viewTouches.add(touch)
+            sawTouch = true
+        }
+        WindowPresses.shared.register(hold: self)
+    }
+    func viewEnded(_ touches: Set<UITouch>, event: UIEvent?) {
+        guard active else { return }
+        for touch in touches {
+            viewTouches.remove(touch)
+            earlyTouches.remove(touch)
+        }
+        let others = (event?.allTouches ?? []).subtracting(touches).filter { touch in
+            guard let scope, let view = touch.view else { return true }
+            return view.isDescendant(of: scope)
+        }
+        attachGestures(from: touches)
+        attachGestures(from: others)
+        pruneFinishedGestures()
+        if !heldBy.isEmpty || hasLiveTouch(excluding: touches, event: event) {
+            endPending = false
+            return
+        }
+        scheduleEnd()
+    }
+    /// Whether this hold still holds a press. A hold whose scope left its
+    /// window, or whose touches all ended or went away without telling it
+    /// (a menu taking the tap), is retired here instead.
+    func hasLivePress() -> Bool {
+        guard active else { return false }
+        if endPending { return true }
+        pruneFinishedGestures()
+        if !heldBy.isEmpty { return true }
+        let detached = pressWindow != nil && scope?.window !== pressWindow
+        let deadTouches = sawTouch && !hasLiveTouch(excluding: [], event: nil)
+        guard detached || deadTouches else { return true }
+        generation &+= 1
+        earlyTouches.removeAllObjects()
+        viewTouches.removeAllObjects()
+        sawTouch = false
+        pressWindow = nil
+        active = false
+        return false
+    }
+    func cancel() {
+        generation &+= 1
+        endPending = false
+        sawTouch = false
+        earlyTouches.removeAllObjects()
+        viewTouches.removeAllObjects()
+        for g in heldBy { g.removeTarget(self, action: #selector(gestureChanged(_:))) }
+        heldBy.removeAll()
+        let window = pressWindow ?? scope?.window
+        pressWindow = nil
+        guard active else { return }
+        active = false
+        WindowPresses.shared.unregister(hold: self, in: window)
+    }
+    private func attachGestures(from touches: some Sequence<UITouch>) {
+        for touch in touches {
+            for g in touch.gestureRecognizers ?? [] where g.state == .began || g.state == .changed {
+                if heldBy.contains(where: { $0 === g }) { continue }
+                g.addTarget(self, action: #selector(gestureChanged(_:)))
+                heldBy.append(g)
+            }
+        }
+    }
+    private func pruneFinishedGestures() {
+        heldBy.removeAll { g in
+            let live = g.state == .began || g.state == .changed
+            if !live { g.removeTarget(self, action: #selector(gestureChanged(_:))) }
+            return !live
+        }
+    }
+    private func heldByWatchedGesture(_ touch: UITouch) -> Bool {
+        guard !heldBy.isEmpty else { return false }
+        return (touch.gestureRecognizers ?? []).contains { g in
+            (g.state == .began || g.state == .changed) && heldBy.contains(where: { $0 === g })
+        }
+    }
+    /// The touches handed to the hold are its own, whatever view they landed
+    /// on: a shared selection surface's touch belongs to the paragraph under it.
+    private func hasLiveTouch(excluding ended: Set<UITouch>, event: UIEvent?) -> Bool {
+        for table in [earlyTouches, viewTouches] {
+            for touch in table.allObjects {
+                if ended.contains(touch) || touch.phase == .ended || touch.phase == .cancelled { table.remove(touch); continue }
+                if !heldByWatchedGesture(touch) { return true }
+            }
+        }
+        #if !os(tvOS)
+        if let scope, scope.isMultipleTouchEnabled {
+            let others = (event?.allTouches ?? []).subtracting(ended)
+            for touch in others where touch.phase != .ended && touch.phase != .cancelled {
+                if let view = touch.view, view.isDescendant(of: scope), !heldByWatchedGesture(touch) { return true }
+            }
+        }
+        #endif
+        return false
+    }
+    @objc private func gestureChanged(_ g: UIGestureRecognizer) {
+        guard g.state == .ended || g.state == .cancelled || g.state == .failed else { return }
+        g.removeTarget(self, action: #selector(gestureChanged(_:)))
+        heldBy.removeAll { $0 === g }
+        pruneFinishedGestures()
+        guard active, heldBy.isEmpty, !hasLiveTouch(excluding: [], event: nil) else { return }
+        scheduleEnd()
+    }
+    private func scheduleEnd() {
+        guard !endPending else { return }
+        endPending = true
+        let gen = generation
+        DispatchQueue.main.async { [weak self] in
+            guard let self, generation == gen else { return }
+            endPending = false
+            guard active, heldBy.isEmpty, !hasLiveTouch(excluding: [], event: nil) else { return }
+            let window = pressWindow ?? scope?.window
+            pressWindow = nil
+            sawTouch = false
+            active = false
+            WindowPresses.shared.unregister(hold: self, in: window)
+        }
+    }
+}
+#endif

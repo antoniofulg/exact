@@ -176,13 +176,14 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
     let held_permit = gate.next_decode().unwrap();
 
     // View 1 is off-screen. View 2's thumbnail zooms large enough to fill the screen.
-    images.sync_placed(&k, &k.roots(), 1., &|id| {
+    images.sync_placed(&k, &k.roots(), 1., &|id, _| {
         if id == 1 {
             Placement {
                 visible: true,
                 on_screen: false,
                 rank: RANK_AHEAD_BASE + 300,
                 zoom: 1.,
+                shown: order::Shown::None,
             }
         } else {
             Placement {
@@ -190,6 +191,7 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
                 on_screen: true,
                 rank: 50,
                 zoom: 4.,
+                shown: order::Shown::None,
             }
         }
     });
@@ -211,13 +213,14 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
 
     // Scroll view 1 onto the center of the screen: demand promotes in place without
     // replacing its RequestId, and beats view 2 at decode admission.
-    images.sync_placed(&k, &k.roots(), 1., &|id| {
+    images.sync_placed(&k, &k.roots(), 1., &|id, _| {
         if id == 1 {
             Placement {
                 visible: true,
                 on_screen: true,
                 rank: 5,
                 zoom: 1.,
+                shown: order::Shown::None,
             }
         } else {
             Placement {
@@ -225,6 +228,7 @@ fn off_screen_views_submit_overscan_and_promote_to_visible_in_place() {
                 on_screen: true,
                 rank: 50,
                 zoom: 4.,
+                shown: order::Shown::None,
             }
         }
     });

@@ -1,6 +1,7 @@
 // A paste's files (DOM's `clipboardData.files`): what the pasteboard holds
 // beside its text, each minted a `doc:` handle for this session (LLP
-// 1069.010 D1) and heard in the `ClipboardEvent`'s `files` (ABI kind 57).
+// 1069.010 D1) and sent as ABI kind 57 JSON `[files, text]` for the Rust seam
+// to resolve into `ClipboardEvent.files` (`Picked[]`).
 // File URLs come first, folders included (a Finder copy, which also carries
 // the file's icon as an image and its name as text: the file is what is
 // pasted, not its icon). With none, image data (a screenshot copied to the
@@ -21,12 +22,21 @@ final class Pasteboard {}
 
 extension NodeView {
     /// A paste heard here: `text`, else the pasteboard's, and `board`'s files.
+    /// One that offered files and has none it could mint, and no text, is
+    /// journaled and not sent, as on the other hosts.
     func sendPaste(text: String?, board: Pasteboard?, files: [String]? = nil) {
         guard let presenter else { return }
-        let files = files ?? board.map { Self.pastedFiles($0, in: presenter.session) } ?? []
+        let pasted: (files: [String], offered: Bool)
+        if let files { pasted = (files, !files.isEmpty) }
+        else if let board { pasted = Self.pastedFiles(board, in: presenter.session) }
+        else { pasted = ([], false) }
         let text = text ?? board.flatMap(Self.plainText) ?? ""
-        if files.isEmpty { presenter.clipboard(id, 34, text); return }
-        presenter.clipboard(id, 57, "\(files.count)\n" + files.joined(separator: "\n") + "\n" + text)
+        if pasted.files.isEmpty {
+            if pasted.offered, text.isEmpty { presenter.session?.log("paste: no file could be opened"); return }
+            presenter.clipboard(id, 34, text); return
+        }
+        guard let data = try? JSONSerialization.data(withJSONObject: [pasted.files, text] as [Any], options: [.withoutEscapingSlashes]) else { return }
+        presenter.clipboard(id, 57, String(decoding: data, as: UTF8.self))
     }
 
     static func plainText(_ board: Pasteboard) -> String? {
@@ -39,34 +49,41 @@ extension NodeView {
         #endif
     }
 
-    /// The files on `board`, minted: its file URLs, else its image as a PNG.
-    static func pastedFiles(_ board: Pasteboard, in session: ExactSession?) -> [String] {
-        guard let session else { return [] }
+    /// The files on `board`, minted: its file URLs, else its image as a PNG,
+    /// and whether `board` offered files or an image for `session`. What
+    /// could not be minted or decoded is journaled.
+    static func pastedFiles(_ board: Pasteboard, in session: ExactSession?) -> (files: [String], offered: Bool) {
+        guard let session else { return ([], false) }
         let claim = pasteClaim(board)
-        if !claim.urls.isEmpty { return claim.urls.compactMap { session.mintDocument($0) } }
-        guard let png = claim.png, let url = writePastedImage(png) else { return [] }
+        if !claim.urls.isEmpty { return (claim.urls.compactMap { session.mintHanded($0, "paste") }, true) }
+        guard claim.image else { return ([], false) }
+        guard let png = claim.png else { session.log("paste: image.png could not be read: its data is not an image"); return ([], true) }
+        guard let url = writePastedImage(png) else { session.log("paste: image.png could not be written"); return ([], true) }
         let folder = url.deletingLastPathComponent()
-        guard let doc = session.mintDocument(url) else { try? FileManager.default.removeItem(at: folder); return [] }
+        guard let doc = session.mintHanded(url, "paste") else { try? FileManager.default.removeItem(at: folder); return ([], true) }
         PastedImages.held(folder, by: session)
-        return [doc]
+        return ([doc], true)
     }
 
     /// What a paste from `board` carries as files: its file URLs, or with
-    /// none its image's PNG data.
-    static func pasteClaim(_ board: Pasteboard) -> (urls: [URL], png: Data?) {
+    /// none its image's PNG data, nil where the image it offers (`image`)
+    /// does not decode.
+    static func pasteClaim(_ board: Pasteboard) -> (urls: [URL], png: Data?, image: Bool) {
         #if os(macOS)
         let urls = board.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-        if !urls.isEmpty { return (urls, nil) }
-        if let png = board.data(forType: .png) { return ([], png) }
+        if !urls.isEmpty { return (urls, nil, false) }
+        let image = board.availableType(from: [.png, .tiff]) != nil
+        if let png = board.data(forType: .png) { return ([], png, image) }
         let tiff = board.data(forType: .tiff).flatMap { NSBitmapImageRep(data: $0)?.representation(using: .png, properties: [:]) }
-        return ([], tiff)
+        return ([], tiff, image)
         #elseif os(iOS)
         // Check metadata before reading so a text paste reads neither URLs nor images.
         let urls = board.hasURLs ? (board.urls ?? []).filter(\.isFileURL) : []
-        if !urls.isEmpty { return (urls, nil) }
-        return ([], board.hasImages ? board.image?.pngData() : nil)
+        if !urls.isEmpty { return (urls, nil, false) }
+        let image = board.hasImages
+        return ([], image ? board.image?.pngData() : nil, image)
         #else
-        return ([], nil)
+        return ([], nil, false)
         #endif
     }
 

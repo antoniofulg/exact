@@ -190,7 +190,7 @@ pub(crate) fn login_launch(args: &[String]) -> Option<bool> {
 #[cfg(windows)]
 #[allow(unsafe_code)]
 mod imp {
-    use exact_painted::desktop::{Login, Refusal, Services};
+    use exact_painted::desktop::{HotkeyEvent, Login, Refusal, Services};
     use std::cell::{Cell, RefCell};
     use std::rc::Rc;
     use std::sync::{Arc, Mutex};
@@ -227,8 +227,7 @@ mod imp {
         session: String,
         id: String,
         repeat: bool,
-        extension: &'static str,
-        event: &'static str,
+        raises: HotkeyEvent,
     }
     struct Chord {
         keys: String,
@@ -468,9 +467,17 @@ mod imp {
                 return;
             };
             for r in &chord.readers {
-                let event = exact_painted::package::json!({ "id": r.id, "keys": chord.keys });
-                let args = exact_painted::package::json!([r.id, event]).to_string();
-                exact_painted::desktop::activate(r.extension, r.event, args);
+                let shortcut = exact_painted::package::json!({ "id": r.id, "keys": chord.keys });
+                let args = exact_painted::package::json!([r.id, shortcut]).to_string();
+                let HotkeyEvent {
+                    extension,
+                    event,
+                    registration,
+                } = r.raises;
+                match registration {
+                    Some(n) => exact_painted::desktop::activate_for(n, extension, event, args),
+                    None => exact_painted::desktop::activate(extension, event, args),
+                }
             }
             drop(chords);
             if let Some(wake) = &*self.wake.borrow() {
@@ -568,15 +575,13 @@ mod imp {
             id: &str,
             keys: &str,
             repeat: bool,
-            extension: &'static str,
-            event: &'static str,
+            raises: HotkeyEvent,
         ) -> Result<(), Refusal> {
             let reader = Reader {
                 session: session.into(),
                 id: id.into(),
                 repeat,
-                extension,
-                event,
+                raises,
             };
             let mut chords = self.chords.borrow_mut();
             if let Some(chord) = chords.iter_mut().find(|c| c.keys == keys) {
@@ -814,8 +819,13 @@ mod imp {
         fn a_hot_key_pressed_during_a_modal_loop_reaches_its_reader() {
             let (desktop, heard) = counted();
             let keys = "Control+Alt+Shift+F9";
+            let raises = HotkeyEvent {
+                extension: "test",
+                event: "press",
+                registration: None,
+            };
             desktop
-                .register_hotkey("test", "chord", keys, false, "test", "press")
+                .register_hotkey("test", "chord", keys, false, raises)
                 .expect("Control+Alt+Shift+F9 is free");
             let chord = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_F9];
             let mut inputs: Vec<INPUT> = chord.iter().map(|&vk| key(vk, false)).collect();
@@ -855,8 +865,11 @@ mod imp {
                 session: "test".into(),
                 id: "chord".into(),
                 repeat: false,
-                extension: "test",
-                event: "press",
+                raises: HotkeyEvent {
+                    extension: "test",
+                    event: "press",
+                    registration: None,
+                },
             };
             desktop.chords.borrow_mut().push(Chord {
                 keys: "Control+Alt+Shift+F10".into(),

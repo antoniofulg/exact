@@ -989,6 +989,10 @@ This list holds what the [agent guide](contract-for-agents.md)'s rules don't mak
   platform's Material surface, or use `light-dark(...)` / system color roles so light and
   dark modes both look right. Non-uniform or elliptical `border-radius` falls back to
   Material's 4 dp and logs once. (LLP 1115.001 D10, #1956.)
+- **A `dialog` with a literal `id` in a shared component or under a `for` fails the build (`lower-duplicate-id`).**
+  Cause: tab stacks stay mounted, and a `dialog`'s `id` names one mounted dialog, as HTML `id`s are unique (LLP 1021).
+  After component expansion, two `dialog` elements with the same literal `id` not on exclusive arms of one `if` or `match`, or a single literal-`id` `dialog` under a `for` (including a tab's stack `for e in t.stack`), can be mounted twice at once and are refused.
+  Fix: give each dialog its own `id` — pass `id: string` as a prop to a shared component, or under a `for` build it from the row's key such as ``id=`edit-${e.id}` `` and pass that string to `showModal`, `close` and `commandfor` — or move an app-wide `dialog` out of the repetition. Computed `id`s are never refused. (LLP 1021, #3364.)
 
 ## Porting a React Native app
 
@@ -1419,6 +1423,18 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   is the data module's, and it is done only when its mutation answers; the reload
   ends the page first. Fix: navigate in the mutation's `then`, which runs once the
   write has answered. (Authoring bench, LLP 1087, a2-contacts and t2-todo, 2026-10-05.)
+
+- **A URL opened in a mutation's `then` may open no window on the web.** An
+  action that awaits a request (a checkout session, a share link) and then runs
+  `openURL(url, id)` hears `failed` once the press is a few seconds old, opens
+  nothing, and the journal says `openURL refused: https: outside a press …`.
+  Cause: a browser's pop-up blocker opens a new tab only inside a press (HTML's
+  transient activation), and a `noopener` open cannot say whether it did, so
+  the web asks the browser only inside one. Fix: when `id`'s `change` hears
+  `failed`, show the URL as a link the person presses, or open it with
+  `target="_self"`. In a drive a `tap` is a press, and the drive's `clock` does
+  not age it: the browser counts real seconds. Native hosts have no such rule.
+  (expo/exact#3714.)
 
 - **Import a module event where its attribute is written.** After `use reading
   as tagEvent from "@exact/nfc"`, write `main tagEvent=tagRead` on the root.
@@ -2076,8 +2092,10 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   frame without `partition=` answers `NotSupportedError`, an `evaluate` that
   opens `alert`, `confirm` or `prompt` answers only once the dialog is answered
   (so call `handleUserPrompt` after `userpromptopened=` without awaiting it
-  first), `expression` is one expression (`callFunction` takes statements), and
-  `result` is typed as a record (`as unknown as string`).
+  first), `expression` is one expression (`callFunction` takes statements),
+  `functionDeclaration` (in `addPreloadScript` and `callFunction`) is a string
+  of source, since natively `fn.toString()` gives Hermes's `[bytecode]` stub,
+  and `result` is typed as a record (`as unknown as string`).
   (LLP 1020.002, stage 4, 2026-10-25; updated for `rust.data.packages` in #2291.)
 
 - **A local PDF in an `iframe` is no web page on Apple.** An unsandboxed,
@@ -2359,10 +2377,16 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   is `font-size` on the image, not `width`, `height` or `object-fit`. Its own
   colour is `-exact-tint-color`; the title's is `color`. Use a custom `button`
   without `appearance="auto"` for aligned image frames or arbitrary children.
-  `-exact-control-size` and `-exact-corner-style` are admitted only on an
-  explicit native button, including through classes, and `-exact-control-size`
-  also written on a segmented control, a `tablist` or `radiogroup`.
-  (LLP 1069.011.001 D8, D12–D14.)
+  `-exact-corner-style` is admitted only on a native button, including through
+  classes. `-exact-control-size` is admitted on a native button, a native
+  `select` or single-line `input` (directly or in a `control` part alongside
+  `accent-color`; refused on `input type="file"` by Apple hosts, on
+  `input type="color"` by native hosts, and on terminal and watchOS), and a
+  segmented control
+  (`tablist` or `radiogroup`); `textarea` and `appearance="none"` controls
+  refuse it. On iOS, `select` maps to `UIButton.Configuration.buttonSize` while
+  `UITextField` keeps Dynamic Type `.body` as a declared platform stand-in.
+  (LLP 1069.011.001 D8, D12–D14; LLP 1104 D3; LLP 1139 D2/D6.)
 
 - **`Request::continuation` does not compile: "type annotations needed"**, or
   an Apple production build answers a source's request with `Unlinked("io")`.
@@ -2475,6 +2499,18 @@ price: answers arrive `Later`, outside the action's transaction (LLP 1027.002 D1
   tool on the web door, an undeclared route whose page would wait for the reader activates `idle`
   instead, and registers its tools once the page has loaded and is idle. (Exact Bistro, a WebMCP
   demo site, 2026-11-12.)
+
+- **A Rust `else source()` row that cannot answer deterministically at build fails the web build.** The
+  page loads a Rust module after its first frame, so the web build asks a fresh module session for `/`,
+  each static client route, any client-rendered `notfound` route, and each supported locale table, keeping
+  pure launch answers for each baked route's first frame while leaving `out/app.plan` and the JS server
+  bundle unbaked for `render=build` and `render=request` (running all fallbacks live when any `else` row
+  writes the store or depends on device inputs, and deferring boot if a browser-evaluated argument misses
+  the baked table; beside `app.ts`, Rust-owned `else` rows validate through both providers and run live
+  once the module loads). A Rust `else` source that answers `Answer::Later`, fails, reads the ambient clock,
+  or draws randomness (directly, through module state, through a tainted argument, or by reading a tainted
+  `secret.keep` key) on any route or locale fails the build by name. Answer it with `Answer::Now` from
+  compiled data, or write `else empty(…)`. (expo/exact#3608, 2026-12-06.)
 
 ## Working on Exact itself
 
@@ -2751,6 +2787,14 @@ are in [Pitfalls when writing Exact games](game-pitfalls.md).
   `export function window(w)` is the window hatch, and inside that file
   `window.innerWidth` is then the function's property. Reach the global as
   `globalThis` (the hatch's `w.window` is it too).
+- **An anchor a web module or a hatch creates itself resolves against `<base>`.**
+  Exact sets `<base>` to the app's file root, including the development
+  generation when there is one. For a page-relative link in a module, include
+  the page's path in `href` and preserve its query for a fragment. A Contract
+  link written with just the fragment or query follows the page's address.
+  Exact's server supplies the request path and query for prebuilt pages even
+  with scripts disabled. On a plain static file host with scripts disabled,
+  a prebuilt page's links use the build-time path and query.
 - **On Linux, Windows and Android `changed` also means the node's size
   changed.** A hatch that acts whenever `element` is called again (a click, an
   input) loops when its act changes the node's own size, a label's width, say.

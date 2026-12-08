@@ -341,10 +341,20 @@ extension NodeView {
     /// takes the node's backdrop instead.
     func applyBackdrop() {
         backdropCoverChanged() // a ring it covers goes (`Mac/BackdropCoverMac.swift`)
-        guard let l = layer else { return }
+        guard let ownLayer = layer else { return }
+        let holder = frameHolder
+        if let hl = holder?.layer, hl.backgroundFilters != nil { hl.backgroundFilters = nil }
         let operations = !cssVisibilityHidden && materialView == nil && props["backgroundMaterial"] == nil ? backdropOperations : []
         guard !operations.isEmpty else {
-            if l.backgroundFilters != nil { l.backgroundFilters = nil; backdropDrawn = nil; syncEllipticalClip(); syncShadowStand() }
+            let hadStand = backdropStand != nil
+            removeBackdropStand()
+            if ownLayer.backgroundFilters != nil || backdropDrawn != nil || hadStand {
+                ownLayer.backgroundFilters = nil
+                backdropDrawn = nil
+                if holder != nil { applyBoxLayer() }
+                syncEllipticalClip()
+                syncShadowStand()
+            }
             return
         }
         if !layerUsesCoreImageFilters { layerUsesCoreImageFilters = true }
@@ -353,24 +363,53 @@ extension NodeView {
         // transform about its anchor (a press, a flight, `translate`). A
         // turned, skewed or 3D layer, or one under a parent's perspective,
         // reads past its box: not measured.
-        let t = l.transform, size = frame.size
-        let anchor = CGPoint(x: l.anchorPoint.x * size.width, y: l.anchorPoint.y * size.height)
-        let flat = l.superlayer.map { CATransform3DIsIdentity($0.sublayerTransform) } ?? true
-        let box = flat && CATransform3DIsAffine(t) && t.m12 == 0 && t.m21 == 0
+        // For a `FrameScaleHolder` iframe, `backgroundFilters` live on a
+        // sibling `BackdropStand` in `ownLayer.superlayer` so they sample the
+        // parent and earlier siblings behind the iframe rather than `ownLayer`.
+        let l: CALayer
+        let t: CATransform3D
+        if holder != nil {
+            if ownLayer.backgroundFilters != nil { ownLayer.backgroundFilters = nil }
+            l = ensureBackdropStand()
+            t = backdropStandTransform(for: ownLayer)
+        } else {
+            removeBackdropStand()
+            l = ownLayer
+            t = ownLayer.transform
+        }
+        let size = frame.size
+        let anchor = CGPoint(x: ownLayer.anchorPoint.x * size.width, y: ownLayer.anchorPoint.y * size.height)
+        let flat = ownLayer.superlayer.map { CATransform3DIsIdentity($0.sublayerTransform) } ?? true
+        let box: CGRect? = flat && CATransform3DIsAffine(t) && abs(t.m12) < 1e-6 && abs(t.m21) < 1e-6
             ? CGRect(origin: CGPoint(x: -anchor.x, y: -anchor.y), size: size).applying(CATransform3DGetAffineTransform(t))
-                .offsetBy(dx: frame.minX + anchor.x, dy: frame.minY + anchor.y)
+                .standardized.offsetBy(dx: frame.minX + anchor.x, dy: frame.minY + anchor.y)
             : nil
         let drawn = BackdropDrawn(operations: operations, box: box)
         if backdropDrawn != drawn || l.backgroundFilters == nil {
             l.backgroundFilters = Backdrop.filters(drawn)
             backdropDrawn = drawn
         }
-        // AppKit filters the backdrop only inside a masking layer; one
-        // radius rides it (differing radii take their smallest).
-        if !clipsToBounds { clipsToBounds = true }
+        // AppKit filters the backdrop only inside a masking layer; one equal
+        // circular or continuous radius rides it (unequal/elliptical/shaped
+        // corners clip through `BoxMaskMac.swift`).
+        if holder != nil {
+            if clipsToBounds { clipsToBounds = false }
+            if !l.masksToBounds { l.masksToBounds = true }
+        } else if !clipsToBounds {
+            clipsToBounds = true
+        }
         let radii = cornerSizes(in: bounds)
-        let radius = radii.allSatisfy { $0.width == $0.height } ? radii.map(\.width).min() ?? 0 : 0
+        let first = radii[0]
+        let circular = radii.allSatisfy { abs($0.width - $0.height) < 0.01 && abs($0.width - first.width) < 0.01 }
+            && first.width <= min(bounds.width, bounds.height) / 2 + 0.01
+        let shape = CornerShape(style["corner_shape"])
+        let continuous = shape?.isAppleContinuous == true && circular
+        let shaped = shape != nil && !continuous
+        let radius = circular && !shaped ? first.width : 0
+        let curve: CALayerCornerCurve = continuous ? .continuous : .circular
         if l.cornerRadius != radius { l.cornerRadius = radius }
+        if l.cornerCurve != curve { l.cornerCurve = curve }
+        if holder != nil { followBackdropStand() }
         syncEllipticalClip()
         // The mask would clip the outer shadows: they cast beside the layer,
         // which they follow as it moves (`BackdropShadowMac.swift`).

@@ -133,3 +133,18 @@ pub fn build_beside<S: exact_bake::host::SourceRef>(
     }
     bake(app, platform)
 }
+
+/// Compile a bundled TypeScript entry script to Hermes bytecode for mixed
+/// (`app.ts` + Rust) web-bake validation (expo/exact#3608).
+pub(crate) fn compile_web_script(script_path: &Path) -> Result<Vec<u8>, String> {
+    if !exact_js::ENGINE_LINKED {
+        return Err("mixed web bake requires the lean Hermes executor on this producer".into());
+    }
+    let tools = crate::Tools::default();
+    tools.check_engine()?;
+    let stage = crate::Scratch::new(&std::env::temp_dir())?;
+    std::fs::copy(script_path, stage.0.join("app.js"))
+        .map_err(|e| format!("{}: {e}", script_path.display()))?;
+    crate::compile_bytecode(&stage.0, &tools.hermesc)?;
+    std::fs::read(stage.0.join("app.hbc")).map_err(|e| e.to_string())
+}

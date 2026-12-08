@@ -4,6 +4,7 @@
 //! carries.
 
 mod file_input;
+mod size;
 
 use crate::tags::Tag;
 use crate::{err, LowerError, Lowerer};
@@ -12,6 +13,14 @@ use exact_kernel::{NodeType, PropId, StyleId};
 use exact_plan::{BindingKind, BindingsRow, Value};
 use file_input::file_input;
 pub use file_input::{accept_tokens, media_accept, PICKER_ADMISSION};
+pub(crate) use size::{
+    admits_control_size, appearance_may_be_none_in, button_style_attr_error,
+    check_devolved_control_size, control_row_binding, each_branch, effective_control_row,
+    fold_input_type_expr, prune_inactive_control_size, prune_media_control_size,
+    resolve_input_type, tag_admits_control_size, tag_control_size_support,
+    validate_appearance_attrs, validate_non_field_appearance, ClassBranches, ControlRowBinding,
+    ControlSizeSupport, MediaControlBlock, ResolvedInputType,
+};
 
 /// HTML's `input type` is ASCII-case-insensitive. Keep the prop every host
 /// reads in its canonical lowercase spelling as well as classifying it that
@@ -86,7 +95,7 @@ pub(crate) fn check_search_results_placement(
             placement.span,
         );
     }
-    if !attrs.iter().any(|a| a.name == "aria-controls") {
+    if !has_nonempty_attr(attrs, "aria-controls") {
         return err(
             "lower-attr-tag",
             "`searchResultsPlacement` requires `aria-controls` to name the results root",
@@ -115,7 +124,7 @@ fn search_tab_words(tag: &str, attrs: &[contract_syntax::Attr]) -> Result<(), Lo
             Expr::Str(s, _) => Some(s.as_str()),
             _ => None,
         });
-    if role == Some("search") && attrs.iter().any(|a| a.name == "aria-controls") {
+    if role == Some("search") && has_nonempty_attr(attrs, "aria-controls") {
         let a = attrs
             .iter()
             .find(|a| a.name == "role")
@@ -138,6 +147,24 @@ fn search_tab_words(tag: &str, attrs: &[contract_syntax::Attr]) -> Result<(), Lo
     Ok(())
 }
 
+impl Lowerer<'_> {
+    pub(crate) fn check_control(
+        &mut self,
+        tag: &str,
+        span: Span,
+        raw_attrs: &[contract_syntax::Attr],
+        expanded: &[contract_syntax::Attr],
+        class_spans: &std::collections::BTreeSet<contract_syntax::Span>,
+        native_button: bool,
+    ) -> Result<Option<&'static str>, LowerError> {
+        if tag == "input" {
+            self.input_control_part(span, expanded);
+        }
+        let branches = ClassBranches::new(raw_attrs, class_spans, &self.styles);
+        control(tag, expanded, native_button, &branches)
+    }
+}
+
 /// The form control an element is (LLP 1069.001 D1), refusing a bound
 /// `type` that could name a control: the node type is chosen when the view
 /// compiles, from the literal. A choice between text fields' types stays a
@@ -146,6 +173,7 @@ pub(crate) fn control(
     tag: &str,
     attrs: &[contract_syntax::Attr],
     native_button: bool,
+    branches: &ClassBranches<'_>,
 ) -> Result<Option<&'static str>, LowerError> {
     search_tab_words(tag, attrs)?;
     if tag != "textarea" {
@@ -175,26 +203,29 @@ pub(crate) fn control(
     }
     // An author's: the grouped sheet sizes a row's switch by the platform's
     // metric (LLP 1115.002 D6), which is the compiler's row and not theirs.
-    // A segmented control, a tablist or a radiogroup, takes a size too (LLP
-    // 1069.011.001 D8).
-    let segmented = attrs.iter().any(|a| {
-        a.name == "role"
-            && matches!(&a.value, Expr::Str(v, _) if v == "tablist" || v == "radiogroup")
-    });
-    if let Some(a) = attrs.iter().find(|a| {
-        a.written
-            && (a.name == "-exact-corner-style" || (a.name == "-exact-control-size" && !segmented))
-    }) {
-        let owners = match a.name.as_str() {
-            "-exact-control-size" => "a native button, `button appearance=\"auto\"`, or a segmented control, `role=\"tablist\"` or `role=\"radiogroup\"`",
-            _ => "a native button: `button appearance=\"auto\"`",
-        };
-        return err(
-            "lower-button-style-attr",
-            format!("`{}` belongs to {owners}", a.name),
-            a.span,
-        );
+    // A segmented control, a native `select`, or a native single-line `input`
+    // takes a size too (LLP 1069.011.001 D8, LLP 1104 D3). Validate folded
+    // `appearance` keywords before control-size admission so invalid keywords
+    // (such as `appearance=("text" + "field")` on `select`) report the same
+    // error as literals, then check each reachable conditional-class branch so
+    // an arm with `appearance="none"` and no size does not reject a sibling
+    // arm that sizes the native control.
+    debug_assert!(!(tag == "button" && native_button));
+    if tag != "button" {
+        let text_field =
+            tag == "textarea" || (tag == "input" && crate::fields::is_text_input(attrs));
+        validate_appearance_attrs(attrs, text_field)?;
     }
+    each_branch(attrs, branches, |branch| {
+        let sized = admits_control_size(tag, branch.iter().copied(), native_button);
+        if let Some(a) = branch.iter().copied().find(|a| {
+            a.written
+                && (a.name == "-exact-corner-style" || (a.name == "-exact-control-size" && !sized))
+        }) {
+            return Err(button_style_attr_error(&a.name, a.span));
+        }
+        Ok(())
+    })?;
     if let Some(a) = attrs.iter().find(|a| a.name == "buttonStyle") {
         return err(
             "lower-button-style",
@@ -709,6 +740,16 @@ pub(crate) fn without_ascriptions(mut e: &Expr) -> &Expr {
     e
 }
 
+/// Whether `attrs` carries `name` and its last occurrence may evaluate to a
+/// non-empty string (not every possible result is `""`).
+pub(crate) fn has_nonempty_attr(attrs: &[contract_syntax::Attr], name: &str) -> bool {
+    attrs
+        .iter()
+        .rev()
+        .find(|a| a.name == name)
+        .is_some_and(|a| !contract_checking::always_empty_text(&a.value))
+}
+
 /// The operands a view `if` requires to differ from `""`. In `"" != ""`,
 /// either side may be the inlined argument, so keep both.
 pub(crate) fn ruled_out(cond: &Expr) -> Vec<&Expr> {
@@ -1042,7 +1083,7 @@ pub(crate) fn check_native_button(
         .any(|a| a.name == "aria-label" && (!may_be_empty(&a.value) || (ctx.is_guarded)(&a.value)));
     // A tab that names its panel, or a button in a navigation bar/toolbar,
     // may hold one badge beside its face (LLP 1075.003 §9.9, #2489).
-    let panel_tab = attrs.iter().any(|a| a.name == "aria-controls")
+    let panel_tab = has_nonempty_attr(attrs, "aria-controls")
         && attrs
             .iter()
             .rev()

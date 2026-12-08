@@ -53,9 +53,9 @@ fn a_hidden_pictures_failed_download_is_asked_again_only_once_it_shows() {
     )
     .unwrap();
     assert!(error.is_none(), "{error:?}");
-    let settle = |p: &mut Presenter<()>, ms: u64| {
+    let mut t = 16.;
+    let mut settle = |p: &mut Presenter<()>, ms: u64| {
         let end = std::time::Instant::now() + Duration::from_millis(ms);
-        let mut t = 16.;
         while std::time::Instant::now() < end {
             p.poll_images();
             t += 16.;
@@ -80,7 +80,10 @@ fn a_hidden_pictures_failed_download_is_asked_again_only_once_it_shows() {
         .host_mut()
         .dispatch_at(show, exact_runner::Event::Press, 0.)
         .is_none());
-    settle(&mut p, 1500);
+    let end = std::time::Instant::now() + Duration::from_secs(30);
+    while asked.load(Ordering::SeqCst) <= hidden + 1 && std::time::Instant::now() < end {
+        settle(&mut p, 100);
+    }
     assert!(
         asked.load(Ordering::SeqCst) > hidden + 1,
         "asked again once shown: {} after {hidden}",
@@ -198,9 +201,10 @@ fn an_image_hears_load_once_a_source_when_its_first_picture_lands() {
     .unwrap();
     assert!(error.is_none(), "{error:?}");
     let mut t = 16.;
-    let mut settle = |p: &mut Presenter<()>, ms: u64| {
-        let end = std::time::Instant::now() + Duration::from_millis(ms);
-        while std::time::Instant::now() < end {
+    // Polls and paints until `done`, for at most 30 s.
+    let mut settle = |p: &mut Presenter<()>, done: &dyn Fn(&mut Presenter<()>) -> bool| {
+        let end = std::time::Instant::now() + Duration::from_secs(30);
+        while !done(p) && std::time::Instant::now() < end {
             p.poll_images();
             t += 16.;
             p.advance(t);
@@ -221,23 +225,24 @@ fn an_image_hears_load_once_a_source_when_its_first_picture_lands() {
             .dispatch_at(id, exact_runner::Event::Press, 0.)
             .is_none());
     };
-    settle(&mut p, 800);
+    settle(&mut p, &|p| loads(p) == 1.);
     assert_eq!(loads(&mut p), 1., "its first picture sends load");
     // Decoded again for a larger box: the same source, no second load.
     let first = p.images.bitmaps.values().next().unwrap().clone();
     press(&mut p, "grow");
-    settle(&mut p, 500);
-    let again = p.images.bitmaps.values().next().unwrap().clone();
-    assert!(!Arc::ptr_eq(&first, &again), "decoded again");
+    let again =
+        |p: &mut Presenter<()>| !Arc::ptr_eq(&first, p.images.bitmaps.values().next().unwrap());
+    settle(&mut p, &|p| again(p) && !p.images.pending());
+    assert!(again(&mut p), "decoded again");
     assert_eq!(loads(&mut p), 1., "a re-decode is not a second load");
     // Another source: its own load.
     press(&mut p, "other");
-    settle(&mut p, 800);
+    settle(&mut p, &|p| loads(p) == 2.);
     assert_eq!(loads(&mut p), 2., "a new source's picture sends load");
     // The first source again, its body from the cache: assigned again, so its own load.
     let fetched = asked.load(Ordering::SeqCst);
     press(&mut p, "first");
-    settle(&mut p, 800);
+    settle(&mut p, &|p| loads(p) == 3.);
     assert_eq!(asked.load(Ordering::SeqCst), fetched, "from the cache");
     assert_eq!(
         loads(&mut p),

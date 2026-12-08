@@ -16,6 +16,8 @@ pub struct Anchors {
     before: HashMap<ViewId, u32>,
     after: HashMap<ViewId, u32>,
     row_keys: HashMap<ViewId, (Value, u32)>,
+    control_keys: HashMap<ViewId, Vec<(Value, u32)>>,
+    keys: Vec<(Value, u32)>,
 }
 
 impl Anchors {
@@ -32,6 +34,11 @@ impl Anchors {
     /// The typed key and repeat of a virtualized row wrapper.
     pub fn row_key(&self, wrapper: ViewId) -> Option<(&Value, u32)> {
         self.row_keys.get(&wrapper).map(|(key, dup)| (key, *dup))
+    }
+
+    /// The enclosing rows of a control, from outermost to innermost.
+    pub fn control_keys(&self, view: ViewId) -> Option<&[(Value, u32)]> {
+        self.control_keys.get(&view).map(Vec::as_slice)
     }
 
     /// One parent's `children` after `pending` anchors no view has followed
@@ -56,7 +63,9 @@ impl Anchors {
                                 let element =
                                     matches!(&row.roots[..], [Child::Node(n)] if !head(n));
                                 let bracket = u32::from(!element);
+                                self.keys.push((row.key.clone(), row.dup));
                                 pending = self.list(plan, &row.roots, pending + bracket) + bracket;
+                                self.keys.pop();
                             }
                         }
                     }
@@ -68,6 +77,9 @@ impl Anchors {
     }
 
     fn node(&mut self, plan: &Plan, n: &NodeInst) {
+        if !self.keys.is_empty() && crate::rows::replay_control(plan, &plan.node(n.node)) {
+            self.control_keys.insert(n.view, self.keys.clone());
+        }
         let Some(list) = n.list() else {
             let pending = self.list(plan, &n.children, 0);
             if pending > 0 {
@@ -80,7 +92,9 @@ impl Anchors {
         // at each end of the window (list.js `vl`).
         list.visit_rows(&mut |_, wrapper, row| {
             self.row_keys.insert(wrapper, (row.key.clone(), row.dup));
+            self.keys.push((row.key.clone(), row.dup));
             self.below(plan, &row.roots);
+            self.keys.pop();
         });
         let fixed = list.fixed_split();
         let (lead, trail) = n.children.split_at(fixed.unwrap_or(0));
@@ -104,7 +118,11 @@ impl Anchors {
                 Child::Region(r) => match &r.active {
                     Active::Arm { roots, .. } => self.below(plan, roots),
                     Active::Rows { rows } => {
-                        rows.iter().for_each(|row| self.below(plan, &row.roots))
+                        for row in rows {
+                            self.keys.push((row.key.clone(), row.dup));
+                            self.below(plan, &row.roots);
+                            self.keys.pop();
+                        }
                     }
                 },
             }

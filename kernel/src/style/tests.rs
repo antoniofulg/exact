@@ -73,7 +73,7 @@ fn env_lengths_parse_by_the_css_grammar_and_resolve_against_the_environment() {
     );
     for bad in [
         "env(safe-area-inset-middle)",
-        "env(keyboard-inset-height)",
+        "env(unknown-inset-height)",
         "calc(env(safe-area-inset-top) + 12)",
         "calc(12px+env(safe-area-inset-top))",
         "calc(12px +env(safe-area-inset-top))",
@@ -661,7 +661,7 @@ fn segment_lengths_parse_resolve_and_refuse_by_name() {
             EnvRefusal::UnknownVariable,
         ),
         ("env(safe-area-inset-top 0 0)", EnvRefusal::UnknownVariable),
-        ("env(keyboard-inset-height)", EnvRefusal::UnknownVariable),
+        ("env(unknown-inset-height)", EnvRefusal::UnknownVariable),
         (
             "calc(env(viewport-segment-width 0) + 1px)",
             EnvRefusal::IndexCount,

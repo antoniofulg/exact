@@ -3,7 +3,8 @@
 // only such a page carries any of them.
 import { checkpointFaults } from '../web/faults.js';
 import { authoredHref, clickFromInput } from './navigation.js';
-import { documents } from './mount.js';
+import { documents, REPLAY_SITE } from './mount.js';
+import { focusable, markOffered } from './focus.js';
 import { say } from './rt.js';
 import { canonical, documentPath } from './route-pattern.js';
 import { clock, agentMode } from './clock.js';
@@ -23,7 +24,42 @@ function read() {
     say('document: named answers did not come; rendering fresh');
     return { kept: null, afresh: true };
   }
-  const cp = JSON.parse(el.textContent);
+  // A drive starts at zero even when its document was rendered on a wall clock.
+  const driven = agentMode() && !globalThis.__exactRender;
+  // A row, value or rule the runner's reader refuses makes the whole checkpoint unreadable there (`read_checkpoint`,
+  // host/web/src/page.rs), and so here: all of it is read before anything is restored or any rule it carried spent.
+  let cp, answers, faultRows, open, readers, effects, paths;
+  try {
+    cp = JSON.parse(el.textContent);
+    if (!cp || typeof cp !== 'object' || Array.isArray(cp)) bad('invalid checkpoint');
+    if (driven) checkpointFaults(cp);
+    for (const key of Object.keys(cp)) if (!FIELDS.has(key)) bad(`unknown field \`${key}\``);
+    if (!str(cp.location)) bad('location: expected a string');
+    if (cp.time !== undefined && !(typeof cp.time === 'number' && Number.isFinite(cp.time))) bad('time: expected a number');
+    if (cp.logic !== undefined && cp.logic !== null && !str(cp.logic)) bad('logic: expected a string or null');
+    if (cp.urls !== undefined && !(Array.isArray(cp.urls) && cp.urls.every(u => Array.isArray(u) && u.every(str)))) bad('urls: invalid list');
+    if (cp.pending !== undefined && !(Array.isArray(cp.pending) && cp.pending.every(str))) bad('pending: invalid list');
+    if (cp.faults !== undefined && !str(cp.faults)) bad('faults: expected a string');
+    if (cp.revalidate !== undefined && !bool(cp.revalidate)) bad('revalidate: expected a boolean');
+    if (!Array.isArray(cp.answers) || !cp.answers.every(answerRow)) bad('answers: invalid row');
+    answers = cp.answers.map(([name, source, args, value]) => [name, source, value_(args), value_(value)]);
+    open = new Set(indexList(cp.open, answers.length));
+    readers = new Set(indexList(cp.readers, answers.length));
+    effects = new Set(indexList(cp.effects, answers.length));
+    paths = new Map([...indexedStrings(cp.instances, answers.length), ...indexedStrings(cp.memberKeys, answers.length)]);
+    if (cp.faultRows !== undefined && !(Array.isArray(cp.faultRows) && cp.faultRows.every(faultRow)))
+      bad('faultRows: invalid row');
+    // A row a source rule settled (`FaultRow`), which `answers` omits; `fail` is the failure's arguments, code,
+    // message, reason and overrun flag.
+    faultRows = (cp.faultRows ?? []).map(([[name, source, args, value], path, placeholder, again, asleep, slept, fail, reads]) => {
+      const asked = Array.isArray(again) ? value_(again) : null, failed = fail && [value_(fail[0]), ...fail.slice(1)];
+      return [name, source, [value_(args), value_(value), !!again, reads, path ?? undefined, { placeholder, asleep, slept, asked, fail: failed }]];
+    });
+  } catch (error) {
+    if (error?.launchFault) throw error;
+    say(`document: the checkpoint doesn't read (${error.message}); rendering fresh`);
+    return { kept: null, afresh: true };
+  }
   // Render fresh, seeding nothing, where the browser's path is not the page's once both are canonical, the query aside
   // (D6): a page a static host serves at another path, its `404.html` or its fallback to `/`, is another location's
   // document, and its answers are another location's. The capture script starts the runtime for such a page at once,
@@ -38,39 +74,64 @@ function read() {
   }
   // Boot at the rendered path. The first router commit tries to put it in the address bar.
   const alias = location.pathname === at ? null : { from: location.pathname, to: at };
-  const open = new Set(cp.open),
-    readers = new Set(cp.readers),
-    paths = new Map(cp.instances),
-    kept = new Map();
-  // A drive starts at zero even when its document was rendered on a wall clock.
-  const driven = agentMode() && !globalThis.__exactRender;
-  if (driven) for (const k of checkpointFaults(cp)) open.add(k);
-  cp.answers.forEach(([name, source, args, value], k) => {
+  const kept = new Map();
+  // A drive takes what a faulted render left (LLP 1103): what remains of the source rules it carried and the rows
+  // those rules settled, shown as the render left them.
+  if (driven) for (const k of checkpointFaults(cp, true)) open.add(k);
+  const add = (name, source, row) => {
     if (!kept.has(name)) kept.set(name, { source, answers: [], next: 0 });
-    const row = kept.get(name), path = paths.get(k);
+    const entry = kept.get(name), path = row[4];
     if (path !== undefined) {
-      row.byPath ??= new Map();
-      if (!row.byPath.has(path)) row.byPath.set(path, []);
-      row.byPath.get(path).push(row.answers.length);
+      entry.byPath ??= new Map();
+      if (!entry.byPath.has(path)) entry.byPath.set(path, []);
+      entry.byPath.get(path).push(entry.answers.length);
     }
-    row.answers.push([value_(args), value_(value), open.has(k), readers.has(k), path]);
-  });
+    entry.answers.push(row);
+  };
+  answers.forEach(([name, source, args, value], k) =>
+    add(name, source, [args, value, open.has(k), readers.has(k), paths.get(k), undefined, effects.has(k)]));
+  for (const [name, source, row] of driven ? faultRows : []) {
+    if ((kept.get(name)?.source ?? source) === source) add(name, source, row);
+  }
   return { kept, alias, revalidate: !!cp.revalidate, time: (clock.now = driven ? 0 : cp.time || 0) };
 }
+// A fault row as the runner reads one (`read_fault_row`, host/web/src/page.rs) and holds it (`FaultRow::valid`,
+// runner/src/runner/checkpoint.rs): `again` is a bool or the arguments asked, `fail` null or arguments, code (one of
+// `FailureCode::ALL`, runner/src/failure.rs), message, reason and overrun flag.
+const FIELDS = new Set(['location', 'time', 'logic', 'answers', 'urls', 'pending', 'open', 'readers', 'effects', 'instances', 'memberKeys', 'faults', 'faultRows', 'revalidate']),
+  CODES = ['offline', 'timeout', 'refused', 'shape', 'storage', 'error'],
+  bool = x => typeof x === 'boolean',
+  str = x => typeof x === 'string',
+  bad = msg => { throw new Error(msg); },
+  idx = (k, n) => Number.isInteger(k) && k >= 0 && k < n,
+  answerRow = row => Array.isArray(row) && row.length === 4 && str(row[0]) && str(row[1]) && Array.isArray(row[2]),
+  indexList = (xs, n) => xs === undefined ? [] : Array.isArray(xs) && xs.every(k => idx(k, n)) ? xs : bad('an index past the answers'),
+  indexedStrings = (xs, n) => xs === undefined ? [] : Array.isArray(xs) && xs.every(p => Array.isArray(p) && p.length === 2 && idx(p[0], n) && str(p[1])) ? xs : bad('an index past the answers');
+function faultRow(row) {
+  if (!Array.isArray(row) || row.length !== 9) return false;
+  const [answer, path, placeholder, again, asleep, slept, fail, reads, valueFault] = row, failed = fail !== null;
+  return answerRow(answer) &&
+    (path === null || str(path)) && [placeholder, asleep, slept, reads, valueFault].every(bool) &&
+    (bool(again) || Array.isArray(again)) &&
+    (!failed || (Array.isArray(fail) && fail.length === 5 && Array.isArray(fail[0]) && CODES.includes(fail[1]) &&
+      str(fail[2]) && str(fail[3]) && bool(fail[4]) && (!fail[4] || (fail[1] === 'error' && fail[3] === 'overrun')))) &&
+    (valueFault || failed) && !(placeholder && valueFault) && (!asleep || (slept && again === false && !failed)) &&
+    !(failed && again !== false);
+}
 /** A checkpoint value (`push_value`, host/web/src/page.rs) as a runtime value: lists and records are arrays, unit and
- * `none` null, `some(v)` v. */
-const value_ = v =>
-  v === null || typeof v !== 'object'
-    ? v
-    : Array.isArray(v)
-      ? v.map(value_)
-      : 'r' in v
-        ? v.r.map(value_)
-        : 's' in v
-          ? value_(v.s)
-          : 'n' in v
-            ? Number(v.n)
-            : null;
+ * `none` null, `some(v)` v. A value `read_value` refuses throws. */
+const value_ = v => {
+  if (v === null || typeof v !== 'object') return v;
+  if (Array.isArray(v)) return v.map(value_);
+  const [key, more] = Object.keys(v);
+  if (key === undefined) return null;
+  if (more === undefined) {
+    if (key === 'r' && Array.isArray(v.r)) return v.r.map(value_);
+    if (key === 's') return value_(v.s);
+    if (key === 'n' && ['NaN', 'Infinity', '-Infinity'].includes(v.n)) return Number(v.n);
+  }
+  throw new Error(`not a value: \`${key}\``);
+};
 // The queue also carries edits across streamed documents. Only a browser event on this
 // control conveys a press. A copied record, a retargeted click or a boolean carries none.
 const eventTarget = Object.getOwnPropertyDescriptor(Event.prototype, 'target').get;
@@ -89,9 +150,11 @@ function replayClick(t, to) {
   clickFromInput(to, capturedPress(t), sample);
 }
 
-// Whether the app has a page module, which may have heard an act before its copy: false where the build finds none
-// (build.mjs), and such a plan links no `replay`.
+// Written false by build.mjs where the plan lacks a page module, any autofocus binding, or any focus/focusin handler
+// (with no external writer that could add one), so the bundler drops the unused bookkeeping.
 const PAGE_MODULE = true;
+const BOOT_AUTOFOCUS = true;
+const EARLY_FOCUS = true;
 /** The copy of the early act `t` on `to`, as `early` dispatches any, for an act the page module heard: its
  * `replayed()` (capture.js) is true while this one is dispatched. The capture script's listener, added as that script
  * starts and so ahead of any the module adds, as it loads or in `connect`, puts the copy's event in place of `true` as
@@ -99,43 +162,153 @@ const PAGE_MODULE = true;
 function replay(t, to) {
   globalThis.exact.nativeReplay = true;
   try {
-    if (t.type === 'click') replayClick(t, to);
-    else to.dispatchEvent(new Event(t.type, { bubbles: true }));
+    copy(t, to);
   } finally { globalThis.exact.nativeReplay = false; }
 }
+/** The copy of the early act `t` on `to`: a press as a click, a focus event as a `FocusEvent` with the element the
+ * focus came from, `focusin` bubbling (UI Events, "Focus Event Types"), an edit as its event. */
+function copy(t, to) {
+  if (t.type === 'click') replayClick(t, to);
+  else if (EARLY_FOCUS && (t.type === 'focus' || t.type === 'focusin')) to.dispatchEvent(new FocusEvent(t.type, { bubbles: t.type === 'focusin', composed: true, relatedTarget: t.related }));
+  else to.dispatchEvent(new Event(t.type, { bubbles: true }));
+}
+/** Whether the live connected page module already heard early act `t` (false if `connect` threw and cleared `nativeTopics`). */
+const heardByModule = t => !!(t.native && (t.native === true || t.native === globalThis.exact?.nativeTopics));
+/** The focus's arrival at `to` that the capture script kept (`t`): `focus`, then `focusin`, each while the focus is
+ * still there, as the browser sends no `focusin` to a field whose `focus` handler moved the focus on. Only a field the
+ * focus is still on has had its autofocus offer. */
+function arrive(t, to) {
+  for (const type of ['focus', 'focusin']) {
+    if (document.activeElement !== to) return;
+    if (BOOT_AUTOFOCUS && type === 'focus') markOffered(to);
+    if (PAGE_MODULE && heardByModule(t)) replay({ ...t, type }, to);
+    else copy({ ...t, type }, to);
+  }
+}
 
+/** Run `f` with focus events unheard (capture.js `quiet`): the runtime's own move of the focus is no act. */
+function quietly(f) {
+  globalThis.exact.quiet = true;
+  try { f(); } finally { globalThis.exact.quiet = false; }
+}
+
+let ServedControls, EarlyControls, UnprovenFocus;
+function readControlSites(root) {
+  const byElement = new WeakMap();
+  if (!root?.querySelectorAll) return byElement;
+  const found = new Map();
+  for (const el of root.querySelectorAll(`[${REPLAY_SITE}]`)) {
+    const id = el.getAttribute(REPLAY_SITE);
+    const previous = found.get(id);
+    // Both elements lose their proof when a served identity was copied.
+    const unique = previous === undefined;
+    found.set(id, unique ? el : null);
+    byElement.set(el, unique ? id : null);
+    if (previous) byElement.set(previous, null);
+  }
+  return byElement;
+}
 /** What the reader did before the runtime ran (the capture script) and what each edited control showed then, taken
- * before the boot's commit writes the state's values over them; the returned replay runs once the boot stands. `rows`
- * is the mount's waiting rows (mount.js `Waiting`). */
-function early(rows) {
-  const taps = globalThis.exact?.taps?.() ?? [];
-  const shown = taps.filter(t => t.type !== 'click').map(({ target: e }) =>
-    [e, { type: e.type, value: e.value, checked: e.checked, selectionStart: e.selectionStart, selectionEnd: e.selectionEnd, selectionDirection: e.selectionDirection }]);
-  // Replayed once, in order, on the same elements (LLP 1048.001 D5), each edited control first showing what the reader
-  // left in it. Its row, if it waits for a slice, is adopted first, so adoption doesn't write over it; where that
-  // builds the row afresh, the act is the same control's in the new row (`keep`). One whose element is gone, with
-  // another location's document, an abandoned one or a row that no longer has the control, is dropped.
-  return () => {
-    const waiting = new Map(), afresh = new Map();
+ * before the boot's commit writes the state's values over them; the returned replay runs once the boot stands, with
+ * the boot's autofocus `offer`. `rows` is the mount's waiting rows (mount.js `Waiting`). */
+function early(rows, root) {
+  const served = ServedControls = readControlSites(root);
+  const taps = globalThis.exact?.taps?.(EARLY_FOCUS) ?? [];
+  let arrival, heard, stay, resting, moved = false, move, offerFn, wasAdopted;
+  if (EARLY_FOCUS) {
+    arrival = taps.find(t => t.type === 'focus');
+    const active = document.activeElement;
+    // The browser focuses the first `autofocus` element that can take the focus, from nothing, where the document has
+    // no target element (HTML, "flush autofocus candidates"); the capture script marks that arrival `auto` as it comes.
+    // Where it is the only act kept (no key, edit or pointer press on the field since) and the focus is still there,
+    // the autofocus is the document's: undo it unheard before handlers bind, and the boot's offer makes it again at the
+    // reader's viewport once earlier rows apply their bindings (focus.js). Where the offer lands on the same field and
+    // a page module heard the browser's focus there, the module hears the offer's as its copy (`replayed(event)` true).
+    const parserAuto = BOOT_AUTOFOCUS && taps.length === 1 && arrival?.auto && !arrival.moved && arrival.target === active;
+    if (parserAuto) quietly(() => active.blur());
+    heard = BOOT_AUTOFOCUS && PAGE_MODULE && parserAuto && heardByModule(arrival);
+    // The reader left the focus on the page, which the capture script keeps as an arrival at the body: when the
+    // document that recorded the leave is adopted, the offer leaves it there.
+    stay = BOOT_AUTOFOCUS && arrival?.target === document.body;
+    resting = document.activeElement;
+    move = ev => { if (ev.isTrusted && ev.target?.nodeType === 1) moved = true; };
+    addEventListener('focus', move, true);
+  }
+  const edits = new Map();
+  for (const t of taps) {
+    if (t.type === 'click' || t.type === 'focus') continue;
+    const e = t.target;
+    edits.set(t, {
+      type: e.type,
+      files: e.type === 'file' ? e.files : null,
+      fallback: [e.value, e.checked, e.selectionStart, e.selectionEnd, e.selectionDirection],
+    });
+  }
+  const targets = new Map(), byAncestor = new WeakMap(), unprovenFocus = UnprovenFocus = new WeakSet();
+  for (const { target, site } of taps) {
+    if ((site ?? null) !== (served.get(target) ?? null)) unprovenFocus.add(target);
+    if (targets.has(target)) continue;
+    targets.set(target, target);
+    // A rebuild can replace nested waiting rows too.
+    if (root?.contains(target)) {
+      for (let e = target; e && e !== root; e = e.parentElement) {
+        if (!byAncestor.has(e)) byAncestor.set(e, []);
+        byAncestor.get(e).push(target);
+      }
+    }
+  }
+  EarlyControls = { targets, byAncestor };
+  // An unmatched control stays dropped even if a replay listener reconnects its old element.
+  const targetFor = t => {
+    const to = targets.get(t.target);
+    return to === t.target || (typeof t.site === 'string' && t.site === served.get(t.target)) ? to : null;
+  };
+  const run = () => {
+    const waiting = new Set();
     for (const { target } of taps) {
       const x = rows.at(target);
-      if (x) waiting.set(x, [...(waiting.get(x) ?? []), target]);
+      if (x) waiting.add(x);
     }
-    for (const [x, targets] of waiting) for (const [e, to] of rows.adopt(x, targets) ?? []) afresh.set(e, to);
-    const now = e => (afresh.has(e) ? afresh.get(e) : e);
-    for (const [e, left] of shown) {
-      const to = now(e);
-      if (!to?.isConnected) continue;
-      carry(left, to);
-      // Setting a value moves the caret to its end.
-      if (document.activeElement === to) select(left, to);
+    for (const x of waiting) rows.adopt(x);
+    EarlyControls = null;
+    // `moved` becomes true before `offer` when a mount hook or a rebuilt waiting row (`keep`) focused a control,
+    // whose `focus` handler may have blurred to `body`; a disabled replacement leaves `moved` false.
+    if (BOOT_AUTOFOCUS) {
+      offerFn?.((wasAdopted !== false && stay) || moved, heard ? el => {
+        if (el !== arrival.target) return false;
+        quietly(() => el.focus({ preventScroll: true }));
+        arrive(arrival, el);
+        return true;
+      } : null);
     }
     for (const t of taps) {
-      const to = now(t.target);
-      if (!to?.isConnected) say(`document: an early ${t.type} was dropped (its element is gone)`);
+      if (EARLY_FOCUS && t.type === 'focus') {
+        const to = targetFor(t);
+        if (!moved && to === resting && to !== document.body && focusable(to)) arrive(t, to);
+        continue;
+      }
+      const to = targetFor(t), edit = edits.get(t);
+      if (!to) {
+        say(`document: an early ${t.type} was dropped (its control could not be matched)`);
+        continue;
+      }
+      if (!to.isConnected) {
+        say(`document: an early ${t.type} was dropped (its element is gone)`);
+        continue;
+      }
+      if (edit && edit.type !== to.type) {
+        say(`document: an early ${t.type} was dropped (its control type changed)`);
+        continue;
+      }
+      const s = t.s === undefined ? edit?.fallback : t.s;
+      if (s) {
+        if (!t.k) carry(s, to, edit?.files);
+        // Setting a value moves the caret to its end.
+        if (document.activeElement === to && (!t.k || to.value === s[0])) select(s, to);
+      }
       // The page module heard an act kept after it connected (`native`) whose event has the copy's type. A key kept
       // as a press was no click to it, so that copy is the first it hears.
-      else if (PAGE_MODULE && t.native && (t.event ?? t).type === t.type) replay(t, to);
+      if (PAGE_MODULE && heardByModule(t) && (t.event ?? t).type === t.type) replay(t, to);
       else if (t.type === 'click') replayClick(t, to);
       else to.dispatchEvent(new Event(t.type, { bubbles: true }));
     }
@@ -147,80 +320,123 @@ function early(rows) {
     }
     rows.done();
   };
+  return EARLY_FOCUS
+    ? (offer, adopted) => {
+        offerFn = offer;
+        wasAdopted = adopted;
+        try {
+          if (offer !== null) run();
+          else EarlyControls = null;
+        } finally { removeEventListener('focus', move, true); }
+      }
+    : run;
 }
-/** What the reader left in the control `from`, shown by `to`. */
-function carry(from, to) {
-  if (from.type === 'checkbox' || from.type === 'radio') to.checked = from.checked;
-  else if (from.type !== 'file') to.value = from.value;
+/** What the reader left in the control (`s` = `[value, checked, selectionStart, selectionEnd, selectionDirection]`),
+ * shown by `to`. */
+function carry(s, to, files) {
+  if (to.type === 'checkbox' || to.type === 'radio') {
+    if (to.checked !== s[1]) to.checked = s[1];
+  } else if (to.type !== 'file') {
+    if (to.value !== s[0]) to.value = s[0];
+  } else if (files && to.files !== files) {
+    to.files = files;
+  }
 }
-function select(from, to) {
+function select(s, to) {
   try {
-    if (typeof from.selectionStart === 'number') to.setSelectionRange(from.selectionStart, from.selectionEnd, from.selectionDirection);
+    if (typeof s[2] === 'number' && typeof to.selectionStart === 'number') to.setSelectionRange(s[2], s[3], s[4]);
   } catch {}
 }
-// What names a control of a rendered row (LLP 1048.001 D5): its tag, the attributes that say which control it is
-// (`IDS`) and those that say what kind (`KINDS`). One that no attribute identifies is told from another in its place by
-// its text, unless the reader edits it.
-const IDS = ['id', 'data-testid', 'href', 'name', 'aria-label'],
-  KINDS = ['data-exact-on', 'type', 'role'];
-const named = e => JSON.stringify([e.localName, [...IDS, ...KINDS].map(k => k === 'href' ? authoredHref(e) : e.getAttribute(k)),
-  IDS.some(k => e.hasAttribute(k)) || e.matches('input, textarea, select') ? '' : e.textContent]);
-/** Before the waiting row `old` adopts, where its `nodes` are: each one's name, and its place among its parent's
- * children at each step down from the row's element. Adoption writes the plan's attributes over the rendered ones
- * before it finds that the row is not the plan's, so the names are the rendered row's only now. Answers what finds them
- * in the row built afresh, `first` if it is one element: a node's element there is the one at the same place with the
- * same name, and null where there is none, so nothing reaches a control that took another's place
- * (issues/closed/20261112-review-boot-events-replay-on-unrelated-controls.md). The elements above the control are not
- * compared: one of them differing, the row's own tag most often, is why the row was built afresh. The focus the row
- * held moves to its element. */
-function keep(old, nodes) {
-  const active = document.activeElement;
-  const places = nodes.map(node => {
-    const path = [];
-    for (let e = node; e !== old; e = e.parentElement) path.unshift([...e.parentNode.children].indexOf(e));
-    return [node, path, named(node)];
-  });
-  return first => {
-    const now = new Map(places.map(([node, path, name]) => {
-      let to = first;
-      for (const i of path) to = to?.children[i];
-      return [node, to && named(to) === name ? to : null];
-    }));
-    const to = now.get(active);
-    if (to) {
+const FOCUS_ATTRS = ['id', 'data-testid', 'name', 'aria-label', 'aria-labelledby', 'data-exact-on', 'role'];
+function focusName(e) {
+  const label = e.isContentEditable || e.matches('input, textarea, select, a[href]:not([data-exact-on])') ? null : e.textContent;
+  return JSON.stringify([e.namespaceURI, e.localName, e.type, authoredHref(e),
+    FOCUS_ATTRS.map(k => e.getAttribute(k)), label]);
+}
+/** Snapshot the rendered identity and focus before adoption writes attributes or moves the caret. */
+function keep(old) {
+  const doc = old.ownerDocument, active = doc.activeElement;
+  const focused = !UnprovenFocus?.has(active) && old.contains(active);
+  const queued = EarlyControls, targets = queued?.byAncestor.get(old);
+  if (!focused && !targets) return;
+  const focusId = focused ? ServedControls?.get(active) : undefined;
+  const fallback = focused && focusId === undefined ? focusAt(old, active) : null;
+  const selection = focused ? [,, active.selectionStart, active.selectionEnd, active.selectionDirection] : null;
+  return (frag, sites) => {
+    const replacement = id => {
+      const to = sites.get(id);
+      return to && frag.contains(to) ? to : null;
+    };
+    if (targets) for (const target of targets) queued.targets.set(target, replacement(ServedControls.get(target)));
+    const to = focusId !== undefined ? replacement(focusId) : fallback?.(frag);
+    return () => {
+      if (!to?.focus || doc.activeElement !== doc.body) return false;
       to.focus({ preventScroll: true });
-      select(active, to);
-    }
-    return now;
+      if (doc.activeElement !== to) return false;
+      select(selection, to);
+      return true;
+    };
+  };
+}
+// Browser navigation may continue at a matching tab stop when a checkpoint has no identity for it.
+function focusAt(old, active) {
+  const path = [], name = focusName(active);
+  for (let e = active; e !== old; e = e.parentElement)
+    path.push(Array.prototype.indexOf.call(e.parentElement.children, e));
+  return frag => {
+    let to = frag.childNodes.length === 1 ? frag.firstElementChild : null;
+    for (let i = path.length - 1; i >= 0 && to; i--) to = to.children[path[i]];
+    return to && focusName(to) === name ? to : null;
   };
 }
 // The reader's pointer or focus reaching a row that waits for its adoption slice adopts it (mount.js, "Adoption in
-// slices"), so that the press, key or edit that follows is the browser's own on the plan's row. That matters where the
-// row is no longer the plan's projection and adopting builds it afresh: Chromium and WebKit send a mouse press no click
-// once its target has left the document, and a key or an edit goes only to the element that held the focus when it
+// slices"), so that the press, key or edit that follows is the browser's own on the plan's row, and a field the focus
+// reaches hears both its `focus` and its `focusin`: the first of the two adopts the row. That matters where the row is
+// no longer the plan's projection and adopting builds it afresh: Chromium and WebKit send a mouse press no click once
+// its target has left the document, and a key or an edit goes only to the element that held the focus when it
 // began. A finger's touch is its own first sign, and its click goes to the element under it as it lifts. The acts
 // adopt too, for one that no sign came before (a script's, an assistive tool's, a press with no pointer move before
 // it): on a row built afresh that act is lost, as its target has left the document. The journal says so, nothing
 // above the row hears it, and the browser does nothing more with it: it would follow a link that has left the document.
 const SIGNS = ['pointerover', 'focusin', 'pointerdown', 'mousedown', 'touchstart', 'click', 'keydown', 'beforeinput', 'input', 'change'],
   LOST = new Set(['click', 'keydown', 'beforeinput', 'input', 'change']);
-let Rows = null;
+if (EARLY_FOCUS) SIGNS.unshift('focus');
+let Rows = null, droppedFocus = null;
 /** Adopt the waiting `rows` under `root` as the reader reaches them; with no rows, stop. */
 function hear(root, rows) {
   Rows = rows;
+  if (EARLY_FOCUS && !rows) droppedFocus = null;
   // A waiting row must never make the page's touches wait for script: only an act that may be lost is cancelable here.
   for (const t of SIGNS) root?.[rows ? 'addEventListener' : 'removeEventListener'](t, reach, { capture: true, passive: !LOST.has(t) });
 }
 function reach(ev) {
-  const x = Rows.at(ev.target);
-  if (!x) return;
-  const afresh = Rows.adopt(x, undefined, true);
-  Rows.done();
-  if (!afresh) return;
+  if (EARLY_FOCUS) {
+    if (ev.type === 'focusin' && ev.target === droppedFocus) {
+      droppedFocus = null;
+      ev.stopImmediatePropagation();
+      return;
+    }
+    droppedFocus = null;
+  }
+  const rows = Rows, x = rows.at(ev.target);
+  if (!BOOT_AUTOFOCUS && !x) return;
+  const focus = EARLY_FOCUS ? ev.type === 'focus' || ev.type === 'focusin' : ev.type === 'focusin';
+  const rebuilt = BOOT_AUTOFOCUS ? x && rows.adopt(x, true) : rows.adopt(x, true);
+  if (!BOOT_AUTOFOCUS || x) rows.done();
+  if (EARLY_FOCUS && focus && x && !rebuilt && (document.activeElement !== ev.target || !focusable(ev.target))) {
+    // Adopting the row took the focus from the field, or left it where it cannot be (its binding disables, hides or
+    // inerts it): the field does not hear a focus it does not keep, nor does an ancestor hear `focusin`.
+    if (ev.type === 'focus') droppedFocus = ev.target;
+    ev.stopImmediatePropagation();
+    if (document.activeElement === ev.target && globalThis.exact) quietly(() => ev.target.blur());
+    return;
+  }
+  // The focus came to the field before the boot's offer, which no longer moves it (focus.js).
+  if (BOOT_AUTOFOCUS && focus && document.activeElement === ev.target && focusable(ev.target)) markOffered(ev.target);
+  if (!rebuilt) return;
   // The focus moved with its row (`keep`), whose control heard its own arrive.
-  const focus = ev.type === 'focusin';
   if (!focus && !LOST.has(ev.type)) return;
   ev.stopImmediatePropagation();
   if (!focus) ev.preventDefault();
-  if (!(focus && afresh.get(ev.target))) say(`document: ${ev.type === 'input' ? 'an' : 'a'} ${ev.type} was dropped (its row was built afresh)`);
+  if (!focus || !rebuilt.focus) say(`document: ${ev.type === 'input' ? 'an' : 'a'} ${ev.type} was dropped (its row was built afresh)`);
 }

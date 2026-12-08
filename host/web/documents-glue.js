@@ -14,6 +14,7 @@ import { coversPath } from './grant-admission.js';
 import { READ_BYTES, RESULT_LIMIT, parseReadRange, storageKey } from './storage-environment.js';
 import { applyHoverVerdict, carries, dragEvent, editableFieldAt, evaluateAt, hasTransferData, offerFromTransfer, stopPreGlueDropGuard } from './drag-in.js';
 import { captureLiftForDrop, currentLift, endLift } from './page-drag.js';
+import { EARLY_DOCS, collectPasted, pickedRecord, validDocLeaf, validPickedSize } from './load-once.js';
 const handles = new Map(); // n → FileSystemHandle
 const names = new Map(); // n → the name its path was given (a kept entry's, the name at the choice)
 let next = 0;
@@ -21,6 +22,7 @@ let next = 0;
 // A session handle for what the person chose: none when a keeping page has
 // no number reserved to give (`numbered` waits for one).
 function mint(handle) {
+  if (!validDocLeaf(handle?.name)) return null;
   for (const [n, h] of handles) if (h === handle) return `doc:/${n}/${names.get(n) ?? handle.name}`;
   const n = number();
   if (n === undefined) return null;
@@ -28,6 +30,7 @@ function mint(handle) {
   return `doc:/${n}/${handle.name}`;
 }
 async function numbered(handle, stillLive = null) {
+  if (!validDocLeaf(handle?.name)) return null;
   const live = typeof stillLive === 'function' ? stillLive : null;
   for (;;) {
     if (live && !live()) return null;
@@ -515,9 +518,10 @@ const fromDriver = (list) => (list ?? []).map((f) => f.files ? memoryFolder(f.na
 // What a drop or a paste hands over without the File System Access API: a
 // File read-only, and a dropped folder's `FileSystemDirectoryEntry`
 // (`webkitGetAsEntry`, every engine) as a read-only folder handle.
-const copied = (file) => ({ kind: 'file', name: file.name, async getFile() { return file; }, async queryPermission() { return 'granted'; } });
-function entryHandle(entry) {
-  if (!entry.isDirectory) return { kind: 'file', name: entry.name, getFile: () => new Promise((ok, no) => entry.file(ok, no)), async queryPermission() { return 'granted'; } };
+// `name` and `directory` as read when the item was handed over, so a handle made later reads neither again.
+const copied = (file, name = file.name) => ({ kind: 'file', name, async getFile() { return file; }, async queryPermission() { return 'granted'; } });
+function entryHandle(entry, name = entry.name, directory = entry.isDirectory) {
+  if (!directory) return { kind: 'file', name, getFile: () => new Promise((ok, no) => entry.file(ok, no)), async queryPermission() { return 'granted'; } };
   const list = async () => { const reader = entry.createReader(), out = []; for (;;) { const batch = await new Promise((ok, no) => reader.readEntries(ok, no)); if (!batch.length) return out; out.push(...batch); } };
   const child = async (n, directory) => {
     const found = (await list()).find((e) => e.name === n);
@@ -525,7 +529,7 @@ function entryHandle(entry) {
     if (found.isDirectory !== directory) throw new DOMException(n, 'TypeMismatchError');
     return entryHandle(found);
   };
-  return { kind: 'directory', name: entry.name,
+  return { kind: 'directory', name,
     async getFileHandle(n, { create = false } = {}) { if (create) throw new DOMException(n, 'NoModificationAllowedError'); return child(n, false); },
     async getDirectoryHandle(n, { create = false } = {}) { if (create) throw new DOMException(n, 'NoModificationAllowedError'); return child(n, true); },
     async *entries() { for (const e of await list()) yield [e.name, entryHandle(e)]; },
@@ -1134,17 +1138,26 @@ function dragLine(el, e) {
   return `${x},${y},${e.clientX},${e.clientY},${mods}`;
 }
 
+// A pasted item as `collectPasted` read it, with the name it was given
+const handleOf = (i) => i.kind === 'driver' ? fromDriver([i.f])[0] : i.kind === 'entry' ? entryHandle(i.entry, i.name, true) : copied(i.file, i.name);
+if (globalThis[EARLY_DOCS]) {
+  const early = globalThis[EARLY_DOCS];
+  delete globalThis[EARLY_DOCS];
+  for (const item of early.entries) { handles.set(item.n, handleOf(item)); names.set(item.n, item.name); }
+  if (early.next > next) next = early.next;
+}
+
 globalThis.exact.documents = {
   mint, run, files, copyFile, image, observe, hearDrags, registerDrop, refreshDrag, retireDrags, hoverNow, releasing, holds, endHover, dragLine, dragEvent, keeping, recent, forget, permission,
   /** `listen` hears the kept list change (`storage.fs.watch('doc:/')`, D5). */
   onList(listen) { listeners.add(listen); },
-  /** A paste's files (`clipboardData.files`), each a read-only copy minted
-   * at once, so the action hears them in the paste's own event and its
-   * `preventDefault()` still cancels the field's paste; a pasted image with
-   * no file is the browser's own File (`image.png`). The driver's stand in.
-   * None while a keeping page still reads its kept entries back, and none
-   * past the numbers it has reserved. */
-  pasted(dt, driver) { if (kept && !kept.loaded) return []; return (driver ? fromDriver(driver).map(mint) : [...(dt?.files ?? [])].map((f) => mint(copied(f)))).filter(Boolean); },
+  /** A paste's files (`clipboardData.files`), each a `[path, name, type, size]` record minted at once,
+   * so the action hears them in the paste's own event and `preventDefault()` cancels the field's paste;
+   * image data with no file is `image.png`. The driver's stand in. */
+  pasted(dt, driver, log = dropLog) {
+    if (kept && !kept.loaded) { log('paste: its files came before the page could hold them'); return []; }
+    return collectPasted(dt, driver, (item) => mint(handleOf(item)), log);
+  },
   install(host) {
     dropLog = host.log ?? (() => {});
     // host: { dispatch(id, kind, payload), generation() (none on the JS target), log(line), openFile(value) }
@@ -1171,20 +1184,38 @@ globalThis.exact.documents = {
     const api = {
       /** Files and folders dropped on the page, of any type (the any-file
        * waiver, rules/DEFERRED.md): each handle the browser gave, else a
-       * folder's entry, else its File, read-only. */
+       * folder's entry, else its File, read-only, returned as `[path, name, type, size]`. */
       async dropped(handles, files, entries = [], stillLive = null) {
         const live = typeof stillLive === 'function' ? stillLive : null;
         await kept?.ready;
         if (live && !live()) return [];
-        // Each file is minted alone, in order, so one that cannot be read leaves the others
-        const minted = await Promise.allSettled(files.map(async (file, i) => {
-          const isDeclared = kept?.loaded && handles[i] && await declaredFile(handles[i]);
-          if (live && !live()) return null;
-          return isDeclared ? choose(handles[i], live)
-            : numbered(handles[i] ?? (entries[i] ? entryHandle(entries[i]) : copied(file)), live);
+        // Each file is minted alone, so one that cannot be read, its name included, leaves the others
+        const minted = await Promise.all(files.map(async (file, i) => {
+          let name = '';
+          try {
+            const handle = handles[i], entry = entries[i];
+            name = String((file ?? handle ?? entry)?.name ?? '');
+            const folder = handle?.kind === 'directory' || entry?.isDirectory === true;
+            // The size and type are read once, checked, and are what the record carries
+            let source = file, size = folder ? 0 : file?.size;
+            if (!folder && !validPickedSize(size)) {
+              source = handle?.getFile ? await handle.getFile() : entry ? await entryHandle(entry).getFile() : null;
+              size = source?.size;
+            }
+            if (!validPickedSize(size)) throw new Error('file size could not be read');
+            const type = folder ? '' : String(source?.type ?? '');
+            const target = handle ?? (entry ? entryHandle(entry) : copied(source, name));
+            if (!validDocLeaf(target?.name)) throw new Error('file has no valid name');
+            const isDeclared = !folder && kept?.loaded && handle && await declaredFile(handle);
+            if (live && !live()) return null;
+            const path = await (isDeclared ? choose(handle, live) : numbered(target, live));
+            return path ? pickedRecord(path, { size, type }, folder) : null;
+          } catch (err) {
+            host.log(`drop: ${name || 'a file'} could not be read: ${err?.message ?? err}`);
+            return null;
+          }
         }));
-        for (const [i, m] of minted.entries()) if (m.status === 'rejected') host.log(`drop: ${files[i]?.name ?? 'a file'} could not be read: ${m.reason?.message ?? m.reason}`);
-        return minted.filter((m) => m.status === 'fulfilled' && m.value != null).map((m) => m.value);
+        return minted.filter((record) => record != null);
       },
       /** A picker command's ruling `r`: call the browser's picker (the
        * press's activation is still live), then report what was chosen. */

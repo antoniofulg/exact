@@ -10,8 +10,14 @@ package final class ControlHost: NSObject {
     package var controls: [UInt32: UIControl] = [:]
     /// Which control each node shows (`ControlKinds`), to remake it when that changes.
     package var kinds: [UInt32: String] = [:]
-    /// The size last reported per control, so each is published once.
-    private var reported: [UInt32: CGSize] = [:]
+    private struct ReportedControlSize: Equatable {
+        let size: CGSize
+        let fontSize: Double?
+    }
+    /// The size and computed fontSize last reported per control, so each is
+    /// published once while kernel mark-key font changes with equal geometry
+    /// still re-report.
+    private var reported: [UInt32: ReportedControlSize] = [:]
     /// Sizes measured and not yet reported (`reportMeasured`).
     private var measured: [(UInt32, CGSize?)] = []
     /// A select's menu as last built, so a batch that leaves it alone does not rebuild it.
@@ -114,6 +120,7 @@ package final class ControlHost: NSObject {
             return kept
         }
         dropControl(node.id)
+        reported.removeValue(forKey: node.id)
         menus.removeValue(forKey: node.id)
         appliedRange.removeValue(forKey: node.id)
         writtenValues.remove(node.id)
@@ -347,9 +354,12 @@ package final class ControlHost: NSObject {
                 assign(control, \.frame, CGRect(x: x, y: box.midY - natural.height / 2,
                                                 width: width, height: natural.height))
             }
-            if !(control is NativeButtonIOS), reported[owner.id] != natural {
-                reported[owner.id] = natural
-                sizes.append((owner.id, natural))
+            if !(control is NativeButtonIOS) {
+                let report = ReportedControlSize(size: natural, fontSize: owner.style["font_size"]?.number)
+                if reported[owner.id] != report {
+                    reported[owner.id] = report
+                    sizes.append((owner.id, natural))
+                }
             }
         }
         if !sizes.isEmpty {

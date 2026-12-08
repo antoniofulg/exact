@@ -108,10 +108,22 @@ impl<D: DataSource> Bridge<D> {
         self.emit(out)
     }
 
-    /// Requests the agent waits on, including turns parked inside a source.
-    /// Declared holds and streams after their first message keep the runner's exemptions.
+    /// Requests that hold a clock or a module replacement, including turns parked
+    /// inside a source: `0` none, `1` active (`Runner::has_pending`: clocks and
+    /// replacement wait), `2` replacement-only (superseded request with effects
+    /// awaiting settlement). Declared holds and streams after their first message
+    /// keep the runner's exemptions.
     pub fn requests_pending(&self) -> u32 {
-        u32::from(self.host.as_ref().is_some_and(|h| h.runner().has_pending()))
+        self.host.as_ref().map_or(0, |h| {
+            let runner = h.runner();
+            if runner.has_pending() {
+                1
+            } else if runner.has_replacement_pending() {
+                2
+            } else {
+                0
+            }
+        })
     }
 
     /// Whether the substitute feeds a canvas a sensor's samples (LLP

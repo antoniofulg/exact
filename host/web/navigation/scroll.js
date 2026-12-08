@@ -55,9 +55,13 @@ export function scrollFollowers(positionContexts, schedule = (fn, ms) => setTime
       return;
     }
     // A reader above the end uses the browser's CSS scroll anchoring. Writing the remembered numeric offset here would
-    // undo its adjustment when content above the visible message changes.
-    if (s.end && !s.owned) {
-      s.el.scrollTop = s.el.scrollHeight - s.el.clientHeight;
+    // undo its adjustment when content above the visible message changes, and writing during an active user scroll or
+    // rubber-band overscroll cancels native momentum
+    const max = Math.max(0, s.el.scrollHeight - s.el.clientHeight);
+    if (s.end && !s.owned && !s.touching && !s.userScrolling && s.el.scrollTop >= -0.5 && s.el.scrollTop <= max + 0.5) {
+      if (Math.abs(s.el.scrollTop - max) > 0.5) {
+        s.el.scrollTop = max;
+      }
     }
     rememberScroll(s);
     const children = [...s.el.children];
@@ -77,9 +81,14 @@ export function scrollFollowers(positionContexts, schedule = (fn, ms) => setTime
         old.observer.disconnect();
         el.removeEventListener("scroll", old.scrolled);
         el.removeEventListener("scrollend", old.ended);
+        el.removeEventListener("touchstart", old.touchStart);
+        el.removeEventListener("touchend", old.touchEnd);
+        el.removeEventListener("touchcancel", old.touchEnd);
+        el.removeEventListener("wheel", old.wheeled);
         if (old.owned) {
           cancel(old.owned.quiet);
         }
+        cancel(old.userQuiet);
         followedScrolls.delete(el);
       }
       return;
@@ -91,12 +100,29 @@ export function scrollFollowers(positionContexts, schedule = (fn, ms) => setTime
       port: 0,
       end: true,
       owned: null,
+      touching: false,
+      userScrolling: false,
+      userQuiet: null,
       children: []
+    };
+    const markUserScroll = () => {
+      s.userScrolling = true;
+      cancel(s.userQuiet);
+      s.userQuiet = schedule(() => {
+        s.userScrolling = false;
+        s.userQuiet = null;
+      }, QUIET_MS);
     };
     // Where the port is, before a commit changes the content and on a
     // `scroll`. ResizeObserver settles a changed geometry before a queued scroll
-    // notification is allowed to change whether the reader follows the end.
+    // notification is allowed to change whether the reader follows the end, except
+    // when the reader clearly scrolled upward away from the end
     s.observed = () => {
+      if (el.scrollTop < s.top - 1) {
+        s.end = false;
+        s.top = el.scrollTop;
+        return;
+      }
       if (el.scrollHeight === s.height && el.clientHeight === s.port) {
         rememberScroll(s);
       }
@@ -109,7 +135,15 @@ export function scrollFollowers(positionContexts, schedule = (fn, ms) => setTime
       }
       s.observed();
     };
-    s.ended = () => release(s);
+    s.ended = () => {
+      s.userScrolling = false;
+      cancel(s.userQuiet);
+      s.userQuiet = null;
+      release(s);
+    };
+    s.touchStart = () => { s.touching = true; };
+    s.touchEnd = () => { s.touching = false; };
+    s.wheeled = () => markUserScroll();
     s.observer = new ResizeObserver(() => {
       settleFollow(s);
       positionContexts();
@@ -117,6 +151,10 @@ export function scrollFollowers(positionContexts, schedule = (fn, ms) => setTime
     s.observer.observe(el);
     el.addEventListener("scroll", s.scrolled, { passive: true });
     el.addEventListener("scrollend", s.ended, { passive: true });
+    el.addEventListener("touchstart", s.touchStart, { passive: true });
+    el.addEventListener("touchend", s.touchEnd, { passive: true });
+    el.addEventListener("touchcancel", s.touchEnd, { passive: true });
+    el.addEventListener("wheel", s.wheeled, { passive: true });
     followedScrolls.set(el, s);
   }
   return {
@@ -154,6 +192,7 @@ let scrollLocked = false;
 let lockedScroll = null;
 let lockWatchInstalled = false;
 let lockedTouch = null;
+let lockedScrollChain = null;
 let lockedActive = [];
 let clippedEls = new Set();
 
@@ -165,7 +204,7 @@ const openModals = () =>
     ? [...document.querySelectorAll(withOpenPopovers("dialog:modal", '[role="alertdialog"]:popover-open'))]
     : [];
 
-function canScrollInDirection(node, oy, ox, dx, dy) {
+function canScrollInDirection(node, oy, ox, rtl, dx, dy) {
   const canY = (oy === "auto" || oy === "scroll") && node.scrollHeight > node.clientHeight + 1;
   const canX = (ox === "auto" || ox === "scroll") && node.scrollWidth > node.clientWidth + 1;
   if (!canY && !canX) return false;
@@ -176,29 +215,40 @@ function canScrollInDirection(node, oy, ox, dx, dy) {
   }
   if (!canX) return false;
   const maxLeft = node.scrollWidth - node.clientWidth;
-  if (getComputedStyle(node).direction === "rtl") {
+  if (rtl) {
     const left = Math.abs(node.scrollLeft);
     return dx < 0 ? left > 0 : left < maxLeft - 1;
   }
   return dx > 0 ? node.scrollLeft > 0 : node.scrollLeft < maxLeft - 1;
 }
 
-function hasLiveInnerScroller(target, modals, dx, dy) {
+function resolveLockedScrollChain(target, modals) {
   let node = typeof Element === "function" && target instanceof Element ? target : target?.parentElement;
-  if (!node) return false;
+  if (!node) return [];
   if (modals.length) {
     const front = modals.sort((a, b) => (a.exactOpened ?? 0) - (b.exactOpened ?? 0)).at(-1);
-    if (front && !front.contains(node)) return false;
+    if (front && !front.contains(node)) return [];
   }
-  if (inertAncestor(node) !== null) return false;
-  if (node.closest?.('input[type="range"]')) return true;
-  const docEl = document.documentElement, body = document.body;
+  if (inertAncestor(node) !== null) return [];
+  if (node.closest?.('input[type="range"]')) return "range";
+  const chain = [], docEl = document.documentElement, body = document.body;
   while (node && node !== body && node !== docEl) {
     if (!pageScroller(node)) {
       const style = getComputedStyle(node);
-      if (canScrollInDirection(node, style.overflowY, style.overflowX, dx, dy)) return true;
+      const oy = style.overflowY, ox = style.overflowX;
+      if (oy === "auto" || oy === "scroll" || ox === "auto" || ox === "scroll") {
+        chain.push({ node, oy, ox, rtl: style.direction === "rtl" });
+      }
     }
     node = node.parentElement;
+  }
+  return chain;
+}
+
+function hasLiveInnerScroller(chain, dx, dy) {
+  if (chain === "range") return true;
+  for (const entry of chain) {
+    if (canScrollInDirection(entry.node, entry.oy, entry.ox, entry.rtl, dx, dy)) return true;
   }
   return false;
 }
@@ -207,10 +257,12 @@ function onLockedTouchStart(event) {
   if (!scrollLocked) return;
   const t = event.touches?.length === 1 ? event.touches[0] : null;
   lockedTouch = t ? [t.clientX, t.clientY] : null;
+  lockedScrollChain = resolveLockedScrollChain(event.target, openModals());
 }
 
 function clearLockedTouch() {
   lockedTouch = null;
+  lockedScrollChain = null;
 }
 
 function onLockedTouchMove(event) {
@@ -224,7 +276,8 @@ function onLockedTouchMove(event) {
     }
     lockedTouch = [t.clientX, t.clientY];
   }
-  if (!hasLiveInnerScroller(event.target, openModals(), dx, dy)) event.preventDefault();
+  const chain = lockedScrollChain ?? resolveLockedScrollChain(event.target, openModals());
+  if (!hasLiveInnerScroller(chain, dx, dy)) event.preventDefault();
 }
 
 function clearLockedClips() {
@@ -255,8 +308,11 @@ function syncLockedClips(active = lockedActive, modals = openModals()) {
       if (typeof target.getBoundingClientRect !== "function") continue;
       const below = Math.max(0, Math.ceil(target.getBoundingClientRect().bottom - bottom));
       if (below > 0) {
-        target.setAttribute?.("data-exact-scroll-clip", "");
-        target.style?.setProperty?.("--exact-scroll-clip-bottom", `${below}px`);
+        if (!target.hasAttribute?.("data-exact-scroll-clip")) target.setAttribute?.("data-exact-scroll-clip", "");
+        const px = `${below}px`;
+        if (target.style?.getPropertyValue?.("--exact-scroll-clip-bottom") !== px) {
+          target.style?.setProperty?.("--exact-scroll-clip-bottom", px);
+        }
         next.add(target);
       }
     }
@@ -282,7 +338,7 @@ function onLayerChange(event) {
 /** Lock `scroll document` automatically while a modal dialog, alertdialog popover,
  * modal sheet, or `inert` subtree covers the live document scroller, preserving
  * scroll position and desktop scrollbar gutter without an extra prop. */
-export function syncDocumentScrollLock(live) {
+export function syncDocumentScrollLock(live, { restore = true } = {}) {
   const doc = globalThis.document, docEl = doc?.documentElement;
   if (!docEl || globalThis.__exactRender) return;
   const active = live ?? (docEl.hasAttribute("data-scrolldocument") && typeof doc.querySelectorAll === "function"
@@ -327,6 +383,7 @@ export function syncDocumentScrollLock(live) {
     scrollLocked = false;
     lockedScroll = null;
     lockedTouch = null;
+    lockedScrollChain = null;
     lockedActive = [];
     clearLockedClips();
     docEl.removeAttribute("data-exact-scroll-locked");
@@ -337,7 +394,8 @@ export function syncDocumentScrollLock(live) {
     doc.removeEventListener?.("touchcancel", clearLockedTouch, { passive: true });
     globalThis.removeEventListener?.("resize", onLockedResize);
     globalThis.visualViewport?.removeEventListener?.("resize", onLockedResize);
-    if (saved && active.length > 0 && scrolls && (globalThis.scrollX !== saved[0] || globalThis.scrollY !== saved[1])) {
+    if (restore && saved && active.length > 0 && scrolls
+        && (Math.abs((globalThis.scrollX || 0) - saved[0]) > 0.5 || Math.abs((globalThis.scrollY || 0) - saved[1]) > 0.5)) {
       globalThis.scrollTo(saved[0], saved[1]);
     }
   }
@@ -414,16 +472,33 @@ export function scrollDrag(el, listen, began, ended) {
 // A scroll drag (Charlie, 2026-11-10), the web's nearest to UIKit's `scrollViewWillBeginDragging` and `scrollViewWillEndDragging`: with a touch down on `el`, its offset moving begins one (`began()`, once); the last touch lifting ends it, `ended(vx, vy)`: the finger's velocity over the last 100 ms of its moves, as UIKit's is the pan's, in CSS px per ms, negated so it is positive as scrollLeft and scrollTop grow; 0 on an axis the drag did not scroll, or when the finger rested 100 ms before lifting. The finger's own touch events, one clock: `scroll` events come at frame times, which trail the touches by the page's input latency. A mouse, a wheel or a programmatic scroll is no drag, and the browser never says where a fling will rest. Passive: the browser's scrolling is untouched.
 
 // Computed scroll-padding can still contain percentages, including inside CSS math functions.
+const paddingCache = new Map();
+let paddingProbe = null;
+let paddingWatching = false;
 export function scrollPadding(value, basis) {
   if (value === 'auto') return 0;
   if (value.endsWith('%')) return parseFloat(value) * basis / 100;
   if (!value.includes('(')) return parseFloat(value) || 0;
-  const box = document.createElement('div'), measure = document.createElement('div');
-  box.style.cssText = `all:initial;position:fixed;visibility:hidden;contain:strict;width:${basis}px;height:0`;
-  measure.style.cssText = 'all:initial;display:block';
-  measure.style.width = value;
-  box.append(measure); document.documentElement.append(box);
-  const length = parseFloat(getComputedStyle(measure).width);
-  box.remove();
-  return Math.max(0, length || 0);
+  const key = `${basis}|${value}`;
+  if (paddingCache.has(key)) return paddingCache.get(key);
+  if (!paddingWatching) {
+    paddingWatching = true;
+    const clear = () => paddingCache.clear();
+    globalThis.addEventListener?.('resize', clear, { passive: true });
+    globalThis.visualViewport?.addEventListener?.('resize', clear, { passive: true });
+  }
+  if (!paddingProbe || !paddingProbe.box.isConnected) {
+    const box = document.createElement('div'), measure = document.createElement('div');
+    box.style.cssText = 'all:initial;position:fixed;visibility:hidden;contain:strict;height:0;pointer-events:none';
+    measure.style.cssText = 'all:initial;display:block';
+    box.append(measure);
+    document.documentElement.append(box);
+    paddingProbe = { box, measure };
+  }
+  paddingProbe.box.style.width = `${basis}px`;
+  paddingProbe.measure.style.width = value;
+  const length = Math.max(0, parseFloat(getComputedStyle(paddingProbe.measure).width) || 0);
+  if (paddingCache.size > 128) paddingCache.clear();
+  paddingCache.set(key, length);
+  return length;
 }

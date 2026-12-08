@@ -124,8 +124,7 @@ impl<D: DataSource + 'static> Placed<D> {
             token: child,
             outcome,
             snapshot: envelope::snapshot(store, &self.grants),
-            clock: store.clock_ms(),
-            epoch: store.epoch_at_zero(),
+            facts: store.facts(),
             guard: TurnGuard(record),
             reply,
         });

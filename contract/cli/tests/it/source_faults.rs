@@ -149,6 +149,11 @@ component App
     let owned_file = contract_syntax::parse("test \"owned\"\n  fail source exactPage\n").unwrap();
     let errs = contract::check_test_substitutes(&app_path, &owned_file, Some(&plan)).unwrap_err();
     assert!(errs[0].message.contains("runner-owned source"), "{errs:?}");
+
+    // Refuse geometry fact sources too (LLP 1123 D6)
+    let geom_file = contract_syntax::parse("test \"geom\"\n  fail source exactGeometry\n").unwrap();
+    let errs = contract::check_test_substitutes(&app_path, &geom_file, Some(&plan)).unwrap_err();
+    assert!(errs[0].message.contains("geometry fact"), "{errs:?}");
 }
 
 #[test]

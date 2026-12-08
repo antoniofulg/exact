@@ -1086,9 +1086,223 @@ component App
     );
 }
 
+/// Issue #3623 (LLP 1121 D8): `select` accepts `:hover` and `:focus-visible`
+/// (inline or via a shared field style with `input`), `appearance="none"`
+/// controls accept all state parts as author-styled boxes, and remaining
+/// native controls still refuse disallowed state parts with element tag, line,
+/// style origin, and escape hatches.
+#[test]
+fn select_hover_focus_and_appearance_none_controls_build() {
+    let issue_3623 = r#"style Field
+  border-radius=8
+  :hover
+    border-color="GrayText"
+  :focus-visible
+    border-color="AccentColor"
+
+component App
+  state kind = "a"
+  action pick(x: string)
+    kind = x
+  view
+    main
+      input class=Field aria-label="Name"
+      select class=Field value=kind change=pick aria-label="Kind"
+        option value="a"
+          text "A"
+        option value="b"
+          text "B"
+"#;
+    let plan = contract::compile(issue_3623).unwrap_or_else(|e| panic!("{e}"));
+    let mut by_node: std::collections::BTreeMap<u32, Vec<u8>> = Default::default();
+    for look in &plan.looks {
+        by_node.entry(look.node.0).or_default().push(look.state);
+    }
+    assert_eq!(by_node.len(), 2, "both input and select carry looks");
+    for states in by_node.values() {
+        assert_eq!(states.as_slice(), &[1, 2], "hover and focus-visible looks");
+    }
+    // Inline `:hover` and `:focus-visible` directly under `select` compile too.
+    let inline_select = r#"component App
+  state kind = "a"
+  action pick(x: string)
+    kind = x
+  view
+    select value=kind change=pick aria-label="Kind"
+      :hover
+        border-color="GrayText"
+      :focus-visible
+        border-color="AccentColor"
+      option value="a"
+        text "A"
+"#;
+    let inline_plan = contract::compile(inline_select).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        inline_plan
+            .looks
+            .iter()
+            .map(|l| l.state)
+            .collect::<Vec<_>>(),
+        [1, 2]
+    );
+    // `appearance="none"` controls (direct or via a style) accept all state parts as boxes.
+    let bare_controls = r##"style CustomCheck
+  appearance="none"
+  border="1px solid #888888"
+  :hover
+    border-color="#ff0000"
+  :focus-visible
+    border-color="#00aa00"
+  :checked
+    background-color="#00ff00"
+
+component App
+  state on = false
+  state level = 50
+  state kind = "a"
+  state off = false
+  action toggle(v: bool)
+    on = v
+  action slide(v: number)
+    level = v
+  action pick(v: string)
+    kind = v
+  view
+    main
+      input type="checkbox" class=CustomCheck checked=on change=toggle aria-label="Agree"
+      input type="range" appearance="none" value=level change=slide aria-label="Level"
+        :hover
+          opacity=0.8
+        :focus-visible
+          border-color="#00aa00"
+      select appearance="none" value=kind change=pick disabled=off aria-label="Kind"
+        :hover
+          border-color="#ff0000"
+        :disabled
+          opacity=0.5
+        option value="a"
+          text "A"
+"##;
+    contract::compile(bare_controls).unwrap_or_else(|e| panic!("{e}"));
+    // Conditional `appearance` can still render natively, so state parts are refused.
+    let cond_bare = r##"component App
+  state bare = true
+  state on = false
+  action toggle(v: bool)
+    on = v
+  view
+    input type="checkbox" appearance=(bare ? "none" : "auto") checked=on change=toggle aria-label="Agree"
+      :hover
+        border-color="#ff0000"
+"##;
+    assert_eq!(
+        contract::compile(cond_bare).unwrap_err().id,
+        "lower-state-target"
+    );
+    // `@media` switching `appearance` back to native also refuses state parts.
+    let media_native = r##"component App
+  state on = false
+  action toggle(v: bool)
+    on = v
+  view
+    input type="checkbox" appearance="none" checked=on change=toggle aria-label="Agree"
+      @media (min-width: 900px)
+        appearance="auto"
+      :hover
+        border-color="#ff0000"
+"##;
+    assert_eq!(
+        contract::compile(media_native).unwrap_err().id,
+        "lower-state-target"
+    );
+    // The cascade decides each width: a later block that sets `none` again
+    // over every width the class's `auto` holds leaves the control bare; one
+    // that leaves a gap does not.
+    for (element_from, bare) in [(500, true), (800, false)] {
+        let src = format!(
+            "style Wide\n  @media (min-width: 700px)\n    appearance=\"auto\"\n\ncomponent App\n  state on = false\n  action toggle(v: bool)\n    on = v\n  view\n    input type=\"checkbox\" class=Wide appearance=\"none\" checked=on change=toggle aria-label=\"Agree\"\n      @media (min-width: {element_from}px)\n        appearance=\"none\"\n      :hover\n        border-color=\"#ff0000\"\n"
+        );
+        match contract::compile(&src) {
+            Ok(_) => assert!(bare, "native from 700 to {element_from}px must refuse"),
+            Err(e) => {
+                assert!(!bare, "bare at every width: {e}");
+                assert_eq!(e.id, "lower-state-target");
+            }
+        }
+    }
+    // A component's typed prop passes its literal, and an `@media` block that
+    // covers every width makes a button bare as it does a control.
+    let typed_bare = "component App\n  view\n    Check(mode=\"none\")\ncomponent Check\n  props\n    mode: enum<\"auto\", \"none\">\n  view\n    input type=\"checkbox\" appearance=mode aria-label=\"Done\"\n      :hover\n        border-color=\"#ff0000\"\n";
+    contract::compile(typed_bare).unwrap_or_else(|e| panic!("{e}"));
+    let media_button = "component App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    button press=go\n      @media (min-width: 0px)\n        appearance=\"none\"\n      :hover\n        background-color=\"#ff0000\"\n      text \"Go\"\n";
+    contract::compile(media_button).unwrap_or_else(|e| panic!("{e}"));
+    // A select or a native button that is a list's row is told the row's way
+    // out first, which builds; `appearance="none"` alone the row refuses too.
+    for (row, bare) in [
+        ("select class=Field value=kind change=pick aria-label=\"Kind\"\n          option value=\"a\"\n            text \"A\"", false),
+        ("button class=Field press=pick(\"b\")\n          text \"B\"", true),
+    ] {
+        let src = format!("style Field\n  :hover\n    border-color=\"GrayText\"\n\ncomponent App\n  state kind = \"a\"\n  action pick(x: string)\n    kind = x\n  view\n    list\n        {row}\n");
+        let e = contract::compile(&src).unwrap_err();
+        assert_eq!(e.id, "lower-state-target", "{e}");
+        assert!(e.message.contains("is a list's row"), "{e}");
+        assert_eq!(e.message.contains("appearance=\"none\""), bare, "{e}");
+        let mut boxed = src.replace("    list\n", "    list\n      box\n");
+        if bare {
+            boxed = boxed.replace("class=Field", "class=Field appearance=\"none\"");
+        }
+        contract::compile(&boxed).unwrap_or_else(|e| panic!("{e}"));
+    }
+    // Native `select` still refuses `:disabled`, `:active`, and `:checked`.
+    for part in [
+        ":disabled\n        opacity=0.5",
+        ":active\n        opacity=0.8",
+        ":checked\n        opacity=0.8",
+    ] {
+        let src = format!(
+            "component App\n  state kind = \"a\"\n  state off = false\n  action pick(v: string)\n    kind = v\n  view\n    select value=kind change=pick disabled=off aria-label=\"Kind\"\n      {part}\n      option value=\"a\"\n        text \"A\"\n"
+        );
+        let e = contract::compile(&src).unwrap_err();
+        assert_eq!(e.id, "lower-state-target", "{part}: {e}");
+        assert!(
+            e.message.contains("`select` (line 7)") && e.message.contains("appearance=\"none\""),
+            "{part}: {e}"
+        );
+    }
+    // Native `button` still refuses base `background-color`/`border-color`/`box-shadow` via
+    // NATIVE_ROWS, and refuses `:hover`/`:focus-visible` looks with `lower-state-target`.
+    for row in [
+        "background-color=\"#ff0000\"",
+        "border-color=\"#ff0000\"",
+        "box-shadow=\"0 2px 4px #000000\"",
+    ] {
+        let base_src = format!(
+            "component App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    button appearance=\"auto\" press=go {row}\n      text \"Go\"\n"
+        );
+        assert_eq!(
+            contract::compile(&base_src).unwrap_err().id,
+            "lower-button-style-attr",
+            "{row}"
+        );
+        let look_src = format!(
+            "component App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    button appearance=\"auto\" press=go\n      :hover\n        {row}\n      text \"Go\"\n"
+        );
+        assert_eq!(
+            contract::compile(&look_src).unwrap_err().id,
+            "lower-state-target",
+            "hover {row}"
+        );
+    }
+    // Date picker without `appearance="none"` still refuses state parts.
+    let date_ctrl = "component App\n  state d = \"2026-12-06\"\n  view\n    input type=\"date\" value=d aria-label=\"Due\"\n      :hover\n        border-color=\"#ff0000\"\n";
+    let date_err = contract::compile(date_ctrl).unwrap_err();
+    assert_eq!(date_err.id, "lower-state-target");
+    assert!(date_err.message.contains("`input` (line 4)"), "{date_err}");
+}
+
 #[test]
 fn a_class_state_part_refused_on_a_control_points_at_the_element() {
-    let issue_3623 = r#"style Field
+    let checkbox = r#"style Field
   border="1px solid -exact-separator"
   :hover
     border-color="GrayText"
@@ -1096,60 +1310,61 @@ fn a_class_state_part_refused_on_a_control_points_at_the_element() {
     border-color="AccentColor"
 
 component App
-  state q = ""
-  state pick = "a"
-  action edit(v: string)
-    q = v
-  action choose(v: string)
-    pick = v
+  state on = false
+  action toggle(v: bool)
+    on = v
   view
     main
-      input class=Field value=q input=edit aria-label="Name"
-      select class=Field value=pick change=choose aria-label="Kind"
-        option "Alpha" value="a"
-        option "Beta" value="b"
+      input type="checkbox" class=Field checked=on change=toggle aria-label="Agree"
 "#;
-    let e = contract::compile(issue_3623).unwrap_err();
+    let e = contract::compile(checkbox).unwrap_err();
     assert_eq!(e.id, "lower-state-target", "{e}");
-    assert_eq!((e.span.line, e.span.col), (18, 7), "{e}");
+    assert_eq!((e.span.line, e.span.col), (14, 7), "{e}");
     for phrase in [
-        "`select`",
+        "`input` (line 14)",
         "`:hover`",
-        "`style Field`",
-        "line 4",
-        "give the control a style without state parts",
+        "`style Field` (line 4)",
+        "appearance=\"none\"",
+        "wrap it in a box",
     ] {
         assert!(e.message.contains(phrase), "missing {phrase:?}: {e}");
     }
     assert!(e.related.is_empty(), "{e}");
-    // Conditional class also points at the element and names the style carrying the part.
-    let conditional = issue_3623
+    // Slider (`input type="range"`) and conditional class also report element tag, line, and style.
+    let conditional = checkbox
         .replace(
             "style Field",
             "style Plain\n  border=\"1px solid -exact-separator\"\n\nstyle Field",
         )
         .replace(
-            "select class=Field",
-            "select class=(pick == \"a\" ? Field : Plain)",
+            "input type=\"checkbox\" class=Field checked=on change=toggle aria-label=\"Agree\"",
+            "input type=\"range\" class=(on ? Field : Plain) value=50 aria-label=\"Level\"",
         );
     let ce = contract::compile(&conditional).unwrap_err();
     assert_eq!(ce.id, "lower-state-target", "{ce}");
-    assert_eq!((ce.span.line, ce.span.col), (21, 7), "{ce}");
+    assert_eq!((ce.span.line, ce.span.col), (17, 7), "{ce}");
     assert!(
-        ce.message.contains("`select`")
-            && ce.message.contains("`style Field`")
-            && ce.message.contains("line 7"),
+        ce.message.contains("`input` (line 17)") && ce.message.contains("`style Field` (line 7)"),
         "{ce}"
     );
-    // A native button or list row receiving a refused part from a class points at the element.
+    // Two-function `transform` in a style keeps class attribution intact (`class_spans`).
+    let two_fn = "style Fancy\n  transform=\"translateX(2px) scale(1.05)\"\n  :hover\n    opacity=0.5\n\ncomponent App\n  view\n    input type=\"checkbox\" class=Fancy aria-label=\"A\"\n";
+    let te = contract::compile(two_fn).unwrap_err();
+    assert_eq!(te.id, "lower-state-target", "{te}");
+    assert_eq!((te.span.line, te.span.col), (8, 5), "{te}");
+    assert!(
+        te.message.contains("`input` (line 8)") && te.message.contains("`style Fancy` (line 4)"),
+        "{te}"
+    );
+    // Native button, list row, and nested text run from a class report element tag, line, and style.
     let native_btn = "style Btn\n  :hover\n    opacity=0.5\n\ncomponent App\n  state n = 0\n  action go\n    n = n + 1\n  view\n    button class=Btn press=go\n      text \"Go\"\n";
     let be = contract::compile(native_btn).unwrap_err();
     assert_eq!(be.id, "lower-state-target", "{be}");
     assert_eq!((be.span.line, be.span.col), (10, 5), "{be}");
     assert!(
-        be.message.contains("`button`")
-            && be.message.contains("`style Btn`")
-            && be.message.contains("line 3"),
+        be.message.contains("`button` (line 10)")
+            && be.message.contains("`style Btn` (line 3)")
+            && be.message.contains("appearance=\"none\""),
         "{be}"
     );
     let list_row = "style Row\n  :hover\n    opacity=0.5\n\ncomponent App\n  state rows = [\"a\"]\n  view\n    list flex=1\n      for r in rows key=r\n        column class=Row\n          text r\n";
@@ -1157,32 +1372,28 @@ component App
     assert_eq!(re.id, "lower-state-target", "{re}");
     assert_eq!((re.span.line, re.span.col), (10, 9), "{re}");
     assert!(
-        re.message.contains("`column`")
-            && re.message.contains("`style Row`")
-            && re.message.contains("line 3"),
+        re.message.contains("`column` (line 10)") && re.message.contains("`style Row` (line 3)"),
         "{re}"
     );
-    // A state part written directly under the element keeps its own span and main's message.
-    let direct = r#"component App
-  state pick = "a"
-  action choose(v: string)
-    pick = v
-  view
-    select value=pick change=choose aria-label="Kind"
-      :hover
-        border-color="GrayText"
-      option "Alpha" value="a"
-"#;
+    let text_run = "style Glow\n  :hover\n    opacity=0.5\n\ncomponent App\n  view\n    text\n      text \"x\" class=Glow\n";
+    let ne = contract::compile(text_run).unwrap_err();
+    assert_eq!(ne.id, "lower-state-target", "{ne}");
+    assert_eq!((ne.span.line, ne.span.col), (8, 7), "{ne}");
+    assert!(
+        ne.message.contains("`text` (line 8)") && ne.message.contains("`style Glow` (line 3)"),
+        "{ne}"
+    );
+    // Direct state part on a native control keeps the row's span and names element tag, line, and escape hatches.
+    let direct = "component App\n  state on = false\n  view\n    input type=\"checkbox\" checked=on aria-label=\"Agree\"\n      :hover\n        border-color=\"GrayText\"\n";
     let de = contract::compile(direct).unwrap_err();
     assert_eq!(de.id, "lower-state-target", "{de}");
-    assert_eq!((de.span.line, de.span.col), (8, 9), "{de}");
-    assert_eq!(
-        de.message,
-        "a state part on a native control: its states are the platform's (LLP 1121 D8); style it with `accent-color`, or a box of your own"
+    assert_eq!((de.span.line, de.span.col), (6, 9), "{de}");
+    assert!(
+        de.message.contains("`:hover` on `input` (line 4)")
+            && de.message.contains("appearance=\"none\""),
+        "{de}"
     );
-    assert!(de.related.is_empty(), "{de}");
-    // An imported aliased style colliding with a local style name reports the
-    // element's authored class spelling and original style name + line, never the mangled name.
+    // Imported aliased, unaliased, conditional, and imported-component styles keep authored spelling.
     let dir = Scratch::new(format!("exact2-state-target-alias-{}", std::process::id()));
     let imported = dir.join("action_row.contract");
     let app = dir.join("app.contract");
@@ -1191,112 +1402,42 @@ component App
         "style ActionButton\n  border=\"1px solid -exact-separator\"\n  :hover\n    border-color=\"GrayText\"\n",
     )
     .unwrap();
+    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
     std::fs::write(
         &app,
-        r#"use ActionButton as Field from "./action_row.contract"
-
-style ActionButton
-  padding=8
-
-component App
-  state pick = "a"
-  action choose(v: string)
-    pick = v
-  view
-    main
-      select class=Field value=pick change=choose aria-label="Kind"
-        option "Alpha" value="a"
-"#,
+        "use ActionButton as Field from \"./action_row.contract\"\n\nstyle ActionButton\n  padding=8\n\ncomponent App\n  view\n    main\n      input type=\"checkbox\" class=Field aria-label=\"Agree\"\n",
     )
     .unwrap();
-    let canon = |p: &std::path::Path| std::fs::canonicalize(p).unwrap();
+    let (app_canon, imported_canon) = (canon(&app), canon(&imported));
     let ie = contract::compile_path(&app).unwrap_err();
-    let app_canon = canon(&app);
-    let imported_canon = canon(&imported);
     assert_eq!(ie.id, "lower-state-target", "{ie}");
     assert_eq!(ie.file.as_deref().map(canon), Some(app_canon), "{ie}");
-    assert_eq!((ie.span.line, ie.span.col), (12, 7), "{ie}");
+    assert_eq!((ie.span.line, ie.span.col), (9, 7), "{ie}");
     assert!(
-        ie.message.contains("`select`")
-            && ie.message.contains("`:hover`")
+        ie.message.contains("`input` (line 9)")
             && ie
                 .message
                 .contains("imported class `Field` (`style ActionButton`, line 4)")
             && !ie.message.contains("ActionButton__"),
         "{ie}"
     );
-    assert!(ie.related.is_empty(), "{ie}");
-    // Unaliased imported style reports imported `style ActionButton` (line 4).
     std::fs::write(
         &app,
-        r#"use ActionButton from "./action_row.contract"
-
-component App
-  state pick = "a"
-  action choose(v: string)
-    pick = v
-  view
-    main
-      select class=ActionButton value=pick change=choose aria-label="Kind"
-        option "Alpha" value="a"
-"#,
+        "use ActionButton from \"./action_row.contract\"\n\ncomponent App\n  view\n    main\n      input type=\"checkbox\" class=ActionButton aria-label=\"Agree\"\n",
     )
     .unwrap();
     let ue = contract::compile_path(&app).unwrap_err();
     assert_eq!(ue.id, "lower-state-target", "{ue}");
-    assert_eq!((ue.span.line, ue.span.col), (9, 7), "{ue}");
     assert!(
-        ue.message
-            .contains("imported `style ActionButton` (line 4)"),
+        ue.message.contains("`input` (line 6)")
+            && ue
+                .message
+                .contains("imported `style ActionButton` (line 4)"),
         "{ue}"
     );
-    // Conditional class with the aliased import keeps the element's spelling and style line.
-    std::fs::write(
-        &app,
-        r#"use ActionButton as Field from "./action_row.contract"
-
-style ActionButton
-  padding=8
-
-style Plain
-  border="1px solid -exact-separator"
-
-component App
-  state pick = "a"
-  action choose(v: string)
-    pick = v
-  view
-    main
-      select class=(pick == "a" ? Field : Plain) value=pick change=choose aria-label="Kind"
-        option "Alpha" value="a"
-"#,
-    )
-    .unwrap();
-    let cie = contract::compile_path(&app).unwrap_err();
-    assert_eq!(cie.id, "lower-state-target", "{cie}");
-    assert_eq!((cie.span.line, cie.span.col), (15, 7), "{cie}");
-    assert!(
-        cie.message
-            .contains("imported class `Field` (`style ActionButton`, line 4)")
-            && !cie.message.contains("ActionButton__"),
-        "{cie}"
-    );
-    // A component inside the imported file using its own colliding style keeps the authored name.
     std::fs::write(
         &imported,
-        r#"style ActionButton
-  border="1px solid -exact-separator"
-  :hover
-    border-color="GrayText"
-
-component Picker
-  state pick = "a"
-  action choose(v: string)
-    pick = v
-  view
-    select class=ActionButton value=pick change=choose aria-label="Kind"
-      option "Alpha" value="a"
-"#,
+        "style ActionButton\n  border=\"1px solid -exact-separator\"\n  :hover\n    border-color=\"GrayText\"\n\ncomponent Picker\n  view\n    input type=\"checkbox\" class=ActionButton aria-label=\"Agree\"\n",
     )
     .unwrap();
     std::fs::write(
@@ -1307,19 +1448,11 @@ component Picker
     let oe = contract::compile_path(&app).unwrap_err();
     assert_eq!(oe.id, "lower-state-target", "{oe}");
     assert_eq!(oe.file.as_deref().map(canon), Some(imported_canon), "{oe}");
-    assert_eq!((oe.span.line, oe.span.col), (11, 5), "{oe}");
+    assert_eq!((oe.span.line, oe.span.col), (8, 5), "{oe}");
     assert!(
-        oe.message.contains("`style ActionButton` (line 4)")
+        oe.message.contains("`input` (line 8)")
+            && oe.message.contains("`style ActionButton` (line 4)")
             && !oe.message.contains("ActionButton__"),
         "{oe}"
     );
-    assert!(oe.related.is_empty(), "{oe}");
-    // Giving the select a style without state parts compiles cleanly.
-    let fixed = issue_3623
-        .replace(
-            "style Field",
-            "style SelectField\n  border=\"1px solid -exact-separator\"\n\nstyle Field",
-        )
-        .replace("select class=Field", "select class=SelectField");
-    contract::compile(&fixed).unwrap_or_else(|e| panic!("{e}"));
 }

@@ -4,6 +4,63 @@
 the Google Maps SDK on Android, and the app's configured raster tiles on the
 web (LLP 1133.021).
 
+## Marker images
+
+`MapMarker.image` draws an app-bundled image from `assets/` as a map marker
+across Apple (iOS, macOS, tvOS), Android, and the web:
+
+```contract
+use MapMarker, MapMarkerAnchor, MapMarkerImage from "@exact/maps"
+
+derive pin = MapMarker(
+  id="cafe", latitude=37.7955, longitude=-122.3937,
+  title=some("Cafe"), badge=none,
+  image=some(MapMarkerImage(src="assets/pin-cafe.png", width=32, height=40, anchor=none, selected=none)),
+  zIndex=some(10)
+)
+derive area = MapMarker(
+  id="north-beach", latitude=37.8024, longitude=-122.4058,
+  title=some("North Beach"), badge=none,
+  image=some(MapMarkerImage(
+    src="assets/area.png", width=96, height=96,
+    anchor=some(MapMarkerAnchor(x=0.5, y=0.5)),
+    selected=some("assets/area-selected.png")
+  )),
+  zIndex=some(5)
+)
+```
+
+Contract record constructors require every declared field (`type-record-missing`
+if a field is omitted):
+
+- Existing `MapMarker(...)` calls without a marker image must pass `image=none`.
+- Default image presentation in `MapMarkerImage(...)` requires `anchor=none,
+  selected=none`.
+
+Field rules:
+
+- `src` is a path under `assets/`, resolved from the running generation via
+  `context.asset(path)`. Remote URLs, `data:` URLs, and paths escaping
+  `assets/` resolve to nothing.
+- `width` and `height` are required logical sizes in CSS px (`1` to `128`), so
+  every platform draws the bitmap at the same size regardless of pixel density.
+- `anchor` is `option<MapMarkerAnchor>` with `x` and `y` in `[0, 1]` measured
+  from the image's top-left corner. Pass `anchor=none` for the default
+  `(0.5, 1.0)` (bottom centre).
+- `selected` is `option<string>` naming an alternate `assets/` path drawn when
+  the map's `selected` matches the marker's `id`. Pass `selected=none` to scale
+  `src` to `1.06×` about its anchor when selected. Either way, the selected
+  marker stacks above other markers.
+- Source images on Apple, Android, and the web are capped at `16,384` px on
+  each side.
+- When both `image` and `badge` are set on a marker, `image` wins and the
+  accessible name uses `title` (or `id`), omitting `badge.label`.
+- A missing, out-of-range, oversized (`> 16,384` px on either side), or
+  unreadable `src` falls back to the platform's default marker; a missing,
+  oversized, or unreadable `selected` image falls back to `src` scaled `1.06×`.
+  Decoded images are cached in a bounded cache on Apple and Android so many
+  markers sharing one category asset decode once.
+
 ## Apple map style
 
 On iOS, macOS and tvOS, `exact-map` accepts two optional MapKit style words:

@@ -34,8 +34,15 @@ macro_rules! configured {
                 $crate::exact_runner::DataSource::set_document_owner(&mut self.0, owner)
             }
 
-            fn render_web(&mut self) {
-                $crate::exact_runner::DataSource::render_web(&mut self.0)
+            fn rendering_document(&self) -> bool {
+                $crate::exact_runner::DataSource::rendering_document(&self.0)
+            }
+
+            fn render_web(
+                &mut self,
+                render: Option<std::sync::Arc<$crate::exact_runner::RenderWeb>>,
+            ) {
+                $crate::exact_runner::DataSource::render_web(&mut self.0, render)
             }
 
             fn app_id(&self) -> &str {

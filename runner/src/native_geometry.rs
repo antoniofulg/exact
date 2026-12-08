@@ -274,13 +274,23 @@ pub fn geometry(kernel: &Kernel, id: &str, space: &Space, inactive: bool, genera
         let (_, r) = observed.iter().find(|(f, _)| *f == family)?;
         Some([r[0]? as f64, r[1]? as f64, r[2]? as f64, r[3]? as f64])
     };
+    let corners = kernel.box_corners(laid.view);
+    let corner_insets = corners.map_or(Fact::Absent, |(insets, _)| {
+        Fact::insets(insets.map(f64::from))
+    });
+    let corner_radii = corners.map_or(Fact::Absent, |(_, radii)| {
+        corner_radii_fact(radii.map(f64::from))
+    });
     answer(
         generation,
         laid.size,
         frame_in(kernel, &laid, space),
         reading,
         Hosted {
+            corner_insets,
+            corner_radii,
             regions: regions_fact(kernel, &laid, space, inactive),
+            scroll: scroll_fact(kernel, laid.view),
             keyboard: keyboard_fact(kernel, &laid, space),
             chrome: chrome_fact(kernel.owner_chrome(laid.view), |r| {
                 rect_in(kernel, &laid, space, r)
@@ -331,7 +341,10 @@ pub fn page_geometry(
 
 /// The quantities of an `exactGeometry` answer that only a host reports.
 struct Hosted {
+    corner_insets: Fact,
+    corner_radii: Fact,
     regions: Fact,
+    scroll: Fact,
     keyboard: Fact,
     chrome: Fact,
 }
@@ -418,7 +431,14 @@ pub fn templates(source: &str) -> Vec<Fact> {
                 active: true,
             };
             let present = Hosted {
+                corner_insets: Fact::insets([0.0; 4]),
+                corner_radii: corner_radii_fact([0.0; 4]),
                 regions: Fact::List(vec![region_fact(&region, Fact::rect(0.0, 0.0, 0.0, 0.0))]),
+                scroll: Fact::Record(vec![
+                    ("adjustedContentInset", Fact::insets([0.0; 4])),
+                    ("frameLayoutGuide", Fact::rect(0.0, 0.0, 0.0, 0.0)),
+                    ("contentLayoutGuide", Fact::rect(0.0, 0.0, 0.0, 0.0)),
+                ]),
                 keyboard: Fact::Record(vec![
                     ("guide", Fact::rect(0.0, 0.0, 0.0, 0.0)),
                     ("occupancy", Fact::rect(0.0, 0.0, 0.0, 0.0)),
@@ -435,7 +455,10 @@ pub fn templates(source: &str) -> Vec<Fact> {
                 ]),
             };
             let inner_absent = Hosted {
+                corner_insets: Fact::Absent,
+                corner_radii: Fact::Absent,
                 regions: Fact::List(vec![region_fact(&region, Fact::Absent)]),
+                scroll: Fact::Absent,
                 keyboard: Fact::Record(vec![
                     ("guide", Fact::Absent),
                     ("occupancy", Fact::Absent),
@@ -446,7 +469,10 @@ pub fn templates(source: &str) -> Vec<Fact> {
                 chrome: chrome_fact(Some(Default::default()), Some),
             };
             let absent = Hosted {
+                corner_insets: Fact::Absent,
+                corner_radii: Fact::Absent,
                 regions: Fact::Absent,
+                scroll: Fact::Absent,
                 keyboard: Fact::Absent,
                 chrome: Fact::Absent,
             };
@@ -544,20 +570,46 @@ fn answer(
                 ("readableContentGuide", inset(Family::ReadableContentGuide)),
             ]),
         ),
-        // What only the host has, until it reports it (LLP 1123 stage 3)
-        ("cornerInsets", Fact::Absent),
-        ("cornerRadii", Fact::Absent),
+        ("cornerInsets", hosted.corner_insets),
+        ("cornerRadii", hosted.corner_radii),
         ("regions", hosted.regions),
-        ("scroll", Fact::Absent),
+        ("scroll", hosted.scroll),
         ("keyboard", hosted.keyboard),
         ("chrome", hosted.chrome),
     ])
 }
 
+/// D6's `cornerRadii`: concentric corner radii, top-left, top-right, bottom-right, bottom-left.
+fn corner_radii_fact([tl, tr, br, bl]: [f64; 4]) -> Fact {
+    Fact::Record(vec![
+        ("topLeft", Fact::Number(tl)),
+        ("topRight", Fact::Number(tr)),
+        ("bottomRight", Fact::Number(br)),
+        ("bottomLeft", Fact::Number(bl)),
+    ])
+}
+
+/// D6/D14's `scroll`: a scroller's `adjustedContentInset`, `frameLayoutGuide`, and
+/// `contentLayoutGuide` in its own native coordinates.
+fn scroll_fact(kernel: &Kernel, view: exact_kernel::ViewId) -> Fact {
+    let Some(g) = kernel.scroll_geometry(view) else {
+        return Fact::Absent;
+    };
+    let rect =
+        |[x, y, w, h]: [f32; 4]| Fact::rect(f64::from(x), f64::from(y), f64::from(w), f64::from(h));
+    Fact::Record(vec![
+        (
+            "adjustedContentInset",
+            Fact::insets(g.adjusted_content_inset.map(f64::from)),
+        ),
+        ("frameLayoutGuide", rect(g.frame_layout_guide)),
+        ("contentLayoutGuide", rect(g.content_layout_guide)),
+    ])
+}
+
 /// D7's keyboard facts for `laid` in `space`: its guide and its owner's occupancy, each `none`
-/// where the kernel cannot place it there, and whether a docked keyboard shows; `none` where the
-/// host reported nothing of the keyboard. The tracking state, `near` and `away`, is `none` until a
-/// host tracks it (`UITrackingLayoutGuide`).
+/// where the kernel cannot place it there, whether a docked keyboard shows, and its near/away
+/// tracking state where the host reports `UITrackingLayoutGuide` edge activation.
 fn keyboard_fact(kernel: &Kernel, laid: &Laid, space: &Space) -> Fact {
     let Some(k) = kernel.keyboard_facts(laid.view) else {
         return Fact::Absent;
@@ -566,12 +618,19 @@ fn keyboard_fact(kernel: &Kernel, laid: &Laid, space: &Space) -> Fact {
         Some([x, y, w, h]) => Fact::rect(x, y, w, h),
         None => Fact::Absent,
     };
+    let tracking = kernel.keyboard_tracking(laid.view);
     Fact::Record(vec![
         ("guide", k.guide.map_or(Fact::Absent, rect)),
         ("occupancy", rect(k.occupancy)),
         ("docked", Fact::Bool(k.docked)),
-        ("near", Fact::Absent),
-        ("away", Fact::Absent),
+        (
+            "near",
+            tracking.map_or(Fact::Absent, |t| Fact::edges(t.near)),
+        ),
+        (
+            "away",
+            tracking.map_or(Fact::Absent, |t| Fact::edges(t.away)),
+        ),
     ])
 }
 

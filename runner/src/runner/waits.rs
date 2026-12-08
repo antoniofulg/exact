@@ -84,25 +84,34 @@ impl<D: DataSource> Runner<D> {
             .timers
             .iter()
             .enumerate()
-            .map(|(site, t)| Timer {
-                site,
-                instance: 0,
-                owner: None,
-                path: String::new(),
-                next_ms: if t.owner.is_some() || t.gated || t.keyed {
-                    f64::INFINITY
-                } else if t.frame {
-                    virtual_frame(now, 1)
-                } else {
-                    now + t.interval_ms as f64
-                },
-                armed: !(t.owner.is_some() || t.gated || t.keyed),
-                generation: 0,
-                completion: Default::default(),
-                key: None,
-                base: now,
-                k: 1,
-                cause: self.cause().scheduled(),
+            .map(|(site, t)| {
+                let armed = !(t.owner.is_some() || t.gated || t.keyed);
+                debug_assert!(!armed || !t.computed_delay);
+                Timer {
+                    site,
+                    instance: 0,
+                    owner: None,
+                    path: String::new(),
+                    next_ms: if !armed {
+                        f64::INFINITY
+                    } else if t.frame {
+                        virtual_frame(now, 1)
+                    } else {
+                        now + t.interval_ms as f64
+                    },
+                    armed,
+                    interval_ms: if armed && !t.frame && !t.change {
+                        t.interval_ms
+                    } else {
+                        0
+                    },
+                    generation: 0,
+                    completion: Default::default(),
+                    key: None,
+                    base: now,
+                    k: 1,
+                    cause: self.cause().scheduled(),
+                }
             })
             .collect()
     }
@@ -142,6 +151,7 @@ impl<D: DataSource> Runner<D> {
     /// Run ordinary work first, then one eligible firing per batch. A host
     /// applies each batch and resamples its observations before continuing.
     pub fn release_waits(&mut self, kinds: WaitKinds, cutoff: f64) -> Admitted {
+        self.receive_announced();
         if self.poisoned {
             return Admitted {
                 advanced: Advanced {
@@ -268,7 +278,7 @@ impl<D: DataSource> Runner<D> {
         let bound = match row.wait {
             1 | 2 => 100.0,
             3 if row.max_ms == 0 => f64::INFINITY,
-            4 if row.max_ms == 0 => row.interval_ms.max(1000) as f64,
+            4 if row.max_ms == 0 => self.timer_interval_ms(i).max(1000) as f64,
             _ => row.max_ms as f64,
         };
         self.timers[i].next_ms + bound
@@ -312,8 +322,8 @@ impl<D: DataSource> Runner<D> {
         admitted: bool,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         let row = self.timer_row(i).clone();
-        let (once, frame, interval, waiting) =
-            (row.once, row.frame, row.interval_ms as f64, row.wait != 0);
+        let interval = self.timer_interval_ms(i) as f64;
+        let (once, frame, waiting) = (row.once, row.frame, row.wait != 0);
         let live = self.clock_live();
         let coalesce = (live || waiting) && !once;
         let next_ms = if once {

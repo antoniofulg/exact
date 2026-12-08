@@ -31,13 +31,16 @@ extension CollectionHost {
     /// at a followed end stay put and the rows before it come down over the
     /// gap as the leaving row fades; rows above a row that grew at a followed
     /// end go up as the port takes the new end at once. A row the batch
-    /// mounted moves as the row it is nearest to. Under Reduce Motion, the
-    /// agent's frozen clock, or inside an animation (the keyboard's, which the
-    /// rows already ride), they take their places at once.
+    /// mounted rides with its nearest shown neighbor, unless shown neighbors on
+    /// both sides kept their pre-batch order and moved apart to open space for
+    /// it; then its starting position is clamped between theirs so inserted
+    /// rows never start past either neighbor. Under Reduce Motion, the agent's
+    /// frozen clock, or inside an animation (the keyboard's, which the rows
+    /// already ride), they take their places at once.
     func rideBatch(_ id: UInt32) {
         guard !DisplayPreferences.reducedMotion, !ExactEnv.agentFreezes, UIView.inheritedAnimationDuration == 0,
               let presenter, let entry = entries[id], let scroll = presenter.views[id]?.scroll,
-              !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
+              !scroll.scrollsItself else { return }
         let horizontal = entry.snapshot.horizontal, key = "ride-\(CACurrentMediaTime())", path = horizontal ? "position.x" : "position.y"
         let offset = (horizontal ? scroll.contentOffset.x : scroll.contentOffset.y) - portOrigin(of: scroll, horizontal: horizontal)
         var seen = Set<UInt32>(), moves: [(at: CGFloat, by: CGFloat)] = [], mounted: [(view: UIView, at: CGFloat)] = []
@@ -49,9 +52,25 @@ extension CollectionHost {
             if entry.batchShown.contains(row) { moves.append((at, showed - at)) }
             if abs(showed - at) > 0.5 { view.layer.add(Self.batchMotion(path, from: showed - at), forKey: key) }
         }
+        let ordered = moves.sorted { $0.at < $1.at }
         for (view, at) in mounted {
-            guard let nearest = moves.min(by: { abs($0.at - at) < abs($1.at - at) }), abs(nearest.by) > 0.5 else { continue }
-            view.layer.add(Self.batchMotion(path, from: nearest.by), forKey: key)
+            let above = ordered.last { $0.at <= at }
+            let below = ordered.first { $0.at > at }
+            let by: CGFloat
+            if let above, let below {
+                let aboveStart = above.at + above.by, belowStart = below.at + below.by
+                if above.by > below.by + 0.5 && aboveStart <= belowStart {
+                    // Neighbors kept their order and moved apart to open space for
+                    // this row: clamp its starting position into [aboveStart, belowStart]
+                    // so it stays between them without crossing either.
+                    by = min(max(at, aboveStart), belowStart) - at
+                } else {
+                    by = (at - above.at <= below.at - at ? above : below).by
+                }
+            } else {
+                by = (above ?? below)?.by ?? 0
+            }
+            if abs(by) > 0.5 { view.layer.add(Self.batchMotion(path, from: by), forKey: key) }
         }
     }
 
@@ -74,8 +93,8 @@ extension CollectionHost {
         let offset = (horizontal ? scroll.contentOffset.x : scroll.contentOffset.y) - portOrigin(of: scroll, horizontal: horizontal)
         let visible = scroll.bounds
         let contentView = (scroll as? ScrollView)?.content
-        let scrollVisible = scroll.window != nil && sequence(first: scroll as UIView, next: \.superview).allSatisfy { !$0.isHidden && $0.alpha > 0.01 }
-        let contentVisible = scrollVisible && contentView.map { !$0.isHidden && $0.alpha > 0.01 } ?? false
+        let scrollVisible = scroll.window != nil && scroll.isHitTestVisibleInAncestry()
+        let contentVisible = scrollVisible && contentView.map(\.isHitTestVisible) ?? false
         var starts: [UInt32: CGFloat] = [:], shown = Set<UInt32>(), parent: UIView?
         starts.reserveCapacity(entry.snapshot.rows.count)
         func take(_ row: UInt32, _ view: UIView) {
@@ -92,8 +111,8 @@ extension CollectionHost {
             guard overlaps, (horizontal ? frame.width : frame.height) > 0 else { return }
             // Shown only in a window, it and every view above it unhidden and not clear, as the port's own check reads
             let drawn = direct
-                ? (contentVisible && !view.isHidden && view.alpha > 0.01)
-                : (view.window != nil && sequence(first: view, next: \.superview).allSatisfy { !$0.isHidden && $0.alpha > 0.01 })
+                ? (contentVisible && view.isHitTestVisible)
+                : (view.window != nil && view.isHitTestVisibleInAncestry())
             if drawn { shown.insert(row) }
         }
         for row in entry.snapshot.rows {

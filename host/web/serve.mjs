@@ -5,7 +5,7 @@
 // 127.0.0.1 only, as the app's `serve` verb does unless given --lan.
 // Usage: bun host/web/serve.mjs [<dir> | --origin <dir>] [--port <n>] [--loopback|--lan]
 import { createServer } from 'node:http';
-import { brotliCompressSync, constants as zlib, createBrotliCompress, createGzip, gzipSync } from 'node:zlib';
+import { constants as zlib, createBrotliCompress, createGzip } from 'node:zlib';
 import { createHash, randomBytes } from 'node:crypto';
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
@@ -16,7 +16,7 @@ import { filesystem, filesystemRead, filesystemTree } from '../../scripts/filesy
 import { withLock } from './build-lock.mjs';
 import { linkedSourcesChanged } from '../../scripts/web-build.mjs';
 import { canonicalBytes, readAssetIndex } from '../../scripts/deploy-signing.mjs';
-import { copyShaders, resolveApp, webDist, webHostFiles } from '../../scripts/app.mjs';
+import { WEB_AUTH_CALLBACK as AUTH_CALLBACK, authCallbackValid, callbackRoute, copyShaders, resolveApp, webDist, webHostFiles } from '../../scripts/app.mjs';
 import { settingChanges } from '../../js/bake/src/__exact_env.mjs';
 import { acceptsHTML, appDocumentPath, hasOriginStreams, prefersMarkdown, reservedPath, webRequestURL, parseWebRoot, sha256, webReleasePath, webRootPath } from '../../scripts/origin.mjs';
 import { canonical, filePathOf, matchPattern, withoutBase, withBase } from '../web-js/route-pattern.js';
@@ -24,8 +24,8 @@ import { guardFlags } from '../../scripts/help.mjs';
 import { slashRelative, within } from '../../scripts/paths.mjs';
 import { webPathQuery } from './navigation/urls.js';
 import { INSTALL_FILES, INSTALL_PUBLIC, installRoute, installNetworkPage } from '../../scripts/install-page.mjs';
-import { compressible, acceptedEncodings, bodyDigest, byteRange, compressionCache, matchesETag } from './compression.mjs';
-import { buildBase, foreignBeside, generationPath, keepGeneration, reapGenerations, servedFile, treeNames } from './generations.mjs';
+import { compressible, acceptedEncodings, bodyDigest, byteRange, compressionCache, matchesETag, fileEncoding, compressPage } from './compression.mjs';
+import { buildBase, foreignBeside, generationPath, keepGeneration, reapGenerations, servedFile, treeNames, withPageReferences } from './generations.mjs';
 import { hostedPage, sendNoFile } from './hosting-rule.mjs';
 import { builtFile } from '../web-js/content-names.mjs';
 
@@ -49,9 +49,6 @@ const REQUIRED_BUILD_FILES = ['app.plan', 'app.wasm', 'exact.json', 'glue.js', '
 // one dot path a client fetches. Inside it every other dot name (the
 // stream's `.lock`) stays private.
 const UPDATE_TREE = '/.exact/';
-// The web's auth callback page and its script (LLP 1069.006 D4), under the
-// update tree: never stored, and sent with no referrer.
-export const AUTH_CALLBACK = '/.exact/auth/callback';
 
 function staticRelative(name) {
   if (typeof name !== 'string' || !name || name.startsWith('/') || name.includes('\\') || name.includes('\0')) throw new Error(`not a relative static-file path: ${JSON.stringify(name)}`);
@@ -657,24 +654,26 @@ function* servedRouteTable(dist) {
       bytes = yield {op: 'get', root: resolve(dist), path: 'routes.json'};
       if (routeFileIdentity(dist, ['routes.json'])?.key !== identity) continue;
     } catch { continue; }
-    let routes = [], kept = new Set();
+    let routes = [], kept = new Set(), callback = AUTH_CALLBACK;
     try {
       const table = bytes === null ? null : JSON.parse(Buffer.from(bytes, 'base64').toString('utf8'));
       if (Array.isArray(table?.routes) && table.routes.every((r) => typeof r?.pattern === 'string')) routes = table.routes.map((r) => ({pattern: r.pattern, notfound: r.notfound === true, render: r.render}));
       kept = new Set(Object.values(table?.files ?? {}).filter((name) => typeof name === 'string').map((name) => `/${name}`));
+      if (authCallbackValid(table?.authCallback)) callback = table.authCallback;
     } catch { /* not a route table */ }
     if (servedRoutePlans.size >= 32) servedRoutePlans.delete(servedRoutePlans.keys().next().value);
-    servedRoutePlans.set(key, {identity, plan: routes, kept});
+    servedRoutePlans.set(key, {identity, plan: routes, kept, callback});
     return routes;
   }
   return null;
 }
 /** The routes of the files the build at `dist` names by content (`routes.json` `files`, LLP 1153.004 D6), read with its
- * route table: a client may keep them for good. */
+ * route table: a client may keep them for good; and the path of its sign-in callback page (`routes.json` `authCallback`). */
 function* servedContentRoutes(dist) {
   yield* servedRouteTable(dist);
-  return servedRoutePlans.get(`routes:${resolve(dist)}`)?.kept ?? new Set();
+  return servedRoutePlans.get(`routes:${resolve(dist)}`) ?? { kept: new Set(), callback: AUTH_CALLBACK };
 }
+export const authCallbackHeaders = { 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' }; // the sign-in callback's (LLP 1069.006 D4)
 /** The route table a static root's plan declares, with where it was read (`path`; for a release's, `published` and
  * the release's `inventory`). `{ routes: [] }` where there is no plan: a directory with neither a plan nor a published pointer, and a published
  * inventory that lists none. Null for a plan that is there and was not read. The build, the plan and the published
@@ -871,9 +870,11 @@ function* treeFile(dist, pathname, accept, miss) {
     const was = buildRoot(dist);
     if (!was) continue;
     const { root } = was, prefix = root.endsWith(sep) ? root : root + sep;
+    // A file's route is its path in the tree: `/oauth//callback` and `/oauth/callback/` are typed, cached and
+    // marked as the callback page they resolve to.
     const file = (route) => {
       const at = resolve(root, '.' + route);
-      try { if (at.startsWith(prefix) && realpathSync(at) === at && statSync(at).isFile()) return { path: at, route }; } catch { /* none */ }
+      try { if (at.startsWith(prefix) && realpathSync(at) === at && statSync(at).isFile()) return { path: at, route: '/' + at.slice(prefix.length).split(sep).join('/') }; } catch { /* none */ }
       return null;
     };
     const named = filePathOf(pathname).replace(/\/?$/, '/index.html'), decoded = path.replace(/\/?$/, '/index.html');
@@ -888,9 +889,9 @@ function* treeFile(dist, pathname, accept, miss) {
     }
     const exact = /%2f/i.test(pathname) ? null : file(path);
     if (exact) {
-      const kept = yield* servedContentRoutes(root);
+      const { kept, callback } = yield* servedContentRoutes(root);
       if (!stillBuild(dist, was)) continue;
-      return kept.has(exact.route) ? { ...exact, immutable: true } : exact;
+      return { ...exact, ...(kept.has(exact.route) ? { immutable: true } : {}), ...(callbackRoute(exact.route, callback) ? { callback: true } : {}) };
     }
     const routes = navigation ? yield* servedRouteTable(root) : [];
     if (navigation && !stillBuild(dist, was)) continue;
@@ -970,29 +971,26 @@ export async function serveBuildTree(dist, req, res, { base = buildBase(dist), p
         if (z) z.end(); else res.end();
         return;
       }
-      const body = encoding === 'br' ? brotliCompressSync(page.html, { params: { [zlib.BROTLI_PARAM_QUALITY]: 5 } }) : encoding ? gzipSync(page.html) : page.html;
+      const body = compressPage(page.html, encoding);
       sendStaticBody(req, res, body, { ...headers, ...(vary ? { vary } : {}), ...(encoding ? { 'content-encoding': encoding } : {}) }, page.status);
       return;
     }
   }
   if (!r.body) return sendNoFile(req, res, target, r,
     async () => (await servedFile(dist, target.pathname, 'text/html', { pinned, base })).status);
-  const type = webContentType(r.route);
-  if (!compression || r.status !== 200) { sendStaticBody(req, res, r.body, { 'content-type': type, 'cache-control': 'no-store', ...(negotiated ? { vary: 'Accept' } : {}) }, r.status); return; }
-  const body = Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body), digest = bodyDigest(body);
-  let encoding = null;
-  if (compressible(type)) {
-    const accepted = acceptedEncodings(req.headers['accept-encoding']);
-    encoding = byteRange(req) ? null : ['br', 'gzip'].find(name => accepted.has(name) && compression.get(digest, name)) ?? null;
-    void compression.warm(digest, body);
-  }
+  const type = webContentType(r.route, r.callback), callback = r.callback ? authCallbackHeaders : {}, file = Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body);
+  const body = withPageReferences(file, r, target);
+  if (!compression || r.status !== 200) { sendStaticBody(req, res, body, { 'content-type': type, 'cache-control': 'no-store', ...(negotiated ? { vary: 'Accept' } : {}), ...callback }, r.status); return; }
+  const digest = bodyDigest(body);
+  const visit = body !== file;
+  const encoding = fileEncoding(req, compressible(type) && compression, digest, body, visit);
   const headers = { 'content-type': type, 'cache-control': r.immutable ? 'public, max-age=31536000, immutable' : 'no-cache', etag: `"${digest}${encoding ? `-${encoding}` : ''}"`,
-    ...(compressible(type) || negotiated ? { vary: [negotiated && 'Accept', compressible(type) && 'Accept-Encoding'].filter(Boolean).join(', ') } : {}), ...(encoding ? { 'content-encoding': encoding } : {}) };
+    ...(compressible(type) || negotiated ? { vary: [negotiated && 'Accept', compressible(type) && 'Accept-Encoding'].filter(Boolean).join(', ') } : {}), ...(encoding ? { 'content-encoding': encoding } : {}), ...callback };
   if (matchesETag(req.headers['if-none-match'], headers.etag)) {
     const { 'content-type': _, 'content-encoding': __, ...validators } = headers;
     res.writeHead(304, validators); res.end(); return;
   }
-  sendStaticBody(req, res, encoding ? compression.get(digest, encoding) : body, headers);
+  sendStaticBody(req, res, encoding ? (visit ? compressPage(body, encoding) : compression.get(digest, encoding)) : body, headers);
 }
 
 const assetTrees = (rust) => ['assets', 'deck', 'shaders', 'plans', 'activities', ...(rust ? ['rust'] : [])];
@@ -1073,12 +1071,11 @@ export const WEB_CONTENT_TYPES = {
   // takes CPU time at server start, off the request path; a request before its variant exists gets identity bytes.
   '.model': 'application/vnd.exact.model', '.tex': 'application/vnd.exact.texture',
 };
-export function webContentType(route) {
+export function webContentType(route, callback = false) { // the sign-in callback page or its script (LLP 1069.006 D4)
   if (route === '/exact.json') return 'application/vnd.exact.envelope+json';
   if (route === '/manifest.json') return 'application/manifest+json';
   if (route === '/.well-known/apple-app-site-association') return 'application/json';
-  // The auth callback page (LLP 1069.006 D4): one static page at exactly this path.
-  if (route === AUTH_CALLBACK) return 'text/html';
+  if (route === AUTH_CALLBACK || (callback && !route.endsWith('.js'))) return 'text/html';
   return WEB_CONTENT_TYPES[extname(route).toLowerCase()] ?? 'application/octet-stream';
 }
 
@@ -1231,30 +1228,29 @@ export async function serveStatic(dist, req, res, listener, compression = null, 
   if (!target) { res.writeHead(404, { 'cache-control': 'no-store' }); res.end(); return; }
   if (req.method !== 'GET' && req.method !== 'HEAD') { res.writeHead(405, { 'cache-control': 'no-store' }); res.end(); return; }
   const result = await readWebRequest(dist, target.pathname, req.headers.accept, reading);
-  const { found, index, status } = result;
+  let { found, index, status } = result;
   if (!found) return sendNoFile(req, res, target, result, () => (result.page ? 200 : 404));
-  if (status === 404) return sendStaticBody(req, res, found.body,
+  const tree = found.path.endsWith(found.route.split('/').join(sep)) ? found.path.slice(0, -found.route.length) : null; // a release's or a build's: its routes.json names the callback
+  if (tree && callbackRoute(found.route, (await runReadsAsync(servedContentRoutes(tree))).callback)) found = { ...found, callback: true };
+  if (status === 404) return sendStaticBody(req, res, withPageReferences(found.body, found, target),
     { 'content-type': webContentType(found.route), 'cache-control': 'no-store', vary: 'Accept' }, status);
   let body = !found.immutable && INSTALL_FILES.includes(found.route) ? found.body.toString().replace('<!-- exact-serving -->Static hosting<!-- /exact-serving -->', found.published ? 'Hosted release' : 'Development server') : found.body;
   if (!found.immutable && !found.published && INSTALL_FILES.includes(found.route)) body = installNetworkPage(body, listener ?? {host:req.socket.localAddress,port:req.socket.localPort});
-  body = Buffer.isBuffer(body) ? body : Buffer.from(body);
-  const type = webContentType(found.route), digest = bodyDigest(body);
-  const compressed = compression && compressible(type);
-  let encoding = null;
-  if (compressed) {
-    const accepted = acceptedEncodings(req.headers['accept-encoding']);
-    encoding = byteRange(req) ? null : ['br', 'gzip'].find(name => accepted.has(name) && compression.get(digest, name)) ?? null;
-    void compression.warm(digest, body);
-  }
+  const file = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  body = withPageReferences(file, found, target);
+  const type = webContentType(found.route, found.callback), digest = bodyDigest(body);
+  const compressed = compressible(type) && compression;
+  const visit = body !== file;
+  const encoding = fileEncoding(req, compressed, digest, body, visit);
   const vary = [index && 'Accept', compressed && 'Accept-Encoding'].filter(Boolean).join(', ');
   const headers = { 'content-type': type, 'cache-control': webCacheControl(found), etag: `"${digest}${encoding ? `-${encoding}` : ''}"`,
     ...(vary ? { vary } : {}), ...(encoding ? { 'content-encoding': encoding } : {}),
-    ...(found.route.startsWith(AUTH_CALLBACK) ? { 'referrer-policy': 'no-referrer' } : {}) };
+    ...(found.callback ? authCallbackHeaders : {}) };
   if (matchesETag(req.headers['if-none-match'], headers.etag)) {
     const { 'content-type': _, 'content-encoding': __, ...validators } = headers;
     res.writeHead(304, validators); res.end(); return;
   }
-  sendStaticBody(req, res, encoding ? compression.get(digest, encoding) : body, headers);
+  sendStaticBody(req, res, encoding ? (visit ? compressPage(body, encoding) : compression.get(digest, encoding)) : body, headers);
 }
 
 /** `serve` with `args`, as its command line takes them; `js` and `workerPages` from a caller that knows them

@@ -353,6 +353,84 @@ impl TitleBarVar {
     }
 }
 
+/// A document virtual-keyboard inset variable (W3C VirtualKeyboard API §4.3,
+/// <https://www.w3.org/TR/virtual-keyboard/>; LLP 1123 Q2, LLP 1008 §9): one
+/// inset or extent of the keyboard's intersection rectangle with the layout
+/// viewport, which `env(keyboard-inset-<var>)` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum KeyboardInsetVar {
+    /// `keyboard-inset-top`: distance from the viewport's top edge to the keyboard's top.
+    Top = 0,
+    /// `keyboard-inset-right`: distance from the viewport's right edge to the keyboard's right.
+    Right = 1,
+    /// `keyboard-inset-bottom`: distance from the viewport's bottom edge to the keyboard's bottom.
+    Bottom = 2,
+    /// `keyboard-inset-left`: distance from the viewport's left edge to the keyboard's left.
+    Left = 3,
+    /// `keyboard-inset-width`: width of the keyboard's viewport intersection.
+    Width = 4,
+    /// `keyboard-inset-height`: height of the keyboard's viewport intersection.
+    Height = 5,
+}
+
+impl KeyboardInsetVar {
+    /// Every variable, in wire order.
+    pub const ALL: [KeyboardInsetVar; 6] = [
+        KeyboardInsetVar::Top,
+        KeyboardInsetVar::Right,
+        KeyboardInsetVar::Bottom,
+        KeyboardInsetVar::Left,
+        KeyboardInsetVar::Width,
+        KeyboardInsetVar::Height,
+    ];
+    /// The names' common start.
+    pub const PREFIX: &'static str = "keyboard-inset-";
+
+    /// The name's tail: `top`, `right`, `bottom`, `left`, `width`, `height`.
+    pub fn name(self) -> &'static str {
+        match self {
+            KeyboardInsetVar::Top => "top",
+            KeyboardInsetVar::Right => "right",
+            KeyboardInsetVar::Bottom => "bottom",
+            KeyboardInsetVar::Left => "left",
+            KeyboardInsetVar::Width => "width",
+            KeyboardInsetVar::Height => "height",
+        }
+    }
+
+    /// The variable by its whole name, `keyboard-inset-height`.
+    pub fn from_name(name: &str) -> Option<KeyboardInsetVar> {
+        let tail = name.strip_prefix(Self::PREFIX)?;
+        KeyboardInsetVar::ALL
+            .iter()
+            .copied()
+            .find(|v| v.name() == tail)
+    }
+
+    /// The variable by wire index (0–5).
+    pub fn from_index(i: u8) -> Option<KeyboardInsetVar> {
+        KeyboardInsetVar::ALL.get(i as usize).copied()
+    }
+
+    /// The inset or extent of `rect` in a viewport of `(vw, vh)`, in `f64`
+    /// points; all zero when `rect` is empty (W3C VirtualKeyboard API §4.3).
+    pub fn of(self, rect: &Rect, (vw, vh): (f32, f32)) -> f64 {
+        if rect.width <= 0.0 || rect.height <= 0.0 {
+            return 0.0;
+        }
+        let [x, y, w, h] = [rect.x, rect.y, rect.width, rect.height].map(f64::from);
+        match self {
+            KeyboardInsetVar::Top => y.max(0.0),
+            KeyboardInsetVar::Right => (f64::from(vw) - (x + w)).max(0.0),
+            KeyboardInsetVar::Bottom => (f64::from(vh) - (y + h)).max(0.0),
+            KeyboardInsetVar::Left => x.max(0.0),
+            KeyboardInsetVar::Width => w,
+            KeyboardInsetVar::Height => h,
+        }
+    }
+}
+
 /// The page's environment: what CSS's `env()` lengths resolve to, in points,
 /// set by the host with the viewport. The four safe-area insets (a phone's
 /// status bar and home indicator under `viewport-fit=cover`; zero everywhere
@@ -396,6 +474,10 @@ pub struct Env {
     /// Optional per-size button fonts. Separate from `ControlTextStyles` so
     /// existing hosts' control-font struct literals remain source compatible.
     pub button_fonts: Option<crate::ButtonFonts>,
+    /// Optional per-size single-line field fonts (LLP 1069.011.001 D8).
+    /// `None` keeps `ControlTextStyles::field` for every size (e.g. iOS
+    /// `UITextField` stays at Dynamic Type `.body`).
+    pub field_fonts: Option<crate::ButtonFonts>,
     /// The font of a plain text bar item's title, which a readout the bar
     /// hosts takes for what it leaves unsaid (LLP 1141.004 D3). None, on a
     /// host that hosts no readout: page inheritance.
@@ -429,6 +511,10 @@ pub struct Env {
     /// is hidden (a window in full screen, or one whose toolbar fills the
     /// title bar).
     pub titlebar_area: Option<Rect>,
+    /// The document's virtual-keyboard intersection rectangle in the layout
+    /// viewport's points (W3C VirtualKeyboard API §4.3; LLP 1123 Q2, LLP 1008
+    /// §9): all zero while dismissed or outside the viewport.
+    pub keyboard_inset: Rect,
     /// The root font size a `rem` in a calculation multiplies: the kernel's
     /// own ([`crate::Kernel::set_root_font_size`]), which the next commit
     /// writes here; [`crate::Kernel::set_env`] keeps it.
@@ -474,12 +560,14 @@ impl Env {
             cell_spaces,
             control_text_styles,
             button_fonts,
+            field_fonts,
             bar_item_font,
             screen,
             container,
             regions,
             default_padding,
             titlebar_area,
+            keyboard_inset,
             root_font_size,
             font_size,
             properties,
@@ -500,12 +588,14 @@ impl Env {
             && *cell_spaces == other.cell_spaces
             && *control_text_styles == other.control_text_styles
             && *button_fonts == other.button_fonts
+            && *field_fonts == other.field_fonts
             && *bar_item_font == other.bar_item_font
             && *screen == other.screen
             && *container == other.container
             && *regions == other.regions
             && *default_padding == other.default_padding
             && *titlebar_area == other.titlebar_area
+            && *keyboard_inset == other.keyboard_inset
             && *root_font_size == other.root_font_size
             && *font_size == other.font_size
             && *properties == other.properties
@@ -600,12 +690,14 @@ impl Env {
             cell_spaces: false,
             control_text_styles: None,
             button_fonts: None,
+            field_fonts: None,
             bar_item_font: None,
             screen: None,
             container: None,
             regions: None,
             default_padding: None,
             titlebar_area: None,
+            keyboard_inset: Rect::new(0.0, 0.0, 0.0, 0.0),
             root_font_size: crate::style::relative::MEDIUM,
             font_size: crate::style::relative::MEDIUM,
             properties: None,
@@ -694,12 +786,19 @@ impl Env {
         self.button_fonts
             .as_ref()
             .is_none_or(crate::ButtonFonts::is_valid)
+            && self
+                .field_fonts
+                .as_ref()
+                .is_none_or(crate::ButtonFonts::is_valid)
             && Edge::ALL.iter().all(|e| self.inset(*e).is_finite())
             && self
                 .regions
                 .is_none_or(|r| r.iter().flatten().all(|v| v.is_finite()))
             && self.segments.iter().all(Rect::is_finite)
             && self.titlebar_area.as_ref().is_none_or(Rect::is_finite)
+            && self.keyboard_inset.is_finite()
+            && self.keyboard_inset.width >= 0.0
+            && self.keyboard_inset.height >= 0.0
             && self
                 .screen
                 .is_none_or(|(w, h)| w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0)
@@ -806,6 +905,23 @@ impl Env {
         self.titlebar_area.as_ref().map(|r| var.of(r))
     }
 
+    /// This environment with its document virtual-keyboard rectangle replaced.
+    pub fn with_keyboard_inset(&self, rect: Rect) -> Env {
+        Env {
+            keyboard_inset: rect,
+            ..self.clone()
+        }
+    }
+
+    /// A document virtual-keyboard inset variable's points under this
+    /// environment's layout viewport (all zero while dismissed).
+    pub fn keyboard_inset(&self, var: KeyboardInsetVar) -> f64 {
+        var.of(
+            &self.keyboard_inset,
+            (self.viewport_width, self.viewport_height),
+        )
+    }
+
     /// This environment with its insets replaced, the grid kept.
     pub fn with_insets(&self, top: f32, right: f32, bottom: f32, left: f32) -> Env {
         Env {
@@ -846,7 +962,7 @@ impl EnvRefusal {
             EnvRefusal::IndexCount => Cow::Borrowed("env(viewport-segment-*) takes exactly two indices, x then y: env(viewport-segment-width 0 0)"),
             EnvRefusal::IndexForm => Cow::Borrowed("a viewport segment index is a non-negative integer"),
             EnvRefusal::IndexRange => Cow::Borrowed("a viewport segment index is at most 15"),
-            EnvRefusal::UnknownVariable => Cow::Borrowed("env() names safe-area-inset-top/right/bottom/left, viewport-segment-width/height/top/left/bottom/right x y, or titlebar-area-x/y/width/height"),
+            EnvRefusal::UnknownVariable => Cow::Borrowed("env() names safe-area-inset-top/right/bottom/left, viewport-segment-width/height/top/left/bottom/right x y, titlebar-area-x/y/width/height, or keyboard-inset-top/right/bottom/left/width/height"),
             EnvRefusal::RetiredRegion(region, edge) => Cow::Owned(format!(
                 "env({}{}) was retired; write var(-{}{}) instead (LLP 1123 D10)",
                 region.prefix(),
@@ -980,11 +1096,13 @@ fn segment_term(tail: &str, indices: &[&str]) -> Result<Dimension, EnvRefusal> {
 }
 
 /// The `env()` variable families `term` reads, each with its kind (LLP 1081
-/// D8): CSS Environment Variables 1's and Window Controls Overlay's.
-pub const ENV_NAMES: [(&str, &str); 3] = [
+/// D8): CSS Environment Variables 1's, Window Controls Overlay's and the
+/// VirtualKeyboard API's.
+pub const ENV_NAMES: [(&str, &str); 4] = [
     ("safe-area-inset-", "css CSS Environment Variables 1"),
     ("viewport-segment-", "css CSS Environment Variables 1"),
     (TitleBarVar::PREFIX, "css Window Controls Overlay"),
+    (KeyboardInsetVar::PREFIX, "css VirtualKeyboard API"),
 ];
 
 /// The custom property a box reads its own safe-area inset through, before its edge:
@@ -1166,6 +1284,15 @@ pub(super) fn named(name: &str, indices: &[&str]) -> Result<Dimension, EnvRefusa
             Err(EnvRefusal::UnknownVariable)
         };
     }
+    if let Some(var) = KeyboardInsetVar::from_name(name) {
+        return if indices.is_empty() {
+            Ok(super::calc::lone_env(super::calc::EnvTerm::KeyboardInset(
+                var,
+            )))
+        } else {
+            Err(EnvRefusal::UnknownVariable)
+        };
+    }
     if let Some((region, edge)) = Region::from_name(name) {
         return Err(EnvRefusal::RetiredRegion(region, edge));
     }
@@ -1217,6 +1344,23 @@ pub fn uses_env(style: &crate::StyleProps) -> bool {
             crate::StyleId::GridTemplateRows => style.rare.grid_template_rows.reads_viewport(),
             _ => false,
         },
+    })
+}
+
+/// Whether a style reads `env(keyboard-inset-*)` directly.
+pub(crate) fn reads_keyboard_inset(style: &crate::StyleProps) -> bool {
+    let reads = |d: &Dimension| matches!(d, Dimension::Compare(c) if c.reads_keyboard_inset());
+    style.mask.iter().any(|id| match style.get(id) {
+        crate::RowValue::Dimension(d) => reads(&d),
+        crate::RowValue::ObjectPosition(p) => {
+            reads(&p.x)
+                || reads(&p.y)
+                || p.calculations()
+                    .into_iter()
+                    .flatten()
+                    .any(|c| reads(&Dimension::Compare(c)))
+        }
+        _ => false,
     })
 }
 

@@ -4,6 +4,7 @@ import { resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
 import { rootOf, tokens } from './page-style.mjs';
+import { renderedPages } from './rendered-pages.mjs';
 
 const root = resolve(import.meta.dir, '../..');
 const target = resolve(process.env.CARGO_TARGET_DIR ?? resolve(root, 'target'));
@@ -258,11 +259,12 @@ test('checkpoint replay credits each captured press once', async () => {
   const modules = {
     '/page-checkpoint.js': checkpoint,
     '/web/faults.js': 'export const checkpointFaults = () => [];',
-    '/mount.js': 'export const documents = d => { globalThis.replay = () => d.early({ at: () => {}, done: () => {} })(); };',
+    '/mount.js': 'export const REPLAY_SITE = "data-exact-replay", documents = d => { globalThis.replay = () => d.early({ at: () => {}, done: () => {} }, document.body)(() => {}); };',
+    '/focus.js': 'export const focusable = () => true, markOffered = () => {};',
     '/navigation.js': 'export const clickFromInput = (target, input) => credits.push(input), authoredHref = el => el.getAttribute("href");',
     '/clock.js': 'export const clock = {}, agentMode = () => false;',
     '/route-pattern.js': 'export const canonical = s => s, documentPath = s => s;',
-    '/rt.js': 'export const say = () => {};',
+    '/rt.js': 'export const say = () => {}, equal = Object.is;',
   };
   const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
     const path = new URL(request.url).pathname;
@@ -288,3 +290,245 @@ test('checkpoint replay credits each captured press once', async () => {
     expect(await page.evaluate(() => { replay(); return credits; })).toEqual([true, false, true, false]);
   } finally { await browser.close(); server.stop(true); }
 });
+
+test('a driven JS page opened without failFetch loads source schemas before checkpoint answers run', async () => {
+  const { renderer } = await import('./render.mjs');
+  const dir = mkdtempSync(resolve(root, 'target/checkpoint-schema-'));
+  let server, browser;
+  try {
+    writeFileSync(resolve(dir, 'app.json'), JSON.stringify({ name: 'Schema', app: { id: 'test.schema', name: 'Schema' }, host: { web: {} }, rust: false }));
+    writeFileSync(resolve(dir, 'app.contract'), `routes nav
+  home "/" render=request
+shape Row
+  label: string
+component App
+  state q = "a"
+  resource row = feed(q) as shape Row else empty(label="WAIT")
+  resource extra = feed("boot") as shape Row else empty(label="WAIT")
+  action next
+    q = "b"
+  view
+    main
+      text (failed(row) ? "FAILED" : row.label) testId="label"
+      text (failed(extra) ? "FAILED" : extra.label) testId="extra"
+      button "Next" press=next testId="next"
+`);
+    writeFileSync(resolve(dir, 'app.ts'), 'export const grants = "";\nexport function answer() { return { label: "LIVE" }; }\n');
+    const dist = resolve(dir, 'dist');
+    const build = Bun.spawn([process.execPath, 'host/web-js/build.mjs', 'schema', '--out', dist, '--render', 'js'], {
+      cwd: root, env: { ...process.env, EXACT_APP_DIR: dir }, stdout: 'pipe', stderr: 'pipe',
+    });
+    const [status, stdout, stderr] = await Promise.all([build.exited, new Response(build.stdout).text(), new Response(build.stderr).text()]);
+    expect(status, stdout + stderr).toBe(0);
+    const render = renderer(dist); render.ahead = false;
+    const rendered = await render('/');
+    // Inject a checkpoint carrying a record `answer source` rule and its settled `row`, as a Rust render writes it,
+    // leaving `extra` to ask `feed("boot")` at boot and `row` to ask `feed("b")` when `q` changes.
+    const carried = JSON.stringify({
+      location: '/', time: 0, logic: null, answers: [], urls: [], pending: [],
+      faults: 'feed\t-\t-\t1\t1\t{"source":true,"answer":{"label":"OK"}}\t0\n',
+      faultRows: [[['row', 'feed', ['a'], { r: ['OK'] }], null, false, false, false, false, null, false, true]],
+    }).replace(/</g, '\\u003c');
+    const html = rendered.html.replace(
+      /(<script type="application\/vnd\.exact\.checkpoint"[^>]*>)[^<]*(<\/script>)/,
+      `$1${carried}$2`,
+    );
+    const types = { js: 'text/javascript', css: 'text/css', json: 'application/json', html: 'text/html; charset=utf-8' };
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+      const path = new URL(req.url).pathname;
+      if (path === '/') return new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+      const file = resolve(dist, path.slice(1)), ext = path.split('.').pop();
+      return new Response(Bun.file(file), { headers: { 'content-type': types[ext] ?? 'application/octet-stream' } });
+    } });
+    browser = await suiteBrowser();
+    const tab = await browser.newPage();
+    await tab.goto(new URL('/?agent=1', server.url).href);
+    await tab.waitForFunction(() => typeof globalThis.exact?.agentSettled === 'function');
+    const before = await tab.evaluate(async () => ({
+      label: document.querySelector('[data-testid="label"]')?.textContent,
+      extra: document.querySelector('[data-testid="extra"]')?.textContent,
+      state: await globalThis.exact.agentSettled({ op: 'state' }),
+    }));
+    expect([before.label, before.extra, before.state.failed]).toEqual(['OK', 'OK', undefined]);
+    await tab.click('[data-testid="next"]');
+    await tab.waitForFunction(() => globalThis.exact.journal.filter(l => l.includes('source answered (driver fixture): feed')).length >= 2);
+    const after = await tab.evaluate(async () => ({
+      label: document.querySelector('[data-testid="label"]')?.textContent,
+      state: await globalThis.exact.agentSettled({ op: 'state' }),
+    }));
+    expect([after.label, after.state.failed]).toEqual(['OK', undefined]);
+    await tab.close();
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 180_000);
+
+const REBUILT_ROW = `routes nav
+  home "/" render=build activate=idle
+  many "/many" render=build activate=idle
+
+shape Viewport
+  width: number
+
+component Page
+  resource viewport = exactViewport() as shape Viewport
+  state saved = 0
+  state removed = 0
+  action save
+    saved = saved + 1
+  action archive
+    removed = removed + 1
+  action deleteItem
+    removed = removed + 10
+  view
+    column
+      column
+        for item in (top(nav).name == "many" ? range(128) : [0, 1e21]) key=item
+          column
+            button "Save" press=save testId="save"
+            column blur=save
+              input value="initial" testId="draft"
+            link href="#home" testId="home-link"
+              text (viewport.width < 640 ? "Home (served)" : "Home (client)")
+            button "Delete" press=deleteItem testId="confirm"
+            if item == 0 or viewport.width < 640
+              column
+                button "Archive" press=archive testId="confirm"
+            else
+              button "Delete" press=deleteItem testId="confirm"
+      text \`\${saved}|\${removed}\` testId="result"
+`;
+
+test('a rebuilt waiting row replays only the same served control', async () => {
+  await renderedPages(REBUILT_ROW, async (_, html, dist) => {
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: req => {
+      const path = new URL(req.url).pathname;
+      return path === '/' || path === '/many' ? new Response(html(path.slice(1)), { headers: { 'content-type': 'text/html' } })
+        : new Response(Bun.file(resolve(dist, path.slice(1))));
+    } });
+    const browser = await suiteBrowser();
+    try {
+      const results = {};
+      for (const mode of ['intact', 'swapped', 'duplicate', 'duplicate-at-capture', 'swapped-markers', 'changed-focus',
+        'matched-focus', 'reattached', 'unchanged', 'many']) {
+        const page = await browser.newPage({ viewport: { width: mode === 'unchanged' || mode === 'many' ? 390 : 800, height: 600 } });
+        try {
+          await page.addInitScript(mode => {
+            document.addEventListener('readystatechange', () => {
+              if (document.readyState !== 'interactive') return;
+              // Leave the second row to a slice so the captured acts reach it first.
+              const now = performance.now;
+              let ms = now.call(performance);
+              performance.now = () => ms += 100;
+              const root = document.getElementById('exact-root');
+              let afterBoot;
+              const booted = new MutationObserver(() => {
+                performance.now = now;
+                afterBoot?.();
+                booted.disconnect();
+              });
+              booted.observe(root, { attributeFilter: ['data-boot-ms'] });
+              if (mode === 'many') {
+                const drafts = [...root.querySelectorAll('[data-testid="draft"]')];
+                const rows = new Set(drafts.map(e => e.parentElement.parentElement));
+                const contains = Element.prototype.contains;
+                let checks = 0;
+                Element.prototype.contains = function (target) {
+                  if (rows.has(this)) checks++;
+                  return contains.call(this, target);
+                };
+                for (const draft of drafts) {
+                  draft.value = 'queued draft';
+                  draft.dispatchEvent(new Event('input', { bubbles: true }));
+                }
+                let replayed = 0;
+                root.addEventListener('input', () => replayed++);
+                afterBoot = () => {
+                  Element.prototype.contains = contains;
+                  globalThis.replayChecks = { checks, rows: rows.size, replayed,
+                    draftsKept: drafts.every(e => e.isConnected && e.value === 'queued draft') };
+                };
+                return;
+              }
+              const second = name => document.querySelectorAll(`[data-testid="${name}"]`)[1];
+              const save = second('save');
+              const [, , remove, archive] = document.querySelectorAll('[data-testid="confirm"]');
+              const draft = second('draft');
+              globalThis.queuedControls = [save, archive, draft, second('home-link')];
+              globalThis.servedControls = new Set(root.querySelectorAll('[data-exact-replay]'));
+              globalThis.replayedEdits = [];
+              globalThis.reconnectedClicks = 0;
+              root.addEventListener('input', ({ target }) => {
+                if (target !== draft) replayedEdits.push(target.value);
+              });
+              if (mode === 'changed-focus' || mode === 'duplicate-at-capture') archive.focus();
+              else if (mode === 'matched-focus') save.focus();
+              else second('home-link').focus();
+              save.click();
+              if (mode === 'duplicate-at-capture') archive.setAttribute('data-exact-replay', remove.getAttribute('data-exact-replay'));
+              archive.click();
+              draft.value = 'my draft';
+              draft.dispatchEvent(new Event('input', { bubbles: true }));
+              if (mode === 'swapped') {
+                const place = document.createComment('');
+                remove.replaceWith(place);
+                archive.replaceWith(remove);
+                place.replaceWith(archive);
+              } else if (mode === 'duplicate') {
+                archive.setAttribute('data-exact-replay', save.getAttribute('data-exact-replay'));
+              } else if (mode === 'duplicate-at-capture') {
+                remove.remove();
+              } else if (mode === 'swapped-markers' || mode === 'changed-focus') {
+                const site = archive.getAttribute('data-exact-replay');
+                archive.setAttribute('data-exact-replay', remove.getAttribute('data-exact-replay'));
+                remove.setAttribute('data-exact-replay', site);
+              } else if (mode === 'reattached') {
+                root.addEventListener('click', () => root.append(archive), { capture: true, once: true });
+                archive.addEventListener('click', () => reconnectedClicks++);
+              }
+              globalThis.markerWrites = 0;
+              new MutationObserver(records => markerWrites += records.length)
+                .observe(root, { subtree: true, attributeFilter: ['data-exact-replay'] });
+            });
+          }, mode);
+          await page.goto(new URL(mode === 'many' ? 'many' : '', server.url).href);
+          await page.waitForFunction(() => globalThis.exact?.ready === true);
+          if (mode === 'many') {
+            const { checks, ...observed } = await page.evaluate(() => replayChecks);
+            expect(checks).toBeLessThanOrEqual(observed.rows * 2);
+            results.many = observed;
+            continue;
+          }
+          results[mode] = await page.evaluate(() => ({
+            result: document.querySelector('[data-testid="result"]').textContent,
+            draft: document.querySelectorAll('[data-testid="draft"]')[1].value,
+            edits: replayedEdits,
+            focus: document.activeElement === document.body ? null : document.activeElement.textContent,
+            detached: queuedControls.filter(control => !control.isConnected).length,
+            reconnected: queuedControls[1].parentNode === document.getElementById('exact-root'),
+            reconnectedClicks,
+            markerWrites,
+            replacementMarked: [...document.querySelectorAll('[data-exact-replay]')].some(control => !servedControls.has(control)),
+            drops: exact.journal.filter(line => line.includes('an early') && line.includes('was dropped')).length,
+          }));
+          if (mode === 'changed-focus' || mode === 'duplicate-at-capture') {
+            await page.keyboard.press('Enter');
+            results[mode].afterEnter = await page.getByTestId('result').textContent();
+          }
+        } finally { await page.close(); }
+      }
+      const expected = { result: '1|0', draft: 'my draft', edits: ['my draft'], focus: 'Home (client)', detached: 4,
+        reconnected: false, reconnectedClicks: 0, markerWrites: 0, replacementMarked: false, drops: 1 };
+      expect(results).toEqual({
+        intact: expected,
+        swapped: expected,
+        duplicate: { ...expected, result: '0|0', drops: 2 },
+        'duplicate-at-capture': { ...expected, focus: null, afterEnter: '1|0' },
+        'swapped-markers': expected,
+        'changed-focus': { ...expected, focus: null, afterEnter: '1|0' },
+        'matched-focus': { ...expected, focus: 'Save' },
+        reattached: { ...expected, detached: 3, reconnected: true },
+        unchanged: { ...expected, result: '1|1', edits: [], focus: 'Home (served)', detached: 0, drops: 0 },
+        many: { rows: 128, replayed: 128, draftsKept: true },
+      });
+    } finally { await browser.close(); server.stop(true); }
+  });
+}, 240000);

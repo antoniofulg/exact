@@ -415,16 +415,48 @@ extension NodeView {
 /// `TextArea.atomHit` says.
 final class AtomCatcher: NSView {
     weak var field: TextArea?
+    private var holdingPress = false
     init(field: TextArea) { self.field = field; super.init(frame: .zero) }
     required init?(coder: NSCoder) { fatalError("not coded") }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     // A press on a pill or task box is the text area's node's `pointerdown` and `pointerup` too.
+    // Freeze the owning editor's reveal before dispatch so a `pointerdown`
+    // handler or atom selection cannot shift layout until mouse-up or cancellation.
     override func mouseDown(with event: NSEvent) {
+        if let field, field.markup != nil {
+            if let presenter = field.owner?.presenter {
+                if let prev = presenter.mouseChain.earlyArea, prev !== field {
+                    presenter.mouseChain.earlyArea = nil
+                    prev.earlyPressEnded()
+                }
+                _ = presenter.mouseLayoutPan
+                presenter.mouseChain.earlyArea = field
+            }
+            holdingPress = true
+            field.earlyPressBegan()
+        }
         field?.owner?.pointerPressed(event)
         if field?.pressAtom(with: event) != true { _ = field?.pressTask(with: event) }
     }
-    override func mouseUp(with event: NSEvent) { field?.owner?.pointerReleased(event) }
+    override func mouseUp(with event: NSEvent) {
+        field?.owner?.pointerReleased(event)
+        endPress()
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { endPress() }
+    }
+    deinit { endPress() }
+    private func endPress() {
+        guard holdingPress else { return }
+        holdingPress = false
+        guard let field else { return }
+        if field.owner?.presenter?.mouseChain.earlyArea === field {
+            field.owner?.presenter?.mouseChain.earlyArea = nil
+        }
+        field.earlyPressEnded()
+    }
     override func isAccessibilityElement() -> Bool { false }
     // The window's hit test lands here, on the pill (`TextArea.atomHit`): the atom's element, not the text view above.
     override func accessibilityHitTest(_ point: NSPoint) -> Any? { field?.atomElement(atScreen: point) ?? super.accessibilityHitTest(point) }

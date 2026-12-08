@@ -745,9 +745,8 @@ fn inline_paint_carries_colours_decorations_and_links_without_crossing_siblings(
         for (x, label) in ["a", "b", "c", "d", "e"].into_iter().enumerate() {
             let id = host.by_test_id(label).unwrap();
             assert!(painted
-                .runs
-                .iter()
-                .any(|(at, rect)| *at == id && rect.contains(x as i32, 0)));
+                .runs()
+                .any(|(at, rect)| at == id && rect.contains(x as i32, 0)));
         }
     }
 }
@@ -786,7 +785,7 @@ fn an_image_in_text_takes_no_cell_and_leaves_the_runs_after_it_their_paint() {
         assert_eq!((words.w, words.h), (4, 1), "{white_space}");
         let image = host.cells_of(host.by_test_id("image").unwrap()).unwrap();
         assert_eq!((image.w, image.h), (0, 0), "{white_space}");
-        let reached: Vec<_> = painted.runs.iter().map(|(at, r)| (*at, r.x, r.w)).collect();
+        let reached: Vec<_> = painted.runs().map(|(at, r)| (at, r.x, r.w)).collect();
         let after = host.by_test_id("after").unwrap();
         assert!(
             reached.contains(&(after, 2, 2)),
@@ -1234,4 +1233,159 @@ fn modal_with_popover_refuses_background_tap_type_and_focus_command() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn mouse_press_reports_detail_one_and_mouse_and_enter_reports_zero_and_empty() {
+    let source = r#"component App
+  state log = ">"
+  action pressed(e: MouseEvent)
+    log = `${log}[${e.detail}:${e.pointerType}:${e.clientX},${e.clientY}]`
+  view
+    column
+      text "Heading"
+      button "Go" press=pressed testId="go"
+      text log testId="log"
+      text
+        text "Read "
+        text "this" press=pressed testId="run"
+"#;
+    let path = entry("press-mouse-and-enter");
+    std::fs::write(&path, source).unwrap();
+    let plan = contract::compile_terminal(source).unwrap();
+    let mut host =
+        exact_terminal::host::Host::boot(plan, (), exact_terminal::host::Mode::Fullscreen, 60, 5)
+            .unwrap();
+    host.arm = false;
+    let mut vt = exact_terminal::vt::Vt::new(&mut host);
+    vt.render(&mut host);
+    let go = host.by_test_id("go").unwrap();
+    let rect = host.cells_of(go).unwrap();
+    let (cx, cy) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    assert!(cy > 0, "button sits below the heading: {rect:?}");
+    let run = host.by_test_id("run").unwrap();
+    let rect = host.frame().runs().find(|&(id, _)| id == run).unwrap().1;
+    let (rx, ry) = (rect.x + rect.w / 2, rect.y + rect.h / 2);
+    assert!(
+        rx > 0 && ry > cy,
+        "the inline run follows its label: {rect:?}"
+    );
+    let expected = format!("[1:mouse:{cx},{cy}][0::0,0][1:mouse:{rx},{ry}]");
+    let out = Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
+        .arg(&*path)
+        .args([
+            "--size", "60x5", "--drive", "tap", "go", "key", "Enter", "tap", "run", "print",
+        ])
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert!(stdout.contains(&expected), "{stdout}");
+
+    host.click(cx, cy);
+    host.key(exact_terminal::host::Key::Named("Enter"));
+    vt.render(&mut host);
+    host.click(rx, ry);
+    let text = host.frame().grid.text();
+    assert!(text.contains(&expected), "{text}");
+}
+
+#[test]
+fn addressed_tap_uses_an_uncovered_cell_and_refuses_a_covered_node() {
+    let path = entry("overlapping-tap-targets");
+    std::fs::write(&path, r#"component App
+  state log = ""
+  action low(e: MouseEvent)
+    log = `${log}L(${e.clientX},${e.clientY});`
+  action high(e: MouseEvent)
+    log = `${log}H(${e.clientX},${e.clientY});`
+  view
+    column
+      box position="relative" width="30ch" height="3lh"
+        button "Lower" testId="low" press=low width="30ch"
+        button "Hidden" testId="covered" press=low position="absolute" left="10ch" top=0 width="10ch"
+        button "Upper" testId="high" press=high position="absolute" left="10ch" top=0 width="10ch"
+      text log
+"#).unwrap();
+    let drive = |ops: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
+            .arg(&*path)
+            .args(["--size", "60x8", "--drive"])
+            .args(ops)
+            .output()
+            .unwrap()
+    };
+    let out = drive(&["tap", "low", "tap", "high", "print"]);
+    assert!(out.status.success(), "{:?}", out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("L(0,0);H(15,0);"), "{stdout}");
+    let out = drive(&["tap", "covered"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("tap: #covered has no reachable cell"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn terminal_taps_follow_the_paint_order_and_accept_an_empty_scroller() {
+    let path = entry("terminal-tap-paint-order");
+    std::fs::write(&path, r#"component App
+  state log = ""
+  action reached
+    log = log + "hit;"
+  action blocked
+    log = log + "wrong;"
+  view
+    column
+      box position="relative" width="30ch" height="3lh"
+        button "Visible" testId="visible" press=reached width="30ch"
+        button "Hidden" press=blocked position="absolute" left=0 top=0 width="30ch" visibility="hidden"
+      box position="relative" width="30ch" height="3lh"
+        button "Under" press=blocked width="30ch"
+        text position="absolute" left=0 top=0
+          text "Above" testId="upper-run" press=reached
+      box position="relative" width="30ch" height="3lh"
+        text
+          text "Under" testId="lower-run" press=blocked
+        button "Above" testId="upper-button" press=reached position="absolute" left=0 top=0 width="30ch"
+      scroll testId="scroller" height="2lh"
+        text "Scroll text"
+      text log
+"#).unwrap();
+    let drive = |ops: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_exact-terminal"))
+            .arg(&*path)
+            .args(["--size", "60x16", "--drive"])
+            .args(ops)
+            .output()
+            .unwrap()
+    };
+    let out = drive(&[
+        "tap",
+        "visible",
+        "tap",
+        "upper-run",
+        "tap",
+        "upper-button",
+        "tap",
+        "scroller",
+        "print",
+    ]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("hit;hit;hit;"), "{stdout}");
+    let out = drive(&["tap", "lower-run"]);
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("tap: #lower-run has no reachable cell"),
+        "{stderr}"
+    );
 }

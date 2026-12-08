@@ -98,6 +98,31 @@ extension ControlHost {
         return button
     }
 
+    private final class PristineButtonSize {
+        let size: UIButton.Configuration.Size
+        init(_ size: UIButton.Configuration.Size) { self.size = size }
+    }
+    private static let pristineSelectButtonSizes = NSMapTable<UIButton, PristineButtonSize>.weakToStrongObjects()
+
+    private static func selectButtonSize(_ name: String?) -> UIButton.Configuration.Size? {
+        switch name {
+        case "mini": .mini
+        case "small": .small
+        case "medium": .medium
+        case "large": .large
+        default: nil
+        }
+    }
+
+    private static func buttonSizeName(_ size: UIButton.Configuration.Size) -> String {
+        switch size {
+        case .mini: "mini"
+        case .small: "small"
+        case .large: "large"
+        default: "medium"
+        }
+    }
+
     func configureValue(_ control: UIControl, _ owner: NodeView) {
         let accent = owner.ownTintColor("accent_color")
         #if !os(tvOS)
@@ -113,7 +138,25 @@ extension ControlHost {
         #if os(iOS)
         (button as? SelectButtonIOS)?.owner = owner
         #endif
+        owner.rejectNativeSelectLooks(on: "UIButton(pop-up)")
         assign(button, \.tintColor, accent)
+        if var config = button.configuration {
+            if let wantedSize = Self.selectButtonSize(owner.style["control_size"]?.string) {
+                if Self.pristineSelectButtonSizes.object(forKey: button) == nil {
+                    Self.pristineSelectButtonSizes.setObject(PristineButtonSize(config.buttonSize), forKey: button)
+                }
+                if config.buttonSize != wantedSize {
+                    config.buttonSize = wantedSize
+                    button.configuration = config
+                }
+            } else if let pristine = Self.pristineSelectButtonSizes.object(forKey: button) {
+                Self.pristineSelectButtonSizes.removeObject(forKey: button)
+                if config.buttonSize != pristine.size {
+                    config.buttonSize = pristine.size
+                    button.configuration = config
+                }
+            }
+        }
         #if os(iOS)
         if let select = button as? SelectButtonIOS {
             select.valueAlignment = valueAlignment(owner)
@@ -311,12 +354,21 @@ extension ControlHost {
     }
 
     func valueObservation(_ control: UIControl) -> [String: Any]? {
+        let authoredSize = presenter.views[UInt32(control.tag)]?.style["control_size"]?.string
         #if !os(tvOS)
         if let slider = control as? UISlider {
-            return ["view": "UISlider", "value": Double(slider.value), "min": Double(slider.minimumValue), "max": Double(slider.maximumValue)]
+            var out: [String: Any] = ["view": "UISlider", "value": Double(slider.value), "min": Double(slider.minimumValue), "max": Double(slider.maximumValue)]
+            if authoredSize != nil {
+                out["standIns"] = ["-exact-control-size": "UIKit UISlider has no controlSize API; keeps platform size"]
+            }
+            return out
         }
         if let picker = control as? UIDatePicker {
-            return ["view": "UIDatePicker(compact)", "value": DateValue.shown(kinds[UInt32(picker.tag)] ?? "date", picker)]
+            var out: [String: Any] = ["view": "UIDatePicker(compact)", "value": DateValue.shown(kinds[UInt32(picker.tag)] ?? "date", picker)]
+            if authoredSize != nil {
+                out["standIns"] = ["-exact-control-size": "UIKit UIDatePicker has no controlSize API; keeps platform size"]
+            }
+            return out
         }
         #endif
         guard let button = control as? UIButton, !(button is NativeButtonIOS) else { return nil }
@@ -324,6 +376,7 @@ extension ControlHost {
         // `currentTitle` keeps the last selection's title after its menu goes.
         let title = menu?.options.isEmpty == false ? button.currentTitle : nil
         return ["view": "UIButton(pop-up)", "value": menu?.chosenValue as Any, "title": title as Any,
+                "buttonSize": Self.buttonSizeName(button.configuration?.buttonSize ?? .medium),
                 "options": menu?.options.map(\.label) ?? []]
     }
 }

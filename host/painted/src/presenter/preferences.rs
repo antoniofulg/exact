@@ -247,6 +247,10 @@ impl<D: DataSource> Presenter<D> {
         self.after_commit()
     }
 
+    pub(crate) fn has_hinge(&self) -> bool {
+        self.window.has_hinge
+    }
+
     /// `devicePosture` and the viewport segments (LLP 1078 D7): what the
     /// agent's `prefer posture` and `prefer segments` set on a host without a hinge.
     pub fn set_segments(

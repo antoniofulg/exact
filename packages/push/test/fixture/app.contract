@@ -4,6 +4,7 @@ use subscribePush, pushSubscription, pushPermissionState, PushSubscription, Push
 
 routes nav
   home "/"
+  thread "/thread/:id"
   notfound
 
 component App
@@ -15,6 +16,7 @@ component App
     nav = back(nav)
   action follow(location: string)
     got = location
+    nav = go(nav, location)
   action subscribe
     send subscribed = subscribePush()
   view

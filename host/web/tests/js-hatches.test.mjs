@@ -216,6 +216,25 @@ test('input replaces an authored field\'s whole value and is journaled by length
   expect(refused() - before).toBe(5);
 });
 
+// A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+// (Chromium), which hears its composing edits and no start; the field it left composes no more once it blurs.
+test('input is refused for the field a composition moved to, and not for the one it left', async () => {
+  const hatches = await import(resolve(dir, 'hatches.js'));
+  const heard = {}, kept = globalThis.document;
+  globalThis.document = { addEventListener: (type, f) => { heard[type] = f; } };
+  try {
+    hatches.watchComposing();
+    const left = field('left', { onHatch: e => e.input('x') }), took = field('took', { onHatch: e => e.input('y') });
+    heard.compositionstart({ target: left });
+    heard.blur({ target: left });
+    heard.input({ target: took, isComposing: true });
+    for (const f of [left, took]) await mount(hatches, f);
+    await settled();
+    expect([left.value, took.value]).toEqual(['x', '']);
+    expect(journal.some(l => /element took #\d+: input refused: the field is composing/.test(l))).toBe(true);
+  } finally { globalThis.document = kept; }
+});
+
 test('acts are queued, bounded, drained 64 at a time, and never run inside the hatch', async () => {
   const hatches = await import(resolve(dir, 'hatches.js'));
   const drains = globalThis.exact.hatchActs.drains(), refused = globalThis.exact.hatchState().refused;

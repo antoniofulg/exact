@@ -27,9 +27,14 @@ fn native_library_uses_copied_buffers_and_keeps_existing_sessions_alive() {
     encoded.u32(abi::ABI);
     encoded.u8(2);
     encoded.u8(0);
-    // No topic, no draw of randomness, no write.
+    // No topics, entropy draws, device facts, writes, or key observations.
     encoded.u32(0);
     encoded.u32(0);
+    encoded.u32(0);
+    encoded.u32(0);
+    encoded.u8(0);
+    encoded.u32(0);
+    encoded.u8(0);
     encoded.u32(0);
     // No socket operation, no overload (LLP 1016.003 D5).
     encoded.u32(0);

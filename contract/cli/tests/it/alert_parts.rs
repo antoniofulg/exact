@@ -19,7 +19,12 @@ fn app(dialog: &str) -> String {
 /// `actions(…)` with its rows, a marked title as `title:…`, any other row
 /// by itself.
 fn parts(dialog: &str) -> String {
-    let plan = contract::compile(&app(dialog)).unwrap_or_else(|e| panic!("{e}"));
+    parts_in(&app(dialog))
+}
+
+/// [`parts`] of the dialog `c` in the whole source `src`.
+fn parts_in(src: &str) -> String {
+    let plan = contract::compile(src).unwrap_or_else(|e| panic!("{e}"));
     let r = Runner::boot(
         plan,
         boxed(NoData),
@@ -134,6 +139,38 @@ fn an_alert_is_grouped_into_its_message_and_its_actions() {
         parts(&dialog(LABELLED, &[&text("m"), field, SAVE, OK])),
         "message(m) f actions(save,ok)"
     );
+    // An empty label is left out, so the first line is the title
+    for empty in [
+        "\"\"",
+        "`${\"\"}`",
+        "(busy ? \"\" : \"\")",
+        "(match some(\"\") { case some(v) => v, case none => \"\" })",
+    ] {
+        let open = format!("dialog id=\"c\" role=\"alertdialog\" aria-label={empty} testId=\"c\"");
+        assert_eq!(
+            parts(&dialog(&open, &[&text("t"), &text("m"), OK])),
+            "title:t message(m) actions(ok)",
+            "{empty}"
+        );
+    }
+    let forwarded = r#"component App
+  state busy = false
+  view
+    Alert(label="", busy=busy)
+
+component Alert
+  props
+    label: string
+    busy: bool
+  view
+    column
+      dialog id="c" role="alertdialog" aria-label=(busy ? label : "") testId="c"
+        text "Delete?" testId="t"
+        text "Cannot be undone." testId="m"
+        button commandfor="c" command="close" testId="ok"
+          text "Cancel"
+"#;
+    assert_eq!(parts_in(forwarded), "title:t message(m) actions(ok)");
 }
 
 #[test]
@@ -191,6 +228,16 @@ fn a_shape_the_source_does_not_prove_stays_as_written() {
     );
     let named = "dialog id=\"c\" role=\"alertdialog\" aria-label=name testId=\"c\"";
     assert_eq!(parts(&dialog(named, &[&text("m"), OK])), "m ok");
+    // A blank label is kept, and is no title's words; a label that may be
+    // non-empty cannot prove one static title
+    for kept in ["\" \"", "(busy ? \" \" : \"\")", "(busy ? \"Save\" : \"\")"] {
+        let open = format!("dialog id=\"c\" role=\"alertdialog\" aria-label={kept} testId=\"c\"");
+        assert_eq!(
+            parts(&dialog(&open, &[&text("t"), &text("m"), OK])),
+            "t m ok",
+            "{kept}"
+        );
+    }
     // A row whose size or place is its parent's (a percentage, an offset)
     let sized =
         "  button commandfor=\"c\" command=\"close\" testId=\"ok\" height=\"50%\"\n    text \"OK\"";
@@ -315,6 +362,11 @@ fn the_message_box_is_a_group_named_by_the_title() {
     let title = "  text \"Remove Book?\" testId=\"t\"";
     assert_eq!(
         named(&dialog(UNLABELLED, &[title, &text("m"), OK])),
+        group("Remove Book?")
+    );
+    let empty_label = "dialog id=\"c\" role=\"alertdialog\" aria-label=\"\" testId=\"c\"";
+    assert_eq!(
+        named(&dialog(empty_label, &[title, &text("m"), OK])),
         group("Remove Book?")
     );
 }

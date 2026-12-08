@@ -16,7 +16,7 @@ import { inertAncestor, reportPlace, liveById } from './navigation.js';
 import { appGrantSet, coversPath } from './admission.js';
 import { httpUrlRefusal } from './url.js';
 import { installPreGlueDropGuard, receive, takes } from '../web/drag-in.js';
-import { loadOnce } from '../web/load-once.js';
+import { loadOnce, pasteFiles } from '../web/load-once.js';
 
 const loads = {};
 
@@ -309,6 +309,7 @@ const logDropRefusal = (el, line) => {
   seen.add(line);
   say(line);
 };
+const dropPicked = f => [f[0], f[1], f[2], f[3], null, null, null];
 OnHooks.drop = (e, f) => {
   retireWithView(e);
   const live = () => e.isConnected && !e.closest('[data-exiting]');
@@ -329,7 +330,7 @@ OnHooks.drop = (e, f) => {
     ev.preventDefault(); ev.stopPropagation(); ev.exactTaken = true;
     const [offsetX, offsetY] = ev.exactDropAt?.line ?? record(e, ev), held = [ev.shiftKey, ev.ctrlKey, ev.altKey, ev.metaKey];
     // The claim already checked eligibility. Delivery still needs the original node.
-    receive(ev, docs, (found, text, url, types, items) => live() && (f([offsetX, offsetY, found, text, url, 'copy', ...held, ev.clientX, ev.clientY, types, items]), true), say, e, counted);
+    receive(ev, docs, (found, text, url, types, items) => live() && (f([offsetX, offsetY, found.map(dropPicked), text, url, 'copy', ...held, ev.clientX, ev.clientY, types, items]), true), say, e, counted);
   });
 };
 // A drag's `dragenter`, `dragover` and `dragleave` (documents-glue.js `hearDrags`): the point and offer `types` (the DOM
@@ -352,14 +353,14 @@ OnHooks.drag = (e, kind, f) => {
     warm(() => x().documents.hearDrags(e, kind, allow, fire, offsets));
   }
 };
-// A paste's files (`clipboardData.files`), minted in the paste's own event; none before the glue has loaded.
+// A paste's files (`clipboardData.files`), minted synchronously in the paste's own event;
+// before `documents-glue.js` loads, `pasteFiles` mints handles that `documents-glue.js` adopts.
 OnHooks.pasteWarm = () => warm();
-OnHooks.pasted = ev => {
+OnHooks.pasted = (ev, text = '') => {
   const driver = clock.agent ? x().agentPaste : null;
   x().agentPaste = null;
-  if (!ev.clipboardData?.files?.length && !driver) return [];
-  if (!x().documents?.pasted) { say('paste: its files came before the page could hold them'); return []; }
-  return x().documents.pasted(ev.clipboardData, driver);
+  const raw = pasteFiles(ev.clipboardData, driver, text, x().documents, say, appGrantSet());
+  return raw ? raw.map(dropPicked) : false;
 };
 // `startIn` (LLP 1173 D2): a well-known folder's name or a `doc:/` path
 // passes on to the picker (documents-glue.js resolves a handle); anything

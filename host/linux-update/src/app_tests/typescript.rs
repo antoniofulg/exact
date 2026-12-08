@@ -140,3 +140,105 @@ fn a_generation_beyond_the_linked_composition_boots_entry_zero() {
     drop(presenter);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// An Android generation whose main plan is plain but whose declared `system*`
+/// widget calls `foldAccents` is refused before its boot is counted when the
+/// binary omits `fold_accents`, and boots when the binary links it.
+#[test]
+fn android_widget_only_fold_accents_is_refused_before_boot_count() {
+    let baked = contract::compile("component App\n  view\n    text \"baked\"\n")
+        .unwrap()
+        .encode();
+    let candidate = contract::compile("component App\n  view\n    text \"candidate\"\n")
+        .unwrap()
+        .encode();
+    let manifest = contract::Manifest {
+        json: serde_json::json!({
+            "widgets": [{
+                "kind": "home",
+                "component": "Home",
+                "props": "Props",
+                "refresh": "refreshHome",
+                "families": ["systemSmall"],
+                "title": "Home",
+                "description": "Home",
+                "preview": { "label": "CALÉ" }
+            }]
+        }),
+        id: "com.exact.fixture".into(),
+        name: "Fixture".into(),
+        declared: true,
+    };
+    let widget = manifest.widgets().unwrap().remove(0);
+    let home_plan = contract::snapshot::compile(
+        "shape Props\n  label: string\n\ncomponent Home\n  props\n    label: string\n  view\n    text foldAccents(label.toLowerCase())\n",
+        &widget,
+    )
+    .unwrap()
+    .encode();
+    let widgets_json = serde_json::json!([{"kind": "home", "families": ["systemSmall"]}])
+        .to_string()
+        .into_bytes();
+    let assets = [
+        ("plans/widgets.json", widgets_json),
+        ("plans/home.plan", home_plan),
+    ];
+    let compat = |uses: &[&str]| {
+        serde_json::json!({
+            "id": "fixture00000000",
+            "inputs": {
+                "app": "com.exact.fixture",
+                "keys": null,
+                "trust": "development",
+                "store": { "L": "A" },
+                "rustMode": "off",
+                "androidLinked": { "uses": uses, "extensions": [], "permissions": [] },
+                "widgets": [{ "kind": "home", "families": ["systemSmall"] }]
+            },
+            "delivery": { "channel": "prod", "origin": "https://updates.example" }
+        })
+        .to_string()
+    };
+
+    let without = compat(&["documents", "drag_in", "drag_out"]);
+    let dir = std::env::temp_dir().join(format!(
+        "exact-linux-android-widget-unlinked-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = checked_as(&without, &dir, &baked, &candidate, &assets, false);
+    let record = client.dir().join("record.json");
+    let mut config = selected_config_as(&without, &dir, &baked, client);
+    assert!(config.entry.is_some());
+    let (presenter, _) = boot_presenter::<Named>(&mut config, (390.0, 844.0)).unwrap();
+    let tree = presenter.host().agent("{\"op\":\"tree\"}");
+    assert!(
+        tree.contains("baked") && !tree.contains("candidate"),
+        "unlinked widget foldAccents must fall back to entry zero: {tree}"
+    );
+    assert!(config.entry.is_none());
+    let saved = std::fs::read_to_string(&record).unwrap();
+    assert!(saved.contains("\"failures\":0"), "not counted: {saved}");
+    drop(presenter);
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let with = compat(&["documents", "drag_in", "drag_out", "fold_accents"]);
+    let dir = std::env::temp_dir().join(format!(
+        "exact-linux-android-widget-linked-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let client = checked_as(&with, &dir, &baked, &candidate, &assets, false);
+    let mut config = selected_config_as(&with, &dir, &baked, client);
+    assert!(config.entry.is_some());
+    let (presenter, _) = boot_presenter::<Named>(&mut config, (390.0, 844.0)).unwrap();
+    let tree = presenter.host().agent("{\"op\":\"tree\"}");
+    assert!(
+        tree.contains("candidate") && !tree.contains("baked"),
+        "linked widget foldAccents must boot candidate: {tree}"
+    );
+    drop(presenter);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

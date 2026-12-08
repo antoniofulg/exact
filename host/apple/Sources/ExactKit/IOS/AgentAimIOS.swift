@@ -162,7 +162,7 @@ extension Agent {
         }
         var item = barItem(node)
         if case .success(let place)? = item, let window = place.bar.window,
-           !place.bar.isHidden, place.bar.alpha > 0.01,
+           place.bar.isHitTestVisible,
            sequence(first: place.bar, next: \.superview).dropFirst().contains(where: { $0.alpha == 0 }) {
             // UIKit attaches an entering item's control before its glass fades in. Let the
             // transition deliver its frames, then resolve again in case UIKit replaced the item.
@@ -194,7 +194,7 @@ extension Agent {
         var found: [UIView] = [], pending = roots
         while !pending.isEmpty {
             let v = pending.removeFirst()
-            guard !v.isHidden, v.alpha > 0.01, !(v is NodeView) else { continue }
+            guard v.isHitTestVisible, !(v is NodeView) else { continue }
             if v.isAccessibilityElement {
                 if v.bounds.width > 0, v.bounds.height > 0 { found.append(v) }
                 continue

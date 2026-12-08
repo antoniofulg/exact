@@ -11,7 +11,8 @@ use evdev::{
     AbsoluteAxisCode, Device, EventSummary, EventType, KeyCode, PropType, RelativeAxisCode,
     SynchronizationCode,
 };
-use std::os::fd::AsRawFd;
+use exact_painted::presenter::PointerKind;
+use std::{ops::Range, os::fd::AsRawFd, time::SystemTime};
 
 mod pad;
 pub use exact_painted::gamepad::Reading as PadReading;
@@ -20,46 +21,8 @@ pub use pad::MAX_PADS;
 mod event;
 pub use event::InputEvent;
 
-/// US keyboard state shared by evdev and VNC. Shift sides are independent.
-/// A Ctrl/Meta chord passes: it is a `key` handler's (⌘S, kanban F27), and
-/// the presenter keeps it from typing or starting a game action
-/// (`hardware_key`).
-#[derive(Default)]
-pub(crate) struct Keyboard {
-    /// The Shift keys held, a bit per side.
-    shifts: u8,
-}
-impl Keyboard {
-    pub(crate) fn event(
-        &mut self,
-        code: u16,
-        value: i32,
-        shift: Option<bool>,
-    ) -> Option<InputEvent> {
-        if !(0..=2).contains(&value) {
-            return None;
-        }
-        let down = value != 0;
-        let bit = match code {
-            42 => 1,
-            54 => 2,
-            _ => 0,
-        };
-        if down {
-            self.shifts |= bit;
-        } else {
-            self.shifts &= !bit;
-        }
-        let shift = shift.unwrap_or(self.shifts != 0);
-        key(code, shift)?;
-        Some(InputEvent::Key {
-            code,
-            shift,
-            down,
-            repeat: value == 2,
-        })
-    }
-}
+mod keyboard;
+pub(crate) use keyboard::{key, Keyboard};
 
 /// Points per wheel notch — the browser's tick.
 pub const LINE: f32 = 40.0;
@@ -79,6 +42,19 @@ enum Absolute {
 struct Screen {
     at: [i32; 2],
     ranges: [(i32, i32); 2],
+    tool: (Option<PointerKind>, Option<PointerKind>),
+    /// Non-`None` for evdev devices with `BTN_TOUCH`; `None` for KVM absolute mice.
+    device: Option<u32>,
+}
+
+fn evdev_tool(code: u16) -> Option<PointerKind> {
+    match code {
+        // BTN_TOOL_PEN..=BTN_TOOL_AIRBRUSH, BTN_TOOL_FINGER/DOUBLETAP..=QUINTTAP, BTN_TOOL_MOUSE/LENS.
+        0x140..=0x144 => Some(PointerKind::Pen),
+        0x145 | 0x148 | 0x14d..=0x14f => Some(PointerKind::Touch),
+        0x146..=0x147 => Some(PointerKind::Mouse),
+        _ => None,
+    }
 }
 
 impl Screen {
@@ -88,7 +64,8 @@ impl Screen {
             let span = (i64::from(max) - i64::from(min)).max(1) as f32;
             ((i64::from(self.at[axis]) - i64::from(min)) as f32 / span).clamp(0., 1.)
         };
-        InputEvent::Absolute(Some(fraction(0)), Some(fraction(1)))
+        let source = self.device.map(|id| (id, self.tool.1.or(self.tool.0)));
+        InputEvent::Absolute(Some(fraction(0)), Some(fraction(1)), source)
     }
 
     // BTN_TOUCH can precede the axes it belongs to. Publish one position at
@@ -108,10 +85,31 @@ impl Screen {
                 self.at[1] = *v
             }
             EventSummary::Key(_, KeyCode::BTN_TOUCH | KeyCode(0x110..=0x116), _) => {}
+            EventSummary::RelativeAxis(_, code, _) if wheel_axis(*code) => {}
+            EventSummary::Key(_, code, v) => {
+                if let Some(kind) = evdev_tool(code.0) {
+                    if *v != 0 {
+                        self.tool.1 = Some(kind);
+                        for ev in out.iter_mut().skip(before.unwrap_or(usize::MAX)) {
+                            if let InputEvent::TouchDown(_, t) = ev {
+                                *t = Some(kind);
+                            }
+                        }
+                    } else if self.tool.1 == Some(kind) {
+                        self.tool.1 = None;
+                    }
+                }
+                return;
+            }
             EventSummary::Synchronization(_, SynchronizationCode::SYN_REPORT, _) => {
                 if let Some(i) = before.take() {
                     out.insert(i, self.position());
                 }
+                return;
+            }
+            EventSummary::Synchronization(_, SynchronizationCode::SYN_DROPPED, _) => {
+                self.tool.1 = None;
+                *before = None;
                 return;
             }
             _ => return,
@@ -199,7 +197,7 @@ type Registering = (
 
 /// Every device that points, types or plays.
 pub struct Input {
-    devices: Vec<(Device, Option<Absolute>)>,
+    devices: Vec<EventDevice>,
     // A pad, its index, its state, and whether its connection was reported.
     pads: Vec<(Device, exact_painted::gamepad::Opened)>,
     /// Each pad's identity and motors, for the registry (`exact_painted::pads`)
@@ -209,12 +207,138 @@ pub struct Input {
     touch_only: bool,
 }
 
+struct EventDevice {
+    id: u32,
+    device: Device,
+    absolute: Option<Absolute>,
+    wheels: Wheels,
+}
+
+/// Read a device in bounded nonblocking batches before merging across devices.
+const MAX_FETCHES_PER_DEVICE: usize = 64;
+
+#[derive(Default)]
+struct EvdevReports {
+    events: Vec<evdev::InputEvent>,
+    reports: Vec<Report>,
+}
+
+struct Report {
+    device: usize,
+    at: SystemTime,
+    events: Option<Range<usize>>,
+}
+
+enum ReportEvents<'a> {
+    Live(&'a [evdev::InputEvent]),
+    KeysOnly(&'a [evdev::InputEvent]),
+    Disconnected,
+}
+
+impl ReportEvents<'_> {
+    fn read(
+        self,
+        device: u32,
+        absolute: &mut Option<Absolute>,
+        wheels: &Wheels,
+        keyboard: &mut Keyboard,
+        out: &mut Vec<InputEvent>,
+    ) {
+        match self {
+            Self::Live(events) => read_events(
+                device,
+                events.iter().copied(),
+                absolute,
+                wheels,
+                keyboard,
+                out,
+            ),
+            Self::KeysOnly(events) => {
+                for event in events.iter().filter(|e| e.event_type() == EventType::KEY) {
+                    out.extend(keyboard.evdev(device, event.code(), event.value()));
+                }
+            }
+            Self::Disconnected => keyboard.release_device(device, out),
+        }
+    }
+}
+
+impl EvdevReports {
+    fn collect(&mut self, device: usize, events: impl Iterator<Item = evdev::InputEvent>) {
+        let mut start = self.events.len();
+        let mut at = self
+            .reports
+            .last()
+            .filter(|r| r.device == device)
+            .map(|r| r.at);
+        for event in events {
+            self.events.push(event);
+            if event.event_type() == EventType::SYNCHRONIZATION
+                && event.code() == SynchronizationCode::SYN_REPORT.0
+            {
+                let end = self.events.len();
+                let time = event.timestamp();
+                // A resync or clock jump can timestamp an earlier report later than its successor.
+                let time = at.map_or(time, |at| time.max(at));
+                self.reports.push(Report {
+                    device,
+                    at: time,
+                    events: Some(start..end),
+                });
+                start = end;
+                at = Some(time);
+            }
+        }
+        // The synchronized evdev iterator keeps an incomplete report for its next fetch.
+        debug_assert_eq!(start, self.events.len());
+        self.events.truncate(start);
+    }
+
+    fn ordered<'a>(
+        &'a mut self,
+        gone: &'a [usize],
+        out: &mut Vec<InputEvent>,
+    ) -> impl Iterator<Item = (usize, ReportEvents<'a>)> {
+        debug_assert!(gone.is_sorted());
+        if !gone.is_empty() {
+            // Cancel held pointers before replay. Completed key reports keep their
+            // native order, followed by releases for modifiers the device still holds.
+            out.push(InputEvent::Cancel);
+            for &device in gone {
+                let at = self
+                    .reports
+                    .iter()
+                    .rfind(|r| r.device == device)
+                    .map_or(SystemTime::UNIX_EPOCH, |r| r.at);
+                self.reports.push(Report {
+                    device,
+                    at,
+                    events: None,
+                });
+            }
+        }
+        // Stable ties keep each device's own order, including synthetic resync reports.
+        self.reports.sort_by_key(|report| report.at);
+        self.reports.iter().map(|report| {
+            let events = match report.events.clone() {
+                None => ReportEvents::Disconnected,
+                Some(range) if gone.binary_search(&report.device).is_ok() => {
+                    ReportEvents::KeysOnly(&self.events[range])
+                }
+                Some(range) => ReportEvents::Live(&self.events[range]),
+            };
+            (report.device, events)
+        })
+    }
+}
+
 impl Input {
     /// Open every evdev device with relative axes or a keyboard's keys.
     /// Devices that cannot be opened (no permission — the `input` group) are
     /// skipped.
     pub fn open() -> Input {
         let (mut devices, mut pads, mut pointing) = (Vec::new(), Vec::new(), Vec::new());
+        let mut next_device: u32 = 1;
         let mut to_register = Vec::new();
         for (path, d) in evdev::enumerate() {
             // A pad's sticks are ABS_X/ABS_Y too: it is a pad, not a pointer.
@@ -245,15 +369,14 @@ impl Input {
             // set INPUT_PROP_DIRECT on a touch screen or drawing tablet and
             // INPUT_PROP_POINTER on a new touchpad; with neither, the type
             // is deduced from the events, as here.
-            let touchpad = has(KeyCode::BTN_TOOL_FINGER)
-                && !has(KeyCode::BTN_TOOL_PEN)
-                && !d.properties().contains(PropType::DIRECT);
+            let direct = d.properties().contains(PropType::DIRECT);
+            let touchpad = has(KeyCode::BTN_TOOL_FINGER) && !has(KeyCode::BTN_TOOL_PEN) && !direct;
+            let axes = d.supported_absolute_axes();
             // An absolute pointer: ABS_X/ABS_Y. Multitouch slots are not
             // tracked; ABS_MT_POSITION_* is the same point as ABS_X/Y on
             // the single-contact screens we open, and a touchpad's
             // ABS_X/Y is its first finger.
-            let absolute = d
-                .supported_absolute_axes()
+            let absolute = axes
                 .is_some_and(|a| {
                     a.contains(AbsoluteAxisCode::ABS_X) && a.contains(AbsoluteAxisCode::ABS_Y)
                 })
@@ -267,9 +390,24 @@ impl Input {
                             [x, y].map(|a| (a.value, (a.minimum, a.maximum), a.resolution)),
                         ))
                     } else {
+                        let pen = (0x140..=0x144)
+                            .chain([0x14b, 0x14c])
+                            .any(|c| has(KeyCode(c)));
+                        let touch = has(KeyCode::BTN_TOOL_FINGER)
+                            || axes
+                                .is_some_and(|a| a.contains(AbsoluteAxisCode::ABS_MT_POSITION_X))
+                            || (!pen && direct && has(KeyCode::BTN_TOUCH));
+                        let tool = match (pen, touch) {
+                            (true, false) => Some(PointerKind::Pen),
+                            (false, true) => Some(PointerKind::Touch),
+                            (false, false) if has(KeyCode::BTN_LEFT) => Some(PointerKind::Mouse),
+                            _ => None,
+                        };
                         Absolute::Screen(Screen {
                             at: [x.value, y.value],
                             ranges: [(x.minimum, x.maximum), (y.minimum, y.maximum)],
+                            tool: (tool, None),
+                            device: has(KeyCode::BTN_TOUCH).then_some(next_device),
                         })
                     }
                 });
@@ -285,7 +423,14 @@ impl Input {
                 left: has(KeyCode::BTN_LEFT),
             });
             nonblocking(&d);
-            devices.push((d, absolute));
+            let wheels = Wheels::new(d.supported_relative_axes());
+            devices.push(EventDevice {
+                id: next_device,
+                device: d,
+                absolute,
+                wheels,
+            });
+            next_device += 1;
         }
         Input {
             devices,
@@ -315,7 +460,7 @@ impl Input {
     /// The descriptors to poll.
     pub fn fds(&self) -> Vec<i32> {
         let pads = self.pads.iter().map(|(d, ..)| d);
-        let devices = self.devices.iter().map(|(d, _)| d);
+        let devices = self.devices.iter().map(|d| &d.device);
         devices.chain(pads).map(|d| d.as_raw_fd()).collect()
     }
 
@@ -376,25 +521,30 @@ impl Input {
         let mut out = Vec::new();
         self.read_pads(now_ms, &mut out);
         let mut gone = Vec::new();
-        for (index, (d, absolute)) in self.devices.iter_mut().enumerate() {
-            let wheels = Wheels::new(d.supported_relative_axes());
-            let events = match d.fetch_events() {
-                Ok(events) => events,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) =>
-                {
-                    continue
+        let mut batch = EvdevReports::default();
+        for (index, d) in self.devices.iter_mut().enumerate() {
+            for _ in 0..MAX_FETCHES_PER_DEVICE {
+                match d.device.fetch_events() {
+                    Ok(events) => batch.collect(index, events),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        eprintln!("exact: evdev device {} disconnected: {e}", d.id);
+                        gone.push(index);
+                        break;
+                    }
                 }
-                Err(_) => {
-                    gone.push(index);
-                    out.push(InputEvent::Cancel);
-                    continue;
-                }
-            };
-            read_events(events, absolute, &wheels, &mut self.keyboard, &mut out);
+            }
+        }
+        for (index, events) in batch.ordered(&gone, &mut out) {
+            let d = &mut self.devices[index];
+            events.read(
+                d.id,
+                &mut d.absolute,
+                &d.wheels,
+                &mut self.keyboard,
+                &mut out,
+            );
         }
         for index in gone.into_iter().rev() {
             self.devices.remove(index);
@@ -404,6 +554,7 @@ impl Input {
 }
 
 fn read_events(
+    device_id: u32,
     events: impl Iterator<Item = evdev::InputEvent>,
     absolute: &mut Option<Absolute>,
     wheels: &Wheels,
@@ -428,6 +579,10 @@ fn read_events(
         ) {
             pointer.flush(out);
         }
+        let screen_dev = match absolute {
+            Some(Absolute::Screen(s)) => s.device,
+            _ => None,
+        };
         let glide = match absolute {
             Some(Absolute::Screen(screen)) => {
                 screen.observe(&summary, &mut position_before, out);
@@ -469,27 +624,33 @@ fn read_events(
                 pointer.relative.1 += v as f32;
             }
             (EventSummary::RelativeAxis(_, code, v), _) => {
-                if let Some(event) = wheels.event(code, v) {
+                if let Some(event) = wheels.event(code, v, screen_dev) {
                     out.push(event);
                 }
             }
             (EventSummary::Key(_, code, value), _) => {
-                let code = code.0;
-                let down = value != 0;
+                let (code, down) = (code.0, value != 0);
                 match code {
-                    0x110 if down => out.push(InputEvent::MouseDown(e.timestamp())),
-                    0x14a if down => out.push(InputEvent::TouchDown),
-                    0x110 | 0x14a => out.push(InputEvent::ButtonUp),
+                    0x110 if down => out.push(InputEvent::MouseDown(e.timestamp(), screen_dev)),
+                    0x14a if down => out.push(InputEvent::TouchDown(
+                        device_id,
+                        match absolute {
+                            Some(Absolute::Screen(s)) => s.tool.1.or(s.tool.0),
+                            _ => None,
+                        },
+                    )),
+                    0x110 => out.push(InputEvent::ButtonUp(screen_dev)),
+                    0x14a => out.push(InputEvent::TouchUp(device_id)),
                     // BTN_RIGHT, BTN_MIDDLE.
-                    0x111 => out.push(InputEvent::Aux(2, down)),
-                    0x112 => out.push(InputEvent::Aux(4, down)),
+                    0x111 => out.push(InputEvent::Aux(2, down, screen_dev)),
+                    0x112 => out.push(InputEvent::Aux(4, down, screen_dev)),
                     // BTN_SIDE and BTN_EXTRA, a mouse's back and
                     // forward (thumb) buttons, and BTN_BACK and
                     // BTN_FORWARD, as some mice report them.
-                    0x113 | 0x116 => out.push(InputEvent::Aux(8, down)),
-                    0x114 | 0x115 => out.push(InputEvent::Aux(16, down)),
+                    0x113 | 0x116 => out.push(InputEvent::Aux(8, down, screen_dev)),
+                    0x114 | 0x115 => out.push(InputEvent::Aux(16, down, screen_dev)),
                     _ => {
-                        if let Some(event) = keyboard.event(code, value, None) {
+                        if let Some(event) = keyboard.evdev(device_id, code, value) {
                             out.push(event);
                         }
                     }
@@ -540,6 +701,14 @@ struct Wheels {
     vertical_hi_res: bool,
     horizontal_hi_res: bool,
 }
+fn wheel_axis(code: RelativeAxisCode) -> bool {
+    use RelativeAxisCode as Rel;
+    matches!(
+        code,
+        Rel::REL_WHEEL | Rel::REL_HWHEEL | Rel::REL_WHEEL_HI_RES | Rel::REL_HWHEEL_HI_RES
+    )
+}
+
 impl Wheels {
     fn new(axes: Option<&evdev::AttributeSetRef<RelativeAxisCode>>) -> Self {
         Self {
@@ -549,133 +718,24 @@ impl Wheels {
         }
     }
 
-    fn event(&self, code: RelativeAxisCode, value: i32) -> Option<InputEvent> {
+    fn event(&self, code: RelativeAxisCode, value: i32, device: Option<u32>) -> Option<InputEvent> {
         let v = value as f32;
         match code {
-            RelativeAxisCode::REL_WHEEL_HI_RES => Some(InputEvent::Wheel(0., -v / 120. * LINE)),
-            RelativeAxisCode::REL_HWHEEL_HI_RES => Some(InputEvent::Wheel(v / 120. * LINE, 0.)),
+            RelativeAxisCode::REL_WHEEL_HI_RES => {
+                Some(InputEvent::Wheel(0., -v / 120. * LINE, device))
+            }
+            RelativeAxisCode::REL_HWHEEL_HI_RES => {
+                Some(InputEvent::Wheel(v / 120. * LINE, 0., device))
+            }
             RelativeAxisCode::REL_WHEEL if !self.vertical_hi_res => {
-                Some(InputEvent::Wheel(0., -v * LINE))
+                Some(InputEvent::Wheel(0., -v * LINE, device))
             }
             RelativeAxisCode::REL_HWHEEL if !self.horizontal_hi_res => {
-                Some(InputEvent::Wheel(v * LINE, 0.))
+                Some(InputEvent::Wheel(v * LINE, 0., device))
             }
             _ => None,
         }
     }
-}
-
-/// The US evdev map: physical code, unshifted/shifted logical key.
-pub(crate) fn key(code: u16, shift: bool) -> Option<(&'static str, &'static str)> {
-    let (code, plain, shifted) = match code {
-        1 => ("Escape", "Escape", "Escape"),
-        2 => ("Digit1", "1", "!"),
-        3 => ("Digit2", "2", "@"),
-        4 => ("Digit3", "3", "#"),
-        5 => ("Digit4", "4", "$"),
-        6 => ("Digit5", "5", "%"),
-        7 => ("Digit6", "6", "^"),
-        8 => ("Digit7", "7", "&"),
-        9 => ("Digit8", "8", "*"),
-        10 => ("Digit9", "9", "("),
-        11 => ("Digit0", "0", ")"),
-        12 => ("Minus", "-", "_"),
-        13 => ("Equal", "=", "+"),
-        14 => ("Backspace", "Backspace", "Backspace"),
-        15 => ("Tab", "Tab", "Tab"),
-        16 => ("KeyQ", "q", "Q"),
-        17 => ("KeyW", "w", "W"),
-        18 => ("KeyE", "e", "E"),
-        19 => ("KeyR", "r", "R"),
-        20 => ("KeyT", "t", "T"),
-        21 => ("KeyY", "y", "Y"),
-        22 => ("KeyU", "u", "U"),
-        23 => ("KeyI", "i", "I"),
-        24 => ("KeyO", "o", "O"),
-        25 => ("KeyP", "p", "P"),
-        26 => ("BracketLeft", "[", "{"),
-        27 => ("BracketRight", "]", "}"),
-        28 => ("Enter", "Enter", "Enter"),
-        29 => ("ControlLeft", "Control", "Control"),
-        30 => ("KeyA", "a", "A"),
-        31 => ("KeyS", "s", "S"),
-        32 => ("KeyD", "d", "D"),
-        33 => ("KeyF", "f", "F"),
-        34 => ("KeyG", "g", "G"),
-        35 => ("KeyH", "h", "H"),
-        36 => ("KeyJ", "j", "J"),
-        37 => ("KeyK", "k", "K"),
-        38 => ("KeyL", "l", "L"),
-        39 => ("Semicolon", ";", ":"),
-        40 => ("Quote", "'", "\""),
-        41 => ("Backquote", "`", "~"),
-        42 => ("ShiftLeft", "Shift", "Shift"),
-        43 => ("Backslash", "\\", "|"),
-        44 => ("KeyZ", "z", "Z"),
-        45 => ("KeyX", "x", "X"),
-        46 => ("KeyC", "c", "C"),
-        47 => ("KeyV", "v", "V"),
-        48 => ("KeyB", "b", "B"),
-        49 => ("KeyN", "n", "N"),
-        50 => ("KeyM", "m", "M"),
-        51 => ("Comma", ",", "<"),
-        52 => ("Period", ".", ">"),
-        53 => ("Slash", "/", "?"),
-        54 => ("ShiftRight", "Shift", "Shift"),
-        56 => ("AltLeft", "Alt", "Alt"),
-        57 => ("Space", " ", " "),
-        // The keypad as with Num Lock on: Num Lock's state is not tracked.
-        55 => ("NumpadMultiply", "*", "*"),
-        71 => ("Numpad7", "7", "7"),
-        72 => ("Numpad8", "8", "8"),
-        73 => ("Numpad9", "9", "9"),
-        74 => ("NumpadSubtract", "-", "-"),
-        75 => ("Numpad4", "4", "4"),
-        76 => ("Numpad5", "5", "5"),
-        77 => ("Numpad6", "6", "6"),
-        78 => ("NumpadAdd", "+", "+"),
-        79 => ("Numpad1", "1", "1"),
-        80 => ("Numpad2", "2", "2"),
-        81 => ("Numpad3", "3", "3"),
-        82 => ("Numpad0", "0", "0"),
-        83 => ("NumpadDecimal", ".", "."),
-        96 => ("NumpadEnter", "Enter", "Enter"),
-        98 => ("NumpadDivide", "/", "/"),
-        97 => ("ControlRight", "Control", "Control"),
-        100 => ("AltRight", "Alt", "Alt"),
-        102 => ("Home", "Home", "Home"),
-        103 => ("ArrowUp", "ArrowUp", "ArrowUp"),
-        104 => ("PageUp", "PageUp", "PageUp"),
-        105 => ("ArrowLeft", "ArrowLeft", "ArrowLeft"),
-        106 => ("ArrowRight", "ArrowRight", "ArrowRight"),
-        107 => ("End", "End", "End"),
-        108 => ("ArrowDown", "ArrowDown", "ArrowDown"),
-        109 => ("PageDown", "PageDown", "PageDown"),
-        110 => ("Insert", "Insert", "Insert"),
-        111 => ("Delete", "Delete", "Delete"),
-        // KEY_F1 is 59; F11 and F12 are 87 and 88, not contiguous with F10.
-        59 => ("F1", "F1", "F1"),
-        60 => ("F2", "F2", "F2"),
-        61 => ("F3", "F3", "F3"),
-        62 => ("F4", "F4", "F4"),
-        63 => ("F5", "F5", "F5"),
-        64 => ("F6", "F6", "F6"),
-        65 => ("F7", "F7", "F7"),
-        66 => ("F8", "F8", "F8"),
-        67 => ("F9", "F9", "F9"),
-        68 => ("F10", "F10", "F10"),
-        87 => ("F11", "F11", "F11"),
-        88 => ("F12", "F12", "F12"),
-        125 => ("MetaLeft", "Meta", "Meta"),
-        126 => ("MetaRight", "Meta", "Meta"),
-        // KEY_COMPOSE (127) and KEY_MENU (139): the context-menu key.
-        127 | 139 => ("ContextMenu", "ContextMenu", "ContextMenu"),
-        // KEY_BACK, a keyboard's own Back key, by the web's name for it.
-        158 => ("BrowserBack", "BrowserBack", "BrowserBack"),
-        159 => ("BrowserForward", "BrowserForward", "BrowserForward"),
-        _ => return None,
-    };
-    Some((code, if shift { shifted } else { plain }))
 }
 
 #[cfg(test)]
@@ -683,12 +743,135 @@ mod tests {
     use super::*;
     use RelativeAxisCode as Rel;
 
+    #[test]
+    fn ready_devices_merge_whole_reports_by_kernel_time() {
+        let event = |time_ms: libc::suseconds_t, kind: EventType, code, value| {
+            evdev::InputEvent::from(libc::input_event {
+                time: libc::timeval {
+                    tv_sec: 1,
+                    tv_usec: time_ms * 1000,
+                },
+                type_: kind.0,
+                code,
+                value,
+            })
+        };
+        let contact = |time_ms, value| {
+            [
+                event(time_ms, EventType::KEY, KeyCode::BTN_TOUCH.0, value),
+                event(
+                    time_ms,
+                    EventType::SYNCHRONIZATION,
+                    SynchronizationCode::SYN_REPORT.0,
+                    0,
+                ),
+            ]
+        };
+        for (gone, expected) in [
+            (
+                &[][..],
+                &[
+                    InputEvent::TouchDown(1, None),
+                    InputEvent::TouchDown(2, None),
+                    InputEvent::TouchUp(1),
+                    InputEvent::TouchUp(2),
+                ][..],
+            ),
+            (
+                &[0][..],
+                &[
+                    InputEvent::Cancel,
+                    InputEvent::TouchDown(2, None),
+                    InputEvent::TouchUp(2),
+                ][..],
+            ),
+        ] {
+            let mut batch = EvdevReports::default();
+            batch.collect(0, contact(10, 1).into_iter().chain(contact(30, 0)));
+            batch.collect(1, contact(20, 1).into_iter().chain(contact(40, 0)));
+            let mut out = Vec::new();
+            let mut keyboard = Keyboard::default();
+            for (index, report) in batch.ordered(gone, &mut out) {
+                report.read(
+                    index as u32 + 1,
+                    &mut None,
+                    &Wheels::new(None),
+                    &mut keyboard,
+                    &mut out,
+                );
+            }
+            assert_eq!(out, expected);
+        }
+    }
+
+    #[test]
+    fn a_disconnected_keyboard_delivers_completed_keys_and_releases_held_modifiers() {
+        use evdev::{KeyEvent, SynchronizationEvent};
+        let shift = |value| KeyEvent::new(KeyCode::KEY_LEFTSHIFT, value).into();
+        let ctrl = |value| KeyEvent::new(KeyCode::KEY_LEFTCTRL, value).into();
+        let report = || SynchronizationEvent::new(SynchronizationCode::SYN_REPORT, 0).into();
+        let key = |code: KeyCode, down, shift| InputEvent::Key {
+            code: code.0,
+            down,
+            shift,
+            repeat: false,
+        };
+        for (buffered_release, second_shift) in [(true, false), (false, false), (false, true)] {
+            let mut keyboard = Keyboard::default();
+            keyboard.evdev(1, KeyCode::KEY_LEFTSHIFT.0, 1);
+            keyboard.evdev(1, KeyCode::KEY_LEFTCTRL.0, 1);
+            if second_shift {
+                keyboard.evdev(2, KeyCode::KEY_LEFTSHIFT.0, 1);
+            }
+            let mut batch = EvdevReports::default();
+            if buffered_release {
+                batch.collect(0, [ctrl(0), shift(0), report()].into_iter());
+            }
+            let later = evdev::InputEvent::from(libc::input_event {
+                time: libc::timeval {
+                    tv_sec: 1,
+                    tv_usec: 0,
+                },
+                type_: EventType::SYNCHRONIZATION.0,
+                code: SynchronizationCode::SYN_REPORT.0,
+                value: 0,
+            });
+            batch.collect(
+                1,
+                [KeyEvent::new(KeyCode::KEY_A, 1).into(), later].into_iter(),
+            );
+            let mut out = Vec::new();
+            for (device, events) in batch.ordered(&[0], &mut out) {
+                events.read(
+                    device as u32 + 1,
+                    &mut None,
+                    &Wheels::new(None),
+                    &mut keyboard,
+                    &mut out,
+                );
+            }
+            let mut expected = vec![InputEvent::Cancel];
+            if buffered_release {
+                // The device actually released Control before Shift.
+                expected.push(key(KeyCode::KEY_LEFTCTRL, false, true));
+                expected.push(key(KeyCode::KEY_LEFTSHIFT, false, false));
+            } else {
+                if !second_shift {
+                    expected.push(key(KeyCode::KEY_LEFTSHIFT, false, false));
+                }
+                expected.push(key(KeyCode::KEY_LEFTCTRL, false, second_shift));
+            }
+            expected.push(key(KeyCode::KEY_A, true, second_shift));
+            assert_eq!(out, expected);
+        }
+    }
+
     fn wheel_events(axes: &[Rel], events: &[(Rel, i32)]) -> Vec<InputEvent> {
         let axes = axes.iter().collect::<evdev::AttributeSet<_>>();
         let wheels = Wheels::new(Some(&axes));
         events
             .iter()
-            .filter_map(|&(code, value)| wheels.event(code, value))
+            .filter_map(|&(code, value)| wheels.event(code, value, None))
             .collect()
     }
 
@@ -700,14 +883,14 @@ mod tests {
                     &[Rel::REL_WHEEL, Rel::REL_WHEEL_HI_RES],
                     &[(Rel::REL_WHEEL, ticks), (Rel::REL_WHEEL_HI_RES, units)],
                 ),
-                vec![InputEvent::Wheel(0., points)]
+                vec![InputEvent::Wheel(0., points, None)]
             );
             assert_eq!(
                 wheel_events(
                     &[Rel::REL_HWHEEL, Rel::REL_HWHEEL_HI_RES],
                     &[(Rel::REL_HWHEEL_HI_RES, units), (Rel::REL_HWHEEL, ticks)],
                 ),
-                vec![InputEvent::Wheel(-points, 0.)]
+                vec![InputEvent::Wheel(-points, 0., None)]
             );
         }
     }
@@ -719,7 +902,7 @@ mod tests {
                 &[Rel::REL_HWHEEL, Rel::REL_HWHEEL_HI_RES],
                 &[(Rel::REL_HWHEEL, 1), (Rel::REL_HWHEEL_HI_RES, 15)],
             ),
-            vec![InputEvent::Wheel(5., 0.)]
+            vec![InputEvent::Wheel(5., 0., None)]
         );
     }
 
@@ -735,12 +918,15 @@ mod tests {
                     (Rel::REL_WHEEL_HI_RES, -120),
                 ],
             ),
-            vec![InputEvent::Wheel(0., 5.), InputEvent::Wheel(0., 40.)]
+            vec![
+                InputEvent::Wheel(0., 5., None),
+                InputEvent::Wheel(0., 40., None)
+            ]
         );
         assert!(wheel_events(&axes, &[(Rel::REL_WHEEL, -1)]).is_empty());
         assert_eq!(
             wheel_events(&axes, &[(Rel::REL_WHEEL_HI_RES, -15); 8]),
-            vec![InputEvent::Wheel(0., 5.); 8]
+            vec![InputEvent::Wheel(0., 5., None); 8]
         );
     }
 
@@ -765,10 +951,10 @@ mod tests {
         assert_eq!(
             events,
             vec![
-                InputEvent::Wheel(0., 5.),
-                InputEvent::Wheel(40., 0.),
-                InputEvent::Wheel(0., 40.),
-                InputEvent::Wheel(5., 0.),
+                InputEvent::Wheel(0., 5., None),
+                InputEvent::Wheel(40., 0., None),
+                InputEvent::Wheel(0., 40., None),
+                InputEvent::Wheel(5., 0., None),
             ]
         );
     }
@@ -786,13 +972,13 @@ mod tests {
                 ],
             ),
             vec![
-                InputEvent::Wheel(0., 40.),
-                InputEvent::Wheel(0., -80.),
-                InputEvent::Wheel(-80., 0.),
-                InputEvent::Wheel(40., 0.),
+                InputEvent::Wheel(0., 40., None),
+                InputEvent::Wheel(0., -80., None),
+                InputEvent::Wheel(-80., 0., None),
+                InputEvent::Wheel(40., 0., None),
             ]
         );
-        assert_eq!(Wheels::new(None).event(Rel::REL_X, 10), None);
+        assert_eq!(Wheels::new(None).event(Rel::REL_X, 10, None), None);
     }
 
     #[test]
@@ -939,11 +1125,14 @@ mod pointer_tests {
         let mut screen = Some(Absolute::Screen(Screen {
             at: [10, 80],
             ranges: [(0, 100), (0, 200)],
+            tool: (Some(PointerKind::Touch), None),
+            device: Some(1),
         }));
         let mut keyboard = Keyboard::default();
         let mut read = |device: &mut Option<Absolute>, events: &[evdev::InputEvent]| {
             let mut out = Vec::new();
             read_events(
+                1,
                 events.iter().copied(),
                 device,
                 &Wheels::new(None),
@@ -952,27 +1141,18 @@ mod pointer_tests {
             );
             out
         };
-        let at = |x, y| InputEvent::Absolute(Some(x), Some(y));
+        let at = |x, y| InputEvent::Absolute(Some(x), Some(y), Some((1, Some(PointerKind::Touch))));
+        let td = InputEvent::TouchDown(1, Some(PointerKind::Touch));
         assert_eq!(
             read(&mut screen, &[touch(1), report, touch(0), report]),
-            [
-                at(0.1, 0.4),
-                InputEvent::TouchDown,
-                at(0.1, 0.4),
-                InputEvent::ButtonUp
-            ]
+            [at(0.1, 0.4), td, at(0.1, 0.4), InputEvent::TouchUp(1)]
         );
         assert_eq!(
             read(
                 &mut screen,
                 &[touch(1), x(25), y(100), report, touch(0), report]
             ),
-            [
-                at(0.25, 0.5),
-                InputEvent::TouchDown,
-                at(0.25, 0.5),
-                InputEvent::ButtonUp
-            ],
+            [at(0.25, 0.5), td, at(0.25, 0.5), InputEvent::TouchUp(1)],
         );
         let click: evdev::InputEvent = KeyEvent::new(KeyCode::BTN_LEFT, 1).into();
         assert_eq!(
@@ -988,18 +1168,15 @@ mod pointer_tests {
             ),
             [
                 InputEvent::Motion(60., 0.),
-                InputEvent::MouseDown(click.timestamp()),
-                InputEvent::ButtonUp
+                InputEvent::MouseDown(click.timestamp(), None),
+                InputEvent::ButtonUp(None)
             ],
         );
         assert!(read(&mut screen, &[report]).is_empty());
-        assert_eq!(
-            read(&mut screen, &[touch(1), report]),
-            [at(0.25, 0.5), InputEvent::TouchDown]
-        );
+        assert_eq!(read(&mut screen, &[touch(1), report]), [at(0.25, 0.5), td]);
         assert_eq!(
             read(&mut screen, &[touch(0), y(150), report]),
-            [at(0.25, 0.75), InputEvent::ButtonUp]
+            [at(0.25, 0.75), InputEvent::TouchUp(1)]
         );
     }
 
@@ -1034,21 +1211,184 @@ mod pointer_tests {
     #[test]
     fn a_report_keeps_diagonal_intent_atomic_and_boundaries_separate() {
         let mut report = PointerReport::default();
-        let mut out = vec![InputEvent::MouseDown(std::time::UNIX_EPOCH)];
+        let mut out = vec![InputEvent::MouseDown(std::time::UNIX_EPOCH, None)];
         report.relative.0 += 10.;
         report.relative.1 += 30.;
         report.flush(&mut out);
         report.relative.1 += 12.;
         report.flush(&mut out);
-        out.push(InputEvent::ButtonUp);
+        out.push(InputEvent::ButtonUp(None));
         report.flush(&mut out);
         assert_eq!(
             out,
             vec![
-                InputEvent::MouseDown(std::time::UNIX_EPOCH),
+                InputEvent::MouseDown(std::time::UNIX_EPOCH, None),
                 InputEvent::Motion(10., 30.),
                 InputEvent::Motion(0., 12.),
-                InputEvent::ButtonUp
+                InputEvent::ButtonUp(None)
+            ]
+        );
+    }
+
+    #[test]
+    fn evdev_tool_identifies_stylus_touch_and_unknown_devices() {
+        use evdev::{KeyEvent, SynchronizationEvent};
+        assert_eq!(evdev_tool(KeyCode::BTN_TOOL_PEN.0), Some(PointerKind::Pen));
+        assert_eq!(
+            evdev_tool(KeyCode::BTN_TOOL_RUBBER.0),
+            Some(PointerKind::Pen)
+        );
+        assert_eq!(
+            evdev_tool(KeyCode::BTN_TOOL_FINGER.0),
+            Some(PointerKind::Touch)
+        );
+        assert_eq!(
+            evdev_tool(KeyCode::BTN_TOOL_MOUSE.0),
+            Some(PointerKind::Mouse)
+        );
+        let report: evdev::InputEvent =
+            SynchronizationEvent::new(SynchronizationCode::SYN_REPORT, 0).into();
+        let dropped: evdev::InputEvent =
+            SynchronizationEvent::new(SynchronizationCode::SYN_DROPPED, 0).into();
+        let key = |c, v| KeyEvent::new(c, v).into();
+        let mut keyboard = Keyboard::default();
+        let mut read = |id: u32, device: &mut Option<Absolute>, events: &[evdev::InputEvent]| {
+            let mut out = Vec::new();
+            read_events(
+                id,
+                events.iter().copied(),
+                device,
+                &Wheels::new(None),
+                &mut keyboard,
+                &mut out,
+            );
+            out
+        };
+        let at = |id, tool| InputEvent::Absolute(Some(0.5), Some(0.5), Some((id, tool)));
+        // Drawing tablet (pen default): BTN_TOUCH reports Pen even without BTN_TOOL_PEN in packet.
+        let mut tablet = Some(Absolute::Screen(Screen {
+            at: [50, 50],
+            ranges: [(0, 100), (0, 100)],
+            tool: (Some(PointerKind::Pen), None),
+            device: Some(2),
+        }));
+        assert_eq!(
+            read(2, &mut tablet, &[key(KeyCode::BTN_TOUCH, 1), report]),
+            [
+                at(2, Some(PointerKind::Pen)),
+                InputEvent::TouchDown(2, Some(PointerKind::Pen))
+            ]
+        );
+        // Hybrid or unknown device (no default): live BTN_TOOL_PEN (before or after BTN_TOUCH
+        // in the same packet) reports Pen; BTN_TOOL_FINGER reports Touch; neither reports None.
+        let mut hybrid = Some(Absolute::Screen(Screen {
+            at: [50, 50],
+            ranges: [(0, 100), (0, 100)],
+            tool: (None, None),
+            device: Some(3),
+        }));
+        assert_eq!(
+            read(3, &mut hybrid, &[key(KeyCode::BTN_TOUCH, 1), report]),
+            [at(3, None), InputEvent::TouchDown(3, None)]
+        );
+        assert_eq!(
+            read(
+                3,
+                &mut hybrid,
+                &[
+                    key(KeyCode::BTN_TOOL_PEN, 1),
+                    key(KeyCode::BTN_TOUCH, 1),
+                    report,
+                    key(KeyCode::BTN_TOUCH, 0),
+                    key(KeyCode::BTN_TOOL_PEN, 0),
+                    report,
+                ]
+            ),
+            [
+                at(3, Some(PointerKind::Pen)),
+                InputEvent::TouchDown(3, Some(PointerKind::Pen)),
+                at(3, None),
+                InputEvent::TouchUp(3)
+            ]
+        );
+        assert_eq!(
+            read(
+                3,
+                &mut hybrid,
+                &[
+                    key(KeyCode::BTN_TOUCH, 1),
+                    key(KeyCode::BTN_TOOL_PEN, 1),
+                    report,
+                ]
+            ),
+            [
+                at(3, Some(PointerKind::Pen)),
+                InputEvent::TouchDown(3, Some(PointerKind::Pen))
+            ]
+        );
+        // SYN_DROPPED mid-packet clears both active tool and pending insertion index so
+        // SYN_REPORT never inserts an Absolute ahead of Cancel.
+        let axis_x: evdev::InputEvent =
+            evdev::AbsoluteAxisEvent::new(AbsoluteAxisCode::ABS_X, 80).into();
+        assert_eq!(
+            read(
+                3,
+                &mut hybrid,
+                &[axis_x, dropped, report, key(KeyCode::BTN_TOUCH, 1), report]
+            ),
+            [
+                InputEvent::Cancel,
+                InputEvent::Absolute(Some(0.8), Some(0.5), Some((3, None))),
+                InputEvent::TouchDown(3, None)
+            ]
+        );
+        assert_eq!(
+            read(
+                3,
+                &mut hybrid,
+                &[
+                    key(KeyCode::BTN_TOOL_FINGER, 1),
+                    key(KeyCode::BTN_TOUCH, 1),
+                    report,
+                ]
+            ),
+            [
+                InputEvent::Absolute(Some(0.8), Some(0.5), Some((3, Some(PointerKind::Touch)))),
+                InputEvent::TouchDown(3, Some(PointerKind::Touch))
+            ]
+        );
+        // Hybrid screen device carrying BTN_LEFT tags MouseDown and ButtonUp with its device ID.
+        let left_down = key(KeyCode::BTN_LEFT, 1);
+        let left_up = key(KeyCode::BTN_LEFT, 0);
+        assert_eq!(
+            read(3, &mut hybrid, &[left_down, report, left_up, report]),
+            [
+                InputEvent::Absolute(Some(0.8), Some(0.5), Some((3, Some(PointerKind::Touch)))),
+                InputEvent::MouseDown(left_down.timestamp(), Some(3)),
+                InputEvent::Absolute(Some(0.8), Some(0.5), Some((3, Some(PointerKind::Touch)))),
+                InputEvent::ButtonUp(Some(3)),
+            ]
+        );
+        let wheel = evdev::RelativeAxisEvent::new(RelativeAxisCode::REL_WHEEL, -1).into();
+        assert_eq!(
+            read(
+                3,
+                &mut hybrid,
+                &[
+                    key(KeyCode::BTN_TOOL_MOUSE, 1),
+                    key(KeyCode::BTN_RIGHT, 1),
+                    report,
+                    key(KeyCode::BTN_RIGHT, 0),
+                    wheel,
+                    report,
+                ]
+            ),
+            [
+                InputEvent::Absolute(Some(0.8), Some(0.5), Some((3, Some(PointerKind::Mouse)))),
+                InputEvent::Aux(2, true, Some(3)),
+                InputEvent::Absolute(Some(0.8), Some(0.5), Some((3, Some(PointerKind::Mouse)))),
+                InputEvent::Aux(2, false, Some(3)),
+                InputEvent::Wheel(0., LINE, Some(3)),
             ]
         );
     }

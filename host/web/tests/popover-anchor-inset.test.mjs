@@ -4,7 +4,7 @@
 // runtime refusal, route-inactive vs authored-inert dismissal, and browser
 // support warning. Build exact-web-js before running on a cold checkout.
 import { expect } from 'bun:test';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { suiteBrowser } from '../../../scripts/agent-launch.mjs';
@@ -14,25 +14,9 @@ const root = fileURLToPath(new URL('../../..', import.meta.url));
 const engine = await engineTests(['chromium']);
 
 // [name, sourceY, cardAttrs, sourceAttrs, scrollY, viewportH, openRect, afterRect]
-const CASES = [
-  ['top-below', 40, 'left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [14, 60, 372, 80], [14, 60, 372, 80]],
-  ['middle-below', 260, 'left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [14, 280, 372, 80], [14, 280, 372, 80]],
-  ['bottom-flips-above', 540, 'left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [14, 460, 372, 80], [14, 460, 372, 80]],
-  ['bottom-no-flip', 540, 'left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="none"', '', 0, 600, [14, 560, 372, 80], [14, 560, 372, 80]],
-  ['taller-than-above-keeps-base', 280, 'left=14 right=14 top="anchor(bottom)" height=350 position-try-fallbacks="flip-block"', '', 0, 600, [14, 300, 372, 350], [14, 300, 372, 350]],
-  ['margin-gap-flips', 515, 'left=14 right=14 top="anchor(bottom)" height=80 margin-top=10 position-try-fallbacks="flip-block"', '', 0, 600, [14, 425, 372, 80], [14, 425, 372, 80]],
-  ['bottom-anchor-top-flips-down', 40, 'left=14 right=14 bottom="anchor(top)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [14, 60, 372, 80], [14, 60, 372, 80]],
-  ['anchor-center-middle', 260, 'left=14 right=14 top="anchor(center)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [14, 270, 372, 80], [14, 270, 372, 80]],
-  ['anchor-center-flips', 530, 'left=14 right=14 top="anchor(center)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [14, 460, 372, 80], [14, 460, 372, 80]],
-  ['hidden-source-still-anchors', 180, 'left=14 right=14 top="anchor(bottom)" height=80', 'visibility="hidden"', 0, 600, [14, 200, 372, 80], [14, 200, 372, 80]],
-  ['clipped-source-still-anchors', 180, 'left=14 right=14 top="anchor(bottom)" height=80', 'clip-path="inset(100%)"', 0, 600, [14, 200, 372, 80], [14, 200, 372, 80]],
-  ['scroll-updates-anchored-edge', 270, 'left=14 right=14 top="anchor(bottom)" bottom=14', '', 100, 600, [14, 290, 372, 296], [14, 190, 372, 396]],
-  ['resize-triggers-flip', 340, 'left=14 right=14 top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"', '', 0, 400, [14, 360, 372, 80], [14, 260, 372, 80]],
-  ['subpixel-height-fits-below', 500, 'left=14 right=14 top="anchor(bottom)" height=80.01 position-try-fallbacks="flip-block"', '', 0, 600, [14, 520, 372, 80], [14, 520, 372, 80]],
-  ['align-self-start-reflects-on-flip', 550, 'left=14 right=14 top="anchor(bottom)" bottom=14 height=80 align-self="start" position-try-fallbacks="flip-block"', '', 0, 600, [14, 470, 372, 80], [14, 470, 372, 80]],
-  ['stretch-beats-aspect-ratio', 270, 'left=14 top="anchor(bottom)" bottom=14 width=100 aspect-ratio="2" align-self="stretch"', '', 0, 600, [14, 290, 100, 296], [14, 290, 100, 296]],
-  ['base-scale-insets', 40, 'left="space.md" right="space.md" top="anchor(bottom)" height=80 position-try-fallbacks="flip-block"', '', 0, 600, [16, 60, 368, 80], [16, 60, 368, 80]],
-];
+const { cases: CASES } = JSON.parse(
+  readFileSync(new URL('./fixtures/popover-anchor-inset.json', import.meta.url), 'utf8'),
+);
 
 engine.chromium('literal block anchor() insets place and flip reader cards in Chromium', async () => {
   const app = mkdtempSync(join(root, 'target', 'exact-anchor-inset-'));
@@ -200,7 +184,7 @@ ${CASES.map(([, y, attrs, sourceStyle], n) => `        box position="absolute" l
       expect(reader).toEqual({ text: 'Slowing', cardX: 14, cardWidth: 372, cardHeight: 112, aboveWord: true });
       await page.locator('#reader-card').evaluate(el => el.hidePopover());
 
-      // 3. Placement table (16 cases including margins, scroll, resize, clip-path, hidden, subpixel, align-self, aspect-ratio).
+      // 3. Placement table: margins, scroll, resize, clip-path, hidden, subpixel, align-self, overflow alignment, aspect-ratio.
       for (const [i, [name, , , , scroll, height, first, last]] of CASES.entries()) {
         await page.setViewportSize({ width: 400, height: 600 });
         const scroller = page.getByTestId('page');

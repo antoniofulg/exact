@@ -32,10 +32,10 @@ test('a column hears a file drag over its textarea, its drop and a paste of file
     over = false
     leaves = leaves + 1
   action dropped(e: DragEvent)
-    got = e.files.join(" ")
+    got = e.files.map(f => \`\${f.path}|\${f.name}|\${f.type}|\${f.size}|\${match f.width { case some(n) => \`\${n}\`, case none => "-" }}|\${match f.height { case some(n) => \`\${n}\`, case none => "-" }}|\${match f.duration { case some(n) => \`\${n}\`, case none => "-" }}\`).join(" ")
   action pastedIn(e: ClipboardEvent)
     if e.files.length > 0
-      pasted = e.files.join(" ")
+      pasted = e.files.map(f => \`\${f.path}|\${f.name}|\${f.type}|\${f.size}|\${match f.width { case some(n) => \`\${n}\`, case none => "-" }}|\${match f.height { case some(n) => \`\${n}\`, case none => "-" }}|\${match f.duration { case some(n) => \`\${n}\`, case none => "-" }}\`).join(" ")
       preventDefault()
   view
     column
@@ -74,7 +74,10 @@ test('a column hears a file drag over its textarea, its drop and a paste of file
     // Dropped on the textarea: the column's, a file of no declared type and a folder; no path text, and no dragleave.
     await browser.tap('composer', { drop: [resolve(files, 'notes.xyz'), resolve(files, 'folder')] });
     await browser.clock('settle');
-    expect(await slots()).toMatchObject({ over: true, enters: 2, leaves: 1, got: 'doc:/1/notes.xyz doc:/2/folder' });
+    expect(await slots()).toMatchObject({
+      over: true, enters: 2, leaves: 1,
+      got: 'doc:/1/notes.xyz|notes.xyz|application/octet-stream|19|-|-|- doc:/2/folder|folder||0|-|-|-',
+    });
     // The next drag enters afresh: the drop ended the last one.
     await browser.tap('column', { dragenter: [resolve(files, 'notes.xyz')] });
     expect(await slots()).toMatchObject({ enters: 3, leaves: 1 });
@@ -82,10 +85,17 @@ test('a column hears a file drag over its textarea, its drop and a paste of file
     expect(await browser.carrier.evaluate('document.querySelector("[data-testid=composer]").value')).toBe('');
     // A paste of an image's data: one file, the field's own paste prevented; a paste of text alone is the field's.
     await browser.type('composer', { clipboard: 'paste', text: '', image: resolve(files, 'shot.png') });
-    expect((await slots()).pasted).toBe('doc:/3/image.png');
+    expect((await slots()).pasted).toBe('doc:/3/image.png|image.png|image/png|8|-|-|-');
+    // A drop and a file paste of the same file carry the same name, type, size and media fields.
+    await browser.tap('column', { drop: [resolve(files, 'shot.png')] });
+    await browser.clock('settle');
+    await browser.type('composer', { clipboard: 'paste', text: '', files: [resolve(files, 'shot.png')] });
+    const afterSame = await slots();
+    expect(afterSame.got.split('|').slice(1)).toEqual(afterSame.pasted.split('|').slice(1));
+    expect(afterSame.pasted).toBe('doc:/5/shot.png|shot.png|image/png|8|-|-|-');
     await browser.type('composer', { clipboard: 'paste', text: 'hello' });
     expect(await browser.carrier.evaluate('document.querySelector("[data-testid=composer]").value')).toBe('hello');
-    expect((await slots()).pasted).toBe('doc:/3/image.png');
+    expect((await slots()).pasted).toBe('doc:/5/shot.png|shot.png|image/png|8|-|-|-');
     // A reload is a new document with no gesture held: a contact down and a file drag over the page end with the old
     // one, so the next press goes down and the next drag of the same file enters.
     await browser.tap('column', { down: true });
@@ -95,7 +105,7 @@ test('a column hears a file drag over its textarea, its drop and a paste of file
     await browser.pointer('up');
     await browser.tap('column', { drop: [resolve(files, 'notes.xyz')] });
     await browser.clock('settle');
-    expect(await slots()).toMatchObject({ enters: 1, got: 'doc:/1/notes.xyz' });
+    expect(await slots()).toMatchObject({ enters: 1, got: 'doc:/1/notes.xyz|notes.xyz|application/octet-stream|19|-|-|-' });
   } finally {
     await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true });
   }

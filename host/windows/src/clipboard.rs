@@ -543,7 +543,7 @@ pub(crate) mod tests {
   state received = ""
   action pasted(e: ClipboardEvent)
     if e.files.length > 0
-      received = e.files.join("")
+      received = e.files.map(f => f.path).join("")
       if e.text != ""
         preventDefault()
   view

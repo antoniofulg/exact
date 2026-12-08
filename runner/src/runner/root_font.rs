@@ -120,6 +120,12 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
+    /// Whether [`Self::set_root_font_size`] takes `px`: it, and under the app's percentage the
+    /// share it makes, are finite and positive as the kernel stores them.
+    pub fn root_font_size_fits(&self, px: f64) -> bool {
+        fits(px) && fits(self.root_font.app.map_or(px, |app| app.px(px)))
+    }
+
     /// Set the host's root font size and commit what it moves, in one
     /// commit; the same size again commits nothing, and so does any size
     /// while the app's `setRootFontSize(px)` stands (it is kept for when the
@@ -131,7 +137,7 @@ impl<D: DataSource> Runner<D> {
             Some(app) => app.px(px),
             None => px,
         };
-        if !fits(px) || !fits(root) {
+        if !self.root_font_size_fits(px) {
             self.log(format!(
                 "root font size {} refused",
                 exact_num::Shortest(px)

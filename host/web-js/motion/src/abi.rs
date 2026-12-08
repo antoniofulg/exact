@@ -52,15 +52,23 @@ pub extern "C" fn m_transitions(node: f64, len: u32) -> u32 {
 }
 
 /// A bound `translate`, the input's `len` bytes of CSS text, as its lengths
-/// and its percentages of the box in the scratch: 1 when it is one, else 0.
+/// (resolving `rem` against `root_px`) and its percentages of the box in the
+/// scratch: 2 when valid and reading a non-zero `rem` term on x or y, 1 when
+/// valid without `rem`, else 0.
 #[no_mangle]
-pub extern "C" fn m_translate(len: u32) -> u32 {
+pub extern "C" fn m_translate(len: u32, root_px: f64) -> u32 {
     let text = unsafe { String::from_utf8_lossy(&IO[..len as usize]).into_owned() };
-    let Some(v) = exact_motion::length::translate(&text, true) else {
+    let root = (root_px.is_finite() && root_px > 0.0).then_some(root_px);
+    let Some((v, reads_rem)) = exact_motion::length::translate_with_root_info(&text, true, root)
+    else {
         return 0;
     };
     unsafe { SCRATCH = [v.x, v.y, v.z, v.w] };
-    1
+    if reads_rem {
+        2
+    } else {
+        1
+    }
 }
 
 /// Parse CSS scale into x and y factors in the scratch.

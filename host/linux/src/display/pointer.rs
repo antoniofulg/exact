@@ -1,16 +1,64 @@
 //! The display loop's input dispatch, testable without a DRM master.
 use crate::input::InputEvent;
-use exact_painted::web_engine::pointer::MOVE;
-use exact_painted::Presenter;
+use exact_painted::{
+    presenter::{secondary_pointer, PointerKind},
+    web_engine::pointer::MOVE,
+    Presenter,
+};
 use exact_runner::DataSource;
 use std::time::{Duration, SystemTime};
 
-pub(super) struct Pointer {
+const MAX_DEVICES: usize = 64;
+const MAX_POSITIONS: usize = 32;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Owner {
+    /// Primary mouse button (`BTN_LEFT`): `None` for relative mice, touchpads,
+    /// KVM absolute mice and VNC; `Some(id)` for a hybrid `Absolute::Screen` device.
+    Mouse(Option<u32>),
+    /// `BTN_TOUCH` on evdev device `id` with its active `PointerKind`.
+    Touch(u32, PointerKind),
+}
+
+#[derive(Clone, Copy)]
+struct Click {
+    device: Option<u32>,
+    time: SystemTime,
     position: (f32, f32),
-    previous: Option<(SystemTime, (f32, f32), u32)>,
-    /// The buttons down, a finger as the primary one: a move while any is down is a drag, not a
-    /// hover.
-    held: u32,
+    count: u32,
+}
+
+#[derive(Clone, Copy)]
+struct AuxPress {
+    device: Option<u32>,
+    buttons: u32,
+}
+
+impl Click {
+    fn near(&self, (x, y): (f32, f32)) -> bool {
+        (self.position.0 - x).abs() <= 5. && (self.position.1 - y).abs() <= 5.
+    }
+}
+
+pub(super) struct Pointer {
+    /// Current logical position for mouse input (`dev == None`: relative mice,
+    /// touchpads, KVM absolute mice and VNC).
+    position: (f32, f32),
+    previous: Option<Click>,
+    /// Held primary button for the shared mouse.
+    mouse_down: bool,
+    /// Auxiliary buttons share one presenter contact. One device owns its chord.
+    aux: Option<AuxPress>,
+    /// Held `BTN_LEFT` hybrid screen devices (`dev == Some(id)`).
+    mouse_devices: Vec<u32>,
+    /// Held evdev `BTN_TOUCH` devices: `(device_id, pointer_kind)`.
+    touches: Vec<(u32, PointerKind)>,
+    /// Active primary owner in the presenter.
+    owner: Option<Owner>,
+    /// Latest logical position for each `Some(device_id)` screen device.
+    device_at: Vec<(u32, (f32, f32))>,
+    /// The device and tool that last moved or placed the visible pointer.
+    cursor: (Option<u32>, PointerKind),
 }
 
 impl Pointer {
@@ -18,28 +66,133 @@ impl Pointer {
         Self {
             position,
             previous: None,
-            held: 0,
+            mouse_down: false,
+            aux: None,
+            mouse_devices: Vec::new(),
+            touches: Vec::new(),
+            owner: None,
+            device_at: Vec::new(),
+            cursor: (None, PointerKind::Mouse),
         }
+    }
+
+    /// True when the mouse (`dev == None`) owns the active drag or is free to hover/drag aux buttons.
+    fn mouse_active(&self) -> bool {
+        self.owner == Some(Owner::Mouse(None))
+            || (self.owner.is_none()
+                && !self.mouse_down
+                && self.aux.is_none_or(|press| press.device.is_none()))
+    }
+
+    fn aux_active(&self, device: Option<u32>) -> bool {
+        self.aux.is_some_and(|press| press.device == device)
+    }
+
+    fn place<D: DataSource>(
+        &mut self,
+        p: &mut Presenter<D>,
+        device: Option<u32>,
+        kind: PointerKind,
+        pos: (f32, f32),
+    ) -> bool {
+        p.set_pointer_kind(kind);
+        p.set_pointer(Some(pos));
+        let cursor = (device, kind);
+        std::mem::replace(&mut self.cursor, cursor) != cursor
+    }
+
+    fn device_pos(&self, id: u32) -> Option<(f32, f32)> {
+        self.device_at
+            .iter()
+            .find(|(d, _)| *d == id)
+            .map(|(_, p)| *p)
+    }
+
+    fn position_for(&self, device: Option<u32>) -> (f32, f32) {
+        device
+            .and_then(|id| self.device_pos(id))
+            .unwrap_or(self.position)
+    }
+
+    fn note_device(&mut self, id: u32, pos: (f32, f32)) -> Option<(f32, f32)> {
+        if let Some((_, at)) = self.device_at.iter_mut().find(|(d, _)| *d == id) {
+            return Some(std::mem::replace(at, pos));
+        }
+        if self.device_at.len() >= MAX_POSITIONS {
+            self.device_at.remove(0);
+        }
+        self.device_at.push((id, pos));
+        None
     }
 
     // The standalone evdev and VNC display has no window toolkit. Use GtkSettings'
     // default multi-click distance (logical pixels) and interval (milliseconds).
-    fn moved(&mut self) {
-        self.previous = self.previous.filter(|(_, (x, y), _)| {
-            (self.position.0 - x).abs() <= 5. && (self.position.1 - y).abs() <= 5.
-        });
+    fn moved_at(&mut self, dev: Option<u32>, pos: (f32, f32)) {
+        self.previous = self
+            .previous
+            .filter(|click| click.device != dev || click.near(pos));
     }
 
-    fn clicks(&mut self, at: SystemTime) -> u32 {
+    fn clicks(&mut self, dev: Option<u32>, pos: (f32, f32), at: SystemTime) -> u32 {
         let count = self
             .previous
-            .filter(|(last, _, _)| {
-                at.duration_since(*last)
-                    .is_ok_and(|d| d <= Duration::from_millis(400))
+            .filter(|click| {
+                click.device == dev
+                    && click.near(pos)
+                    && at
+                        .duration_since(click.time)
+                        .is_ok_and(|dt| dt <= Duration::from_millis(400))
             })
-            .map_or(1, |(_, _, n)| n % 3 + 1);
-        self.previous = Some((at, self.position, count));
+            .map_or(1, |click| click.count.saturating_add(1));
+        self.previous = Some(Click {
+            device: dev,
+            time: at,
+            position: pos,
+            count,
+        });
         count
+    }
+
+    fn any_primary_down(&self) -> bool {
+        self.mouse_down || !self.mouse_devices.is_empty() || !self.touches.is_empty()
+    }
+
+    fn has_kind_down(&self, kind: PointerKind) -> bool {
+        self.touches.iter().any(|&(_, k)| k == kind)
+            || (kind == PointerKind::Mouse && (self.mouse_down || !self.mouse_devices.is_empty()))
+    }
+
+    fn held_touch(&self, id: u32) -> Option<PointerKind> {
+        self.touches
+            .iter()
+            .find(|&&(device, _)| device == id)
+            .map(|&(_, kind)| kind)
+    }
+
+    fn sync_holds<D: DataSource>(&self, p: &mut Presenter<D>) {
+        let held = match self.owner {
+            Some(Owner::Touch(id, _)) => Some(u64::from(id)),
+            _ => None,
+        };
+        let down: Vec<_> = self
+            .touches
+            .iter()
+            .map(|&(id, kind)| (u64::from(id), kind))
+            .collect();
+        p.set_window_contacts(&down, held);
+        p.set_touching(self.any_primary_down());
+    }
+
+    fn reset<D: DataSource>(&mut self, p: &mut Presenter<D>) {
+        self.owner = None;
+        self.mouse_down = false;
+        self.aux = None;
+        self.mouse_devices.clear();
+        self.touches.clear();
+        self.device_at.clear();
+        self.cursor = (None, PointerKind::Mouse);
+        p.set_window_contacts(&[], None);
+        p.set_touching(false);
     }
 }
 
@@ -53,30 +206,20 @@ pub(super) fn dispatch<D: DataSource>(
     now_ms: f64,
 ) -> Result<(), String> {
     let act = match event {
-        InputEvent::Motion(..) | InputEvent::Absolute(..) => mouse.held != 0,
+        InputEvent::Motion(..) | InputEvent::Absolute(_, _, None) => {
+            (mouse.mouse_down || mouse.aux_active(None)) && mouse.mouse_active()
+        }
+        InputEvent::Absolute(_, _, Some((id, _))) => {
+            mouse.held_touch(id).is_some()
+                || mouse.owner == Some(Owner::Mouse(Some(id)))
+                || mouse.aux_active(Some(id))
+        }
         InputEvent::Pad { .. } | InputEvent::Cancel => false,
         _ => true,
     };
-    // Each button is held from a down the presenter takes until its release; a cancel, or a
-    // release the presenter refuses, which ends every capture, lets them all go
-    let (pressed, released) = match event {
-        InputEvent::MouseDown(_) | InputEvent::TouchDown => (1, 0),
-        InputEvent::Aux(bit, true) => (bit, 0),
-        InputEvent::ButtonUp => (0, 1),
-        InputEvent::Aux(bit, false) => (0, bit),
-        InputEvent::Cancel => (0, u32::MAX),
-        _ => (0, 0),
-    };
-    mouse.held &= !released;
-    let delivered = p.person_if(now_ms, act, |p| {
+    p.person_if(now_ms, act, |p| {
         deliver(p, mouse, viewport, scale, event, now_ms)
-    });
-    match &delivered {
-        Ok(()) => mouse.held |= pressed,
-        Err(_) if released != 0 => mouse.held = 0,
-        Err(_) => {}
-    }
-    delivered
+    })
 }
 
 fn deliver<D: DataSource>(
@@ -95,7 +238,11 @@ fn deliver<D: DataSource>(
         // An uncertified physical release must end capture without executing
         // a drop. Refusing its coordinates must not strand a hold or item pin.
         mouse.previous = None;
-        if matches!(event, InputEvent::ButtonUp | InputEvent::Aux(_, false)) {
+        if matches!(
+            event,
+            InputEvent::ButtonUp(_) | InputEvent::TouchUp(_) | InputEvent::Aux(_, false, _)
+        ) {
+            mouse.reset(p);
             p.pointer_lost(now_ms)?;
         }
         return Err("pointer mapping does not match the acknowledged surface".into());
@@ -103,58 +250,193 @@ fn deliver<D: DataSource>(
     if to_frame(p, mouse, &event) {
         return Ok(());
     }
-    let pointer = &mut mouse.position;
     match event {
         InputEvent::Motion(dx, dy) => {
-            pointer.0 = (pointer.0 + dx / scale).clamp(0., viewport.0 - 1.);
-            pointer.1 = (pointer.1 + dy / scale).clamp(0., viewport.1 - 1.);
-            p.set_pointer(Some(*pointer));
-            // A canvas sees the device's motion, unbounded by the screen edge.
-            p.raw_motion(dx / scale, dy / scale);
-            p.web_pointer(MOVE, pointer.0, pointer.1, 0, 0);
-            p.pointer_move(pointer.0, pointer.1, now_ms)?;
-            mouse.moved();
-        }
-        InputEvent::Absolute(fx, fy) => {
-            let previous = *pointer;
-            if let Some(fx) = fx {
-                pointer.0 = (fx * viewport.0).clamp(0., viewport.0 - 1.);
-            }
-            if let Some(fy) = fy {
-                pointer.1 = (fy * viewport.1).clamp(0., viewport.1 - 1.);
-            }
-            p.set_pointer(Some(*pointer));
-            if *pointer != previous {
-                p.web_pointer(MOVE, pointer.0, pointer.1, 0, 0);
-                p.pointer_move(pointer.0, pointer.1, now_ms)?;
-                mouse.moved();
+            mouse.position.0 = (mouse.position.0 + dx / scale).clamp(0., viewport.0 - 1.);
+            mouse.position.1 = (mouse.position.1 + dy / scale).clamp(0., viewport.1 - 1.);
+            mouse.moved_at(None, mouse.position);
+            if mouse.mouse_active() {
+                mouse.place(p, None, PointerKind::Mouse, mouse.position);
+                // A canvas sees the device's motion, unbounded by the screen edge.
+                p.raw_motion(dx / scale, dy / scale);
+                p.web_pointer(MOVE, mouse.position.0, mouse.position.1, 0, 0);
+                p.pointer_move(mouse.position.0, mouse.position.1, now_ms)?;
             }
         }
-        InputEvent::MouseDown(at) => {
-            let (x, y) = *pointer;
-            p.pointer_down_with_clicks(x, y, now_ms, mouse.clicks(at))?;
+        InputEvent::Absolute(fx, fy, None) => {
+            let previous = mouse.position;
+            let next = (
+                fx.map_or(previous.0, |v| (v * viewport.0).clamp(0., viewport.0 - 1.)),
+                fy.map_or(previous.1, |v| (v * viewport.1).clamp(0., viewport.1 - 1.)),
+            );
+            mouse.position = next;
+            if next != previous {
+                mouse.moved_at(None, next);
+            }
+            if mouse.mouse_active()
+                && (mouse.place(p, None, PointerKind::Mouse, next) || next != previous)
+            {
+                p.web_pointer(MOVE, next.0, next.1, 0, 0);
+                p.pointer_move(next.0, next.1, now_ms)?;
+            }
         }
-        InputEvent::TouchDown => {
+        InputEvent::Absolute(fx, fy, Some((id, tool))) => {
+            let base = mouse.device_pos(id).unwrap_or(mouse.position);
+            let next = (
+                fx.map_or(base.0, |v| (v * viewport.0).clamp(0., viewport.0 - 1.)),
+                fy.map_or(base.1, |v| (v * viewport.1).clamp(0., viewport.1 - 1.)),
+            );
+            let previous = mouse.note_device(id, next);
+            mouse.moved_at(Some(id), next);
+            let kind = match mouse.owner {
+                Some(Owner::Touch(own, kind)) if own == id => Some(kind),
+                Some(Owner::Mouse(Some(own))) if own == id => Some(PointerKind::Mouse),
+                None if mouse.aux_active(Some(id)) => Some(PointerKind::Mouse),
+                None if mouse.aux.is_none()
+                    && mouse.held_touch(id).is_none()
+                    && !mouse.mouse_devices.contains(&id) =>
+                {
+                    tool.filter(|kind| *kind != PointerKind::Touch)
+                }
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                if mouse.place(p, Some(id), kind, next) || previous != Some(next) {
+                    p.web_pointer(MOVE, next.0, next.1, 0, 0);
+                    p.pointer_move(next.0, next.1, now_ms)?;
+                }
+            } else if let Some(kind) = mouse.held_touch(id).filter(|_| previous != Some(next)) {
+                secondary_pointer(p, id as i32, 2, next.0, next.1, kind, now_ms);
+            }
+        }
+        InputEvent::MouseDown(at, dev) => {
+            let pos = mouse.position_for(dev);
+            if let Some(id) = dev {
+                if !mouse.mouse_devices.contains(&id) {
+                    if mouse.mouse_devices.len() == MAX_DEVICES {
+                        return Err("too many held mouse devices".into());
+                    }
+                    mouse.mouse_devices.push(id);
+                }
+                mouse.note_device(id, pos);
+            } else {
+                mouse.mouse_down = true;
+            }
+            mouse.owner = Some(Owner::Mouse(dev));
+            mouse.sync_holds(p);
+            mouse.place(p, dev, PointerKind::Mouse, pos);
+            let clicks = mouse.clicks(dev, pos, at);
+            p.pointer_down_with_clicks(pos.0, pos.1, now_ms, clicks)?;
+        }
+        InputEvent::TouchDown(id, tool) => {
+            if mouse.touches.len() == MAX_DEVICES && mouse.held_touch(id).is_none() {
+                return Err("too many held touch devices".into());
+            }
+            let kind = tool.unwrap_or(PointerKind::Touch);
+            let pos = mouse.device_pos(id).unwrap_or(mouse.position);
+            mouse.note_device(id, pos);
             mouse.previous = None;
-            p.pointer_down(pointer.0, pointer.1, now_ms)?;
+            let secondary = kind != PointerKind::Mouse
+                && mouse
+                    .touches
+                    .iter()
+                    .any(|&(held, k)| held != id && k == kind);
+            if !secondary {
+                mouse.owner = Some(Owner::Touch(id, kind));
+            }
+            if let Some(entry) = mouse.touches.iter_mut().find(|(device, _)| *device == id) {
+                entry.1 = kind;
+            } else {
+                mouse.touches.push((id, kind));
+            }
+            mouse.sync_holds(p);
+            if secondary {
+                secondary_pointer(p, id as i32, 0, pos.0, pos.1, kind, now_ms);
+            } else {
+                mouse.place(p, Some(id), kind, pos);
+                p.pointer_down_device(pos, now_ms, tool)?;
+            }
         }
-        InputEvent::ButtonUp => {
-            p.pointer_up(pointer.0, pointer.1, now_ms)?;
+        InputEvent::ButtonUp(dev) => {
+            if let Some(id) = dev {
+                mouse.mouse_devices.retain(|&d| d != id);
+            } else {
+                mouse.mouse_down = false;
+            }
+            let pos = mouse.position_for(dev);
+            if mouse.owner == Some(Owner::Mouse(dev)) {
+                mouse.owner = None;
+                p.set_pointer_kind(PointerKind::Mouse);
+                let result = p.pointer_up(pos.0, pos.1, now_ms);
+                mouse.sync_holds(p);
+                return result.map(drop);
+            }
+            if !mouse.has_kind_down(PointerKind::Mouse) {
+                p.device_released(PointerKind::Mouse);
+            }
+            mouse.sync_holds(p);
         }
-        InputEvent::Aux(bit, down) => {
+        InputEvent::TouchUp(id) => {
+            let pos = mouse.device_pos(id).unwrap_or(mouse.position);
+            let lifted = mouse
+                .touches
+                .iter()
+                .position(|&(d, _)| d == id)
+                .map(|i| mouse.touches.remove(i).1);
+            if matches!(mouse.owner, Some(Owner::Touch(own, _)) if own == id) {
+                let Some(Owner::Touch(_, kind)) = mouse.owner.take() else {
+                    unreachable!();
+                };
+                p.set_pointer_kind(kind);
+                let result = p.pointer_up(pos.0, pos.1, now_ms);
+                mouse.sync_holds(p);
+                return result.map(drop);
+            }
+            if let Some(kind) = lifted {
+                secondary_pointer(p, id as i32, 1, pos.0, pos.1, kind, now_ms);
+                if !mouse.has_kind_down(kind) {
+                    p.device_released(kind);
+                }
+            }
+            mouse.sync_holds(p);
+        }
+        InputEvent::Aux(bit, down, device) => {
+            let mut press = match mouse.aux {
+                Some(press) if press.device == device => press,
+                None if down => AuxPress { device, buttons: 0 },
+                _ => return Ok(()),
+            };
+            if (press.buttons & bit != 0) == down {
+                return Ok(());
+            }
             mouse.previous = None;
-            let released = p.pointer_aux(bit, down, pointer.0, pointer.1, now_ms);
-            if bit == 2 && released && mouse.held == 0 {
-                p.context_menu_at_point(*pointer);
+            let pos = mouse.position_for(device);
+            p.set_pointer_kind(PointerKind::Mouse);
+            let released = p.pointer_aux(bit, down, pos.0, pos.1, now_ms);
+            press.buttons = if down {
+                press.buttons | bit
+            } else {
+                press.buttons & !bit
+            };
+            mouse.aux = (press.buttons != 0).then_some(press);
+            if bit == 2
+                && released
+                && mouse.aux.is_none()
+                && !mouse.mouse_down
+                && mouse.mouse_devices.is_empty()
+            {
+                p.context_menu_at_point(pos);
             }
         }
         InputEvent::Cancel => {
             mouse.previous = None;
+            mouse.reset(p);
             p.pointer_lost(now_ms)?;
         }
-        InputEvent::Wheel(dx, dy) => {
+        InputEvent::Wheel(dx, dy, device) => {
             mouse.previous = None;
-            p.wheel_at(pointer.0, pointer.1, dx, dy);
+            let pos = mouse.position_for(device);
+            p.wheel_at(pos.0, pos.1, dx, dy);
         }
         // The report's own time, as the read converted it.
         InputEvent::Pad {
@@ -191,24 +473,40 @@ fn deliver<D: DataSource>(
 /// and the presenter is not to hear it. A move goes to both.
 fn to_frame<D: DataSource>(p: &mut Presenter<D>, mouse: &mut Pointer, event: &InputEvent) -> bool {
     use exact_painted::web_engine::pointer;
-    let (x, y) = mouse.position;
     match *event {
-        InputEvent::MouseDown(at) => {
+        InputEvent::MouseDown(at, dev) => {
+            let (x, y) = mouse.position_for(dev);
             // The press is counted where it lands: a page's press counts it again.
             let previous = mouse.previous;
-            let took = p.web_pointer(pointer::DOWN, x, y, 1, mouse.clicks(at));
+            let took = p.web_pointer(pointer::DOWN, x, y, 1, mouse.clicks(dev, (x, y), at));
             if !took {
                 mouse.previous = previous;
             }
             took
         }
-        InputEvent::TouchDown => p.web_pointer(pointer::DOWN, x, y, 1, 1),
-        InputEvent::ButtonUp => p.web_pointer(pointer::UP, x, y, 1, 0),
-        InputEvent::Aux(bit @ (2 | 4), down) => {
+        InputEvent::TouchDown(id, _) => {
+            let (x, y) = mouse.position_for(Some(id));
+            p.web_pointer(pointer::DOWN, x, y, 1, 1)
+        }
+        InputEvent::ButtonUp(dev)
+            if dev.map_or(!mouse.mouse_down, |id| !mouse.mouse_devices.contains(&id)) =>
+        {
+            let (x, y) = mouse.position_for(dev);
+            p.web_pointer(pointer::UP, x, y, 1, 0)
+        }
+        InputEvent::TouchUp(id) if mouse.held_touch(id).is_none() => {
+            let (x, y) = mouse.position_for(Some(id));
+            p.web_pointer(pointer::UP, x, y, 1, 0)
+        }
+        InputEvent::Aux(bit @ (2 | 4), down, dev) if down || !mouse.aux_active(dev) => {
+            let (x, y) = mouse.position_for(dev);
             let kind = if down { pointer::DOWN } else { pointer::UP };
             p.web_pointer(kind, x, y, if bit == 2 { 3 } else { 2 }, 1)
         }
-        InputEvent::Wheel(dx, dy) => p.web_wheel(x, y, dx, dy),
+        InputEvent::Wheel(dx, dy, dev) => {
+            let (x, y) = mouse.position_for(dev);
+            p.web_wheel(x, y, dx, dy)
+        }
         InputEvent::Key {
             code, shift, down, ..
         } => crate::input::key(code, shift).is_some_and(|(code, key)| p.web_key(code, key, down)),
@@ -324,10 +622,18 @@ mod tests {
             (240, "Hello world. More words."),
             (800, ""),
         ] {
-            let down = InputEvent::MouseDown(std::time::UNIX_EPOCH + Duration::from_millis(ms));
+            let down =
+                InputEvent::MouseDown(std::time::UNIX_EPOCH + Duration::from_millis(ms), None);
             // Several old evdev reports can arrive in one display turn.
             dispatch(&mut p, &mut at, (viewport, 1.), down, 1000.).unwrap();
-            dispatch(&mut p, &mut at, (viewport, 1.), InputEvent::ButtonUp, 1000.).unwrap();
+            dispatch(
+                &mut p,
+                &mut at,
+                (viewport, 1.),
+                InputEvent::ButtonUp(None),
+                1000.,
+            )
+            .unwrap();
             assert_eq!(count(&p), format!("Selection: {selected}"));
             if !selected.is_empty() {
                 for (code, key, down) in [
@@ -349,17 +655,17 @@ mod tests {
         for event in [
             InputEvent::Motion(20., 0.),
             InputEvent::Motion(-20., 0.),
-            InputEvent::MouseDown(std::time::UNIX_EPOCH + Duration::from_millis(850)),
-            InputEvent::ButtonUp,
+            InputEvent::MouseDown(std::time::UNIX_EPOCH + Duration::from_millis(850), None),
+            InputEvent::ButtonUp(None),
         ] {
             dispatch(&mut p, &mut at, (viewport, 1.), event, 1000.).unwrap();
         }
         assert_eq!(count(&p), "Selection: ");
         // Extend the double-click by whole words as the held pointer crosses a soft wrap.
         for event in [
-            InputEvent::MouseDown(std::time::UNIX_EPOCH + Duration::from_millis(900)),
+            InputEvent::MouseDown(std::time::UNIX_EPOCH + Duration::from_millis(900), None),
             InputEvent::Motion(next_word.0 - point.0, next_word.1 - point.1),
-            InputEvent::ButtonUp,
+            InputEvent::ButtonUp(None),
         ] {
             dispatch(&mut p, &mut at, (viewport, 1.), event, 1000.).unwrap();
         }
@@ -416,7 +722,10 @@ component App
         };
         let mut at = Pointer::new((20., 40.));
         let ways = [
-            vec![InputEvent::Aux(8, true), InputEvent::Aux(8, false)],
+            vec![
+                InputEvent::Aux(8, true, None),
+                InputEvent::Aux(8, false, None),
+            ],
             vec![
                 key(56, true),
                 key(105, true),
@@ -445,7 +754,7 @@ component App
                 p,
                 &mut at,
                 ((400., 500.), 1.),
-                InputEvent::Aux(16, down),
+                InputEvent::Aux(16, down, None),
                 30.,
             )
             .unwrap();
@@ -486,11 +795,11 @@ component App
             &mut p,
             &mut at,
             view,
-            InputEvent::MouseDown(std::time::SystemTime::now()),
+            InputEvent::MouseDown(std::time::SystemTime::now(), None),
             0.,
         )
         .unwrap();
-        dispatch(&mut p, &mut at, view, InputEvent::ButtonUp, 0.).unwrap();
+        dispatch(&mut p, &mut at, view, InputEvent::ButtonUp(None), 0.).unwrap();
         calls.take();
         // Control+A, then Shift+Tab (evdev's 29, 30, 42 and 15).
         for (code, shift, down) in [
@@ -569,7 +878,7 @@ component App
             &mut p,
             &mut at,
             view,
-            InputEvent::MouseDown(std::time::SystemTime::now()),
+            InputEvent::MouseDown(std::time::SystemTime::now(), None),
             0.,
         )
         .unwrap();
@@ -626,9 +935,9 @@ component App
             let mut p = fixture();
             let mut at = Pointer::new((20., 40.));
             for (time, event) in [
-                (0., InputEvent::MouseDown(std::time::UNIX_EPOCH)),
+                (0., InputEvent::MouseDown(std::time::UNIX_EPOCH, None)),
                 (10., InputEvent::Motion(20., 0.)), // scale2: recognition at30
-                (30., InputEvent::Absolute(Some(0.275), None)), // logical110
+                (30., InputEvent::Absolute(Some(0.275), None, None)), // logical110
             ] {
                 dispatch(&mut p, &mut at, ((400., 500.), 2.), event, time).unwrap();
             }
@@ -640,7 +949,7 @@ component App
                 &mut p,
                 &mut at,
                 ((400., 500.), 2.),
-                InputEvent::ButtonUp,
+                InputEvent::ButtonUp(None),
                 50.,
             )
             .unwrap();
@@ -662,11 +971,15 @@ component App
             let mut send = |p: &mut Presenter<()>, event, time| {
                 dispatch(p, &mut at, ((400., 500.), 2.), event, time).unwrap()
             };
-            send(&mut p, InputEvent::MouseDown(std::time::UNIX_EPOCH), 0.);
+            send(
+                &mut p,
+                InputEvent::MouseDown(std::time::UNIX_EPOCH, None),
+                0.,
+            );
             send(&mut p, abandon, 10.);
             let result = p.reload(&next.encode(), ()).unwrap();
             assert_eq!(result == ReloadResult::Held("pointer"), held);
-            send(&mut p, InputEvent::ButtonUp, 20.);
+            send(&mut p, InputEvent::ButtonUp(None), 20.);
             p.run_commands(|| ());
             assert_eq!(p.replacement_pending(), None);
         }
@@ -682,7 +995,7 @@ component App
         let b_pixels = b.pixels().data().to_vec();
         assert!(p.resize(800., 1000.).is_none());
         let mut at = Pointer::new((20., 40.));
-        let absolute = InputEvent::Absolute(Some(0.25), Some(0.5));
+        let absolute = InputEvent::Absolute(Some(0.25), Some(0.5), None);
         assert!(dispatch(&mut p, &mut at, ((800., 1000.), 1.), absolute, 1.).is_err());
         assert_eq!(
             at.position,
@@ -733,7 +1046,7 @@ component App
             &mut p,
             &mut at,
             ((400., 500.), 1.),
-            InputEvent::MouseDown(std::time::UNIX_EPOCH),
+            InputEvent::MouseDown(std::time::UNIX_EPOCH, None),
             2.,
         )
         .is_err());
@@ -761,7 +1074,7 @@ component App
             assert!(p.resize(800., 1000.).is_none());
             let mut at = Pointer::new((20., 40.));
             for (time, event) in [
-                (1., InputEvent::MouseDown(std::time::UNIX_EPOCH)),
+                (1., InputEvent::MouseDown(std::time::UNIX_EPOCH, None)),
                 (10., InputEvent::Motion(20., 0.)),
                 (20., InputEvent::Motion(70., 0.)),
             ] {
@@ -773,9 +1086,14 @@ component App
             );
             assert!(p.contact_position().is_some());
             let certified_position = at.position;
-            assert!(
-                dispatch(&mut p, &mut at, (extent, scale), InputEvent::ButtonUp, 30.,).is_err()
-            );
+            assert!(dispatch(
+                &mut p,
+                &mut at,
+                (extent, scale),
+                InputEvent::ButtonUp(None),
+                30.,
+            )
+            .is_err());
             assert_eq!(
                 at.position, certified_position,
                 "refusal never guesses new coordinates"
@@ -826,9 +1144,9 @@ component App
             .0;
             let mut at = Pointer::new((200., 340.));
             for (time, event) in [
-                (0., InputEvent::MouseDown(std::time::UNIX_EPOCH)),
+                (0., InputEvent::MouseDown(std::time::UNIX_EPOCH, None)),
                 (10., InputEvent::Motion(0., -20.)), // scale2 -> recognition y330
-                (30., InputEvent::Absolute(None, Some(0.42))), // y210 -> height300
+                (30., InputEvent::Absolute(None, Some(0.42), None)), // y210 -> height300
             ] {
                 dispatch(&mut p, &mut at, ((400., 500.), 2.), event, time).unwrap();
             }
@@ -848,7 +1166,7 @@ component App
                     &mut p,
                     &mut at,
                     ((400., 500.), 2.),
-                    InputEvent::ButtonUp,
+                    InputEvent::ButtonUp(None),
                     time,
                 )
                 .unwrap();
@@ -910,7 +1228,7 @@ component App
             &mut p,
             &mut at,
             ((400., 300.), 1.),
-            InputEvent::Aux(2, false),
+            InputEvent::Aux(2, false, None),
             1.,
         )
         .unwrap();
@@ -922,7 +1240,7 @@ component App
             &mut p,
             &mut at,
             ((400., 300.), 1.),
-            InputEvent::Aux(2, true),
+            InputEvent::Aux(2, true, None),
             2.,
         )
         .unwrap();
@@ -931,7 +1249,7 @@ component App
             &mut p,
             &mut at,
             ((400., 300.), 1.),
-            InputEvent::Aux(2, false),
+            InputEvent::Aux(2, false, None),
             3.,
         )
         .unwrap();
@@ -994,14 +1312,14 @@ component App
 
         // The middle button's click, a release with the primary button held,
         // and one after Escape ended the press open none.
-        let primary = InputEvent::MouseDown(std::time::UNIX_EPOCH);
+        let primary = InputEvent::MouseDown(std::time::UNIX_EPOCH, None);
         for (first, between, after) in [
             (4, None, None),
-            (2, Some(primary), Some(InputEvent::ButtonUp)),
+            (2, Some(primary), Some(InputEvent::ButtonUp(None))),
             (2, Some(press(1)), None),
         ] {
-            let down = Some(InputEvent::Aux(first, true));
-            let up = Some(InputEvent::Aux(first, false));
+            let down = Some(InputEvent::Aux(first, true, None));
+            let up = Some(InputEvent::Aux(first, false, None));
             for event in [down, between, up, after].into_iter().flatten() {
                 dispatch(&mut p, &mut at, ((400., 300.), 1.), event, 40.).unwrap();
             }
@@ -1010,3 +1328,7 @@ component App
         }
     }
 }
+
+#[cfg(test)]
+#[path = "pointer_device_tests.rs"]
+mod device_tests;

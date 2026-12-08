@@ -35,5 +35,46 @@ final class NativeButtonsTVOSTests: XCTestCase {
         XCTAssertTrue(p.focusReturn === p.controls.controls[3])
         XCTAssertTrue(guide.preferredFocusEnvironments.first === p.controls.controls[3], "the batch immediately retargets the guide to the replacement native owner")
     }
+
+    /// Any two-argument `focus(id, preventScroll=…)` call (including explicit `false`)
+    /// is refused by arity on tvOS before queuing or delivering focus (expo/exact#2782).
+    func testFocusWithPreventScrollArgumentRefusesByArityOnTVOS() throws {
+        let p = Presenter()
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 800, height: 600))
+        window.addSubview(p.viewport); window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 800, "h": 600],
+            ["op": "create", "id": 2, "kind": "input", "props": ["id": "field", "value": ""]],
+            ["op": "frame", "id": 2, "x": 10, "y": 10, "w": 200, "h": 40],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+        ]))
+        let fieldNode = try XCTUnwrap(p.views[2])
+        let field = try XCTUnwrap(fieldNode.field)
+
+        // Both explicit `false` and `true` are refused before delivering or queuing focus.
+        p.focusElement(["field", false])
+        XCTAssertNil(p.focusAsked)
+        XCTAssertNil(p.pendingFocus)
+        XCTAssertFalse(field.isFirstResponder)
+
+        p.focusElement(["field", true])
+        XCTAssertNil(p.focusAsked)
+        XCTAssertNil(p.pendingFocus)
+        XCTAssertFalse(field.isFirstResponder)
+
+        // Even while unmounted, two-argument focus must not queue `pendingFocus`.
+        p.viewport.removeFromSuperview()
+        p.focusElement(["field", false])
+        XCTAssertNil(p.focusAsked)
+        XCTAssertNil(p.pendingFocus)
+
+        // Ordinary one-argument `focus(id)` still reaches focus delivery.
+        window.addSubview(p.viewport)
+        p.focusElement(["field"])
+        XCTAssertTrue(p.focusAsked === fieldNode)
+    }
 }
 #endif

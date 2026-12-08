@@ -55,6 +55,8 @@ package struct BoxShadowSpec: Equatable {
 package final class ShadowCaster: CALayer {
     private let outside = CAShapeLayer()
     private var fill: CAShapeLayer?
+    private var boxOrigin = CGPoint.zero
+    package private(set) var authoredMask: CALayer?
 
     package override init() {
         super.init()
@@ -78,7 +80,12 @@ package final class ShadowCaster: CALayer {
         defer { CATransaction.commit() }
         let reach = shadows.map(\.spec.reach).max() ?? 1
         let extent = box.insetBy(dx: -reach, dy: -reach)
-        if frame != extent { frame = extent }
+        boxOrigin = CGPoint(x: -extent.minX, y: -extent.minY)
+        // By bounds and position, which a transform (`place(through:)`) leaves defined.
+        let size = CGRect(origin: .zero, size: extent.size)
+        let centre = CGPoint(x: extent.minX + extent.width * anchorPoint.x, y: extent.minY + extent.height * anchorPoint.y)
+        if bounds != size { bounds = size }
+        if position != centre { position = centre }
         var local = CGAffineTransform(translationX: -extent.minX, y: -extent.minY)
         var localOutline: CGPath?
         func translated(_ shape: CGPath) -> CGPath? {
@@ -121,7 +128,8 @@ package final class ShadowCaster: CALayer {
         // place of the mask, an offscreen pass every frame: the shadow is
         // the host layer's sublayer, over its own fill.
         if let cover, extended == nil {
-            if mask != nil { mask = nil }
+            if mask !== authoredMask { mask = authoredMask }
+            positionAuthoredMask()
             let f = fill ?? CAShapeLayer()
             fill = f
             if f.superlayer !== self { addSublayer(f) }
@@ -132,6 +140,7 @@ package final class ShadowCaster: CALayer {
         }
         fill?.removeFromSuperlayer(); fill = nil
         if mask !== outside { mask = outside }
+        if outside.mask !== authoredMask { outside.mask = authoredMask }
         let hole = CGMutablePath()
         hole.addRect(CGRect(origin: .zero, size: extent.size))
         if let extended {
@@ -142,10 +151,75 @@ package final class ShadowCaster: CALayer {
         if let path = translated(outline) { hole.addPath(path) }
         outside.frame = CGRect(origin: .zero, size: extent.size)
         outside.path = hole
+        positionAuthoredMask()
+    }
+
+    /// Applies an authored `clip-path` or `mask-image` in the shadowed box's
+    /// coordinates when the host layer stays unmasked (for example a
+    /// `FrameScaleHolder` iframe whose outer shadow casts on the node's layer).
+    package func setAuthoredMask(_ mask: CALayer?) {
+        guard authoredMask !== mask else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        defer { CATransaction.commit() }
+        authoredMask = mask
+        if fill != nil {
+            self.mask = mask
+        } else {
+            outside.mask = mask
+        }
+        positionAuthoredMask()
+    }
+
+    private func positionAuthoredMask() {
+        guard let authoredMask else { return }
+        let size = authoredMask.bounds.size
+        let origin = CGPoint(x: boxOrigin.x + size.width * authoredMask.anchorPoint.x,
+                             y: boxOrigin.y + size.height * authoredMask.anchorPoint.y)
+        if authoredMask.position != origin { authoredMask.position = origin }
+    }
+
+    /// Drawn through `g`, an affine map of the host layer's coordinates, as
+    /// the box it shadows is drawn (`FrameScaleMac.swift`).
+    func place(through g: CGAffineTransform) {
+        let c = position
+        let t = CGAffineTransform(translationX: c.x, y: c.y).concatenating(g).concatenating(CGAffineTransform(translationX: -c.x, y: -c.y))
+        guard !CATransform3DIsAffine(transform) || affineTransform() != t else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        setAffineTransform(t)
+        CATransaction.commit()
     }
 
     /// The first shadow's colour, as a single caster's was (tests, captures).
     var firstColor: CGColor? { shadowOpacity > 0 ? shadowColor : sublayers?.last { $0 !== fill }?.shadowColor }
+
+    /// Draws the outer shadows into a top-left flipped bitmap context (`BoxFilter`),
+    /// since `CALayer.render(in:)` omits Core Animation layer shadows.
+    package func drawShadows(in ctx: CGContext, scale: CGFloat) {
+        guard !isHidden, opacity > 0 else { return }
+        ctx.saveGState()
+        defer { ctx.restoreGState() }
+        ctx.translateBy(x: position.x, y: position.y)
+        ctx.concatenate(affineTransform())
+        ctx.translateBy(x: -bounds.width * anchorPoint.x, y: -bounds.height * anchorPoint.y)
+        if opacity < 1 { ctx.setAlpha(CGFloat(opacity)) }
+        if mask === outside, let hole = outside.path {
+            ctx.addPath(hole)
+            ctx.clip(using: .evenOdd)
+        }
+        func drawLayer(_ layer: CALayer) {
+            guard !layer.isHidden, layer.shadowOpacity > 0,
+                  let path = layer.shadowPath, let color = layer.shadowColor else { return }
+            ctx.saveGState()
+            if layer.shadowOpacity < 1 { ctx.setAlpha(CGFloat(layer.shadowOpacity)) }
+            ctx.castShadow(path, offset: layer.shadowOffset, blur: layer.shadowRadius * 2, color: color, rule: .winding, scale: scale)
+            ctx.restoreGState()
+        }
+        if shadowOpacity > 0 {
+            drawLayer(self)
+        } else {
+            for sub in sublayers ?? [] where sub !== fill { drawLayer(sub) }
+        }
+    }
 }
 
 /// The inset shadows: a container masked to the padding box, one sublayer
@@ -428,6 +502,7 @@ extension NodeView {
                                                 height: BoxShadowSpec.spreadRadius($0.height, spec.spread)) }
                 return (grown.width > 0 && grown.height > 0 ? BorderPaint.roundedRect(grown, radii, shape: shape) : CGMutablePath(), spec)
             }, extended: extended, cover: cover)
+            alignShadowCasters()
             #endif
         } else {
             #if os(iOS) || os(tvOS)
@@ -442,7 +517,13 @@ extension NodeView {
         guard let host, !inner.isEmpty else { insetCaster?.removeFromSuperlayer(); insetCaster = nil; return }
         let uniform = number("border_width")
         let w = ["top", "right", "bottom", "left"].map { number("border_width_" + $0, uniform) }
-        let padding = CGRect(x: box.minX + w[3], y: box.minY + w[0], width: max(0, box.width - w[1] - w[3]), height: max(0, box.height - w[0] - w[2]))
+        #if os(macOS)
+        let holder = frameHolder?.contentHost.layer
+        #else
+        let holder: CALayer? = nil
+        #endif
+        let castBox = holder != nil ? CGRect(origin: .zero, size: box.size) : box
+        let padding = CGRect(x: castBox.minX + w[3], y: castBox.minY + w[0], width: max(0, castBox.width - w[1] - w[3]), height: max(0, castBox.height - w[0] - w[2]))
         let padRadii = [CGSize(width: sizes[0].width - w[3], height: sizes[0].height - w[0]),
                         CGSize(width: sizes[1].width - w[1], height: sizes[1].height - w[0]),
                         CGSize(width: sizes[2].width - w[1], height: sizes[2].height - w[2]),
@@ -450,10 +531,14 @@ extension NodeView {
             .map { CGSize(width: max(0, $0.width), height: max(0, $0.height)) }
         let caster = insetCaster ?? InsetShadowCaster()
         insetCaster = caster
-        // Where `insertBoxSublayer` puts it: with the picture, in an extended box's extension picture (LLP 1123 D13)
-        let home = pictureHost
-        if caster.superlayer !== home { insertInsetCaster(caster, into: host) }
-        caster.cast(box: box, padding: BorderPaint.roundedRect(padding, padRadii, shape: shape), shadows: inner.map { spec in
+        // Where `insertBoxSublayer` puts it: with the picture, in an extended box's extension picture (LLP 1123 D13).
+        // A frame's holder paints the box and moves it, so it holds the caster, under the page (`FrameScaleMac.swift`).
+        if let holder {
+            if caster.superlayer !== holder { holder.insertSublayer(caster, at: 0) }
+        } else if caster.superlayer !== pictureHost {
+            insertInsetCaster(caster, into: host)
+        }
+        caster.cast(box: castBox, padding: BorderPaint.roundedRect(padding, padRadii, shape: shape), shadows: inner.map { spec in
             let hole = padding.insetBy(dx: spec.spread, dy: spec.spread)
             let radii = padRadii.map { CGSize(width: max(0, $0.width - spec.spread), height: max(0, $0.height - spec.spread)) }
             return (hole.width > 0 && hole.height > 0 ? BorderPaint.roundedRect(hole, radii, shape: shape) : CGMutablePath(), spec)
@@ -481,18 +566,19 @@ extension NodeView {
     /// (`castShadow`), so a spread ring has the shadow's colour.
     func drawCapturedShadow(_ ctx: CGContext) {
         guard Capture.capturing, shadowCaster != nil || insetCaster != nil else { return }
-        let outline = roundedPath(in: bounds).cgPath
-        let sizes = BorderPaint.reduced(BorderPaint.radii(style, in: bounds), in: bounds)
+        let box = ownBox
+        let outline = roundedPath(in: box).cgPath
+        let sizes = BorderPaint.reduced(BorderPaint.radii(style, in: box), in: box)
         let shape = CornerShape(style["corner_shape"])
         // The last first, so the first is on top, as the live casters stack.
         for spec in boxShadows.reversed() where !spec.inset {
             let (x, y, blur) = (spec.offset.width, spec.offset.height, spec.blur)
-            let grown = bounds.insetBy(dx: -spec.spread, dy: -spec.spread)
+            let grown = box.insetBy(dx: -spec.spread, dy: -spec.spread)
             let radii = sizes.map { CGSize(width: BoxShadowSpec.spreadRadius($0.width, spec.spread),
                                             height: BoxShadowSpec.spreadRadius($0.height, spec.spread)) }
             let cast = spec.spread == 0 ? outline : BorderPaint.roundedRect(grown, radii, shape: shape)
             let outside = CGMutablePath()
-            outside.addRect(bounds.insetBy(dx: -spec.reach, dy: -spec.reach))
+            outside.addRect(box.insetBy(dx: -spec.reach, dy: -spec.reach))
             outside.addPath(outline)
             ctx.saveGState()
             ctx.addPath(outside)
@@ -508,8 +594,9 @@ extension NodeView {
         guard Capture.capturing, insetCaster != nil else { return }
         let uniform = number("border_width")
         let w = ["top", "right", "bottom", "left"].map { number("border_width_" + $0, uniform) }
-        let padding = CGRect(x: w[3], y: w[0], width: max(0, bounds.width - w[1] - w[3]), height: max(0, bounds.height - w[0] - w[2]))
-        let sizes = BorderPaint.reduced(BorderPaint.radii(style, in: bounds), in: bounds)
+        let box = ownBox
+        let padding = CGRect(x: box.minX + w[3], y: box.minY + w[0], width: max(0, box.width - w[1] - w[3]), height: max(0, box.height - w[0] - w[2]))
+        let sizes = BorderPaint.reduced(BorderPaint.radii(style, in: box), in: box)
         let shape = CornerShape(style["corner_shape"])
         let padRadii = [CGSize(width: sizes[0].width - w[3], height: sizes[0].height - w[0]),
                         CGSize(width: sizes[1].width - w[1], height: sizes[1].height - w[0]),
@@ -583,6 +670,7 @@ extension NodeView {
     /// Keep overflow clipped on the children while an outer shadow reaches past the card.
     func syncShadowClip() {
         #if os(macOS)
+        if frameHolder != nil { syncFrameClip() }
         let canHoldChildren = materialContent == nil
         #else
         let canHoldChildren = materialKind != "glass"
@@ -604,6 +692,8 @@ extension NodeView {
         if reach != .zero, scrollHoldsContent { return false }
         #else
         if !NSEdgeInsetsEqual(reach, NSEdgeInsetsZero), scrollHoldsContent { return false }
+        // A frame's holder clips the page it moves (`FrameScaleMac.swift`).
+        if frameHolder != nil { return false }
         #endif
         return overflowClips && clipBox == nil
     }

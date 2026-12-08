@@ -117,6 +117,11 @@ pub enum RunnerError {
     TaskKey {
         task: String,
     },
+    /// A gated task's computed `after` delay is not a whole number of
+    /// milliseconds from 1 to 4,294,967,295 (LLP 1092 D8).
+    TaskInterval {
+        task: String,
+    },
     /// A resource over a list keyed an element with no key (a non-finite
     /// number; LLP 1017.000 P4c).
     ResourceKey {
@@ -285,6 +290,9 @@ impl std::fmt::Debug for RunnerError {
                 .field("mutation", mutation)
                 .finish(),
             Self::TaskKey { task } => f.debug_struct("TaskKey").field("task", task).finish(),
+            Self::TaskInterval { task } => {
+                f.debug_struct("TaskInterval").field("task", task).finish()
+            }
             Self::ResourceKey { resource } => f
                 .debug_struct("ResourceKey")
                 .field("resource", resource)

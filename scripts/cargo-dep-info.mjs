@@ -453,10 +453,10 @@ export function inputProducts(paths, root, outputs = []) {
   return {products, watchedDirectories:[...directories.values()]};
 }
 
-/** A bake's file watches, including optional inputs tracked by the builder rather than Cargo's recursive scan. */
+/** A bake's file watches, including optional and compatibility inputs tracked by the builder rather than Cargo's recursive scan. */
 export function cargoInputPaths(stdout, base) {
-  return [...new Set(stdout.split('\n').flatMap(line => {
-    const path = /^cargo::?(?:rerun-if-changed|metadata=exact-optional-input)=(.*)$/.exec(line)?.[1];
+  return [...new Set(stdout.split(/\r?\n/).flatMap(line => {
+    const path = /^cargo::?(?:rerun-if-changed|metadata=exact-optional-input|metadata=exact-compat-input)=(.*)$/.exec(line)?.[1];
     return path === undefined ? [] : [resolve(base, path)];
   }))].sort();
 }
@@ -466,58 +466,362 @@ export const cargoLibraryTarget = pkg => pkg.targets.find(target =>
   target.kind.some(kind => ['cdylib', 'staticlib', 'rlib', 'lib'].includes(kind)));
 
 /** Supply Cargo with a content revision for the selected bake, then retain
- * its actual watches after success. File watches still serve direct Cargo. */
-export function cargoBakeInputs(pkg, target, profile, env, app = null) {
+ * its actual watches after success. File watches still serve direct Cargo.
+ * A bake that keeps the whole lock (`EXACT_BAKE_WHOLE_LOCK`) keeps it while
+ * those watches, the units that read the lock (`lockReadingUnits`), and their
+ * presence in the current build's packages/units are unchanged. A linked-plan
+ * bake (`bakeOutside`) owns its freshness, so for it (`linked`) this keeps
+ * only that choice. */
+export function cargoBakeInputs(pkg, target, profile, env, app = null, { linked = false, packages = null } = {}) {
   if (!pkg.targets.some(t => t.kind.includes('custom-build'))) return () => {};
   env.EXACT_BAKE_PACKAGE_DIR = realpathSync(dirname(pkg.manifest_path));
-  if (env.EXACT_BAKED) return () => {};
-  const key = createHash('sha256').update(JSON.stringify([pkg.manifest_path, target, profile])).digest('hex');
+  const key = createHash('sha256').update(JSON.stringify([pkg.manifest_path, target, profile, linked])).digest('hex');
   const file = resolve(env.CARGO_TARGET_DIR, 'bake-inputs', key + '.json');
   let previous;
   try { previous = JSON.parse(readFileSync(file, 'utf8')); }
   catch (error) { if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error; }
-  if (previous?.version !== 2) previous = null;
+  if (previous?.version !== 4) previous = null;
   const outputs = [env.CARGO_TARGET_DIR, env.CARGO_BUILD_BUILD_DIR, env.EXACT_BAKE_OUTPUT, env.OUT_DIR].filter(Boolean).map(path => resolve(path));
   const digest = previous ? watchedDigest(previous.paths, [...outputs, ...previous.outputs]) : null;
   const inventory = app ? sourceInventory(app, [...outputs, ...(previous?.outputs ?? [])]).sha256 : null;
   // Keep the revision Cargo consumed when the bake discovers new watches.
   // A new revision must not be a content digest: inputs can change during Cargo,
   // then be restored to the pre-build bytes after Cargo consumed that revision.
-  const revision = digest !== null && digest === previous.digest && inventory === previous.inventory ? previous.revision : randomUUID();
-  env.EXACT_BAKE_INPUTS = revision;
-  return messages => {
+  const same = digest !== null && digest === previous.digest && inventory === previous.inventory;
+  const knownPackages = packages ? (packages instanceof Map || packages instanceof Set ? packages : new Set(packages)) : null;
+  // Target-filtered metadata omits host-only build dependencies on cross builds,
+  // so only readers that belonged to `knownPackages` invalidate pre-compile;
+  // post-compile compiler artifacts validate every reader (host and target).
+  const trackedReaders = previous?.graphReaderPackages ?? [];
+  const readersPresent = Boolean(previous?.wholeLock && previous.readerPackages?.length
+    && (!knownPackages || trackedReaders.every(id => knownPackages.has(id))));
+  const revision = same ? previous.revision : randomUUID();
+  if (!linked) env.EXACT_BAKE_INPUTS = revision;
+  if (same && readersPresent) env.EXACT_BAKE_WHOLE_LOCK = '1';
+  else delete env.EXACT_BAKE_WHOLE_LOCK;
+  return (messages, { wholeLock = false, lockReaders = null, lockReaderPackages = null } = {}) => {
+    let readers = [], readerPackages = [];
+    if (wholeLock) {
+      if (lockReaders !== null) {
+        readers = lockReaders;
+        readerPackages = lockReaderPackages ?? [];
+      } else if (same && previous?.readerPackages?.length) {
+        const seen = new Set(messages.map(m => m.package_id));
+        if (previous.readerPackages.every(id => seen.has(id))) {
+          readers = previous.readers ?? [];
+          readerPackages = previous.readerPackages;
+        }
+      }
+    }
+    const keepWholeLock = readers.length > 0 && readerPackages.length > 0;
+    if (linked && !keepWholeLock) { rmSync(file, { force: true }); return; }
     const script = messages.find(m => m.reason === 'build-script-executed' && m.package_id === pkg.id);
     if (!script) return;
-    const stdout = resolve(script.out_dir, '../run/stdout');
-    const paths = cargoInputPaths(readFileSync(stdout, 'utf8'), dirname(pkg.manifest_path));
+    const watched = linked ? [] : cargoInputPaths(readFileSync(resolve(script.out_dir, '../run/stdout'), 'utf8'), dirname(pkg.manifest_path));
+    const paths = [...new Set([...watched, ...(keepWholeLock ? readers : [])])].sort();
     const outDirs = [...new Set(messages.filter(m => m.reason === 'build-script-executed').map(m => m.out_dir))].sort();
-    const record = {version:2, paths, outputs:outDirs, digest:watchedDigest(paths, [...outputs, ...outDirs]),
-      inventory:app ? sourceInventory(app, [...outputs, ...outDirs]).sha256 : null, revision};
+    const graphReaderPackages = keepWholeLock && knownPackages ? readerPackages.filter(id => knownPackages.has(id)) : [];
+    const record = {version:4, paths, outputs:outDirs, digest:watchedDigest(paths, [...outputs, ...outDirs]),
+      inventory:app ? sourceInventory(app, [...outputs, ...outDirs]).sha256 : null, revision,
+      wholeLock: keepWholeLock, readers: keepWholeLock ? readers : [], readerPackages: keepWholeLock ? readerPackages : [],
+      graphReaderPackages};
     mkdirSync(dirname(file), {recursive:true});
     writeFileSync(`${file}.${process.pid}.tmp`, JSON.stringify(record));
     renameSync(`${file}.${process.pid}.tmp`, file);
   };
 }
 
-export function compilerPaths(text, workspace) {
+/** The lock file `lockfile()` in bake/src/compat.rs picks for the app in `dir`, else ''. */
+export function appLock(dir) {
+  const order = [resolve(dir, 'Cargo.lock'), resolve(dir, '.exact/shells/Cargo.lock')];
+  for (let at = realpathSync(dir); at !== dirname(at); at = dirname(at)) order.push(resolve(dirname(at), 'Cargo.lock'));
+  return order.find(path => statSync(path, { throwIfNoEntry: false })?.isFile()) ?? '';
+}
+
+/** The candidate Cargo.lock paths (`lockfile()`, workspace lock, lock override) for a build. */
+export const cargoLockPaths = (appDir, workspace, env) => [
+  env.EXACT_APP_LOCK ?? appLock(appDir),
+  resolve(workspace, 'Cargo.lock'),
+  env.CARGO_RESOLVER_LOCKFILE_PATH && resolve(workspace, env.CARGO_RESOLVER_LOCKFILE_PATH),
+];
+
+const joined = (base, path) => isAbsolute(path) ? path : `${base.replace(/[\\/]+$/, '')}${sep}${path}`;
+
+/** `path` as the file system resolves it, each link before the `..` after it
+ * (`realpathSync` collapses `..` first), adding the links it crosses to
+ * `links`: retargeting one moves what the path names. */
+function physicalPath(path, links = new Set()) {
+  const root = parse(path).root;
+  let at = root;
+  for (const part of path.slice(root.length).split(/[\\/]/)) {
+    if (!part || part === '.') continue;
+    if (part === '..') { at = dirname(at); continue; }
+    const next = resolve(at, part);
+    let link = false;
+    try { link = lstatSync(next).isSymbolicLink(); } catch { /* missing */ }
+    if (link) links.add(next);
+    try { at = link ? realpathSync(next) : next; } catch { at = next; }
+  }
+  return at;
+}
+
+/** The compiled units and their source inputs that read one of `lockPaths` (or
+ * force unconditional reruns with a missing `rerun-if-changed` path, whose
+ * actual reads are unknown), or `null` when none does (LLP 1030.007 D3).
+ * Returns `{ files, packages }`: `files` are the inputs and crossed links whose
+ * changes invalidate the cached decision, and `packages` are the Cargo package
+ * IDs of those units so `cargoBakeInputs` can drop the choice once a reader
+ * leaves the build graph. */
+export function lockReadingUnits(messages, workspace, metadata, lockPaths, rootPackageId = null) {
+  const isMissingError = code => code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP';
+  const fileIdentity = info => (info?.isFile() && info.ino !== 0n ? `${info.dev}:${info.ino}` : null);
+  const statFile = path => {
+    try { return { info: statSync(path, { bigint: true }), unreadable: false }; }
+    catch (error) {
+      if (isMissingError(error.code)) return { info: null, unreadable: false };
+      return { info: null, unreadable: true };
+    }
+  };
+  const locks = new Set(), lockIds = new Set();
+  for (const raw of lockPaths) {
+    if (!raw) continue;
+    const abs = resolve(raw);
+    locks.add(abs);
+    try { locks.add(outputPath(abs)); } catch { /* absent lock */ }
+    const { info } = statFile(abs);
+    const id = fileIdentity(info);
+    if (id) lockIds.add(id);
+  }
+  if (!locks.size) return null;
+  const isLockIdentity = info => {
+    if (!lockIds.size) return false;
+    const id = fileIdentity(info);
+    return id !== null && lockIds.has(id);
+  };
+  const inspectLock = path => {
+    if (locks.has(path)) return { hit: true, exactLock: true, unreadable: false };
+    const { info, unreadable } = statFile(path);
+    if (unreadable) return { hit: true, exactLock: false, unreadable: true };
+    if (isLockIdentity(info)) return { hit: true, exactLock: true, unreadable: false };
+    return { hit: false, exactLock: false, unreadable: false };
+  };
+  const realDir = new Map();
+  // As the file system resolves it: a `..` after a link leaves the link's
+  // target, not the directory that holds the link.
+  const real = path => {
+    if (/(?:^|[\\/])\.\.(?:$|[\\/])/.test(path)) return physicalPath(path);
+    const abs = resolve(path);
+    if (locks.has(abs)) return abs;
+    const dir = dirname(abs);
+    let rd = realDir.get(dir);
+    if (rd === undefined) {
+      try { rd = outputPath(dir); } catch { rd = dir; }
+      realDir.set(dir, rd);
+    }
+    const viaDir = resolve(rd, basename(abs));
+    if (locks.has(viaDir)) return viaDir;
+    try {
+      if (lstatSync(viaDir).isSymbolicLink()) return outputPath(viaDir);
+    } catch { /* missing */ }
+    return viaDir;
+  };
+  // Cargo watches a directory recursively, following links: one that holds a
+  // lock, or a hard/symbolic link to it, watches the lock. Every watched
+  // directory is searched within explicit bounds; an unreadable path or a
+  // search that hits a bound counts as a hit.
+  const reaches = path => locks.has(path) || [...locks].some(lock => under(path, lock));
+  const watchesLock = new Map();
+  const holdsLock = dir => {
+    if (!watchesLock.has(dir)) {
+      const { info, unreadable } = statFile(dir);
+      watchesLock.set(dir, unreadable || (info?.isDirectory() === true && (reaches(dir) || searchFindsLock(dir))));
+    }
+    return watchesLock.get(dir);
+  };
+  const searchFindsLock = dir => {
+    const MAX_ENTRIES = 1 << 16, MAX_DEPTH = 64;
+    const pending = [[dir, 0]], seen = new Set([dir]);
+    let entries = 0;
+    while (pending.length) {
+      const [at, depth] = pending.pop();
+      let names;
+      try { names = readdirSync(at, { withFileTypes: true }); } catch { return true; }
+      for (const entry of names) {
+        if (++entries > MAX_ENTRIES || depth >= MAX_DEPTH) return true;
+        let child = resolve(at, entry.name), directory = entry.isDirectory();
+        if (entry.isSymbolicLink()) {
+          try { child = realpathSync(child); }
+          catch (error) {
+            if (isMissingError(error.code)) continue;
+            return true;
+          }
+          if (reaches(child)) return true;
+          const { info, unreadable } = statFile(child);
+          if (unreadable) return true;
+          if (!info) continue;
+          if (isLockIdentity(info)) return true;
+          directory = info.isDirectory();
+        } else {
+          if (reaches(child)) return true;
+          if (!directory && (lockIds.size > 0 || !entry.isFile())) {
+            const { info, unreadable } = statFile(child);
+            if (unreadable || isLockIdentity(info)) return true;
+            if (info?.isDirectory()) directory = true;
+          }
+        }
+        if (directory && !seen.has(child)) {
+          seen.add(child);
+          pending.push([child, depth + 1]);
+        }
+      }
+    }
+    return false;
+  };
+  const depName = (file, executable) => {
+    const name = executable ? basename(file).replace(/\.exe$/i, '') : basename(file, extname(file));
+    return (executable || !/\.(rlib|rmeta|a|dylib|so)$/.test(file) ? name : name.replace(/^lib/, '')) + '.d';
+  };
+  const depFilesOf = (m) => {
+    const out = [];
+    if (metadata) {
+      try { out.push(unitDepInfo(m, workspace, metadata)); return out; } catch { /* fallback to sibling .d */ }
+    }
+    for (const file of m.filenames ?? []) {
+      if (!existsSync(file)) continue;
+      const executable = file === m.executable || m.target?.kind?.includes('custom-build');
+      for (const cand of [resolve(dirname(file), depName(file, executable)), depInfoOf(file)]) {
+        if (existsSync(cand) && !out.includes(cand)) out.push(cand);
+      }
+    }
+    return out;
+  };
+  const packages = new Map((metadata?.packages ?? []).map(p => [p.id, p]));
+  const artifactManifest = new Map(), buildScriptSrc = new Map();
+  for (const m of messages) {
+    if (m.reason !== 'compiler-artifact' || !m.package_id) continue;
+    if (m.manifest_path && !artifactManifest.has(m.package_id)) artifactManifest.set(m.package_id, m.manifest_path);
+    if (m.target?.kind?.includes('custom-build') && m.target?.src_path) buildScriptSrc.set(m.package_id, m.target.src_path);
+  }
+  // Resolve a package's directory from metadata, Cargo's compiler-artifact
+  // manifest_path (covering vendored/registry crates absent from `--no-deps`
+  // metadata), or its path package ID (v2 first so paths with `)` work).
+  const packageDir = m => {
+    const manifest = packages.get(m.package_id)?.manifest_path ?? artifactManifest.get(m.package_id);
+    if (manifest) return dirname(manifest);
+    const id = m.package_id ?? '';
+    const url = /^path\+(file:\/\/[^#\s]+)/.exec(id)?.[1] ?? /\(path\+(file:\/\/[^)]+)\)/.exec(id)?.[1];
+    return url ? fileURLToPath(url) : null;
+  };
+  const readers = new Set(), readerPackages = new Set();
+  let read = false;
+  for (const m of messages) {
+    if (m.reason === 'compiler-artifact') {
+      for (const dep of depFilesOf(m)) {
+        const inputs = rawCompilerPaths(readFileSync(dep, 'utf8'), workspace);
+        const checked = inputs.map(path => {
+          const at = real(path);
+          return { path, at, ...inspectLock(at) };
+        });
+        const lockInputs = checked.filter(item => item.hit);
+        if (!lockInputs.length) continue;
+        read = true;
+        if (m.package_id) readerPackages.add(m.package_id);
+        for (const { path, at, unreadable } of lockInputs) {
+          physicalPath(path, readers);
+          if (unreadable) readers.add(at);
+        }
+        for (const path of [m.manifest_path, m.target?.src_path].filter(Boolean)) {
+          const at = real(path);
+          if (!inspectLock(at).exactLock && existsSync(at)) readers.add(at);
+        }
+        for (const { at, exactLock, unreadable } of checked) {
+          if (!exactLock && (unreadable || existsSync(at))) readers.add(at);
+        }
+      }
+    } else if (m.reason === 'build-script-executed' && m.package_id !== rootPackageId && m.out_dir) {
+      const stdout = resolve(m.out_dir, '../run/stdout');
+      if (!existsSync(stdout)) continue;
+      const base = packageDir(m);
+      const rerunWatches = [], metaWatches = [];
+      let directed = false;
+      for (const line of readFileSync(stdout, 'utf8').split(/\r?\n/)) {
+        const rerun = /^cargo::?rerun-if-changed=(.*)$/.exec(line);
+        if (rerun) {
+          directed = true;
+          if (base || isAbsolute(rerun[1])) rerunWatches.push(joined(base, rerun[1]));
+          continue;
+        }
+        const meta = /^cargo::?metadata=exact-(?:optional|compat)-input=(.*)$/.exec(line);
+        if (meta && (base || isAbsolute(meta[1]))) metaWatches.push(joined(base, meta[1]));
+        directed ||= /^cargo::?rerun-if-env-changed=/.test(line);
+      }
+      // Without a rerun directive Cargo watches the whole package.
+      const watches = [...rerunWatches, ...metaWatches];
+      if (!directed && base) watches.push(base);
+      const watchChecked = watches.map(path => {
+        const at = real(path);
+        const lockCheck = inspectLock(at);
+        const dirLock = !lockCheck.hit && holdsLock(at);
+        return { path, at, hit: lockCheck.hit || dirLock, unreadable: lockCheck.unreadable };
+      });
+      const lockWatches = watchChecked.filter(w => w.hit);
+      // A missing `rerun-if-changed` path forces Cargo to rerun this script on
+      // every build, so its actual file reads are unknown: retain whole lock.
+      const missingRerun = rerunWatches.filter(path => {
+        const { info, unreadable } = statFile(real(path));
+        return !info && !unreadable;
+      });
+      if (!lockWatches.length && !missingRerun.length) continue;
+      read = true;
+      if (m.package_id) readerPackages.add(m.package_id);
+      for (const { path, at, unreadable } of lockWatches) {
+        physicalPath(path, readers);
+        if (unreadable) readers.add(at);
+      }
+      for (const path of missingRerun) {
+        physicalPath(path, readers);
+        readers.add(real(path));
+      }
+      const script = packages.get(m.package_id)?.targets?.find(t => t.kind?.includes('custom-build'))?.src_path ?? buildScriptSrc.get(m.package_id);
+      for (const file of [base && resolve(base, 'Cargo.toml'), base && resolve(base, 'build.rs'), script].filter(Boolean)) {
+        if (existsSync(file)) readers.add(resolve(file));
+      }
+    }
+  }
+  return read ? { files: [...readers].sort(), packages: [...readerPackages].sort() } : null;
+}
+
+/** The source inputs of the compiled units that read one of `lockPaths`, or
+ * `null` when none does (LLP 1030.007 D3). */
+export function lockReadingInputs(messages, workspace, metadata, lockPaths, rootPackageId = null) {
+  return lockReadingUnits(messages, workspace, metadata, lockPaths, rootPackageId)?.files ?? null;
+}
+
+/** Compiler input paths from rustc dep-info as rustc wrote them, against
+ * `workspace`: a `..` stays for the file system to resolve after any link. */
+export function rawCompilerPaths(text, workspace) {
   const first = text.replace(/\\\r?\n/g, '').split('\n')[0];
   const at = first.indexOf(': ');
   if (at < 0) throw new Error('rustc dep-info has no dependency rule');
   const paths = []; let word = '', escape = false;
   const dependencies = first.slice(at + 2);
   // Nearly every rule has no escape in it, and a receipt reads three hundred of them, each twice.
-  if (!dependencies.includes('\\')) return dependencies.split(/\s+/).filter(Boolean).map(path => resolve(workspace, path));
+  if (!dependencies.includes('\\')) return dependencies.split(/\s+/).filter(Boolean).map(path => joined(workspace, path));
   for (let index = 0; index < dependencies.length; index++) {
     const ch = dependencies[index];
     if (escape) { word += ch; escape = false; }
     // rustc escapes spaces in dep-info but leaves Windows path separators raw.
     else if (ch === '\\' && (process.platform !== 'win32' || /[\s#]/.test(dependencies[index + 1] ?? ''))) escape = true;
-    else if (/\s/.test(ch)) { if (word) { paths.push(resolve(workspace, word)); word = ''; } }
+    else if (/\s/.test(ch)) { if (word) { paths.push(joined(workspace, word)); word = ''; } }
     else word += ch;
   }
   if (escape) throw new Error('rustc dep-info has a truncated escape');
-  if (word) paths.push(resolve(workspace, word));
+  if (word) paths.push(joined(workspace, word));
   return paths;
+}
+
+export function compilerPaths(text, workspace) {
+  return rawCompilerPaths(text, workspace).map(path => resolve(path));
 }
 // One file under two spellings (macOS's /tmp and /private/tmp, a linked
 // checkout) is one file: a path that differs as written is compared as the

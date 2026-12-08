@@ -99,11 +99,60 @@ package enum IconPath {
         for p in paths { if let placed = p.copy(using: &transform) { ctx.addPath(placed); ctx.fillPath(using: rule) } }
     }
 
+    #if canImport(UIKit) && !os(watchOS)
+    private final class TemplateKey: NSObject {
+        let commands: String
+        let viewBox: String
+        let width: UInt64, height: UInt64
+        let cropX: UInt64, cropY: UInt64, cropW: UInt64, cropH: UInt64
+        let scale: UInt64
+        let evenOdd: Bool
+        let cachedHash: Int
+
+        init(commands: String, viewBox: String, size: CGSize, visible: CGRect, scale: CGFloat, evenOdd: Bool) {
+            self.commands = commands
+            self.viewBox = viewBox
+            self.width = Double(size.width).bitPattern
+            self.height = Double(size.height).bitPattern
+            self.cropX = Double(visible.origin.x).bitPattern
+            self.cropY = Double(visible.origin.y).bitPattern
+            self.cropW = Double(visible.size.width).bitPattern
+            self.cropH = Double(visible.size.height).bitPattern
+            self.scale = Double(scale).bitPattern
+            self.evenOdd = evenOdd
+            var hasher = Hasher()
+            hasher.combine(commands)
+            hasher.combine(viewBox)
+            hasher.combine(width); hasher.combine(height)
+            hasher.combine(cropX); hasher.combine(cropY); hasher.combine(cropW); hasher.combine(cropH)
+            hasher.combine(scale); hasher.combine(evenOdd)
+            self.cachedHash = hasher.finalize()
+        }
+
+        override var hash: Int { cachedHash }
+        override func isEqual(_ object: Any?) -> Bool {
+            guard let other = object as? TemplateKey else { return false }
+            return width == other.width && height == other.height
+                && cropX == other.cropX && cropY == other.cropY
+                && cropW == other.cropW && cropH == other.cropH
+                && scale == other.scale && evenOdd == other.evenOdd
+                && viewBox == other.viewBox && commands == other.commands
+        }
+    }
+
+    private static let maxCachedBitmapBytes = 1024 * 1024
+    private static let templateCache: NSCache<TemplateKey, UIImage> = {
+        let cache = NSCache<TemplateKey, UIImage>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+    #endif
+
     /// Fit the viewBox to `size` and draw the crop in those coordinates.
     package static func image(_ commands: String, viewBox text: String, size: CGSize, crop: CGRect? = nil,
                               rule: CGPathFillRule = .winding) -> IconImage? {
-        let paths = paths(commands)
-        guard size.width > 0, size.height > 0, !paths.isEmpty else { return nil }
+        guard size.width > 0, size.height > 0, !commands.isEmpty else { return nil }
         let visible = crop ?? CGRect(origin: .zero, size: size)
         guard !visible.isEmpty else { return nil }
         let viewport = CGRect(x: -visible.minX, y: -visible.minY, width: size.width, height: size.height)
@@ -111,11 +160,21 @@ package enum IconPath {
         return nil // (no image renderer on watchOS; no watch host draws the path yet)
         #elseif canImport(UIKit)
         let format = UIGraphicsImageRendererFormat.preferred(); format.opaque = false
+        let key = TemplateKey(commands: commands, viewBox: text, size: size, visible: visible,
+                              scale: format.scale, evenOdd: rule == .evenOdd)
+        if let cached = templateCache.object(forKey: key) { return cached }
+        let paths = paths(commands)
+        guard !paths.isEmpty else { return nil }
         let image = UIGraphicsImageRenderer(size: visible.size, format: format).image { ctx in
             ctx.cgContext.setFillColor(UIColor.black.cgColor); fill(paths, viewBox: text, in: viewport, rule: rule, ctx.cgContext)
         }
-        return image.withRenderingMode(.alwaysTemplate)
+        let templated = image.withRenderingMode(.alwaysTemplate)
+        let cost = max(1, Int(ceil(visible.width * format.scale)) * Int(ceil(visible.height * format.scale)) * 4)
+        if cost <= maxCachedBitmapBytes { templateCache.setObject(templated, forKey: key, cost: cost) }
+        return templated
         #else
+        let paths = paths(commands)
+        guard !paths.isEmpty else { return nil }
         // A vector image: AppKit draws it again at the size and scale it shows at.
         let image = NSImage(size: visible.size, flipped: true) { drawn in
             guard let cg = NSGraphicsContext.current?.cgContext else { return false }

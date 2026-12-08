@@ -110,7 +110,7 @@ fn what_the_bar_places_or_the_compiler_cannot_see_is_not_warned() {
         // A heading under an `if` may be the one: the benefit.
         "  if q != \"\"\n    text q role=\"heading\"\n  text \"sub\"",
         // A button that shows its alert with `commandfor` alone (#387).
-        "  text \"History\" role=\"heading\" aria-level=2\n  button commandfor=\"clear\" command=\"show-modal\" aria-label=\"Clear History\"\n    image \"symbol:delete\"\n  dialog id=\"clear\" role=\"alertdialog\" aria-label=\"Clear History?\"\n    button press=go commandfor=\"clear\" command=\"close\"\n      text \"Clear\"\n    button commandfor=\"clear\" command=\"close\"\n      text \"Cancel\"",
+        "  text \"History\" role=\"heading\" aria-level=2\n  button commandfor=`clear-${e.id}` command=\"show-modal\" aria-label=\"Clear History\"\n    image \"symbol:delete\"\n  dialog id=`clear-${e.id}` role=\"alertdialog\" aria-label=\"Clear History?\"\n    button press=go commandfor=`clear-${e.id}` command=\"close\"\n      text \"Clear\"\n    button commandfor=`clear-${e.id}` command=\"close\"\n      text \"Cancel\"",
     ] {
         assert_eq!(warned(&route(header)), [], "{header}");
     }
@@ -165,7 +165,7 @@ fn a_header_with_no_heading_or_two_is_named_as_no_bar() {
     }
     // A button that opens a dialog around the only heading is an item: no heading.
     let opens = route(
-        "  button commandfor=\"about\" command=\"show-modal\"\n    text \"List\" role=\"heading\" aria-level=1\n  progress\n  dialog id=\"about\"\n    text \"About\"",
+        "  button commandfor=`about-${e.id}` command=\"show-modal\"\n    text \"List\" role=\"heading\" aria-level=1\n  progress\n  dialog id=`about-${e.id}`\n    text \"About\"",
     );
     assert_eq!(
         warned(&opens).first().map(|w| w.0.as_str()),

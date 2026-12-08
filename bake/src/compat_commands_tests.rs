@@ -164,3 +164,46 @@ fn a_plan_that_forgets_a_state_requires_a_binary_that_runs_forget() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn a_plan_that_reads_an_appended_event_field_requires_a_compatible_binary() {
+    use serde_json::{json, Value};
+    let dir = crate::TempDir(
+        std::env::temp_dir().join(format!("exact-event-fields-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("app.json"),
+        r#"{"app":{"id":"com.example.events","name":"Events"}}"#,
+    )
+    .unwrap();
+    let manifest = super::Manifest::read(&dir).unwrap();
+    let target = "aarch64-apple-darwin";
+    let test = |field| {
+        let path = dir.join("app.contract");
+        std::fs::write(&path, format!("fn read(e: MouseEvent): number = e.{field}\ncomponent App\n  state count = 0\n  action countIt(e: MouseEvent)\n    count = read(e)\n  view\n    button \"Count\" press=countIt\n")).unwrap();
+        let plan = contract::compile_path(&path).unwrap();
+        let compat =
+            crate::compatibility_id(&dir, "macos", target, &manifest, Some(""), false).unwrap();
+        (plan, compat)
+    };
+    let (old, installed) = test("clientX");
+    let (new, expanded) = test("detail");
+    assert!(!old.needs_extended_event_records());
+    assert!(new.needs_extended_event_records());
+    assert_ne!(expanded.id, installed.id);
+    let mut inputs = expanded.inputs;
+    assert_eq!(
+        inputs.as_object_mut().unwrap().remove("eventRecordFields"),
+        Some(json!(true))
+    );
+    assert_eq!(inputs, installed.inputs);
+    for (plan, expected) in [(old, Value::Null), (new, json!(true))] {
+        let graph =
+            crate::receipt::plan_graph(&plan.encode(), &installed.inputs, target, &dir).unwrap();
+        assert_eq!(
+            graph["artifacts"][0]["requires"]["eventRecordFields"],
+            expected
+        );
+    }
+}

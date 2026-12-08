@@ -382,7 +382,7 @@ pub(crate) fn properties_at(arena: &NodeArena, slot: u32, style: &StyleProps) ->
         .zip(keys)
         .filter_map(|(name, key)| {
             let (value, raw) = resolver.captured(&key?);
-            Some((name, value?, raw))
+            (value.is_some() || raw).then_some((name, value, raw))
         })
         .collect();
     Resolved(values)
@@ -644,6 +644,34 @@ impl<'a> Resolver<'a> {
         self.captured(key).0
     }
 
+    /// Whether `key`'s declaration tree reads a raw observation directly, in a fallback, or
+    /// through any referenced custom property, even when the declaration is cyclic or its
+    /// fallback is unused (LLP 1123 D5, "Provenance").
+    fn reads_raw_key(&mut self, key: &Key, visiting: &mut Vec<Key>) -> bool {
+        if visiting.contains(key) {
+            return false;
+        }
+        if let Some((_, true)) = self.arena.readers.value(key) {
+            return true;
+        }
+        let Some(tree) = self.found.get(key).and_then(|d| d.tree.clone()) else {
+            return false;
+        };
+        let raw_leaf = |n: &Node| matches!(n, Node::Observe(o) if o.family.raw(&o.target));
+        if tree.any(&raw_leaf) {
+            return true;
+        }
+        visiting.push(key.clone());
+        let mut names = Vec::new();
+        tree.names(&mut names);
+        let found = names.into_iter().any(|name| {
+            self.reach(key.0, &name)
+                .is_some_and(|dep| self.reads_raw_key(&dep, visiting))
+        });
+        visiting.pop();
+        found
+    }
+
     /// [`Self::value`], and whether it read a raw observation, itself or
     /// through a declaration it read (LLP 1123 D5, "Provenance"), which a
     /// reservation may not take.
@@ -658,8 +686,7 @@ impl<'a> Resolver<'a> {
             return (None, false);
         };
         let tree = d.tree.clone().filter(|_| !d.cyclic);
-        let raw_leaf = |n: &Node| matches!(n, Node::Observe(o) if o.family.raw(&o.target));
-        let mut raw = tree.as_ref().is_some_and(|t| t.any(&raw_leaf));
+        let mut raw = self.reads_raw_key(key, &mut Vec::new());
         let value = tree
             .and_then(|tree| {
                 // A capture holds its declaring box's own observation, as the

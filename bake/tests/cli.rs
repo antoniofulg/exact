@@ -268,10 +268,16 @@ fn cargo_bake_prints_the_compilers_warnings() {
             .filter(|line| line.contains(" warning [active-transition-host] "))
             .collect();
         assert_eq!(warned.len(), 1, "EXACT_FORMA_SWIFT={swift}: {said}");
+        let (location, detail) = warned[0]
+            .split_once(" warning [active-transition-host] ")
+            .unwrap_or_else(|| panic!("missing warning header: {}", warned[0]));
         assert!(
-            warned[0].starts_with(&format!("{}:5:", app.0.join("app.contract").display()))
-                && warned[0].contains("on ios (")
-                && warned[0].contains("on linux ("),
+            location.starts_with(&format!("{}:5:", app.0.join("app.contract").display())),
+            "{}",
+            warned[0]
+        );
+        assert!(
+            detail.contains("on ios (") && !detail.contains("linux"),
             "{}",
             warned[0]
         );
@@ -400,6 +406,40 @@ fn compat_cli_validates_all_options_before_reading_the_manifest() {
         vec![".", "--platform", "web", "--target", "--json"],
         vec![".", "--platform", "web", "--target", ""],
         vec![".", "--platform", "web", "--target", "a", "--target", "b"],
+        vec![".", "--platform", "web", "--host"],
+        vec![".", "--platform", "web", "--host", "--json"],
+        vec![".", "--platform", "web", "--host", ""],
+        vec![".", "--platform", "web", "--host", "a", "--host", "b"],
+        vec![".", "--platform", "web", "--host-features"],
+        vec![".", "--platform", "web", "--host-features", "--json"],
+        vec![
+            ".",
+            "--platform",
+            "web",
+            "--host-features",
+            "a",
+            "--host-features",
+            "b",
+        ],
+        vec![".", "--platform", "web", "--build-host"],
+        vec![".", "--platform", "web", "--build-host", "--json"],
+        vec![".", "--platform", "web", "--build-host", ""],
+        vec![".", "--platform", "web", "--target-cfg"],
+        vec![".", "--platform", "web", "--target-cfg", "--json"],
+        vec![".", "--platform", "web", "--target-cfg", ""],
+        vec![".", "--platform", "web", "--links-overrides"],
+        vec![".", "--platform", "web", "--links-overrides", "--json"],
+        vec![".", "--platform", "web", "--links-overrides", ""],
+        vec![
+            ".",
+            "--platform",
+            "web",
+            "--build-host",
+            "a",
+            "--build-host",
+            "b",
+        ],
+        vec![".", "--platform", "web", "--whole-lock", "--whole-lock"],
         vec![".", "--platform", "web", "--json", "--json"],
         vec![".", "--platform", "web", "--grants"],
         vec![".", "--platform", "web", "--grants", "--json"],
@@ -932,12 +972,12 @@ fn graph_validates_named_live_activity_entries_and_rejects_mismatched_entries() 
 #[path = "../../update/tests/it/repeated.rs"]
 mod repeated;
 
-/// `exact-bake verify-head <request>` over `frames`: its replies, or its stderr when it fails.
+/// `exact-bake verify-head` with framed `request` and `frames`: its replies, or its stderr when it fails.
 fn verify_head(request: &str, frames: &[&[u8]]) -> Result<Vec<Value>, String> {
     use std::io::Write;
     use std::process::Stdio;
     let mut child = Command::new(env!("CARGO_BIN_EXE_exact-bake"))
-        .args(["verify-head", request])
+        .arg("verify-head")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -945,6 +985,10 @@ fn verify_head(request: &str, frames: &[&[u8]]) -> Result<Vec<Value>, String> {
         .unwrap();
     {
         let mut stdin = child.stdin.take().unwrap();
+        stdin
+            .write_all(&(request.len() as u32).to_be_bytes())
+            .unwrap();
+        stdin.write_all(request.as_bytes()).unwrap();
         for frame in frames {
             stdin
                 .write_all(&(frame.len() as u32).to_be_bytes())
@@ -1280,6 +1324,169 @@ fn verify_head_answers_alike_for_every_order_of_one_key_table() {
     }
 }
 
+#[test]
+fn verify_head_accepts_large_composite_key_table_over_stdin() {
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../update/tests/it/fixtures/trust/bun-composite-head.json"
+    ))
+    .unwrap();
+    let head = fixture["head"].as_str().unwrap();
+    let head_json: Value = serde_json::from_str(head).unwrap();
+    let pub_key = fixture["publicKey"].as_str().unwrap();
+    let mut keys = serde_json::Map::new();
+    keys.insert(
+        fixture["keyId"].as_str().unwrap().into(),
+        serde_json::json!(pub_key),
+    );
+    for i in 0..50 {
+        keys.insert(format!("extra-{i:02}"), serde_json::json!(pub_key));
+    }
+    let request = serde_json::json!({
+        "app": head_json["app"]["id"],
+        "channel": head_json["stream"]["channel"],
+        "compatibilityId": head_json["stream"]["compatibilityId"],
+        "keys": keys,
+        "trust": "production",
+    })
+    .to_string();
+    // 51 composite keys exceed Linux's 128 KiB MAX_ARG_STRLEN per-argument limit.
+    assert!(request.len() > 131_072, "request len {}", request.len());
+    let replies = verify_head(&request, &[head.as_bytes()]).unwrap();
+    assert_eq!(replies[0]["authenticated"], true, "{:?}", replies[0]);
+}
+
+#[test]
+fn verify_head_checks_cohort_inputs_digest_and_keys() {
+    let fixture: Value = serde_json::from_slice(include_bytes!(
+        "../../update/tests/it/fixtures/trust/bun-composite-head.json"
+    ))
+    .unwrap();
+    let head_str = fixture["head"].as_str().unwrap();
+    let head_json: Value = serde_json::from_str(head_str).unwrap();
+    let app = head_json["app"]["id"].as_str().unwrap();
+    let channel = head_json["stream"]["channel"].as_str().unwrap();
+    let key_id = fixture["keyId"].as_str().unwrap();
+    let pub_key = fixture["publicKey"].as_str().unwrap();
+    let ed_zero = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+    // Real Ed25519 cohort inputs hashing to a real Ed25519 compatibility id.
+    let ed_inputs = serde_json::json!({
+        "app": app, "platform": "linux", "store": { "L": "A" }, "trust": "production",
+        "keys": { "ed": ed_zero },
+    });
+    let ed_id = exact_bake::compatibility_digest(&ed_inputs);
+
+    // Mismatched: Ed25519 compatibility id paired with composite keys in inputs -> refused by digest.
+    let mismatched_inputs = serde_json::json!({
+        "app": app, "platform": "linux", "store": { "L": "A" }, "trust": "production",
+        "keys": { key_id: pub_key },
+    });
+    let mismatch_req = serde_json::json!({
+        "app": app, "channel": channel, "compatibilityId": ed_id,
+        "trust": "production", "inputs": mismatched_inputs,
+    })
+    .to_string();
+    let replies = verify_head(&mismatch_req, &[head_str.as_bytes()]).unwrap();
+    assert!(
+        replies[0]["problem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("compat.inputs hashes to"),
+        "{:?}",
+        replies[0]
+    );
+
+    // Matching Ed25519 fixture with matching inputs -> authenticated; wrong keys/app/trust/store -> refused.
+    let ed_head = include_bytes!("../../update/tests/it/fixtures/publisher/exact.json");
+    let ed_head_json: Value = serde_json::from_slice(ed_head).unwrap();
+    let caltrain_pub =
+        include_str!("../../update/tests/it/fixtures/publisher/caltrain-2026.pub").trim();
+    let caltrain_app = ed_head_json["app"]["id"].as_str().unwrap();
+    let caltrain_channel = ed_head_json["stream"]["channel"].as_str().unwrap();
+    let caltrain_cohort = ed_head_json["stream"]["compatibilityId"].as_str().unwrap();
+    let bad_store_inputs = serde_json::json!({
+        "app": caltrain_app, "store": { "L": "0" }, "trust": "production",
+        "keys": { "caltrain-2026": caltrain_pub },
+    });
+    let bad_store_id = exact_bake::compatibility_digest(&bad_store_inputs);
+    let bad_store_req = serde_json::json!({
+        "app": caltrain_app, "channel": caltrain_channel, "compatibilityId": bad_store_id,
+        "trust": "production", "inputs": bad_store_inputs,
+    })
+    .to_string();
+    let store_replies = verify_head(&bad_store_req, &[&ed_head[..]]).unwrap();
+    assert!(
+        store_replies[0]["problem"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("links no update store"),
+        "{:?}",
+        store_replies[0]
+    );
+
+    // The inputs' keys are the trust roots: a request names them there or in `keys`, never in both or neither.
+    let caltrain_inputs = serde_json::json!({
+        "app": caltrain_app, "store": { "L": "A" }, "trust": "production",
+        "keys": { "caltrain-2026": caltrain_pub },
+    });
+    let caltrain_inputs_id = exact_bake::compatibility_digest(&caltrain_inputs);
+    let mut both = serde_json::json!({
+        "app": caltrain_app, "channel": caltrain_channel, "compatibilityId": caltrain_inputs_id,
+        "keys": { "caltrain-2026": caltrain_pub }, "trust": "production", "inputs": caltrain_inputs,
+    });
+    let stderr = verify_head(&both.to_string(), &[&ed_head[..]]).unwrap_err();
+    assert!(stderr.contains("name the trust roots once"), "{stderr}");
+    let neither = serde_json::json!({
+        "app": caltrain_app, "channel": caltrain_channel, "compatibilityId": caltrain_cohort,
+        "trust": "production",
+    });
+    let stderr = verify_head(&neither.to_string(), &[&ed_head[..]]).unwrap_err();
+    assert!(stderr.contains("name the trust roots once"), "{stderr}");
+    // `keys` is named by being present, so a null one beside `inputs` is refused, and alone it names no table.
+    both["keys"] = Value::Null;
+    let stderr = verify_head(&both.to_string(), &[&ed_head[..]]).unwrap_err();
+    assert!(stderr.contains("keys must be a JSON object"), "{stderr}");
+    let mut null_keys = neither.clone();
+    null_keys["keys"] = Value::Null;
+    let stderr = verify_head(&null_keys.to_string(), &[&ed_head[..]]).unwrap_err();
+    assert!(stderr.contains("keys must be a JSON object"), "{stderr}");
+    both.as_object_mut().unwrap().remove("keys");
+    let replies = verify_head(&both.to_string(), &[]).unwrap();
+    assert!(replies.is_empty(), "{replies:?}");
+
+    // Explicit `"inputs": null` is rejected as an invalid request instead of skipping the check.
+    let null_req = serde_json::json!({
+        "app": caltrain_app, "channel": caltrain_channel, "compatibilityId": caltrain_cohort,
+        "keys": { "caltrain-2026": caltrain_pub }, "trust": "production", "inputs": Value::Null,
+    })
+    .to_string();
+    let stderr = verify_head(&null_req, &[]).unwrap_err();
+    assert!(
+        stderr.contains("compat.inputs must be a JSON object"),
+        "{stderr}"
+    );
+
+    // Secondary key named `$serde_json::private::RawValue` inside `inputs.keys` stays literal,
+    // and 0-envelope requests validate `inputs` directly (preserving float literals like `1.0`).
+    let raw_key_inputs = serde_json::json!({
+        "app": app, "platform": "linux", "store": { "L": "A" }, "trust": "production",
+        "shortcuts": [{ "name": "Open", "url": "/open", "android": { "rank": 1.0 } }],
+        "keys": { "$serde_json::private::RawValue": pub_key, key_id: pub_key },
+    });
+    let raw_key_id = exact_bake::compatibility_digest(&raw_key_inputs);
+    let raw_key_req = serde_json::json!({
+        "app": app, "channel": channel, "compatibilityId": raw_key_id,
+        "trust": "production", "inputs": raw_key_inputs,
+    })
+    .to_string();
+    assert!(raw_key_req.contains("\"rank\":1.0"), "{raw_key_req}");
+    assert!(verify_head(&raw_key_req, &[]).unwrap().is_empty());
+    let drifted = raw_key_req.replace("\"rank\":1.0", "\"rank\":1");
+    assert!(verify_head(&drifted, &[])
+        .unwrap_err()
+        .contains("compat.inputs hashes to"));
+}
+
 #[path = "cli/signing.rs"]
 mod signing;
 
@@ -1287,38 +1494,5 @@ mod signing;
 mod retired;
 
 #[cfg(unix)]
-#[path = "../../contract/cli/tests/it/nonblocking_output.rs"]
-mod nonblocking_output;
-
-#[cfg(unix)]
-#[test]
-fn nonblocking_stdout_pipe_delivers_all_compat_json() {
-    use std::fmt::Write as _;
-
-    let app = App::new("nonblocking-stdout");
-    app.write(
-        "app.json",
-        r#"{"app":{"id":"com.exact.nonblocking","name":"Nonblocking"},"rust":false,"deploy":{"store":{"linux":"0"}}}"#,
-    );
-    app.write("app.contract", "component App\n  view\n    text \"hi\"\n");
-    let pad = "a".repeat(200);
-    let mut grants = String::new();
-    for i in 0..200 {
-        let _ = writeln!(grants, "net.fetch https://example.com/{pad}-{i:03}");
-    }
-
-    nonblocking_output::assert_nonblocking_matches_blocking(
-        || {
-            let mut cmd = Command::new(env!("CARGO_BIN_EXE_exact-bake"));
-            cmd.arg("compat").arg(&app.0).args([
-                "--platform",
-                "linux",
-                "--grants",
-                &grants,
-                "--json",
-            ]);
-            cmd
-        },
-        nonblocking_output::Stream::Stdout,
-    );
-}
+#[path = "cli/nonblocking.rs"]
+mod nonblocking;

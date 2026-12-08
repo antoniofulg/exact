@@ -774,7 +774,7 @@ impl<D: DataSource> Presenter<D> {
         }
         if self.back_key(name) && self.live_select_list_owner().is_some() {
             if !repeat {
-                self.close_menu();
+                self.dismiss_select_or_hint(now_ms);
             }
             return;
         }
@@ -926,7 +926,7 @@ impl<D: DataSource> Presenter<D> {
         {
             return;
         }
-        if self.tab_key(id, name, now_ms) {
+        if self.tab_key(id, name, now_ms) || self.menu_button_key(id, name, repeat, now_ms) {
             return;
         }
         if self.desktop_scroll_key(name) {
@@ -970,6 +970,9 @@ impl<D: DataSource> Presenter<D> {
         for id in &replaced {
             self.chosen.remove(id);
         }
+        if !replaced.is_empty() {
+            self.sync_field_drafts();
+        }
         replaced
     }
 
@@ -1012,6 +1015,7 @@ impl<D: DataSource> Presenter<D> {
             self.host.values.watch(id, None);
             self.chosen.remove(&id);
         }
+        self.sync_field_drafts();
     }
 }
 

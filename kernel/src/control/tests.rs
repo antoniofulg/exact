@@ -386,3 +386,113 @@ fn a_radios_group_is_its_name_in_tree_order() {
     assert_eq!(k.radio_step(3, true), None);
     assert_eq!(k.radio_value(2), "on");
 }
+
+#[test]
+fn an_arrow_at_a_menu_button_opens_its_menu_at_an_end() {
+    let mut k = Kernel::with_monospace();
+    // 2 to 8 are buttons, 9 a menu whose row 10 names it too, 11 a popover
+    // that is no menu, 13 a tablist whose button 14 names the menu, 15 an
+    // `aria-disabled` column whose buttons 16 and 17 (`aria-disabled="false"`)
+    // name it, and 18 a button with an `href`, which the web makes a link.
+    let views = [9, 11, 13, 15];
+    let mut ops: Vec<Op> = (1..=18)
+        .map(|id| Op::CreateView {
+            id,
+            node_type: if id == 1 || views.contains(&id) {
+                NodeType::View
+            } else {
+                NodeType::Pressable
+            },
+        })
+        .collect();
+    for (id, prop, value) in [
+        (2, PropId::Popovertarget, "m"),
+        (3, PropId::Commandfor, "m"),
+        (3, PropId::Command, "show-popover"),
+        (4, PropId::Commandfor, "m"),
+        (4, PropId::Command, "Toggle-Popover"),
+        (5, PropId::Commandfor, "m"),
+        (5, PropId::Command, "hide-popover"),
+        (6, PropId::Popovertarget, "m"),
+        (6, PropId::Popovertargetaction, "hide"),
+        (7, PropId::Popovertarget, "plain"),
+        (8, PropId::Popovertarget, "m"),
+        (8, PropId::Popovertargetaction, "show"),
+        (9, PropId::Id, "m"),
+        (9, PropId::Popover, "auto"),
+        (9, PropId::AccessibilityRole, "menu"),
+        (10, PropId::Popovertarget, "m"),
+        (11, PropId::Id, "plain"),
+        (11, PropId::Popover, "auto"),
+        (13, PropId::AccessibilityRole, "tablist"),
+        (14, PropId::Popovertarget, "m"),
+        (16, PropId::Popovertarget, "m"),
+        (17, PropId::Popovertarget, "m"),
+        (18, PropId::Popovertarget, "m"),
+        (18, PropId::Href, "/somewhere"),
+    ] {
+        let value = PropValue::Str(value.into());
+        ops.push(Op::SetProp { id, prop, value });
+    }
+    for (id, on) in [(15, true), (17, false)] {
+        let (prop, value) = (PropId::AccessibilityDisabled, PropValue::Bool(on));
+        ops.push(Op::SetProp { id, prop, value });
+    }
+    for (id, children) in [
+        (9, vec![10]),
+        (11, vec![12]),
+        (13, vec![14]),
+        (15, vec![16, 17]),
+    ] {
+        ops.push(Op::SetChildren { id, children });
+    }
+    ops.push(Op::SetChildren {
+        id: 1,
+        children: (2..=9).chain([11, 13, 15, 18]).collect(),
+    });
+    ops.push(Op::AttachRoot { id: 1 });
+    k.apply(0, 1, &ops).unwrap();
+    let menu = k.node(9).unwrap().key;
+    for button in [2, 3, 4, 8, 17] {
+        assert_eq!(k.role_menu_button(button, "ArrowDown"), Some((menu, false)));
+        assert_eq!(k.role_menu_button(button, "ArrowUp"), Some((menu, true)));
+    }
+    for key in ["Enter", " ", "ArrowLeft", "ArrowRight", "Home", "End"] {
+        assert_eq!(k.role_menu_button(2, key), None, "{key}");
+    }
+    for button in [5, 6] {
+        assert_eq!(k.role_menu_button(button, "ArrowDown"), None, "it hides");
+    }
+    assert_eq!(k.role_menu_button(7, "ArrowDown"), None, "no menu");
+    for button in [10, 14] {
+        assert_eq!(k.role_menu_button(button, "ArrowDown"), None, "in a group");
+    }
+    assert_eq!(
+        k.role_menu_button(16, "ArrowDown"),
+        None,
+        "aria-disabled above"
+    );
+    assert_eq!(k.role_menu_button(18, "ArrowDown"), None, "a link");
+    assert!(k.role_menu_disabled(16) && !k.role_menu_disabled(17));
+    assert!(
+        !k.role_menu_disabled(10) && !k.role_menu_disabled(99),
+        "none set"
+    );
+    let mut batch = 1;
+    let mut set = |k: &mut Kernel, id, prop, on| {
+        batch += 1;
+        let value = PropValue::Bool(on);
+        k.apply(0, batch, &[Op::SetProp { id, prop, value }])
+            .unwrap();
+    };
+    for prop in [PropId::AccessibilityDisabled, PropId::Disabled] {
+        set(&mut k, 2, prop, true);
+        assert_eq!(k.role_menu_button(2, "ArrowDown"), None, "{prop:?} button");
+        set(&mut k, 2, prop, false);
+    }
+    // `disabled` is the surface's to read on a row; `aria-disabled` is this.
+    set(&mut k, 10, PropId::Disabled, true);
+    assert!(!k.role_menu_disabled(10));
+    set(&mut k, 9, PropId::AccessibilityDisabled, true);
+    assert!(k.role_menu_disabled(10), "from the menu");
+}

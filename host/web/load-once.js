@@ -148,3 +148,54 @@ export function watchOnline() {
     stop() { if (typeof removeEventListener === 'function') removeEventListener('online', listener); },
   };
 }
+
+export const EARLY_DOCS = Symbol.for('exact.earlyDocuments');
+// Picked's filename MIME table (`runner/src/runner/picker.rs` `MIME_TYPES`), checked in `host/web-js/files.test.js`.
+const PICKED_MIME = { jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png', gif: 'image/gif', webp: 'image/webp', heic: 'image/heic', heif: 'image/heif', avif: 'image/avif', tif: 'image/tiff', tiff: 'image/tiff', svg: 'image/svg+xml', bmp: 'image/bmp', ico: 'image/vnd.microsoft.icon', mp4: 'video/mp4', mov: 'video/quicktime', m4v: 'video/x-m4v', webm: 'video/webm', mp3: 'audio/mpeg', wav: 'audio/wav', m4a: 'audio/mp4', ogg: 'audio/ogg', xhtml: 'application/xhtml+xml', pdf: 'application/pdf', json: 'application/json', md: 'text/markdown', markdown: 'text/markdown', txt: 'text/plain', html: 'text/html', htm: 'text/html', xml: 'application/xml', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values', css: 'text/css', yaml: 'application/yaml', yml: 'application/yaml' };
+// A name with a lone surrogate is refused as a native host refuses one that is not UTF-8: no wire carries it whole.
+export const validDocLeaf = (name) => typeof name === 'string' && name.length > 0 && name !== '.' && name !== '..' && !name.includes('/') && !name.includes('\0') && !/\p{Cs}/u.test(name);
+export const validPickedSize = (n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0;
+// `[path, name, type, size]` for a minted `path` and the `{ size, type }` read once from its File.
+export function pickedRecord(path, { size, type }, folder) {
+  const r = path.replace(/^doc:\//, '').replace(/\/$/, ''), name = r.includes('/') ? r.slice(r.lastIndexOf('/') + 1) : '';
+  if (folder) return [path, name, '', 0];
+  const dot = name.lastIndexOf('.'), ext = dot >= 0 ? name.slice(dot + 1).replace(/[A-Z]/g, (c) => c.toLowerCase()) : '';
+  return [path, name, type || (Object.hasOwn(PICKED_MIME, ext) ? PICKED_MIME[ext] : 'application/octet-stream'), size];
+}
+// A transfer's files: its file items, or `files` where it has no item list. `files` lists only the items that
+// have a File (some browsers give a folder none), so an item's File is its own `getAsFile()`, not `files[i]`.
+const fileItemsOf = (dt) => dt?.items != null ? [...dt.items].filter((it) => it?.kind === 'file') : [...(dt?.files ?? [])];
+export function collectPasted(dt, driver, mintItem, log) {
+  const listed = !driver && dt?.items != null;
+  return [...(driver ?? fileItemsOf(dt))].map((raw) => {
+    let name = '';
+    try {
+      const file = driver ? null : listed ? raw.getAsFile?.() ?? null : raw;
+      const entry = listed ? raw.webkitGetAsEntry?.() ?? null : null;
+      const folder = driver ? Boolean(raw?.files) : entry?.isDirectory === true;
+      name = String((driver ? raw?.name : folder ? entry?.name : file?.name) ?? '');
+      if (!validDocLeaf(name)) throw new Error('file has no valid name');
+      const size = folder ? 0 : driver ? atob(raw.bytes ?? '').length : file?.size;
+      if (!validPickedSize(size)) throw new Error('file size could not be read');
+      const type = folder || driver ? '' : String(file?.type ?? '');
+      const path = mintItem(driver ? { kind: 'driver', name, f: raw } : { kind: folder ? 'entry' : 'file', name, file, entry });
+      if (!path) throw new Error('handle could not be minted');
+      return pickedRecord(path, { size, type }, folder);
+    } catch (err) {
+      log?.(`paste: ${name || 'a file'} could not be read: ${err?.message ?? err}`);
+      return null;
+    }
+  }).filter(Boolean);
+}
+export function pasteFiles(dt, driver, text, docs, log, grantSet) {
+  if (!driver && !fileItemsOf(dt).length) return [];
+  const files = docs?.pasted ? docs.pasted(dt, driver, log)
+    : grantSet?.entries?.some((e) => e[1] === 'doc.keep') ? (log?.('paste: its files came before the page could hold them'), [])
+    : collectPasted(dt, driver, (item) => {
+      const store = (globalThis[EARLY_DOCS] ??= { next: 0, entries: [] }), n = ++store.next;
+      store.entries.push({ ...item, n });
+      return `doc:/${n}/${item.name}`;
+    }, log);
+  if (!files.length && !text) { log?.('paste: no file could be opened'); return null; }
+  return files;
+}

@@ -1,4 +1,4 @@
-# Android push through Expo
+# Recipe: Android push through Expo
 
 Add `push` and `notifications` with `bun exact.mjs add push` and
 `bun exact.mjs add notifications`. Put the Firebase client's
@@ -28,9 +28,8 @@ the subscription names the installed package. Grant `net.fetch https://exp.host`
 backend's origin. Await the handler's work so the wake owns it.
 
 The backend sends the saved Expo token to Expo's send endpoint. The FCM
-credentials stay on Expo; no server key belongs in the app. This Bun example
-sends one data-only panic alert and checks Expo's ticket. Keep the title and
-body inside `data` so the app's handler runs:
+credentials stay on Expo; no server key belongs in the app. Keep the title
+and body inside `data` so the app's handler runs:
 
 ```ts
 const response = await fetch('https://exp.host/--/api/v2/push/send', {
@@ -53,7 +52,9 @@ the app sound on Android. `high` is Android's highest used importance;
 A data-only message raises `push` in the live or headless session. Boot,
 queueing and handler work share ten seconds. It cannot ask permission or
 open UI. Top-level `title` or `body` makes a notification message: Firebase
-shows it in the background and Exact shows it in front, without raising `push`.
+shows it in the background and Exact in front, without raising `push`, except
+over the screen `navigate` opens with `"quiet_push_when_shown": true` in
+`app.json`.
 
 With the app's Firebase project, follow
 [the phone checklist](../../packages/push/test/checklist.md#android-through-expo)

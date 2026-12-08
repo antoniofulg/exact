@@ -593,6 +593,16 @@ struct RasterDecodePlan: Sendable {
         guard let plan = fit(metadata, pixel: low, available: available, hdr: hdr, aspect: aspect) else { return nil }
         return (low, plan)
     }
+
+    /// A variant's place on the colour ladder (LLP 1100 D7): HDR over 16-bit
+    /// over 8-bit.
+    static func variantRank(_ variant: UInt32) -> Int {
+        switch variant {
+        case RasterVariant.hdr: return 2
+        case RasterVariant.deep: return 1
+        default: return 0
+        }
+    }
 }
 
 /// The concrete bridge charge releases an independent Rust budget account. It

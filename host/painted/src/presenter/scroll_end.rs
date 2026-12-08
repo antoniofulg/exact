@@ -25,15 +25,16 @@ struct Pending {
     key: NodeKey,
     due: f64,
     kind: Completion,
+    act: bool,
 }
 
 #[derive(Default)]
 pub(super) struct State {
     pending: BTreeMap<ViewId, Pending>,
     // A shell sample may finish a scroll before the Host reaches its deadline.
-    completed: VecDeque<(ViewId, NodeKey, f64)>,
-    delivering: VecDeque<(ViewId, NodeKey)>,
-    model: BTreeMap<ViewId, (collection::ModelScroll, Completion)>,
+    completed: VecDeque<(ViewId, NodeKey, f64, bool)>,
+    delivering: VecDeque<(ViewId, NodeKey, bool)>,
+    model: BTreeMap<ViewId, (collection::ModelScroll, Completion, bool)>,
     reader_previous: BTreeMap<ViewId, Pending>,
     /// The scrollers a reader's finger is dragging, or its fling is moving
     /// (`scroll_drag.rs`): their samples owe no completion until it is over.
@@ -44,8 +45,8 @@ pub(super) struct State {
 impl State {
     pub(super) fn forget(&mut self, id: ViewId) {
         self.pending.remove(&id);
-        self.completed.retain(|(view, _, _)| *view != id);
-        self.delivering.retain(|(view, _)| *view != id);
+        self.completed.retain(|(view, _, _, _)| *view != id);
+        self.delivering.retain(|(view, _, _)| *view != id);
         self.model.remove(&id);
         self.reader_previous.remove(&id);
         self.held.remove(&id);
@@ -131,6 +132,7 @@ impl<D: DataSource> Presenter<D> {
             return;
         }
         self.scroll_end.reader_previous.remove(&view);
+        let mut act = self.host.in_act();
         if let Some(previous) = self.scroll_end.pending.get(&view).copied() {
             // Corrections made while an owned edge scroll is active belong
             // to that owner, including the sample which reaches its boundary.
@@ -155,16 +157,16 @@ impl<D: DataSource> Presenter<D> {
                                 | Completion::Glide
                                 | Completion::Wheel
                         )));
-            if !continuing && self.scroll_end_finished(view, &previous) {
+            if continuing {
+                act |= previous.act;
+            } else if self.scroll_end_finished(view, &previous) {
                 self.scroll_end.completed.push_back((
                     view,
                     previous.key,
                     previous.due.min(self.host.now()),
+                    previous.act,
                 ));
-            } else if !continuing
-                && completion == Completion::Reader
-                && previous.kind == Completion::Reader
-            {
+            } else if completion == Completion::Reader && previous.kind == Completion::Reader {
                 self.scroll_end.reader_previous.insert(view, previous);
             }
         }
@@ -183,6 +185,7 @@ impl<D: DataSource> Presenter<D> {
                 key,
                 due,
                 kind: completion,
+                act,
             },
         );
     }
@@ -204,7 +207,9 @@ impl<D: DataSource> Presenter<D> {
             return;
         }
         if let Some(model) = self.pending_model_scroll(view) {
-            self.scroll_end.model.insert(view, (model, completion));
+            self.scroll_end
+                .model
+                .insert(view, (model, completion, self.host.in_act()));
         } else {
             self.scroll_end.model.remove(&view);
             if self.scroll_of(view) != before {
@@ -221,7 +226,7 @@ impl<D: DataSource> Presenter<D> {
         was: collection::ModelScroll,
         now: collection::ModelScroll,
     ) {
-        if let Some((model, _)) = self.scroll_end.model.get_mut(&view) {
+        if let Some((model, _, _)) = self.scroll_end.model.get_mut(&view) {
             if model.same_target(&was) {
                 *model = now;
             }
@@ -238,7 +243,7 @@ impl<D: DataSource> Presenter<D> {
             self.scroll_end.model.remove(&view);
             return;
         };
-        if let Some((model, _)) = self.scroll_end.model.get_mut(&view) {
+        if let Some((model, _, _)) = self.scroll_end.model.get_mut(&view) {
             if before.is_some_and(|b| model.same_target(&b))
                 && (model.key, model.sequence) == (current.key, current.sequence)
             {
@@ -253,7 +258,7 @@ impl<D: DataSource> Presenter<D> {
     fn retire_model_scroll_ends(&mut self) {
         // Cursor advances and sequence changes can invalidate an unpainted request.
         let mut models = std::mem::take(&mut self.scroll_end.model);
-        models.retain(|view, (model, _)| {
+        models.retain(|view, (model, _, _)| {
             self.pending_model_scroll(*view)
                 .is_some_and(|p| p.same_target(model))
         });
@@ -267,16 +272,16 @@ impl<D: DataSource> Presenter<D> {
         accepted: collection::ModelScroll,
         moved: bool,
     ) {
-        if let Some((_, completion)) = self
+        if let Some((_, completion, act)) = self
             .scroll_end
             .model
             .get(&view)
             .copied()
-            .filter(|(model, _)| model.same_target(&accepted))
+            .filter(|(model, _, _)| model.same_target(&accepted))
         {
             self.scroll_end.model.remove(&view);
             if moved {
-                self.scroll_end_moved(view, completion);
+                self.with_lineage(act, |p| p.scroll_end_moved(view, completion));
             }
         }
     }
@@ -289,9 +294,12 @@ impl<D: DataSource> Presenter<D> {
         self.images.cancel_reveal();
         if let Some(previous) = self.scroll_end.reader_previous.remove(&view) {
             if previous.due <= at {
-                self.scroll_end
-                    .completed
-                    .push_back((view, previous.key, previous.due));
+                self.scroll_end.completed.push_back((
+                    view,
+                    previous.key,
+                    previous.due,
+                    previous.act,
+                ));
             }
         }
         if let Some(pending) = self
@@ -319,14 +327,19 @@ impl<D: DataSource> Presenter<D> {
                 self.scroll_end
                     .completed
                     .iter()
+                    .map(|(id, key, _, _)| (*id, *key)),
+            )
+            .chain(
+                self.scroll_end
+                    .delivering
+                    .iter()
                     .map(|(id, key, _)| (*id, *key)),
             )
-            .chain(self.scroll_end.delivering.iter().copied())
             .chain(
                 self.scroll_end
                     .model
                     .iter()
-                    .map(|(id, (model, _))| (*id, model.key)),
+                    .map(|(id, (model, _, _))| (*id, model.key)),
             )
             .filter_map(|(id, key)| (!self.scroll_end_live(id, key)).then_some(id))
             .collect();
@@ -367,8 +380,8 @@ impl<D: DataSource> Presenter<D> {
                 self.scroll_end
                     .completed
                     .iter()
-                    .filter(|(view, _, _)| !self.scroll_end_blocked(*view))
-                    .map(|(_, _, due)| *due),
+                    .filter(|(view, _, _, _)| !self.scroll_end_blocked(*view))
+                    .map(|(_, _, due, _)| *due),
             )
             .reduce(f64::min)
     }
@@ -510,6 +523,7 @@ impl<D: DataSource> Presenter<D> {
                 id,
                 pending.key,
                 pending.due.min(self.host.now()),
+                pending.act,
             ));
         }
         for _ in 0..self.scroll_end.completed.len() {
@@ -517,7 +531,7 @@ impl<D: DataSource> Presenter<D> {
             if self.scroll_end_blocked(end.0) || end.2 > self.host.now() {
                 self.scroll_end.completed.push_back(end);
             } else {
-                self.scroll_end.delivering.push_back((end.0, end.1));
+                self.scroll_end.delivering.push_back((end.0, end.1, end.3));
             }
         }
         if self.scroll_end.delivering.is_empty() {
@@ -526,12 +540,13 @@ impl<D: DataSource> Presenter<D> {
         // Take the due snapshot first: a scroll handler can owe a new end,
         // or retire any remaining target, including a recycled row.
         let mut error = self.dispatch_authored_scroll();
-        while let Some(&(view, key)) = self.scroll_end.delivering.front() {
+        while let Some(&(view, key, act)) = self.scroll_end.delivering.front() {
             if self.has_pending_scroll(view) {
                 let scroll = self.dispatch_authored_scroll();
                 error = error.or(scroll);
                 // That scroll handler may have retired the snapshot's target.
-                if self.scroll_end.delivering.front() != Some(&(view, key)) {
+                if self.scroll_end.delivering.front().map(|(v, k, _)| (*v, *k)) != Some((view, key))
+                {
                     continue;
                 }
             }
@@ -546,9 +561,9 @@ impl<D: DataSource> Presenter<D> {
             {
                 continue;
             }
-            let sent = self
-                .host
-                .dispatch_at(view, Event::Scrollend, self.host.now());
+            let sent = self.with_lineage(act, |p| {
+                p.host.dispatch_at(view, Event::Scrollend, p.host.now())
+            });
             let after = self.after_commit();
             self.scroll_end.command_work |= !self.commands.is_empty();
             error = error.or(sent).or(after);

@@ -57,11 +57,11 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
-/// List engine entries (LLP 1047 D3; LLP 1047.000 §9), reached only through
-/// [`LISTS`]. `RunnerLinks::ALL` and the web collections capability name it;
-/// artifacts without virtualized lists carry no engine. Admission (D6)
+/// List engine entries (LLP 1047 D3; LLP 1047.000 §9).
+/// Artifacts without virtualized lists carry no engine. Admission (D6)
 /// refuses virtualized lists when this table is absent.
 pub struct ListLinks {
+    pub(crate) browser_into_view_target: Option<collection::IntoViewTargetLink>,
     create: CreateList,
     update: UpdateList,
     typography: ListTypography,
@@ -85,7 +85,6 @@ type IntoViewLink = fn(
     &collection::IntoView,
     &mut Option<collection::IntoView>,
 ) -> Result<collection::IntoViewStatus, InstanceError>;
-
 type ScrollAnchorLink = fn(&Tree, &Kernel, ViewId, f64, f64, f64, f64) -> Option<(Value, f64)>;
 type RevealIndexLink = fn(&mut Tree, &mut Update<'_>, ViewId, usize) -> Result<bool, InstanceError>;
 
@@ -105,6 +104,7 @@ type ListTypography = fn(&mut [Child], &mut Update<'_>, &[Frame]) -> Result<(), 
 
 /// The list engine.
 pub static LISTS: ListLinks = ListLinks {
+    browser_into_view_target: None,
     create: collection::create_state,
     update: collection::update_state,
     typography: collection::invalidate_typography,
@@ -115,6 +115,11 @@ pub static LISTS: ListLinks = ListLinks {
     scroll_anchor: Tree::collection_scroll_anchor,
     kept_json: Tree::kept_positions_json,
     covered: Tree::set_list_covered,
+};
+/// The browser applies relative scrolls before starting a later keyed reveal.
+pub static BROWSER_LISTS: ListLinks = ListLinks {
+    browser_into_view_target: Some(Tree::resolve_into_view_target),
+    ..LISTS
 };
 
 /// A list engine's state where the plan has no way to reach it: admission
@@ -478,8 +483,13 @@ pub struct InstanceWork {
     pub rows_built: usize,
 }
 
+pub(crate) trait InitializerFacts {
+    fn provenance(&self, code: exact_plan::Code, frames: &[crate::vm::Frame]) -> u8;
+}
+
 /// Per-commit evaluation context and deterministic work counters.
 pub struct Update<'a> {
+    pub(crate) initializer_facts: Option<&'a dyn InitializerFacts>,
     pub(crate) list_seeds: Option<&'a CandidateLists>,
     /// The environment every expression sees.
     pub env: Env<'a>,
@@ -561,6 +571,8 @@ pub struct Update<'a> {
     pub scroll_margin: Option<&'a dyn Fn(ViewId) -> [f64; 4]>,
     /// Row margins resolved by the kernel for a keyed list jump.
     pub row_margins: Option<&'a dyn Fn(ViewId) -> Option<[f64; 4]>>,
+    /// The reporting list's laid-out border-box height as the host measured its port.
+    pub port_box: Option<f32>,
     /// The app modes around the nodes being visited (LLP 1121 D5).
     pub theme: theme::Around,
     /// Layout viewport width in CSS px for `Plan.media` evaluation (LLP 1048.003 D3).
@@ -579,6 +591,7 @@ impl<'a> Update<'a> {
         };
         let media_changed = std::mem::take(&mut ids.media_changed);
         Update {
+            initializer_facts: None,
             env,
             fonts: None,
             roles: None,
@@ -611,6 +624,7 @@ impl<'a> Update<'a> {
             scroll_padding: None,
             scroll_margin: None,
             row_margins: None,
+            port_box: None,
             theme,
             viewport_width: 0.0,
             media_changed,
@@ -1065,8 +1079,10 @@ impl NodeInst {
             // Properties §3.1): the row is unset and a journal line says so (a `BridgeError::Unset`
             // unsets it silently). Not CSSOM's `setProperty`, which keeps the earlier value: the
             // view would then depend on history, not state. Unknown rows are plan defects.
+            let node_type = exact_kernel::NodeType::from_wire(row.node_type)
+                .unwrap_or(exact_kernel::NodeType::View);
             match binding.kind {
-                BindingKind::Prop => match bridge::prop_value(binding.id, &value) {
+                BindingKind::Prop => match bridge::prop_value(node_type, binding.id, &value) {
                     Ok((prop, pv)) => {
                         let id = self.view;
                         let pv = bridge::icon_source(plan, prop, pv);
@@ -1288,7 +1304,7 @@ pub(crate) fn invalid_face(view: ViewId, text: String, then: &str) -> String {
 pub struct Tree {
     #[cfg(test)]
     pub(crate) collection_walks: usize,
-    has_collections: bool,
+    pub(crate) has_collections: bool,
     children: Vec<Child>,
     last_roots: Vec<ViewId>,
     /// The inputs the kernel shows, as of the last create or update.
@@ -1445,33 +1461,24 @@ impl NodeInst {
 impl RegionInst {
     fn site(&self, view: ViewId, path: &mut Vec<InstanceStep>) -> Option<(NodesId, u32)> {
         let walk = |roots: &[Child], path: &mut Vec<InstanceStep>| -> Option<(NodesId, u32)> {
-            for c in roots {
-                let found = match c {
-                    Child::Node(n) => n.site(view, path),
-                    Child::Region(r) => r.site(view, path),
-                };
-                if found.is_some() {
-                    return found;
-                }
-            }
-            None
+            roots.iter().find_map(|c| match c {
+                Child::Node(n) => n.site(view, path),
+                Child::Region(r) => r.site(view, path),
+            })
         };
+        let region = self.region;
         match &self.active {
             Active::Arm { roots, arm, .. } => {
-                path.push(InstanceStep::Arm {
-                    region: self.region,
-                    arm: *arm,
-                });
-                if let Some(found) = walk(roots, path) {
-                    return Some(found);
-                }
-                path.pop();
-                None
+                path.push(InstanceStep::Arm { region, arm: *arm });
+                walk(roots, path).or_else(|| {
+                    path.pop();
+                    None
+                })
             }
             Active::Rows { rows } => {
                 for r in rows {
                     path.push(InstanceStep::Row {
-                        region: self.region,
+                        region,
                         key: r.key.clone(),
                     });
                     if let Some(found) = walk(&r.roots, path) {
@@ -1487,8 +1494,7 @@ impl RegionInst {
 
 #[cfg(test)]
 mod order_tests;
-
 #[cfg(test)]
 mod site_tests;
 #[cfg(test)]
-pub(crate) use site_tests::count_allocations;
+pub(crate) use site_tests::{count_allocations, peak_allocation_bytes};

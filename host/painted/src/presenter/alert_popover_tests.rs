@@ -1035,16 +1035,16 @@ component App
     nav = go(nav, url)
   action back
     nav = back(nav)
-  action edit
-    showPopover("box")
+  action edit(id: string)
+    showPopover(id)
   view
     main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
       for e in stack(nav) key=e.id
         column navigationKey=`${e.id}` position="absolute" inset=0
           link href="#end" testId="link"
             text "End"
-          button "Edit" press=edit aria-keyshortcuts="Alt+E" height=30
-          dialog id="box" popover="auto" width=200
+          button "Edit" press=edit(`box-${e.id}`) aria-keyshortcuts="Alt+E" height=30
+          dialog id=`box-${e.id}` popover="auto" width=200
             button "First" testId="first" height=30
             box id="end" testId="end" height=30
             button "Second" testId="second" height=30

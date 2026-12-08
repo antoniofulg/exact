@@ -4,6 +4,8 @@ import XCTest
 @testable import ExactCollections
 #if canImport(AppKit)
 import AppKit
+#elseif canImport(UIKit)
+import UIKit
 #endif
 
 final class CollectionTests: XCTestCase {
@@ -315,4 +317,93 @@ final class CollectionTests: XCTestCase {
         let staleAfterJump = CollectionSnapshot.Correction(sequence: 3, offset: 800, from: 700, smooth: false)
         XCTAssertNil(cursor.takeShift(revision: 4, staleAfterJump))
     }
+
+    /// LLP 1123 D6: collection feedback encodes `CollectionFill::act` in flag bit 10 (`1024`)
+    /// only when a person's scroll moves the list, outside what the cursor keeps as sent.
+    func testCollectionFeedbackSetsActBitOnlyForPersonScrollAndOutsideSentState() throws {
+        try assertCollectionFeedbackActBit()
+    }
+}
+
+#if os(iOS)
+final class CollectionActIOSTests: XCTestCase {
+    func testCollectionFeedbackSetsActBitOnlyForPersonScrollAndOutsideSentState() throws {
+        try assertCollectionFeedbackActBit()
+    }
+}
+#endif
+
+private func assertCollectionFeedbackActBit() throws {
+    let base = CollectionFacts(
+        offset: 120, portMain: 200, portCross: 300, cross: 300,
+        measurements: [], focus: nil, interaction: nil, paddingStart: 0, paddingEnd: 0
+    )
+    let flagsOf: (Data) -> UInt32 = { data in
+        (0..<4).reduce(UInt32(0)) { $0 | UInt32(data[92 + $1]) << ($1 * 8) }
+    }
+    XCTAssertEqual(flagsOf(base.encode(view: 1, revision: 1, sequence: 1, act: false)) & 1024, 0)
+    XCTAssertEqual(flagsOf(base.encode(view: 1, revision: 1, sequence: 1, act: true)) & 1024, 1024)
+
+    #if canImport(AppKit)
+    _ = NSApplication.shared
+    #endif
+    let session = ExactApp.shared.makeSession(label: "collection-act-bit")
+    defer { session.destroy() }
+    let p = session.presenter
+    #if canImport(UIKit)
+    let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 300, height: 200))
+    window.addSubview(p.viewport)
+    window.isHidden = false
+    defer { p.viewport.removeFromSuperview(); window.isHidden = true }
+    #endif
+    var reports: [Data] = []
+    p.listHost.onFeedback = { reports.append($0) }
+    p.listHost.onFill = nil
+    p.viewport.frame = CGRect(x: 0, y: 0, width: 300, height: 200)
+    p.apply(wireBatch([
+        ["op": "create", "id": 1, "kind": "list", "style": ["overflow_y": "scroll"]],
+        ["op": "create", "id": 2, "kind": "view"],
+        ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0,
+            "totalExtent": 1000, "rows": [["view": 2, "root": 2, "epoch": 1]]]]],
+        ["op": "children", "id": 1, "ids": [2]], ["op": "roots", "ids": [1]],
+        ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 300, "h": 200],
+        ["op": "frame", "id": 2, "x": 0, "y": 0, "w": 300, "h": 100],
+        ["op": "content", "id": 1, "w": 300, "h": 1000],
+    ]))
+    p.listHost.settle()
+    XCTAssertFalse(reports.isEmpty)
+    XCTAssertEqual(flagsOf(try XCTUnwrap(reports.last)) & 1024, 0, "initial layout is not a person act")
+
+    // Move the scroll view inside a person's act so bit 10 is set on the feedback report
+    let scroll = try XCTUnwrap(p.views[1]?.scroll)
+    let beforePerson = reports.count
+    session.personAct {
+        #if canImport(UIKit)
+        scroll.contentOffset = CGPoint(x: 0, y: 120)
+        #else
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 120))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        #endif
+        if reports.count == beforePerson {
+            p.listHost.changed(1, user: true)
+            p.listHost.flushIfNeeded()
+        }
+    }
+    XCTAssertGreaterThan(reports.count, beforePerson)
+    XCTAssertEqual(flagsOf(try XCTUnwrap(reports.last)) & 1024, 1024, "person scroll sets bit 10")
+
+    // Move programmatically outside any person act so bit 10 clears again
+    let beforeProgrammatic = reports.count
+    #if canImport(UIKit)
+    scroll.contentOffset = CGPoint(x: 0, y: 240)
+    #else
+    scroll.contentView.scroll(to: NSPoint(x: 0, y: 240))
+    scroll.reflectScrolledClipView(scroll.contentView)
+    #endif
+    if reports.count == beforeProgrammatic {
+        p.listHost.changed(1, user: true)
+        p.listHost.flushIfNeeded()
+    }
+    XCTAssertGreaterThan(reports.count, beforeProgrammatic)
+    XCTAssertEqual(flagsOf(try XCTUnwrap(reports.last)) & 1024, 0, "non-person move clears bit 10")
 }

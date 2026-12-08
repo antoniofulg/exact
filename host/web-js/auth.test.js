@@ -120,6 +120,44 @@ test("a loopback callback answers as the runner's arm does on the web (LLP 1133.
   expect((await page.catch(e => e)).status).toBe(499);
 });
 
+test("host.web.authCallback moves the page's callback: granted there, held, and a return to another path refused", async () => {
+  globalThis.location = new URL("https://app.example/");
+  clock.agent = true;
+  install("auth.session https://login.example.com\nauth.callback https://app.example/oauth/callback", () => "login", undefined, "/oauth/callback");
+  try {
+    expect(authCallback()).toBe("https://app.example/oauth/callback");
+    expect(globalThis.exact.authSession.callback).toBe("https://app.example/oauth/callback");
+    const pending = openAuthSession("https://login.example.com/authorize", { callback: authCallback(), state: "s" });
+    const [hold] = holds();
+    expect(hold.device.args.callback).toBe("https://app.example/oauth/callback");
+    expect(answer({ ticket: hold.ticket, op: "type", text: "https://app.example/.exact/auth/callback?code=c&state=s" }).error).toContain("path is not the request's");
+    answer({ ticket: hold.ticket, op: "type", text: "https://app.example/oauth/callback?code=c&state=s" });
+    expect(await pending).toBe("https://app.example/oauth/callback?code=c&state=s");
+    // Exact's own path is no longer the page's, so only a grant admits it.
+    const old = await openAuthSession("https://login.example.com/authorize", { callback: "https://app.example/.exact/auth/callback", state: "s" }).catch(e => e);
+    expect([old.status, old.message]).toEqual([403, "outside the app's grants (auth.callback https://app.example/.exact/auth/callback)"]);
+  } finally { install("", () => "login"); }
+});
+
+test("a loopback development page grants its own configured callback, and the derived set names it", async () => {
+  globalThis.location = new URL("http://127.0.0.1:4173/");
+  clock.agent = true;
+  install("auth.session https://login.example.com\nauth.google client-id", () => "login", undefined, "/oauth/callback");
+  try {
+    const page = openAuthSession("https://login.example.com/authorize", { callback: "http://127.0.0.1:4173/oauth/callback", state: "s" });
+    expect(holds()).toHaveLength(1);
+    for (const hold of holds()) answer({ ticket: hold.ticket, op: "tap", choice: "cancel" });
+    expect((await page.catch(e => e)).status).toBe(499);
+    const google = "https://accounts.google.com/o/oauth2/v2/auth?client_id=client-id";
+    const old = await globalThis.exact.authSession.open({ url: google, callback: "http://127.0.0.1:4173/.exact/auth/callback", state: "s" }).catch(e => e);
+    expect([old.status, old.message]).toEqual([403, "outside the derived set (the callback is not the page's own)"]);
+    const own = globalThis.exact.authSession.open({ url: google, callback: globalThis.exact.authSession.callback, state: "s" });
+    expect(holds()).toHaveLength(1);
+    for (const hold of holds()) answer({ ticket: hold.ticket, op: "tap", choice: "cancel" });
+    expect((await own.catch(e => e)).status).toBe(499);
+  } finally { install("", () => "login"); }
+});
+
 test("a state outside the BMP is matched whole, as auth.rs decodes it", async () => {
   globalThis.location = new URL("https://app.example/");
   clock.agent = true;

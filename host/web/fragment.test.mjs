@@ -143,8 +143,10 @@ const collections = { restyled: log }, navigation = { project: log, apply: op =>
 const loadAfterPaint = () => import('/fragment.js');
 let headOp = null, headTitle, headAddress; const pageSaid = () => [];
 const viewFor = (_, id) => views.get(id);
+const console = { error(message, cause) { throw new Error(message, { cause }); } };
 ${glueDeclarations(hostFixtureFile(new URL('./wasm/views.js', import.meta.url), 'utf8'), ['applyProps'])}
-${glueDeclarations(hostFixtureFile(new URL('./wasm/commit.js', import.meta.url), 'utf8'), ['apply'])}
+${glueDeclarations(hostFixtureFile(new URL('./wasm/commit.js', import.meta.url), 'utf8'),
+    ['focusCommands', 'needsLayout', 'cancelFragmentReveal', 'runCommand', 'runQueuedCommands', 'apply'])}
 export const set = (name, value) => apply({ ops: [{ op: 'props', id: 1, set: { [name]: String(value) } }] });
 export const navigate = async op => {
   host.fragmentGlue ??= loadAfterPaint();
@@ -156,7 +158,10 @@ export const deferFragments = () => {
   host.fragmentGlue = new Promise(resolve => { finish = resolve; });
   return () => loadAfterPaint().then(finish);
 };
-export const scrollFragment = args => apply({ ops: [{ op: 'command', name: 'scrollToFragment', args }] });
+export const scrollFragment = args => {
+  apply({ ops: [{ op: 'command', name: 'scrollToFragment', args }] });
+  return host.fragmentGlue;
+};
 `;
 
 async function inBrowser(run, { html = '<!doctype html><main id="root"></main>', path = '/', fetch, needs = [] } = {}) {
@@ -244,8 +249,12 @@ test('a wasm navigation without a fragment ends the old picture hold before retu
         port.scrollTop = 300;
         await release();
         await Promise.all([away, back]);
-        return [held, port.scrollTop];
-      })).toEqual([300, 300]);
+        const cancelled = port.scrollTop;
+        // The same command does scroll when its activation stays current.
+        f.arm(root, { top: 1, fragment: 'moves', activation: 3 }, person);
+        await scrollFragment([1, 'moves', 3]);
+        return [held, cancelled, port.scrollTop];
+      })).toEqual([300, 300, 800]);
     }, {
       html: '<!doctype html><main id="root"><div id="port" style="height:200px;overflow:auto;overflow-anchor:none"><section navigationKey="1"><img src="/slow.png" style="width:10px;height:10px;display:block"><div style="height:690px"></div><div id="moves">Moves</div><div style="height:2000px"></div></section></div></main>',
       fetch: () => picture,

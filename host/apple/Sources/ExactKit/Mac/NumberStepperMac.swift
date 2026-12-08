@@ -66,6 +66,15 @@ extension NodeView {
             stepper = s
             return s
         }()
+        if made.applyExactControlSize(style["control_size"]?.string) {
+            // AppKit's NSStepperCell caches its initial controlSize metrics; installing
+            // a copy picks up the new size while preserving the FieldStepper identity,
+            // any hatch-installed cell subclass, formatter, and cell-backed settings.
+            if let copied = made.cell?.copy() as? NSCell {
+                made.cell = copied
+            }
+            made.invalidateIntrinsicContentSize()
+        }
         let stepping = NumberStepping(props)
         // Bounds the author did not write are the web's: none. AppKit wants a
         // range, so a very wide one stands for it; a floor the ceiling does
@@ -159,7 +168,7 @@ extension NodeView {
         return ["frame": [f.minX, f.minY, f.width, f.height].map { InspectionValue.r2($0) },
                 "increment": point(f.midX, f.minY + f.height / 4), "decrement": point(f.midX, f.maxY - f.height / 4),
                 "value": stepper.doubleValue, "min": stepper.minValue, "max": stepper.maxValue, "step": stepper.increment,
-                "enabled": stepper.isEnabled, "shown": !stepper.isHidden]
+                "controlSize": stepper.controlSize.exactName, "enabled": stepper.isEnabled, "shown": !stepper.isHidden]
     }
 }
 #endif

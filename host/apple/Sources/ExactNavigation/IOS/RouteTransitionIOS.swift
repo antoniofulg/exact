@@ -9,11 +9,13 @@
 import UIKit
 import ExactKit
 
-/// Plays one part on the route that owns the change.
+/// Plays one part on the route that owns the change, implementing `interruptibleAnimator(using:)`
+/// so UIKit keeps `keyboardLayoutGuide` in the window across custom pops (LLP 1123 D7).
 final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
     let part: RoutePart
     /// The owner arrives (a push, a presentation) rather than leaves.
     let arriving: Bool
+    private var animator: UIViewPropertyAnimator?
 
     init(part: RoutePart, arriving: Bool) {
         self.part = part
@@ -24,7 +26,8 @@ final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
         part.plays ? part.seconds : 0
     }
 
-    func animateTransition(using context: UIViewControllerContextTransitioning) {
+    func interruptibleAnimator(using context: UIViewControllerContextTransitioning) -> UIViewImplicitlyAnimating {
+        if let animator { return animator }
         let container = context.containerView
         let from = context.view(forKey: .from)
         // A presentation over the full screen leaves the presenting view
@@ -34,17 +37,32 @@ final class RouteTransition: NSObject, UIViewControllerAnimatedTransitioning {
             if arriving || from == nil { container.addSubview(to) } else if let from { container.insertSubview(to, belowSubview: from) }
         }
         let owner = arriving ? context.view(forKey: .to) : from
-        guard let owner, part.plays else {
+        let duration = transitionDuration(using: context)
+        let anim = UIViewPropertyAnimator(duration: duration, curve: .linear) { [part] in
+            guard let owner, part.plays else { return }
+            owner.layer.add(part.animation(), forKey: Self.key)
+        }
+        anim.addCompletion { [weak self, weak owner] _ in
+            owner?.layer.removeAnimation(forKey: Self.key)
+            self?.animator = nil
+            context.completeTransition(!context.transitionWasCancelled)
+        }
+        animator = anim
+        return anim
+    }
+
+    func animateTransition(using context: UIViewControllerContextTransitioning) {
+        guard part.plays else {
+            let container = context.containerView
+            let from = context.view(forKey: .from)
+            if let to = context.view(forKey: .to), let controller = context.viewController(forKey: .to) {
+                to.frame = context.finalFrame(for: controller)
+                if arriving || from == nil { container.addSubview(to) } else if let from { container.insertSubview(to, belowSubview: from) }
+            }
             context.completeTransition(!context.transitionWasCancelled)
             return
         }
-        CATransaction.begin()
-        CATransaction.setCompletionBlock { [weak owner] in
-            owner?.layer.removeAnimation(forKey: Self.key)
-            context.completeTransition(!context.transitionWasCancelled)
-        }
-        owner.layer.add(part.animation(), forKey: Self.key)
-        CATransaction.commit()
+        interruptibleAnimator(using: context).startAnimation()
     }
 
     private static let key = "exact.route-transition"

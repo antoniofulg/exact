@@ -14,12 +14,69 @@ extension CanvasesHost {
         entries.values.contains { $0.controls.values.contains { $0.node == node } }
     }
 
+    /// Whether a pointer-owned (non-keyboard, non-assistive) surface control is held on `canvas`.
+    func hasPointerControls(on canvas: UInt32) -> Bool {
+        entries[canvas]?.controls.keys.contains { $0 < NodeView.firstReservedContact } == true
+    }
+
+    /// Whether `e` is still the active live surface entry for its view.
+    func isCurrent(_ e: Entry) -> Bool {
+        entries[e.view.id] === e && e.id != 0
+    }
+
+    /// Cancel controls and deliver blur directly even if the canvas has already left its window.
+    func blurSurface(of view: NodeView) {
+        guard let e = entries[view.id], e.view === view else { return }
+        // Re-entry during cancelControls loses nothing: controls are already cleared and this pass sends the single blur on unwind.
+        guard !e.blurring else { return }
+        e.blurring = true
+        defer { e.blurring = false }
+        cancelControls(e)
+        if isCurrent(e), e.wantsInput, let m = e.module {
+            _ = input(e, m, ["t": "blur"])
+        }
+    }
+
+    /// Release held keyboard keys, modifiers and keyboard-owned control contacts
+    /// on `view`'s current surface when focus leaves while a pointer control stays held.
+    func releaseKeyboard(of view: NodeView, keys: [(String, String)], modifiers: [String] = []) {
+        guard let e = entries[view.id], e.view === view, e.id != 0, e.wantsInput, let m = e.module else { return }
+        for (code, key) in keys {
+            guard isCurrent(e) else { return }
+            _ = input(e, m, ["t": "key", "code": code, "key": key, "down": false, "repeat": false])
+        }
+        for code in modifiers {
+            guard isCurrent(e) else { return }
+            _ = input(e, m, ["t": "key", "code": code, "key": KeyCodes.key(code), "down": false, "repeat": false])
+        }
+        let contacts = e.controls.keys.filter { $0 >= NodeView.firstReservedContact }.sorted()
+        for contact in contacts {
+            guard isCurrent(e) else { return }
+            guard let owner = e.controls.removeValue(forKey: contact) else { continue }
+            _ = input(e, m, ["t": "control", "name": owner.name, "phase": "cancel", "id": contact, "x": owner.position.x, "y": owner.position.y])
+        }
+    }
+
+    /// Synchronously settle pending canvas blurs once another node takes focus,
+    /// and blur any enclosing canvas when one of its own editors takes focus.
+    func reconcileFocus(focused node: NodeView?) {
+        if let node, node.isFormEditor, let canvas = node.inputCanvas,
+           let input = canvas.canvasInput as? CanvasInputHost {
+            input.blur()
+        }
+        for e in Array(entries.values) {
+            (e.view.canvasInput as? CanvasInputHost)?.reconcileBlurIfPending()
+        }
+    }
+
     /// Cancel every contact `node` holds on a surface.
     func cancelControls(of node: UInt32) {
-        for e in entries.values {
+        for e in Array(entries.values) {
             guard let m = e.module else { continue }
-            for (contact, owner) in e.controls where owner.node == node {
-                e.controls.removeValue(forKey: contact)
+            let contacts = e.controls.filter { $0.value.node == node }.map(\.key).sorted()
+            for contact in contacts {
+                guard isCurrent(e) else { break }
+                guard let owner = e.controls.removeValue(forKey: contact) else { continue }
                 _ = input(e, m, ["t":"control", "name":owner.name, "phase":"cancel", "id":contact, "x":owner.position.x, "y":owner.position.y])
             }
         }
@@ -30,9 +87,19 @@ extension CanvasesHost {
         guard !modules.isEmpty else { return false }
         let entry: Entry?
         if phase == "down" {
-            guard let name = node.props["action"], !node.disabled, !node.inert, let canvas = node.inputCanvas, let e = live(canvas.id) else { return false }
-            if e.controls[contact] != nil { return true }
+            guard node.props["action"] != nil, !node.disabled, !node.inert, let canvas = node.inputCanvas, let initial = live(canvas.id) else { return false }
+            if initial.controls[contact] != nil { return true }
+            (canvas.canvasInput as? CanvasInputHost)?.reconcileBlurIfPending()
+            guard node.props["action"] != nil, !node.disabled, !node.inert,
+                  node.presenter?.views[node.id] === node,
+                  node.inputCanvas === canvas,
+                  live(canvas.id) === initial else { return false }
             if contact != NodeView.assistiveContact { _ = node.focusSurfacePointer() }
+            guard let name = node.props["action"], !node.disabled, !node.inert,
+                  node.presenter?.views[node.id] === node,
+                  node.inputCanvas === canvas,
+                  let e = live(canvas.id), e === initial else { return false }
+            if e.controls[contact] != nil { return true }
             e.controls[contact] = SurfaceControl(node:node.id, name:name, offset:node.convert(.zero, to:canvas), position:point)
             entry = e
         } else {
@@ -43,12 +110,20 @@ extension CanvasesHost {
                 ?? node.inputCanvas.flatMap { canvas in owners.first { $0.view === canvas } }
                 ?? (owners.count == 1 ? owners[0] : nil)
         }
-        guard let e = entry, let m = e.module, var owner = e.controls[contact] else { return false }
+        guard let e = entry else { return false }
+        if ["up", "cancel"].contains(phase), contact < NodeView.firstReservedContact {
+            (e.view.canvasInput as? CanvasInputHost)?.reconcileBlurIfPending()
+        }
+        guard isCurrent(e), let m = e.module, var owner = e.controls[contact] else { return false }
         let p = node.convert(point, to:e.view)
         owner.position = CGPoint(x:p.x-owner.offset.x, y:p.y-owner.offset.y)
         if ["up", "cancel"].contains(phase) { e.controls.removeValue(forKey:contact) }
         else { e.controls[contact] = owner }
-        return input(e, m, ["t":"control", "name":owner.name, "phase":phase, "id":contact, "x":owner.position.x, "y":owner.position.y], timestamp:timestamp)
+        let ok = input(e, m, ["t":"control", "name":owner.name, "phase":phase, "id":contact, "x":owner.position.x, "y":owner.position.y], timestamp:timestamp)
+        if phase == "down", !ok, isCurrent(e), e.controls[contact]?.node == node.id {
+            e.controls.removeValue(forKey: contact)
+        }
+        return ok
     }
 
     #if EXACT_AGENT
@@ -120,4 +195,31 @@ extension CanvasesHost {
         return reply
     }
     #endif
+}
+
+extension CanvasInputHost {
+    func focused() {
+        blurPending = false
+        CanvasPads.opened?.resync()
+    }
+    /// Reconcile pads and blur once responders settle: UIKit and AppKit resign
+    /// the old responder before its successor takes over, so moving focus between
+    /// a canvas and its own controls keeps active touches, keys and controls.
+    func focusLeft() {
+        CanvasPads.opened?.reconcile()
+        guard !blurPending else { return }
+        blurPending = true
+        DispatchQueue.main.async { [weak self] in self?.reconcileBlurIfPending() }
+    }
+    func reconcileBlurIfPending() {
+        guard blurPending else { return }
+        blurPending = false
+        guard view?.canvasInput === self else { return }
+        if shouldBlur { blur() }
+        else if !hasCanvasFocus { releaseKeyboard() }
+    }
+    var hasPointerControls: Bool {
+        guard let view, let host = view.canvases as? CanvasesHost else { return false }
+        return host.hasPointerControls(on: view.id)
+    }
 }

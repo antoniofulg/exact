@@ -3,9 +3,27 @@ use super::{png_decode, svg_picture, View};
 use exact_raster::{PixelSize, RasterSession, Refusal, SESSION_BYTES};
 use png_decode::{DecodePlan, Header};
 
+/// Maximum long side of an ordinary `image-rendering: auto` decode.
+pub(super) const MAX_ORDINARY_SIDE: u32 = 2048;
+
 /// `EXACT_PICTURE_PARTS=0`: every picture is decoded whole, to compare.
 pub(super) static PARTS: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("EXACT_PICTURE_PARTS").map_or(true, |v| v != "0"));
+
+/// A whole decode already held or decoding that covers `pixels` within the
+/// ordinary sharing band (`<= 2.5×` area). Optional decodes are excluded in
+/// `RasterSession::covering`, keeping ordinary subsampled decodes (such as
+/// Android's power-of-two snaps above `MAX_ORDINARY_SIDE`) reusable.
+pub(super) fn covering(
+    session: &RasterSession,
+    source: u64,
+    generation: u64,
+    variant: u32,
+    pixels: PixelSize,
+) -> Option<PixelSize> {
+    let wanted = u64::from(pixels.width) * u64::from(pixels.height);
+    session.covering(source, generation, variant, pixels, wanted * 5 / 2)
+}
 
 /// The plan for a view's box: a raster's, or an SVG picture's at the box's
 /// own pixels (LLP 1011.001 D1). `scale` is the view's: the device's times
@@ -82,7 +100,7 @@ pub(super) fn plan(
     } else {
         1.
     }
-    .min(2048. / natural.width.max(natural.height) as f32);
+    .min(MAX_ORDINARY_SIDE as f32 / natural.width.max(natural.height) as f32);
     let longest = natural.width.max(natural.height);
     let wanted = (longest as f32 * scale).ceil().max(1.) as u32;
     let bucket = if header.snaps() {
@@ -95,7 +113,7 @@ pub(super) fn plan(
     fit(header, pixels, available).map_or_else(|| DecodePlan::new(header, pixels), Ok)
 }
 
-fn at_side(natural: PixelSize, side: u32) -> (u32, u32) {
+pub(super) fn at_side(natural: PixelSize, side: u32) -> (u32, u32) {
     let longest = u64::from(natural.width.max(natural.height));
     let scale = |axis| (u64::from(axis) * u64::from(side)).div_ceil(longest) as u32;
     (scale(natural.width), scale(natural.height))
@@ -170,6 +188,18 @@ pub(super) fn parked(s: &RasterSession, peak: u64, mut fits: impl FnMut(u64) -> 
         (false, false) if fits(b) => Parked::Wait(Some(b)),
         (false, false) => Parked::Replace(b),
     }
+}
+
+/// Whether a node names a shared element: a destination of one can borrow
+/// pixels outside the source's visible crop.
+pub(super) fn shared_element(node: &exact_kernel::NodeRef<'_>) -> bool {
+    (node.props.str(exact_kernel::PropId::SharedElement)).is_some_and(|name| !name.is_empty())
+}
+
+/// The fit a node's picture may be cut to its box by (`crop::part`): its
+/// own, where the box is nothing but the picture, centred in it.
+pub(super) fn clipping_fit(node: &exact_kernel::NodeRef<'_>) -> Option<exact_kernel::ObjectFit> {
+    (!shared_element(node) && plain_box(node.style)).then(|| crate::paint::object_fit_of(node))
 }
 
 /// Whether a node's box is nothing but its content: no padding and no

@@ -168,5 +168,90 @@ final class ScrollToTopIOSTests: XCTestCase {
         sv.contentOffset.y = -sv.adjustedContentInset.top
         XCTAssertEqual(sv.contentSize.height, 1300, "the offset back in range: the list's size is set")
     }
+
+    /// A deferred `afterScrollAnimation` continuation must not fire if cleared or recycled before the next turn,
+    /// must clear `authoredScrollAnimating` and scroll-to-top state if a touch takes the scroller, the scroller
+    /// leaves its window, or UIKit starts no animation on the next turn.
+    func testADeferredAfterScrollAnimationDropsWhenClearedRecycledOrTakenByTouch() throws {
+        let p = try mounted(), node = try XCTUnwrap(p.views[2]), sv = try XCTUnwrap(node.scroll)
+        // Clearing `afterScrollAnimation` before the next turn drops the queued continuation.
+        sv.contentOffset = .zero
+        node.afterScrollAnimation = { CGPoint(x: 0, y: 200) }
+        node.scrollViewDidEndScrollingAnimation(sv)
+        node.afterScrollAnimation = nil
+        waitForMainQueue()
+        XCTAssertEqual(sv.contentOffset.y, 0, accuracy: 0.5, "clearing afterScrollAnimation drops the queued turn")
+        XCTAssertFalse(sv.scrollsItself, "clearing afterScrollAnimation starts no scroll motion")
+        if #available(iOS 17.4, *) {
+            XCTAssertFalse(sv.isScrollAnimating, "clearing afterScrollAnimation starts no UIKit animation")
+        }
+
+        // A touch/motion arriving before the next turn aborts the continuation and clears authoredScrollAnimating
+        // and held scroll-to-top state.
+        final class MovingScroll: ScrollView {
+            var fakeTracking = false
+            override var isTracking: Bool { fakeTracking }
+        }
+        let moving = MovingScroll(frame: sv.frame)
+        moving.contentSize = sv.contentSize
+        window?.rootViewController?.view.addSubview(moving)
+        node.mountNativeScrollView(moving)
+        node.scrollsToTop()
+        node.authoredScrollAnimating = true
+        node.afterScrollAnimation = { CGPoint(x: 0, y: 200) }
+        node.scrollViewDidEndScrollingAnimation(moving)
+        XCTAssertTrue(node.authoredScrollAnimating, "armed across the deferred turn")
+        moving.fakeTracking = true
+        waitForMainQueue()
+        XCTAssertEqual(moving.contentOffset.y, 0, accuracy: 0.5, "active touch aborts the deferred continuation")
+        XCTAssertFalse(node.authoredScrollAnimating, "aborted continuation clears authoredScrollAnimating")
+        XCTAssertNil(node.toTopBegan, "aborted continuation ends scroll-to-top state")
+        moving.fakeTracking = false
+
+        // Leaving its window before the next turn finishes without leaving authoredScrollAnimating or scroll-to-top stuck.
+        node.scrollsToTop()
+        node.authoredScrollAnimating = true
+        node.afterScrollAnimation = { CGPoint(x: 0, y: 200) }
+        node.scrollViewDidEndScrollingAnimation(moving)
+        moving.removeFromSuperview()
+        waitForMainQueue()
+        XCTAssertFalse(node.authoredScrollAnimating, "detached scroller finishes continuation and clears authoredScrollAnimating")
+        XCTAssertNil(node.toTopBegan, "detached scroller finishes continuation and ends scroll-to-top state")
+        node.mountNativeScrollView(nil)
+
+        // When UIKit declines to start an animation on the deferred turn, finish immediately so nothing stays held.
+        if #available(iOS 17.4, *) {
+            final class NonAnimatingScroll: ScrollView {
+                override func setContentOffset(_ contentOffset: CGPoint, animated: Bool) {
+                    super.setContentOffset(contentOffset, animated: false)
+                }
+            }
+            let instant = NonAnimatingScroll(frame: sv.frame)
+            instant.contentSize = sv.contentSize
+            window?.rootViewController?.view.addSubview(instant)
+            node.mountNativeScrollView(instant)
+            node.scrollsToTop()
+            node.authoredScrollAnimating = true
+            node.afterScrollAnimation = { CGPoint(x: 0, y: 200) }
+            node.scrollViewDidEndScrollingAnimation(instant)
+            waitForMainQueue()
+            XCTAssertFalse(node.authoredScrollAnimating, "non-animating deferred turn clears authoredScrollAnimating")
+            XCTAssertNil(node.toTopBegan, "non-animating deferred turn ends scroll-to-top state")
+            node.mountNativeScrollView(nil)
+            instant.removeFromSuperview()
+        }
+
+        // Recycling the node (`rebind`) before the next turn drops the queued continuation too.
+        sv.contentOffset = .zero
+        node.afterScrollAnimation = { CGPoint(x: 0, y: 200) }
+        node.scrollViewDidEndScrollingAnimation(sv)
+        node.rebind(99)
+        waitForMainQueue()
+        XCTAssertEqual(sv.contentOffset.y, 0, accuracy: 0.5, "rebind before the next turn drops the queued continuation")
+        XCTAssertFalse(sv.scrollsItself, "rebind before the next turn starts no scroll motion")
+        if #available(iOS 17.4, *) {
+            XCTAssertFalse(sv.isScrollAnimating, "rebind before the next turn starts no UIKit animation")
+        }
+    }
 }
 #endif

@@ -260,7 +260,7 @@ pub fn style(
     // The document is one object: its closing brace makes room for `l`.
     json.pop();
     json.push_str(",\"l\":[");
-    for (i, [o, oe, c, ce]) in exact_markdown_editor::link_destinations(source, &styled)
+    for (i, [o, oe, c, ce]) in exact_markdown_editor::link_destinations(&styled)
         .into_iter()
         .enumerate()
     {

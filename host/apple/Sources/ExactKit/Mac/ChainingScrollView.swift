@@ -195,17 +195,19 @@ package final class ChainingScrollView: NSScrollView {
         let legacy = scrollerStyle == .legacy
         let vertical = legacy && verticalScroller?.isHidden == false ? verticalScroller?.frame.width ?? 0 : 0
         let horizontal = legacy && horizontalScroller?.isHidden == false ? horizontalScroller?.frame.height ?? 0 : 0
-        let document = documentView?.frame.size ?? .zero, clip = contentView.frame.size
-        var gutter = (right: document.height > clip.height + horizontal ? vertical : 0,
-                      bottom: document.width > clip.width + vertical ? horizontal : 0)
+        let r = scrollRange, z = max(magnification, 0.01)
+        var gutter = (right: (r.maxY - r.minY) * z > horizontal ? vertical : 0,
+                      bottom: (r.maxX - r.minX) * z > vertical ? horizontal : 0)
         if legacy { keepGutter(&gutter, content: owner.content) } else { kept = nil }
-        if gutter != reported { claimed = (reported, owner.content) }
+        let moved = gutter != reported
+        if moved { claimed = (reported, owner.content) }
         reported = gutter
         owner.presenter?.covers.report("scroller-\(owner.id)", [owner.id: .gutter(right: gutter.right, bottom: gutter.bottom)])
+        if moved, owner.scroll === self, owner.usesContentTransformBox { owner.applyTransform() } // `transformReferenceBox`
     }
 
     /// The gutter last reported.
-    private var reported: (right: CGFloat, bottom: CGFloat) = (0, 0)
+    private(set) var reported: (right: CGFloat, bottom: CGFloat) = (0, 0)
     /// The gutter before the last change and the content it was laid out with.
     private var claimed: (gutter: (right: CGFloat, bottom: CGFloat), content: CGSize)?
     /// Content and frame for which a gutter is kept although its scroller hid.
@@ -341,8 +343,8 @@ package final class ChainingScrollView: NSScrollView {
                 if vertical ? scroll.containY : scroll.containX { return false }
             } else if let scroll = current as? NSScrollView, scroll.documentView != nil {
                 // How far its clip travels: the document and the clip's content insets, in the clip's bounds' units.
-                let overflow = scroll.documentOverflow, insets = scroll.contentView.contentInsets
-                let range = vertical ? overflow.height + insets.top + insets.bottom : overflow.width + insets.left + insets.right
+                let r = scroll.scrollRange
+                let range = vertical ? r.maxY - r.minY : r.maxX - r.minX
                 if range > 0.5 { return true }
             }
             if let view = current as? ExactView {
@@ -438,6 +440,8 @@ package final class ChainingScrollView: NSScrollView {
     static var latch = Latch()
     /// The gesture's zero-delta `began`, while no scroller owns the gesture.
     static var unsentBegan: NSEvent?
+    /// An event re-posted after flushing `unsentBegan`, so `wheel` listeners fire once.
+    private static weak var repostedWheel: NSEvent?
 
     /// What a phased event does here, given the latch: the routing to act
     /// on, choosing this view as the owner when it is the first to take it.
@@ -490,10 +494,12 @@ package final class ChainingScrollView: NSScrollView {
     var snapWheel: (origin: CGPoint, work: DispatchWorkItem)?
 
     package override func scrollWheel(with event: NSEvent) {
+        let reposted = Self.repostedWheel === event
+        if reposted { Self.repostedWheel = nil }
         // On its empty chrome this view is the event's first receiver (`NodeView.hitTest`): its node's
         // `wheel` listeners hear it here, once per event, and may prevent a move. A lift has no move to
         // prevent, and the gesture it ends needs it.
-        if pointerOwner?.wheel(event) == true, event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 { return }
+        if !reposted, pointerOwner?.wheel(event) == true, event.scrollingDeltaX != 0 || event.scrollingDeltaY != 0 { return }
         let moving: NSEvent.Phase = [.began, .changed]
         trackPhase = !event.momentumPhase.intersection(moving).isEmpty ? "d" : !event.phase.intersection(moving).isEmpty ? "t" : "-"
         defer { trackPhase = "-" }
@@ -506,9 +512,9 @@ package final class ChainingScrollView: NSScrollView {
             snapDropsMomentum = false
         } else {
             if event.momentumPhase.isEmpty { snapDropsMomentum = false }
-            snapSettling = false; (superview as? NodeView)?.cancelElementScroll()
+            snapSettling = false; pointerOwner?.cancelElementScroll()
         }
-        (superview as? NodeView)?.presenter?.personScrolls += 1 // a wheel's notch is no live scroll (Fragment.swift)
+        if !reposted { pointerOwner?.presenter?.personScrolls += 1 } // a wheel's notch is no live scroll (Fragment.swift)
         // Precise deltas (a trackpad) are in points; a wheel's are in lines,
         // of the height AppKit scrolls a line by (10 points, or a list's
         // `tableLine`; it was 40 here, a browser's tick).
@@ -520,6 +526,11 @@ package final class ChainingScrollView: NSScrollView {
         let driver = event.cgEvent?.getIntegerValueField(.eventSourceUserData) == Self.driverMark
         let route: Routing
         if phased {
+            // Clear a stale latch left when responsive scrolling ran a previous gesture on AppKit's thread
+            if event.phase.contains(.mayBegin), Self.latch.chosen, Self.latch.owner?.liveScrolling != true {
+                Self.latch = Latch()
+                Self.unsentBegan = nil
+            }
             let began = event.phase.contains(.began) && event.momentumPhase.isEmpty
             let over = event.momentumPhase.contains(.ended) || event.momentumPhase.contains(.cancelled)
                 || event.phase.contains(.cancelled)
@@ -537,6 +548,7 @@ package final class ChainingScrollView: NSScrollView {
                 Self.unsentBegan = nil
                 collectionWillScroll?()
                 if driver { Self.handedDriverWheel(self) }
+                Self.repostedWheel = event
                 NSApp.postEvent(event, atStart: true)
                 super.scrollWheel(with: first)
                 return
@@ -547,7 +559,7 @@ package final class ChainingScrollView: NSScrollView {
         }
         noteDrag(event, delta: CGPoint(x: dx, y: dy), taken: route == .appKit || route == .here)
         let unphased = event.phase.isEmpty && event.momentumPhase.isEmpty, before = contentView.bounds.origin
-        defer { if unphased, route == .appKit || route == .here { (superview as? NodeView)?.snapAfterWheel(from: before, now: route == .here) } }
+        defer { if unphased, route == .appKit || route == .here { pointerOwner?.snapAfterWheel(from: before, now: route == .here) } }
         switch route {
         case .drop:
             return
@@ -596,15 +608,16 @@ extension NodeView {
 class RangeClipView: DropClipView {
     override func scroll(to newOrigin: NSPoint) {
         guard let document = documentView?.frame else { return super.scroll(to: newOrigin) }
-        let pixel = 1 / max(1, pixelScale ?? 1), inset = contentInsets, size = bounds.size
+        let z = max(enclosingScrollView?.magnification ?? 1, 0.01)
+        let pixel = 1 / (max(1, pixelScale ?? 1) * z), inset = contentInsets, size = bounds.size
         func clamp(_ origin: CGFloat, _ low: CGFloat, _ high: CGFloat) -> CGFloat {
             let high = max(low, high)
             if origin < low, low - origin < pixel { return low }
             if origin > high, origin - high < pixel { return high }
             return origin
         }
-        super.scroll(to: NSPoint(x: clamp(newOrigin.x, document.minX - inset.left, document.maxX + inset.right - size.width),
-                                 y: clamp(newOrigin.y, document.minY - inset.top, document.maxY + inset.bottom - size.height)))
+        super.scroll(to: NSPoint(x: clamp(newOrigin.x, document.minX - inset.left / z, document.maxX + inset.right / z - size.width),
+                                 y: clamp(newOrigin.y, document.minY - inset.top / z, document.maxY + inset.bottom / z - size.height)))
     }
 }
 /// A clip whose scroll view AppKit scrolls on the main thread. Responsive
@@ -619,12 +632,6 @@ final class EveryEventClipView: RangeClipView {
 }
 
 extension NSScrollView {
-    fileprivate var documentOverflow: CGSize {
-        let document = documentView?.frame.size ?? .zero
-        let visible = contentView.bounds.size
-        return CGSize(width: document.width - visible.width, height: document.height - visible.height)
-    }
-
     /// Whether every event of a gesture comes through `scrollWheel(with:)` on
     /// the main thread.
     var takesEveryWheelEvent: Bool { contentView is EveryEventClipView }

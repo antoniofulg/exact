@@ -47,7 +47,8 @@ final class MarkupTaskTests: XCTestCase {
         XCTAssertEqual(runs.count, 3)
         XCTAssertEqual(runs.map(\.task.checked), [false, true, false])
         XCTAssertEqual(runs.map(\.task.spokenName), ["Buy milk", "Walk dog", "Nested"])
-        XCTAssertEqual(f.accessibilityValue(), "Buy milk\nWalk [dog\nNested")
+        // Without the focus, a link's `[` is hidden syntax too.
+        XCTAssertEqual(f.accessibilityValue(), "Buy milk\nWalk dog\nNested")
 
         // Completed task text is dimmed relative to unchecked task text.
         let uncheckedPos = (source as NSString).range(of: "Buy").location
@@ -111,13 +112,13 @@ final class MarkupTaskTests: XCTestCase {
         XCTAssertEqual(task, NSRange(location: 6, length: 6))
 
         // Caret at start or middle of `- [ ] ` lands at start of "Second" (12).
-        XCTAssertEqual(markup.place(NSRange(location: 6, length: 0), from: NSRange(location: 5, length: 0), in: storage), NSRange(location: 12, length: 0))
-        XCTAssertEqual(markup.place(NSRange(location: 8, length: 0), from: NSRange(location: 15, length: 0), in: storage), NSRange(location: 12, length: 0))
+        XCTAssertEqual(markup.place(NSRange(location: 6, length: 0), from: NSRange(location: 5, length: 0), in: storage, press: false), NSRange(location: 12, length: 0))
+        XCTAssertEqual(markup.place(NSRange(location: 8, length: 0), from: NSRange(location: 15, length: 0), in: storage, press: false), NSRange(location: 12, length: 0))
         // Stepping backward from start of "Second" (12) crosses the checkbox to end of "First" (5).
-        XCTAssertEqual(markup.place(NSRange(location: 11, length: 0), from: NSRange(location: 12, length: 0), in: storage), NSRange(location: 5, length: 0))
+        XCTAssertEqual(markup.place(NSRange(location: 11, length: 0), from: NSRange(location: 12, length: 0), in: storage, press: false), NSRange(location: 5, length: 0))
 
         // Typing inside the task prefix inserts at the start of task text instead of breaking syntax.
-        let typed = try XCTUnwrap(markup.rewrite(NSRange(location: 7, length: 0), with: "X", caret: 7, in: storage))
+        let typed = try XCTUnwrap(markup.rewrite(NSRange(location: 7, length: 0), with: "X", selection: NSRange(location: 7, length: 0), in: storage))
         XCTAssertEqual(typed.edits.first?.range, NSRange(location: 12, length: 0))
         XCTAssertEqual(typed.caret, 13)
 

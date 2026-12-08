@@ -205,12 +205,12 @@ extension ExactSession {
     /// What the person chose, kept for an app granted `doc.keep` (D3), once
     /// it is on Open Recent; `noting` puts it there when the app keeps it
     /// (a drop, which an app that keeps nothing takes as content, not as a
-    /// document opened).
+    /// document opened), and keeps nothing whose size cannot be read.
     @discardableResult
     func keepDocument(_ url: URL, noting: Bool = false) -> String? {
         guard let bookmark = KeptDocuments.bookmark(url) else { return nil }
         let reply = documentCall(["op": "keepDocument", "path": url.standardizedFileURL.path,
-                                  "bookmark": bookmark.base64EncodedString(),
+                                  "bookmark": bookmark.base64EncodedString(), "sized": noting,
                                   "recent": KeptDocuments.recent + (noting ? [url.path] : [])])
         let doc = reply["doc"] as? String
         if doc != nil, url.startAccessingSecurityScopedResource() { KeptDocuments.scoped.append(url) }

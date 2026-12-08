@@ -245,6 +245,7 @@ mod tests {
             window_controls_overlay: false,
             game: false,
             host_work: false,
+            data_crate_replay: Default::default(),
         }
     }
 

@@ -4,43 +4,49 @@
 //! viewport wherever the package carries it: an alias (a derive, a state
 //! an action assigns, a `let` in its own scope), a choice, an action's or a
 //! `fn`'s parameter (a `fn` that returns its argument, or passes it on, as
-//! well), and an inject whose nearest provider in the package provides it.
-//! A prop's `displayMode` is the app's data, never the host's; an inject
-//! the package doesn't provide is the deferred limit (QUEUE).
+//! well), an inject whose nearest supplier in the package, a `provide`
+//! line or a `slot` line, supplies it, and the parameter of the action
+//! that a call of an inject passes it to. A prop's `displayMode` is the
+//! app's data, never the host's; an inject the package doesn't supply is
+//! the deferred limit (QUEUE).
 
 use crate::LowerError;
-use contract_syntax::{Component, Expr, File, Node, Span, Stmt};
+use contract_syntax::{Binding, Component, Expr, File, Node, Param, Span, Stmt, TypeExpr};
+use contract_types::{Ty, Types};
+use std::collections::BTreeSet;
 
 /// The host sources a library may not read (D6).
 const HOST: [&str; 3] = ["exactDelivery", "exactSurface", "exactCanvasPerformance"];
 
 /// Each host read in the components of `file` that are a library
-/// package's, each with its package (`lower-library-platform`).
-pub(crate) fn check(file: &File, components: &[(&Component, &str)]) -> Vec<LowerError> {
+/// package's (`lower-library-platform`), `types` none beside a type
+/// refusal.
+pub(crate) fn check(file: &File, types: Option<&Types>) -> Vec<LowerError> {
+    let reach = &Reach::new(file, types);
     let fns = summaries(file);
-    let scan = Scan { fns: &fns };
-    // Which injects hold the viewport, to a fixed point: a provide may
-    // pass on an injected one.
-    let mut injected: Vec<(usize, String)> = Vec::new();
-    let helds: Vec<Held> = loop {
-        let helds: Vec<Held> = components
-            .iter()
-            .enumerate()
-            .map(|(i, (c, _))| held(&scan, c, &injected, i))
-            .collect();
-        let mut next = Vec::new();
-        for (i, (c, _)) in components.iter().enumerate() {
-            for p in &c.injects {
-                if provided(&scan, components, &helds, i, &p.name, &mut Vec::new()) {
-                    next.push((i, p.name.clone()));
-                }
-            }
-        }
-        if next == injected {
-            break helds;
-        }
-        injected = next;
+    let components = &reach.members[..];
+    let scan = Scan {
+        fns: &fns,
+        dead: &reach.discarded,
     };
+    let supplied: Vec<_> = (0..components.len()).map(|i| reach.suppliers(i)).collect();
+    // A call hands the viewport only to an action's parameter of its shape,
+    // so the viewport is followed once for each shape it is read as.
+    let mut shapes: Vec<Option<&str>> = (components.iter().flat_map(|(c, _)| &c.resources))
+        .filter(|r| r.source == "exactViewport")
+        .map(|r| named(&r.shape))
+        .collect();
+    shapes.sort_unstable();
+    shapes.dedup();
+    let mut reads: Vec<Vec<Span>> = vec![Vec::new(); components.len()];
+    for shape in shapes {
+        let helds = taint(&scan, reach, &supplied, shape);
+        for (i, (c, _)) in components.iter().enumerate() {
+            let mut found = Found::default();
+            visit(&scan, c, &helds[i].0, &helds[i].1, &mut found);
+            reads[i].extend(found.reads);
+        }
+    }
     let mut out = Vec::new();
     for (i, (c, _)) in components.iter().enumerate() {
         let comp = &c.name;
@@ -61,13 +67,11 @@ pub(crate) fn check(file: &File, components: &[(&Component, &str)]) -> Vec<Lower
                 r.span,
             ));
         }
-        let mut found = Found::default();
-        visit(&scan, c, &helds[i].0, &helds[i].1, &mut found);
-        found.reads.sort_by_key(|s| (s.source_id, s.line, s.col));
-        found.reads.dedup();
+        let mut spans = std::mem::take(&mut reads[i]);
+        spans.sort_by_key(|s| (s.source_id, s.line, s.col));
+        spans.dedup();
         out.extend(
-            found
-                .reads
+            spans
                 .into_iter()
                 .map(|s| refuse("`displayMode` of `exactViewport`".into(), s)),
         );
@@ -75,8 +79,100 @@ pub(crate) fn check(file: &File, components: &[(&Component, &str)]) -> Vec<Lower
     out
 }
 
+/// What each component holds the viewport read as `shape` in, to a fixed
+/// point over the package's lines: an inject holds it when a line that
+/// supplies it does, and an action's parameter when a call [`relay`]s it.
+fn taint(
+    scan: &Scan,
+    reach: &Reach,
+    supplied: &[Vec<Vec<Supplier>>],
+    shape: Option<&str>,
+) -> Vec<Held> {
+    let components = &reach.members[..];
+    let mut injected: Vec<(usize, String)> = Vec::new();
+    let mut called: Vec<(usize, String, usize)> = Vec::new();
+    loop {
+        let helds: Vec<Held> = components
+            .iter()
+            .enumerate()
+            .map(|(i, (c, _))| held(scan, c, shape, &injected, &called, i))
+            .collect();
+        let mut injects = Vec::new();
+        for (i, (c, _)) in components.iter().enumerate() {
+            for (p, lines) in c.injects.iter().zip(&supplied[i]) {
+                // A `slot` line of this shape into an inject of another is
+                // `type-provide`, which `fits` cannot ask beside a type
+                // refusal.
+                let fits = |s: &Supplier| !s.slot || holds(p.ty.as_ref(), shape);
+                let reached = |s: &Supplier| scan.viewport(&s.line.expr, &helds[s.at].0);
+                if lines.iter().any(|s| fits(s) && reached(s)) {
+                    injects.push((i, p.name.clone()));
+                }
+            }
+        }
+        let calls = relay(reach, supplied, &helds, shape);
+        debug_assert!(
+            injected.iter().all(|x| injects.contains(x))
+                && called.iter().all(|x| calls.contains(x)),
+            "the walk only adds"
+        );
+        if injects == injected && calls == called {
+            break helds;
+        }
+        (injected, called) = (injects, calls);
+    }
+}
+
+/// Each action's parameter that a call of an inject passing the viewport
+/// reaches through the lines that supply the inject ([`callee`]), where
+/// the parameter holds `shape` (else `type-argument`).
+fn relay(
+    reach: &Reach,
+    supplied: &[Vec<Vec<Supplier>>],
+    helds: &[Held],
+    shape: Option<&str>,
+) -> Vec<(usize, String, usize)> {
+    let components = &reach.members[..];
+    // A line only adds arguments, so one at or past the most parameters an
+    // action takes reaches none: `seen` holds at most each inject at each
+    // index below that, either way.
+    let actions = components.iter().flat_map(|(c, _)| &c.actions);
+    let arity = actions.map(|a| a.params.len()).max().unwrap_or(0);
+    let mut todo: Vec<(usize, &str, usize)> = (helds.iter().enumerate())
+        .flat_map(|(i, held)| held.1.iter().map(move |(n, k)| (i, n.as_str(), *k)))
+        .collect();
+    let (mut seen, mut out) = (Vec::new(), Vec::new());
+    while let Some(call @ (i, name, k)) = todo.pop() {
+        let Some(p) = components[i].0.injects.iter().position(|p| p.name == name) else {
+            continue;
+        };
+        if seen.contains(&call) {
+            continue;
+        }
+        seen.push(call);
+        for s in &supplied[i][p] {
+            let (c, theirs) = components[s.at];
+            debug_assert_eq!(theirs, components[i].1, "a line of its own package");
+            let Some((name, k)) = callee(c, &s.line.expr, k, 0).filter(|c| c.1 < arity) else {
+                continue;
+            };
+            let takes = |p: &Param| holds(p.ty.as_ref(), shape);
+            let action = c.actions.iter().find(|a| a.name == name);
+            if c.injects.iter().any(|p| p.name == name) {
+                todo.push((s.at, name, k));
+            } else if action.is_some_and(|a| a.params.get(k).is_some_and(takes)) {
+                out.push((s.at, name.to_owned(), k));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// What a walk of a component finds: each read, each state an action
-/// assigns the viewport, each action parameter a call passes it.
+/// assigns the viewport, each action's or inject's parameter a call passes
+/// it.
 #[derive(Default)]
 struct Found {
     reads: Vec<Span>,
@@ -87,10 +183,12 @@ struct Found {
 /// Walk all of `c`'s expressions with `held` the names holding the
 /// viewport, each action's tainted parameters `params` added to its own.
 fn visit(scan: &Scan, c: &Component, held: &[String], params: &[(String, usize)], f: &mut Found) {
-    let actions: Vec<&str> = c.actions.iter().map(|a| a.name.as_str()).collect();
+    let callees: Vec<&str> = (c.actions.iter().map(|a| a.name.as_str()))
+        .chain(c.injects.iter().map(|p| p.name.as_str()))
+        .collect();
     let mut cx = Cx {
         scan,
-        actions: &actions,
+        callees: &callees,
         found: f,
     };
     cx.nodes(&c.view, held);
@@ -140,15 +238,23 @@ fn visit(scan: &Scan, c: &Component, held: &[String], params: &[(String, usize)]
     }
 }
 
-/// The names in component `i` (`c`) that hold the viewport: its
-/// `exactViewport` resources, its injects in `injected`, and, to a fixed
-/// point, a derive or state whose value is one, a state an action assigns
-/// one, an action's parameter a call passes one (kept per action).
-fn held(scan: &Scan, c: &Component, injected: &[(usize, String)], i: usize) -> Held {
+/// The names in component `i` (`c`) that hold the viewport read as
+/// `shape`: its `exactViewport` resources of that shape, its injects in
+/// `injected`, and, to a fixed point, a derive or state whose value is one,
+/// a state an action assigns one, and an action's or an inject's parameter
+/// a call passes one, each of `called`'s for `i` too (kept per action).
+fn held(
+    scan: &Scan,
+    c: &Component,
+    shape: Option<&str>,
+    injected: &[(usize, String)],
+    called: &[(usize, String, usize)],
+    i: usize,
+) -> Held {
     let base: Vec<String> = c
         .resources
         .iter()
-        .filter(|r| r.source == "exactViewport")
+        .filter(|r| r.source == "exactViewport" && named(&r.shape) == shape)
         .map(|r| r.name.clone())
         .chain(
             injected
@@ -158,7 +264,10 @@ fn held(scan: &Scan, c: &Component, injected: &[(usize, String)], i: usize) -> H
         )
         .collect();
     let mut held = base;
-    let mut params: Vec<(String, usize)> = Vec::new();
+    let mut params: Vec<(String, usize)> = (called.iter())
+        .filter(|(j, ..)| *j == i)
+        .map(|(_, action, k)| (action.clone(), *k))
+        .collect();
     loop {
         let before = (held.len(), params.len());
         for b in c.states.iter().chain(&c.derives) {
@@ -185,45 +294,207 @@ fn held(scan: &Scan, c: &Component, injected: &[(usize, String)], i: usize) -> H
     (held, params)
 }
 
-/// The names a component holds the viewport in, and each action
-/// parameter a call passes it (`(action, index)`), the action's own.
+/// The names a component holds the viewport in, and each action's or
+/// inject's parameter a call passes it (`(name, index)`).
 type Held = (Vec<String>, Vec<(String, usize)>);
 
-/// Whether inject `name` of component `i` holds the viewport: its nearest
-/// provider in its package, on any path a use of it takes, provides one.
-/// A slot's fill keeps its writer's providers, so the path is the
-/// components whose views write the use (`seen` ends a cycle).
-fn provided(
-    scan: &Scan,
-    components: &[(&Component, &str)],
-    helds: &[Held],
-    i: usize,
-    name: &str,
-    seen: &mut Vec<usize>,
-) -> bool {
-    if seen.contains(&i) {
-        return false;
+/// The name of shape `t`, when it is one.
+fn named(t: &TypeExpr) -> Option<&str> {
+    match t {
+        TypeExpr::Named(n, _) => Some(n),
+        _ => None,
     }
-    seen.push(i);
-    let (me, package) = components[i];
-    for (j, (p, theirs)) in components.iter().enumerate() {
-        if *theirs != package || !uses(&p.view, &me.name) {
-            continue;
-        }
-        let tainted = match p.provides.iter().find(|b| b.name == name) {
-            Some(b) => scan.viewport(&b.expr, &helds[j].0),
-            None => provided(scan, components, helds, j, name, seen),
-        };
-        if tainted {
-            return true;
-        }
-    }
-    false
 }
 
-/// Whether `nodes` use component `name`, a fill's too.
-fn uses(nodes: &[Node], name: &str) -> bool {
-    Node::walk(nodes).any(|n| matches!(n, Node::Use { name: used, .. } if used == name))
+/// Whether a parameter of type `ty` takes the viewport read as `shape`: an
+/// untyped one does, one of that shape (any, where no name says the shape),
+/// or an option of one. Shapes are nominal.
+fn holds(ty: Option<&TypeExpr>, shape: Option<&str>) -> bool {
+    match ty {
+        None => true,
+        Some(TypeExpr::Named(n, _)) => shape.is_none_or(|s| s == n),
+        Some(TypeExpr::Option(inner, _)) => holds(Some(inner), shape),
+        Some(TypeExpr::Enum(..) | TypeExpr::List(..)) => false,
+    }
+}
+
+/// What a call of `e`, a line's value in component `c`, passing the
+/// viewport as argument `k` runs: each action or inject it names, itself or
+/// through `c`'s derives, with the argument's index there, after those it
+/// curries. The checker refuses any other action value.
+fn callee<'c>(c: &'c Component, e: &'c Expr, k: usize, depth: usize) -> Option<(&'c str, usize)> {
+    let (name, k) = match e {
+        Expr::Ident(name, _) => (name, k),
+        Expr::Call(name, curried, _) => (name, curried.len() + k),
+        Expr::Typed(inner, ..) => return callee(c, inner, k, depth),
+        _ => return None,
+    };
+    // The checker refuses a cycle of derives; `depth` bounds one anyway.
+    match c.derives.iter().find(|d| d.name == *name) {
+        Some(d) if depth < c.derives.len() => callee(c, &d.expr, k, depth + 1),
+        Some(_) => None,
+        None => Some((name, k)),
+    }
+}
+
+/// A file's library components, each with its package, and what decides
+/// which `slot` lines reach them.
+struct Reach<'f> {
+    members: Vec<(&'f Component, &'f str)>,
+    /// Whether the app may write each member in a fill: one its package
+    /// exports (LLP 1139 D0), or one a component outside its package writes
+    /// (an `exports` subpath reaches it).
+    writable: Vec<bool>,
+    /// The components whose views never render a use's fill.
+    discarded: BTreeSet<String>,
+    /// The types a `slot` line is asked for; none beside a type refusal,
+    /// where [`taint`] asks only its inject's written shape.
+    typed: Option<(&'f File, &'f Types)>,
+}
+
+impl<'f> Reach<'f> {
+    fn new(file: &'f File, types: Option<&'f Types>) -> Self {
+        let members = super::members(file);
+        // Only a `slot` line reaches a part the app writes, so with none
+        // nothing walks the views.
+        let slots = members.iter().any(|(c, _)| !c.exposes.is_empty());
+        let package = |name: &str| members.iter().find(|(c, _)| c.name == name).map(|p| p.1);
+        let written: Vec<(&str, Option<&str>)> = (file.components.iter().filter(|_| slots))
+            .flat_map(|c| {
+                let by = package(&c.name);
+                uses(&c.view, |_| None::<()>, |_| false)
+                    .into_iter()
+                    .map(move |(used, _)| (used, by))
+            })
+            .collect();
+        let writable = (members.iter())
+            .map(|(c, theirs)| {
+                let exported = c.params.identity.as_ref();
+                exported.is_some_and(|id| file.library.contains(id))
+                    || (written.iter()).any(|(used, by)| *used == c.name && *by != Some(*theirs))
+            })
+            .collect();
+        let discarded = if members.is_empty() {
+            BTreeSet::new()
+        } else {
+            contract_syntax::inline::discarded_slots(file)
+        };
+        let typed = types.map(|t| (file, t));
+        Reach {
+            members,
+            writable,
+            discarded,
+            typed,
+        }
+    }
+
+    /// Each line of member `i`'s package that may supply each of its
+    /// injects, a `slot` line only where its group renders its fill and
+    /// the line's type is the inject's, as the checker asks of it
+    /// (`type-provide`; it judges an action where it is called).
+    fn suppliers(&self, i: usize) -> Vec<Vec<Supplier<'f>>> {
+        let (part, package) = self.members[i];
+        let fits = |s: &Supplier, j: usize| {
+            let group = self.members[s.at].0;
+            !self.discarded.contains(&group.name)
+                && self.typed.is_none_or(|(file, types)| {
+                    let at = |c| {
+                        (file.components.iter().position(|k| std::ptr::eq(k, c))).expect("a member")
+                    };
+                    let want = &types.components[at(part)].props[part.props.len() + j];
+                    let scope = types.component_scope(group, &types.components[at(group)]);
+                    match contract_types::infer(&s.line.expr, &scope, &types.shapes) {
+                        Ok(got) => contract_types::can_unify(want, &got),
+                        Err(_) => matches!(want, Ty::Action(_)),
+                    }
+                })
+        };
+        (part.injects.iter().enumerate())
+            .map(|(j, p)| {
+                let mut lines = self.supplying(i, &p.name, &mut Vec::new());
+                lines.retain(|s| self.members[s.at].1 == package && (!s.slot || fits(s, j)));
+                lines
+            })
+            .collect()
+    }
+
+    /// Each line that may supply inject `name` of member `i`, of any
+    /// package: its nearest supplier on each path a use of it takes (LLP
+    /// 1006 §2). A use in the fill of a member whose `slot` lists `name`
+    /// reads the innermost such line; any other use reads its writer's
+    /// `provide` line, or what supplies its writer (`seen` ends a cycle).
+    /// The path passes through any library package's components, and skips
+    /// a use in a fill that is never rendered. The app may write a
+    /// `writable` member in the fill of a `writable` group, so that group's
+    /// line may supply it too.
+    fn supplying(&self, i: usize, name: &str, seen: &mut Vec<usize>) -> Vec<Supplier<'f>> {
+        if seen.contains(&i) {
+            return Vec::new();
+        }
+        seen.push(i);
+        let me = self.members[i].0;
+        // Each member whose `slot` lists `name`, with that line.
+        let line = |h: usize| self.members[h].0.exposes.iter().find(|b| b.name == name);
+        let listed: Vec<(usize, &Binding)> = (0..self.members.len())
+            .filter_map(|h| Some((h, line(h)?)))
+            .collect();
+        let slot = true;
+        let mut out: Vec<Supplier> = (listed.iter())
+            .filter(|&&(h, _)| self.writable[i] && self.writable[h])
+            .map(|&(at, line)| Supplier { at, line, slot })
+            .collect();
+        let group =
+            |used: &str| (listed.iter().copied()).find(|&(h, _)| self.members[h].0.name == used);
+        let dead = |used: &str| self.discarded.contains(used);
+        for (j, &(p, _)) in self.members.iter().enumerate() {
+            let used = uses(&p.view, group, dead);
+            for (_, around) in used.into_iter().filter(|u| u.0 == me.name) {
+                match (around, p.provides.iter().find(|b| b.name == name)) {
+                    (Some((at, line)), _) => out.push(Supplier { at, line, slot }),
+                    (None, Some(line)) => out.push(Supplier {
+                        at: j,
+                        line,
+                        slot: false,
+                    }),
+                    (None, None) => out.extend(self.supplying(j, name, seen)),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// A line that may supply an inject (LLP 1006 §2).
+#[derive(Clone, Copy)]
+struct Supplier<'c> {
+    /// The index of the member that writes it.
+    at: usize,
+    line: &'c Binding,
+    /// A `slot` line, not a `provide` line.
+    slot: bool,
+}
+
+/// Each use in `nodes`, in a fill too unless `dead` names the component
+/// whose use holds it, by the name of the component it uses, with what
+/// `group` answers for the innermost use around it that it names.
+fn uses<T: Copy>(
+    nodes: &[Node],
+    group: impl Fn(&str) -> Option<T>,
+    dead: impl Fn(&str) -> bool,
+) -> Vec<(&str, Option<T>)> {
+    Node::walk_with(nodes, None, |node, around| {
+        let inner = match node {
+            Node::Use { name, .. } if dead(name) => return [None, None],
+            Node::Use { name, .. } => group(name).or(*around),
+            _ => *around,
+        };
+        [Some(inner), Some(inner)]
+    })
+    .filter_map(|(node, around)| match node {
+        Node::Use { name, .. } => Some((name.as_str(), around)),
+        _ => None,
+    })
+    .collect()
 }
 
 /// A `fn`: which parameters' `displayMode` it reads, itself or through a
@@ -250,14 +521,18 @@ fn summaries(file: &File) -> Vec<Summary> {
             .fns
             .iter()
             .map(|f| {
-                let scan = Scan { fns: &all };
+                // A `fn` has no view, so no fill.
+                let scan = Scan {
+                    fns: &all,
+                    dead: &BTreeSet::new(),
+                };
                 let (mut reads, mut returns) = (Vec::new(), Vec::new());
                 for (i, p) in f.params.iter().enumerate() {
                     let held = std::slice::from_ref(&p.name);
                     let mut found = Found::default();
                     let mut cx = Cx {
                         scan: &scan,
-                        actions: &[],
+                        callees: &[],
                         found: &mut found,
                     };
                     cx.expr(&f.body, held);
@@ -288,6 +563,8 @@ fn summaries(file: &File) -> Vec<Summary> {
 
 struct Scan<'a> {
     fns: &'a [Summary],
+    /// The components whose fill the walk skips, as never rendered.
+    dead: &'a BTreeSet<String>,
 }
 
 impl Scan<'_> {
@@ -338,7 +615,8 @@ fn without(held: &[String], name: &str) -> Vec<String> {
 /// One walk's context.
 struct Cx<'a, 'f> {
     scan: &'a Scan<'a>,
-    actions: &'a [&'a str],
+    /// The actions and injects whose calls it follows.
+    callees: &'a [&'a str],
     found: &'f mut Found,
 }
 
@@ -357,11 +635,18 @@ impl Cx<'_, '_> {
                     }
                     self.nodes(children, held);
                 }
-                Node::Use { args, children, .. } => {
+                Node::Use {
+                    name,
+                    args,
+                    children,
+                    ..
+                } => {
                     for a in args {
                         self.expr(&a.value, held);
                     }
-                    self.nodes(children, held);
+                    if !self.scan.dead.contains(name) {
+                        self.nodes(children, held);
+                    }
                 }
                 Node::Each {
                     var,
@@ -424,7 +709,7 @@ impl Cx<'_, '_> {
                         self.found.reads.push(*span);
                     }
                 }
-                if self.actions.contains(&name.as_str()) {
+                if self.callees.contains(&name.as_str()) {
                     let tainted: Vec<usize> = (0..args.len()).filter(|&i| passed(i)).collect();
                     self.found
                         .params

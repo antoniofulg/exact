@@ -530,7 +530,12 @@ impl<D: exact_runner::DataSource> crate::Host<D> {
     /// Change only the control text part of the existing environment and relayout.
     pub fn set_control_text_styles(&mut self, styles: exact_kernel::ControlTextStyles) -> String {
         let env = self.runner.kernel().env();
-        self.measuring_traits_changed(Some((styles, env.button_fonts, env.bar_item_font)))
+        self.measuring_traits_changed(Some(crate::control_text::ControlFonts {
+            styles,
+            button_fonts: env.button_fonts,
+            field_fonts: env.field_fonts,
+            bar_item_font: env.bar_item_font,
+        }))
     }
     /// The text engine's line boxes round to another scale (LLP 1008 §3):
     /// every paragraph is measured again, and the auto heights running
@@ -550,17 +555,14 @@ impl<D: exact_runner::DataSource> crate::Host<D> {
     /// transitions target are measured again.
     pub(crate) fn measuring_traits_changed(
         &mut self,
-        fonts: Option<(
-            exact_kernel::ControlTextStyles,
-            Option<exact_kernel::ButtonFonts>,
-            Option<exact_kernel::ControlFont>,
-        )>,
+        fonts: Option<crate::control_text::ControlFonts>,
     ) -> String {
         let mut env = self.runner.kernel().env().clone();
-        if let Some((styles, button_fonts, bar_item_font)) = fonts {
-            env.control_text_styles = Some(styles);
-            env.button_fonts = button_fonts;
-            env.bar_item_font = bar_item_font;
+        if let Some(fonts) = fonts {
+            env.control_text_styles = Some(fonts.styles);
+            env.button_fonts = fonts.button_fonts;
+            env.field_fonts = fonts.field_fonts;
+            env.bar_item_font = fonts.bar_item_font;
         }
         self.presence.unauthored = true;
         self.height_targets_dirty = true;

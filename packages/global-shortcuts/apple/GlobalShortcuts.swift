@@ -27,12 +27,15 @@ public final class GlobalShortcutsModule: ExactPackage {
     public init(context: ExactPackageContext) { self.context = context }
 
     public func later(_ name: String, _ args: [String: Any], preferred: Any?, reply: @escaping ([String: Any]) -> Void) {
+        // The registration this read is of, which each of its presses names
+        // (LLP 1133.002 D14); the host sets it for this call only.
+        let registration = context.registration
         DispatchQueue.main.async { [self] in
             let keys = args["keys"] as? String ?? ""
             switch name {
             case "globalShortcut":
                 let id = args["id"] as? String ?? ""
-                let (registered, reason) = HotKeys.shared.read(keys, id: id, by: self)
+                let (registered, reason) = HotKeys.shared.read(keys, id: id, registration: registration, by: self)
                 if registered { reading.insert(Reading(id: id, keys: keys)) }
                 context.log("global-shortcuts: \(keys) for \(id): \(registered ? "registered" : "not registered (\(reason ?? ""))")")
                 reply(["id": id, "keys": keys, "registered": registered, "reason": reason ?? NSNull()])
@@ -83,8 +86,8 @@ public final class GlobalShortcutsModule: ExactPackage {
         }
     }
 
-    fileprivate func shortcut(_ event: String, keys: String, id: String) {
-        context.emit(event, [id, ["id": id, "keys": keys]])
+    fileprivate func shortcut(_ event: String, keys: String, id: String, registration: UInt64?) {
+        context.emit(event, [id, ["id": id, "keys": keys]], registration: registration)
     }
 
     /// Whether this session's window is the key window.
@@ -96,7 +99,7 @@ public final class GlobalShortcutsModule: ExactPackage {
 private final class HotKeys {
     static let shared = HotKeys()
 
-    private struct Reader { weak var module: GlobalShortcutsModule?; let id: String }
+    private struct Reader { weak var module: GlobalShortcutsModule?; let id: String; var registration: UInt64? }
     private final class Chord {
         var ref: EventHotKeyRef?
         let number: UInt32
@@ -112,10 +115,14 @@ private final class HotKeys {
     private var lastFlagsEvent: NSEvent?
     private static let signature: OSType = 0x4558_4354 // 'EXCT'
 
-    /// `keys` read for `id` by `module`: registered, or why not.
-    func read(_ keys: String, id: String, by module: GlobalShortcutsModule) -> (Bool, String?) {
+    /// `keys` read for `id` by `module`, of `registration`: registered, or why not.
+    func read(_ keys: String, id: String, registration: UInt64?, by module: GlobalShortcutsModule) -> (Bool, String?) {
         if let chord = chords[keys] {
-            if !chord.readers.contains(where: { $0.module === module && $0.id == id }) { add(chord, id: id, by: module) }
+            if let at = chord.readers.firstIndex(where: { $0.module === module && $0.id == id }) {
+                chord.readers[at].registration = registration
+            } else {
+                add(chord, id: id, registration: registration, by: module)
+            }
             return (true, nil)
         }
         let number = next
@@ -134,12 +141,12 @@ private final class HotKeys {
             chord.ref = ref
         }
         chords[keys] = chord
-        add(chord, id: id, by: module)
+        add(chord, id: id, registration: registration, by: module)
         return (true, nil)
     }
 
-    private func add(_ chord: Chord, id: String, by module: GlobalShortcutsModule) {
-        chord.readers.append(Reader(module: module, id: id))
+    private func add(_ chord: Chord, id: String, registration: UInt64?, by module: GlobalShortcutsModule) {
+        chord.readers.append(Reader(module: module, id: id, registration: registration))
     }
 
     /// Whether `keys` could be registered now, keeping nothing.
@@ -162,9 +169,11 @@ private final class HotKeys {
 
     func release(_ keys: String, id: String, by module: GlobalShortcutsModule) {
         guard let chord = chords[keys] else { return }
-        if let held = chord.pressed, held.contains(where: { $0.module === module && $0.id == id }) {
+        if let held = chord.pressed, let reader = held.first(where: { $0.module === module && $0.id == id }) {
             chord.pressed = held.filter { !($0.module === module && $0.id == id) }
-            module.shortcut("globalshortcutup", keys: keys, id: id)
+            // The release its press is owed names the press's registration,
+            // closed or not (LLP 1133.002 D14).
+            module.shortcut("globalshortcutup", keys: keys, id: id, registration: reader.registration)
         }
         chord.readers.removeAll { $0.module == nil || ($0.module === module && $0.id == id) }
         guard chord.readers.isEmpty else { return }
@@ -181,13 +190,17 @@ private final class HotKeys {
                 ?? chord.readers.first?.module else { return }
         let recipients = chord.readers.filter { $0.module === target }
         chord.pressed = recipients
-        for reader in recipients { target.shortcut("globalshortcut", keys: keys, id: reader.id) }
+        for reader in recipients {
+            target.shortcut("globalshortcut", keys: keys, id: reader.id, registration: reader.registration)
+        }
     }
 
     private func lift(_ keys: String, _ chord: Chord) {
         let recipients = chord.pressed ?? []
         chord.pressed = nil
-        for reader in recipients { reader.module?.shortcut("globalshortcutup", keys: keys, id: reader.id) }
+        for reader in recipients {
+            reader.module?.shortcut("globalshortcutup", keys: keys, id: reader.id, registration: reader.registration)
+        }
     }
 
     // MARK: Carbon

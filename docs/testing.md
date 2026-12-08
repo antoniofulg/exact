@@ -309,6 +309,13 @@ Ordinary app launches keep their saved website data.
   carried), and reads them again. A box that differs by a point or more fails the
   test: the host kept layout from what happened before, such as a fold and back,
   which a person sees until something re-renders. Fix the host, not the test.
+  The runner sizes a virtualized list's spacer (`exact-list-spacer`) from the
+  last measurements of retired rows, or from estimates for rows the fresh
+  build has yet to mount. The comparison checks the drawn spacer against the
+  runner's extent. It adjusts both edges of following boxes on UIKit's pixel
+  grid, relative to their enclosing scroller, even if a spacer exists in only
+  one capture. It also accounts for the kernel's sticky rule at each capture's
+  scroll offset when the rule's scroller and insets agree.
   The restart keeps the focus but not a component's own `state`, so a test whose
   tree is not the same after it (each node's type, props and focus) is not
   compared, with a note, nor is one whose screen does not settle or whose plan

@@ -65,7 +65,10 @@ pub(super) fn bound(plan: &Plan, root: u32) -> Result<(), String> {
 
 /// The `<meta name="viewport">` content, where the root says any of it.
 pub(super) fn meta(root: &Parts) -> Option<String> {
-    let fit = root.props.get("viewportFit");
+    let fit = root
+        .props
+        .get("viewportFit")
+        .filter(|f| f.as_str() != "auto");
     let widget = root.props.get("interactiveWidget");
     (fit.is_some() || widget.is_some()).then(|| {
         let mut m = String::from("width=device-width, initial-scale=1");

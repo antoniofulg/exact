@@ -5,12 +5,12 @@ import { declaration, deferred, fixture } from './glue-fixture.mjs';
 // Run the public reload paths and their boundary over the host fixture,
 // with input delivery and task turns controlled by the test.
 function running() {
-  const f = fixture(), listeners = new Map();
+  const f = fixture(), listeners = new Map(), observers = [];
   f.launchVisits = () => [];
   f.assetNamespace = () => new Map();
   f.setInputReady = () => {};
   f.addEventListener = (type, fn) => listeners.set(type, [...listeners.get(type) ?? [], fn]);
-  f.MutationObserver = class { observe() {} disconnect() {} };
+  f.MutationObserver = class { constructor(fn) { observers.push(fn); } observe() {} disconnect() {} };
   f.document.documentElement.hasAttribute = () => false;
   f.MessageChannel = class {
     port1 = {};
@@ -24,7 +24,9 @@ function running() {
     e.composedPath = () => [e.target];
     listeners.get(type)?.forEach(hear => hear(e));
   };
-  return { f, emit };
+  // The document changed, as every observer hears it.
+  const mutate = () => observers.forEach(fn => fn([]));
+  return { f, emit, mutate };
 }
 const turn = () => new Promise(ok => setImmediate(ok));
 
@@ -40,6 +42,56 @@ test.each(['composition', 'pointer'])('a direct wasm reload waits for %s', async
   expect(f.incarnation).toBe(1);
   expect(done).toBe(false);
   emit(interaction === 'composition' ? 'compositionend' : 'pointerup', event);
+  expect(await reload).not.toBeNull();
+  expect(f.incarnation).toBe(2);
+});
+
+// A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+// (Chromium), which hears its composing edits and no start: the field it left composes no more once it blurs.
+test('a direct wasm reload waits for the field a composition moved to, not the one it left', async () => {
+  const { f, emit } = running();
+  await f.boot(null);
+  const left = { isConnected: true }, took = { isConnected: true };
+  emit('compositionstart', { target: left });
+  emit('input', { target: took, isComposing: true });
+  const reload = f.exact.reload(new Uint8Array([1]));
+  await turn();
+  emit('blur', { target: left });
+  await turn();
+  expect(f.incarnation).toBe(1);
+  emit('compositionend', { target: took });
+  expect(await reload).not.toBeNull();
+  expect(f.incarnation).toBe(2);
+});
+
+// A field made read-only or disabled before its composition writes text takes none of it, and Chromium sends it no
+// end. One made read-only after composes on once it is editable again, until its end or its blur.
+test('a direct wasm reload waits for a composition that wrote text though its field is made read-only', async () => {
+  const { f, emit, mutate } = running();
+  await f.boot(null);
+  const target = { isConnected: true };
+  emit('compositionstart', { target });
+  emit('input', { target, isComposing: true });
+  const reload = f.exact.reload(new Uint8Array([1]));
+  target.readOnly = true;
+  mutate();
+  await turn();
+  expect(f.incarnation).toBe(1);
+  emit('compositionend', { target });
+  expect(await reload).not.toBeNull();
+  expect(f.incarnation).toBe(2);
+});
+
+test.each(['readOnly', 'disabled'])('a direct wasm reload waits for no composition whose field is made %s', async made => {
+  const { f, emit, mutate } = running();
+  await f.boot(null);
+  const target = { isConnected: true };
+  emit('compositionstart', { target });
+  const reload = f.exact.reload(new Uint8Array([1]));
+  await turn();
+  expect(f.incarnation).toBe(1);
+  target[made] = true;
+  mutate();
   expect(await reload).not.toBeNull();
   expect(f.incarnation).toBe(2);
 });
@@ -239,4 +291,72 @@ test('the newest wasm candidate wins whichever call brought it', async () => {
   expect(await reload).toBeNull();
   expect(await generation).toBe(true);
   expect(f.incarnation).toBe(2);
+});
+
+test('a wasm module replacement waits for a superseded POST until settlement decides ownership', async () => {
+  const { f } = running();
+  await f.boot(null);
+  let active = 2; // 2 = transport-only (superseded with effects, awaiting settlement)
+  f.wasm.exact_request_active = t => (t === 1 ? active : 0);
+  f.wasm.exact_boot_module = () => '{"ops":[]}';
+  vm.runInContext(
+    `${declaration('holds')}${declaration('clockWaits')}${declaration('waiting')}${declaration('replacementWaiting')}\nObject.assign(globalThis, { holds, clockWaits, waiting, replacementWaiting });`,
+    f,
+  );
+
+  // Case 1: browser-tracked superseded POST (`active === 2`) holds non-forced replacement
+  // even though `waiting()` excludes it for clocks, and releases once settlement drops it.
+  const post = Object.assign(new Promise(() => {}), { ticket: 1, owner: f.incarnation, write: 'POST https://api.test/submit' });
+  f.inflight.add(post);
+  f.requestsPending = 2;
+  expect(f.waiting()).toEqual([]);
+  expect(f.replacementWaiting()).toEqual([post]);
+
+  let ended;
+  const candidate = { realm: { id: 1, dispose() {} }, receipt: new Uint8Array([1]), letGo: false };
+  const swap = f.boot(new Uint8Array([1]), null, () => true, candidate).then(out => { ended = out; });
+  await turn();
+  expect(ended).toBeUndefined();
+  expect(f.replacements.pending).toBe('requests');
+  expect(f.incarnation).toBe(1);
+
+  active = 0;
+  f.requestsPending = 0;
+  f.replacements.changed();
+  await swap;
+  expect(ended).not.toBeNull();
+  expect(f.incarnation).toBe(2);
+  expect(f.replacements.pending).toBeNull();
+
+  // Case 2: runner-side replacement-only pending (`requestsPending === 2`) alone also holds replacement.
+  f.inflight.clear();
+  f.requestsPending = 2;
+  let endedRunnerOnly;
+  const swap2 = f.boot(new Uint8Array([2]), null, () => true, { realm: { id: 2, dispose() {} }, receipt: new Uint8Array([2]), letGo: false })
+    .then(out => { endedRunnerOnly = out; });
+  await turn();
+  expect(endedRunnerOnly).toBeUndefined();
+  expect(f.replacements.pending).toBe('requests');
+  f.requestsPending = 0;
+  f.replacements.changed();
+  await swap2;
+  expect(endedRunnerOnly).not.toBeNull();
+  expect(f.incarnation).toBe(3);
+
+  // Case 3: forced dev replacement logs the superseded POST write when letting it go.
+  const lines = [], timers = [];
+  f.log = line => lines.push(line);
+  f.setTimeout = (fn, ms) => timers.push([fn, ms]);
+  active = 2;
+  f.requestsPending = 2;
+  const post2 = Object.assign(new Promise(() => {}), { ticket: 1, owner: f.incarnation, write: 'POST https://api.test/save' });
+  f.inflight.add(post2);
+  const devSwap = f.boot(new Uint8Array([3]), null, () => true, { realm: { id: 3, dispose() {} }, receipt: new Uint8Array([3]), letGo: true });
+  await turn();
+  expect(f.replacements.pending).toBe('requests');
+  timers[0][0]();
+  await devSwap;
+  expect(lines.filter(line => line.startsWith('module replacement'))).toEqual([
+    'module replacement let go of 1 request still in flight after 1000 ms; aborted writes the server may or may not have seen: POST https://api.test/save',
+  ]);
 });

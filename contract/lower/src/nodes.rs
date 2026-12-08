@@ -236,7 +236,7 @@ impl Lowerer<'_> {
         let attrs = authored.as_ref();
         let button_context = grouped::button_context(attrs);
         let row_flags = grouped::row_flags(attrs);
-        let acting = grouped::actions::said(attrs);
+        let raw_attrs = attrs;
         let shadow_part = grouped::shadow::part(attrs);
         let (mut sheet, unmarked) = grouped::split(attrs);
         sheet.retain(|a| grouped::shadow::part(std::slice::from_ref(a)).is_none());
@@ -265,6 +265,7 @@ impl Lowerer<'_> {
         let refused = crate::logical_sides::refuse(attrs, &styles, &folded, &self.errors);
         self.errors.extend(folded_errors);
         self.errors.extend(refused);
+        let acting = grouped::actions::resolve(self, raw_attrs, attrs, &mut sheet, scope, locals);
         if let (Some(rows), Some(card)) = (&mut expanded, shadow_part) {
             grouped::shadow::class_rows(rows, card);
         }
@@ -460,7 +461,8 @@ impl Lowerer<'_> {
         let canonical_type = controls::canonical_type_attrs(tag, expanded);
         let expanded = canonical_type.as_deref().unwrap_or(expanded);
         controls::check_search_results_placement(tag, parent_tag, expanded)?;
-        let control = controls::control(tag, expanded, button.as_ref().is_some_and(|b| b.native))?;
+        let control =
+            self.check_control(tag, *span, attrs, expanded, &class_spans, native_button)?;
         let t = control.map_or(t.clone(), |kind| controls::tag(kind, t.clone()));
         let face = (control == Some("button"))
             .then(|| grouped::unsheet(children))
@@ -619,39 +621,13 @@ impl Lowerer<'_> {
         }
         crate::aspect_fit::check(first, expanded, *span)?;
         crate::overscan::check(first, expanded)?;
-        // @ref LLP 1121 D8 — the state parts, folded or recorded.
-        let target = if native_button {
-            Some(crate::states::StateTarget::NativeButton)
-        } else if control.is_some() || t.node_type == NodeType::Control {
-            Some(crate::states::StateTarget::NativeControl)
-        } else if self.row_depth == 1 {
-            Some(crate::states::StateTarget::ListRow)
-        } else {
-            None
-        };
-        let class = attrs.iter().find(|a| a.name == "class").map(|a| &a.value);
-        let target = target.map(|kind| (kind, tag.as_str(), *span, class));
-        // A run inside a paragraph has no box of its own on every host: its
-        // hover, focus and press are its paragraph's (theme2's 08:13 ruling;
-        // D7's press rows paint no run on Apple or Linux either).
-        // (A run is a text node under a text node, as the kernel has it: under
-        // `text`, `time` or `option` alike.)
-        if parent_tag
+        // A run is a text node under a text node (`text`, `time`, `option`): its
+        // hover, focus and press are its paragraph's on every host.
+        let text_run = parent_tag
             .and_then(tags::tag)
             .is_some_and(|p| p.node_type == NodeType::Text)
-            && t.node_type == NodeType::Text
-        {
-            let host = |a: &&Attr| {
-                contract_syntax::state::state_of(&a.name)
-                    .is_some_and(|(s, _)| matches!(s, "active" | "hover" | "focus-visible"))
-            };
-            if let Some(a) = expanded.iter().find(host) {
-                return err(
-                    "lower-state-target",
-                    "a state part on a run inside a paragraph: a run's press, hover and focus are its paragraph's; put the part on the paragraph or make the run a box (LLP 1121 D8)",
-                    a.span,
-                );
-            }
+            && t.node_type == NodeType::Text;
+        if text_run {
             if let Some(a) = expanded
                 .iter()
                 .find(|a| a.name == "swipe")
@@ -675,10 +651,40 @@ impl Lowerer<'_> {
                 a.span,
             );
         }
+        // @ref LLP 1121 D8 — the state parts, folded or recorded.
+        debug_assert!(control.is_none() || t.node_type == NodeType::Control);
+        use crate::states::StateTarget::*;
+        let target = if native_button {
+            Some(NativeButton)
+        } else if t.node_type == NodeType::Control && !crate::states::bare_appearance(expanded) {
+            Some(if tag == "select" {
+                NativeSelect
+            } else {
+                NativeControl
+            })
+        } else if self.row_depth == 1 {
+            Some(ListRow)
+        } else if text_run {
+            Some(TextRun)
+        } else {
+            None
+        };
+        let class = attrs.iter().find(|a| a.name == "class").map(|a| &a.value);
+        let target = target.map(|kind| (kind, tag.as_str(), *span, class));
         let (non_media, media_blocks, class_len) =
             crate::media_rules::extract(expanded, class_len, &class_spans)?;
         let expanded = non_media.as_slice();
-        let states = self.fold_states(expanded, target, &class_meta, class_len, scope, locals)?;
+        let branches = controls::ClassBranches::new(attrs, &class_spans, &self.styles);
+        crate::media_rules::check(tag, expanded, &media_blocks, native_button, &branches)?;
+        let states = self.fold_states(
+            expanded,
+            target,
+            &class_meta,
+            class_len,
+            &class_spans,
+            scope,
+            locals,
+        )?;
         let expanded = states.as_ref().map_or(expanded, |s| s.attrs.as_slice());
         let mut bindings: Vec<BindingsRow> = Vec::new();
         let mut handlers: Vec<(EventKind, exact_plan::ActionsId, Vec<Code>)> = Vec::new();
@@ -815,6 +821,8 @@ impl Lowerer<'_> {
             .as_ref()
             .map(|_| vec![Origin::Tag; bindings.len()]);
         let mut fallbacks = vec![false; bindings.len()];
+        let mut control_sizes: Vec<Option<controls::ControlRowBinding>> =
+            vec![None; bindings.len()];
         let font = self.font_use(expanded)?;
         // @ref LLP 1024 D1 — a module tag's own attribute named like
         // a row its box never uses is refused, not bound to nothing;
@@ -862,6 +870,9 @@ impl Lowerer<'_> {
             }
             if let Some(e) = crate::handlers::unheard_toggle(tag, expanded, a)
                 .or_else(|| crate::handlers::swipe::refusal(tag, expanded, a))
+                .or_else(|| {
+                    crate::roles::number_refusal(self, tag, expanded, (*span, *instance), a)
+                })
             {
                 // Once for a component used more than once, whose uses share the written span
                 if !self.errors.iter().any(|x| x.id == e.id && x.span == e.span) {
@@ -896,6 +907,9 @@ impl Lowerer<'_> {
                 _ => a.written && class_meta.fallbacks.contains(&(a.name.clone(), a.span)),
             };
             fallbacks.resize(bindings.len(), fallback);
+            let cs = (a.name == "-exact-control-size")
+                .then(|| controls::control_row_binding(&a.value, scope));
+            control_sizes.resize(bindings.len(), cs);
             if let Some(origins) = &mut origins {
                 // A folded state part's (LLP 1121 D8): its class's where
                 // the class wrote every state row in it.
@@ -1041,16 +1055,12 @@ impl Lowerer<'_> {
         let mut native_font = button.as_ref().map(|b| b.native);
         if t.node_type == NodeType::TextInput {
             native_font = Some(self.field_appearance(tag, expanded, *span, &mut bindings)?);
+            controls::check_devolved_control_size(tag, expanded, &media_blocks, native_font)?;
             if let Some(origins) = &mut origins {
                 origins.resize(bindings.len(), Origin::Tag);
             }
-        } else if let Some(a) = crate::fields::textfield_elsewhere(expanded) {
-            // @ref LLP 1116.007 D4
-            return err(
-                "lower-appearance",
-                "`appearance=\"textfield\"` is for a text field (an `input`, a `textarea`): it drops a number input's stepper and changes nothing else. Write `\"auto\"` or `\"none\"` here",
-                a.span,
-            );
+        } else {
+            controls::validate_non_field_appearance(expanded, &media_blocks)?;
         }
         crate::zoom::check(tag, t.node_type, expanded, children, *span)?;
         // The web draws a hit slop as a pseudo-element, which an element the
@@ -1117,6 +1127,7 @@ impl Lowerer<'_> {
         }
         self.data_row(tag, expanded, scope, locals, &mut bindings, &mut origins);
         fallbacks.resize(bindings.len(), false);
+        control_sizes.resize(bindings.len(), None);
         // Two bindings for one row — a style's and the node's own, a tag's
         // fixed row and an attribute — the last one wins, keeping the first
         // occurrence's slot. A conditional class or state fold with an absent
@@ -1126,11 +1137,14 @@ impl Lowerer<'_> {
             let mut out: Vec<BindingsRow> = Vec::with_capacity(bindings.len());
             let mut out_origins: Option<Vec<Origin>> =
                 origins.as_ref().map(|o| Vec::with_capacity(o.len()));
+            let mut out_cs: Vec<Option<controls::ControlRowBinding>> =
+                Vec::with_capacity(bindings.len());
             let mut alive: Vec<bool> = Vec::with_capacity(bindings.len());
             let mut slots: BTreeMap<(u8, u16), (Option<usize>, Option<usize>)> = BTreeMap::new();
             let mut orig_iter = origins.take().map(Vec::into_iter);
             for (index, b) in bindings.into_iter().enumerate() {
                 let origin = orig_iter.as_mut().and_then(Iterator::next);
+                let cs = control_sizes[index];
                 let entry = slots
                     .entry((b.kind as u8, crate::anchor_inset::cascade_row(&b)))
                     .or_default();
@@ -1162,12 +1176,14 @@ impl Lowerer<'_> {
                 match target {
                     Some(slot) => {
                         out[slot] = b;
+                        out_cs[slot] = cs;
                         if let (Some(o), Some(orig)) = (&mut out_origins, origin) {
                             o[slot] = orig;
                         }
                     }
                     None => {
                         out.push(b);
+                        out_cs.push(cs);
                         alive.push(true);
                         if let (Some(o), Some(orig)) = (&mut out_origins, origin) {
                             o.push(orig);
@@ -1175,23 +1191,20 @@ impl Lowerer<'_> {
                     }
                 }
             }
-            let mut at = 0;
-            out.retain(|_| {
-                let keep = alive[at];
-                at += 1;
-                keep
-            });
+            fn keep<T>(v: &mut Vec<T>, alive: &[bool]) {
+                let mut i = alive.iter();
+                v.retain(|_| *i.next().unwrap());
+            }
+            keep(&mut out, &alive);
+            keep(&mut out_cs, &alive);
             if let Some(o) = &mut out_origins {
-                let mut at = 0;
-                o.retain(|_| {
-                    let keep = alive[at];
-                    at += 1;
-                    keep
-                });
+                keep(o, &alive);
             }
             bindings = out;
             origins = out_origins;
+            control_sizes = out_cs;
         }
+        controls::prune_inactive_control_size(&mut bindings, &mut origins, &mut control_sizes);
         let handler_refs: Vec<(EventKind, exact_plan::ActionsId, &[Code])> = handlers
             .iter()
             .map(|(e, a, c)| (*e, *a, c.as_slice()))
@@ -1358,8 +1371,17 @@ impl Lowerer<'_> {
             };
             look_rows.push((state, bindings));
         }
-        let media_rows =
-            self.lower_media_blocks(tag, in_svg, &media_blocks, &bindings, scope, locals, &font)?;
+        let media_rows = self.lower_media_blocks(
+            tag,
+            in_svg,
+            &media_blocks,
+            &mut bindings,
+            &mut origins,
+            &control_sizes,
+            scope,
+            locals,
+            &font,
+        )?;
         let id = self.b.node(
             t.node_type as u8,
             parent,
@@ -1369,7 +1391,7 @@ impl Lowerer<'_> {
             &handler_refs,
             surface,
         );
-        if let Some(step) = place.filter(|_| self.source_places.is_some()) {
+        if let Some((step, _)) = place.filter(|_| self.source_places.is_some()) {
             self.b.set_node_place(id, exact_plan::PlaceStepsId(step));
         }
         if !look_rows.is_empty() {

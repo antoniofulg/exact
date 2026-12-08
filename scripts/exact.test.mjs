@@ -1050,7 +1050,7 @@ test('docs prints the section on its words first, matching whole words', () => {
     [['HttpOnly'], 'docs/recipes/web-sessions.md', /cookie/],
     [['exit', 'animation'], 'docs/recipes/motion.md', /-exact-exit-animation/],
     [['-exact-exit-animation'], 'docs/recipes/motion.md', /-exact-exit-animation/],
-    [['call'], 'docs/recipes/native-module.md', /^# Answer a native call in Swift or Kotlin/],
+    [['call'], 'docs/recipes/native-module.md', /^# Recipe: answer a native call in Swift or Kotlin/],
     [['tool'], 'docs/recipes/tools.md', /^# Recipe: tools an agent or the system calls/],
     [['later'], 'docs/reference.md', /Answer::Later/],
     [['screenshot'], 'docs/recipes/ios-driving.md', /screenshot\s+\.exact\/x\.png compare/],

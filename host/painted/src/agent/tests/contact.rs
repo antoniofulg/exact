@@ -703,8 +703,8 @@ fn invalidated_pan_preserves_second_android_finger() {
 fn declined_auto_swipe_preserves_pointer_path_until_reader_cancels() {
     // Dragging a real Android finger left on a `swipe-follow="right"` row keeps
     // `pointermove` and `pointerup` when no scroller takes over (both `touch-action="auto"` and
-    // directional `touch-action="pan-left pan-y"` where `Candidate::Swipe` claims X while
-    // `touch_kept` leaves X free); the reader's takeover signal (`reader_touch(3, ...)`) cancels.
+    // directional `touch-action="pan-left pan-y"` where RIGHT / finger-left is claimed);
+    // the reader's takeover signal (`reader_touch_device(3, ...)`) cancels.
     let swipe_app = |action: &str| {
         format!(
             r#"component App
@@ -726,15 +726,22 @@ fn declined_auto_swipe_preserves_pointer_path_until_reader_cancels() {
 "#
         )
     };
-    for (action, claims_x) in [("auto", false), ("pan-left pan-y", true)] {
+    for (action, claims) in [
+        ("auto", crate::presenter::PanSet::NONE),
+        ("pan-left pan-y", crate::presenter::PanSet::RIGHT),
+    ] {
         let mut p = boot(&swipe_app(action), (400., 300.));
         p.frame();
-        assert_eq!(p.scrollers_at(200., 50.).claims.0, claims_x, "{action}");
+        assert_eq!(p.scrollers_at(200., 50.).claims, claims, "{action}");
         p.set_pointer_kind(PointerKind::Touch);
-        p.reader_touch(0, 200., 50., 1., 1.).unwrap();
-        p.reader_touch(2, 160., 50., 2., 2.).unwrap();
-        p.reader_touch(2, 120., 50., 3., 3.).unwrap();
-        p.reader_touch(1, 120., 50., 4., 4.).unwrap();
+        p.reader_touch_device(0, (200., 50.), "touch", (1., 1.))
+            .unwrap();
+        p.reader_touch_device(2, (160., 50.), "touch", (2., 2.))
+            .unwrap();
+        p.reader_touch_device(2, (120., 50.), "touch", (3., 3.))
+            .unwrap();
+        p.reader_touch_device(1, (120., 50.), "touch", (4., 4.))
+            .unwrap();
         let slots = parse(handle(&mut p, r#"{"op":"state"}"#))["slots"].clone();
         assert_eq!(slots["swipes"].as_f64(), Some(0.), "{action}");
         assert_eq!(
@@ -746,9 +753,12 @@ fn declined_auto_swipe_preserves_pointer_path_until_reader_cancels() {
     let mut p = boot(&swipe_app("pan-y"), (400., 300.));
     p.frame();
     p.set_pointer_kind(PointerKind::Touch);
-    p.reader_touch(0, 200., 50., 1., 1.).unwrap();
-    p.reader_touch(2, 200., 70., 2., 2.).unwrap();
-    p.reader_touch(3, 200., 70., 3., 3.).unwrap();
+    p.reader_touch_device(0, (200., 50.), "touch", (1., 1.))
+        .unwrap();
+    p.reader_touch_device(2, (200., 70.), "touch", (2., 2.))
+        .unwrap();
+    p.reader_touch_device(3, (200., 70.), "touch", (3., 3.))
+        .unwrap();
     assert_eq!(
         parse(handle(&mut p, r#"{"op":"state"}"#))["slots"]["log"],
         "d:touch;m:touch:1;c:touch;"

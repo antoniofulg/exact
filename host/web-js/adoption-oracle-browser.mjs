@@ -1,6 +1,7 @@
 // Runs inside Playwright's host page. Opens three iframes (serve, fresh, adopt)
 // so each realm has a clean global scope and ES module graph.
 export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }) {
+  const REPLAY_SITE = 'data-exact-replay';
   function nextTask() {
     return new Promise(resolve => {
       const { port1, port2 } = new MessageChannel();
@@ -31,11 +32,11 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
 
   const isolation = el => [el.style.getPropertyValue('isolation'), el.style.getPropertyPriority('isolation')].join('!');
 
-  function normalizedAttrs(el, { ignorePaint, ignoreIsolation, rowView }) {
+  function normalizedAttrs(el, { ignorePaint, ignoreIsolation, ignoreReplay, rowView }) {
     const map = [];
     for (let i = 0; i < el.attributes.length; i++) {
       const { name, value } = el.attributes[i];
-      if (name === 'style' || (ignorePaint && name === 'data-exact-paint')) continue;
+      if (name === 'style' || (ignorePaint && name === 'data-exact-paint') || (ignoreReplay && name === REPLAY_SITE)) continue;
       map.push([name, name === 'data-view' && rowView ? '<row>' : value]);
     }
     const props = [], s = el.style;
@@ -75,7 +76,8 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
     const ignorePaint = Boolean(opts.servedIsolation);
     const ignoreIsolation = opts.servedIsolation?.has(a) && opts.servedIsolation.get(a) === isolation(a)
       && !b.style.getPropertyValue('isolation');
-    const aa = normalizedAttrs(a, { ignorePaint, ignoreIsolation, rowView: aView });
+    const ignoreReplay = opts.servedReplay?.get(a) === a.getAttribute(REPLAY_SITE);
+    const aa = normalizedAttrs(a, { ignorePaint, ignoreIsolation, ignoreReplay, rowView: aView });
     const ba = normalizedAttrs(b, { ignorePaint, rowView: bView });
     if (aa.length !== ba.length) return `${path}<${a.localName}>: attrs differ (adopted=${JSON.stringify(aa)}, fresh=${JSON.stringify(ba)})`;
     for (let i = 0; i < aa.length; i++) {
@@ -136,12 +138,14 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
       } else if (n.kind === 'button') {
         const attrs = { 'data-exact-on': 'press', ...(n.testId ? { 'data-testid': n.testId } : {}) };
         const el = rt.h(parent, 'button', 0, attrs, n.bindRow ? 0 : n.label);
+        rt.controlSite(el, n.id);
         rec.elements.set(key, el);
         if (n.bindRow && ctx.item) rt.P(el, 'text', () => `${n.label}:${ctx.item()}`);
         rt.on(el, 'press', () => rec.heard.push({ kind: 'click', instKey: key, el }), rt.onPress);
       } else if (n.kind === 'input') {
         const attrs = { type: 'text', 'data-exact-on': 'input', ...(n.testId ? { 'data-testid': n.testId } : {}) };
         const el = rt.h(parent, 'input', 0, attrs, 0);
+        rt.controlSite(el, n.id);
         rec.elements.set(key, el);
         rt.on(el, 'input', v => rec.heard.push({ kind: 'input', instKey: key, value: v, el }), rt.onValue);
       } else if (n.kind === 'md') {
@@ -238,7 +242,7 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
               const wait = deferRows && !localFallback && !waitingRow && !changed && !bracketed && i > 0
                 ? { changed: false } : null;
               walk(n.row, cursor, rowPath, rk, inClient && clientKeys.includes(rk), waitingRow ?? wait);
-              if (wait?.changed) replace(cursor.range(startRow, cursor.index), { key: rowPath, waiting: true });
+              if (wait?.changed) replace(cursor.range(startRow, cursor.index), { key: rowPath });
               if (bracketed) cursor.take(8, key);
             }
           } else {
@@ -337,15 +341,20 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
       return r;
     }
     const emptyCtx = { prefix: '', item: null, index: null, bound: null };
-    function build(r, state) {
+    function build(r, state, recordSites = false) {
       const root = r.doc.getElementById('exact-root'), signals = makeSignals(r.rt, state);
       const rec = { vl: r.vl, elements: new Map(), heard: [] };
-      r.rt.mount(p => buildNodes(r.rt, p, scenario.nodes, signals, rec, emptyCtx));
+      const mount = () => r.rt.mount(p => buildNodes(r.rt, p, scenario.nodes, signals, rec, emptyCtx));
+      if (recordSites) {
+        const sites = new Map();
+        r.rt.recordControlSites(sites, mount);
+        for (const [id, el] of sites) el?.setAttribute(REPLAY_SITE, id);
+      } else mount();
       return root;
     }
     try {
       const [serve, fresh] = await Promise.all([realm('serve'), realm('fresh')]);
-      const serveRoot = build(serve, scenario.server);
+      const serveRoot = build(serve, scenario.server, scenario.deferRows);
       const freshRoot = build(fresh, scenario.client);
       const serialized = serveRoot.innerHTML;
       // The first tr implies a tbody before the following region's opening comment.
@@ -358,6 +367,7 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
         ?? diffNode(serve.doc.head, adopt.doc.head, 'head', parseOptions);
       if (parseErr) return { ok: false, invariant: 'PRE', message: 'document parse changed the served DOM: ' + parseErr, detail: markup };
       const { keepsPage, replaced, controls } = modelServed(adoptRoot, scenario, options.localFallback);
+      const servedReplay = new Map([...adoptRoot.querySelectorAll(`[${REPLAY_SITE}]`)].map(el => [el, el.getAttribute(REPLAY_SITE)]));
       const retained = new Map(), servedIsolation = new Map();
       retainHead(retained, adopt.doc.head, fresh.doc.head, keepsPage);
       if (keepsPage) {
@@ -383,17 +393,21 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
         if (pool.length) {
           const picked = pool[scenario.earlyAct.targetIndex % pool.length];
           const { kind } = scenario.earlyAct;
-          const boundary = replaced.get(picked.el);
-          const remap = keepsPage && boundary?.waiting === true && picked.inClient;
           const edit = kind === 'input' ? focusInput(adopt, picked.el, scenario.earlyAct.text, 1, 4) : null;
-          adopt.win.exact = { taps: () => [{ type: kind, target: picked.el }] };
-          earlyInfo = { ...picked, kind, edit, remap, deliver: keepsPage && (!boundary || remap) };
+          const snap = kind === 'input'
+            ? [picked.el.value, picked.el.checked, picked.el.selectionStart, picked.el.selectionEnd, picked.el.selectionDirection]
+            : undefined;
+          const tap = { type: kind, target: picked.el, site: picked.el.getAttribute(REPLAY_SITE), ...(snap ? { s: snap } : {}) };
+          adopt.win.exact = { taps: () => [tap] };
+          const target = keepsPage && picked.inClient
+            ? replaced.has(picked.el) ? 'rebuilt' : picked.el : null;
+          earlyInfo = { kind, instKey: picked.instKey, target, edit };
         }
       }
 
       const mutations = [];
       const mo = new adopt.win.MutationObserver(records => mutations.push(...records));
-      mo.observe(adopt.doc.documentElement, { childList: true, subtree: true });
+      mo.observe(adopt.doc.documentElement, { childList: true, subtree: true, attributeFilter: [REPLAY_SITE] });
 
       const slices = [];
       const origNow = Object.getOwnPropertyDescriptor(adopt.win.performance, 'now');
@@ -430,7 +444,7 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
 
       const fields = realm => JSON.stringify(Object.entries(realm.rt.Head).sort());
       function diff(realm, root) {
-        const opts = { servedIsolation, draftEls, adoptViews: adopt.rt.Views, freshViews: realm.rt.Views };
+        const opts = { servedIsolation, servedReplay, draftEls, adoptViews: adopt.rt.Views, freshViews: realm.rt.Views };
         return diffRoots(adoptRoot, root, opts)
           ?? diffNode(adopt.doc.head, realm.doc.head, 'head', opts)
           ?? (fields(adopt) === fields(realm) ? null : `head fields differ (adopted=${fields(adopt)}, fresh=${fields(realm)})`);
@@ -444,7 +458,7 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
         if (mutations.length !== 0) {
           const added = mutations.reduce((n, r) => n + r.addedNodes.length, 0);
           const removed = mutations.reduce((n, r) => n + r.removedNodes.length, 0);
-          return { ok: false, invariant: 'O3', message: `equal state mutated child lists (${mutations.length} records: +${added} -${removed})`, detail: `adopted=${adoptRoot.innerHTML} | fresh=${freshRoot.innerHTML}` };
+          return { ok: false, invariant: 'O3', message: `equal state mutated markup (${mutations.length} records: +${added} -${removed})`, detail: `adopted=${adoptRoot.innerHTML} | fresh=${freshRoot.innerHTML}` };
         }
         if (draftInfo) {
           if (adopt.doc.activeElement !== draftInfo.el) return { ok: false, invariant: 'O3', message: 'equal state lost focus on served input' };
@@ -456,8 +470,8 @@ export function installBrowserRunner({ mdBuiltData, realmDocuments, stateField }
 
       // O5: the modeled target must receive exactly one act, or exactly one drop of its type.
       if (earlyInfo) {
-        const { kind, instKey, el, deliver, remap, edit } = earlyInfo;
-        const target = remap ? adoptRec.elements.get(instKey) : el;
+        const { kind, instKey, edit } = earlyInfo, deliver = !!earlyInfo.target;
+        const target = earlyInfo.target === 'rebuilt' ? adoptRec.elements.get(instKey) : earlyInfo.target;
         const heard = adoptRec.heard;
         const wrong = heard.find(act => !deliver || act.kind !== kind || act.instKey !== instKey || act.el !== target);
         if (wrong) return { ok: false, invariant: 'O5', check: 'wrong target', message: `early ${kind} on ${instKey} reached wrong element ${wrong.instKey}` };

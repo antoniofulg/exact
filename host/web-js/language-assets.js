@@ -219,7 +219,8 @@ export function prepareLanguages(rows, base) {
       Chosen.tag = shown[0];
       launch.finish();
       try {
-        mount();
+        const deferred = mount();
+        if (deferred?.then) await deferred;
         // A sliced list still has the server's text in its waiting rows.
         if (translating) adoptAll();
       } catch (error) {

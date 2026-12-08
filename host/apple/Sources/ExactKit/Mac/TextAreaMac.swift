@@ -19,7 +19,9 @@ package final class TextArea: NSTextView {
     package override var undoManager: UndoManager? { textUndo.manager }
 
     weak var owner: NodeView?
-    package var markup: MarkdownEditing?
+    package var markup: MarkdownEditing? {
+        didSet { (textContainer as? TextAreaContainer)?.markup = markup }
+    }
     /// A plain textarea's painted decorations (LLP 1114.007).
     var decorations: FieldDecorations?
     var nativeOrigin: NSPoint?
@@ -28,6 +30,27 @@ package final class TextArea: NSTextView {
     var changingText = false
     /// The host is moving the caret across a hidden link destination.
     var placingCaret = false
+    /// A selection the app sets is going in (`NodeView.showSelection`): it
+    /// is no press's, whatever `pressing` says.
+    var settingScriptSelection = false
+    /// The app set the selection during the press (a select on focus): the
+    /// press's end keeps it where the app put it.
+    var scriptedDuringPress = false
+    /// Text was edited during the press: release must not reposition the caret
+    /// left by typing or editing.
+    var editedDuringPress = false
+    /// A keyboard command is currently running (`keyDown`/`doCommand`).
+    var handlingKey = false
+    /// The most recent selection move during the active press came from a
+    /// keyboard command rather than pointer placement: release preserves it.
+    var keyMovedDuringPress = false
+    /// A multi-edit Markdown rewrite already passed `TextInputLimit` as a whole.
+    var applyingRewrite = false
+    /// Directional deletion intent of the active command, if any.
+    private var pendingDeleteIntent: MarkupEditIntent = .replace
+    /// The field holds the focus. The window names its next first responder
+    /// only after `resignFirstResponder` returns.
+    package private(set) var focused = false
     /// An input method is marking text: its edit stays the platform's.
     var markingText = false
     /// The source's length at the last selection change: a change that
@@ -48,7 +71,12 @@ package final class TextArea: NSTextView {
     package override func resetCursorRects() { super.resetCursorRects(); addAtomCursorRects() }
     // Attachments are pictures drawn for one appearance: drawn again for another.
     package override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); if markup != nil { owner?.restyleMarkup() } }
-    package override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); observeAtomLook(!atomElements.isEmpty || !taskElements.isEmpty) }
+    package override func viewDidMoveToWindow() {
+        clicked = nil
+        if window == nil { flushDeferredBlur() }
+        super.viewDidMoveToWindow()
+        observeAtomLook(!atomElements.isEmpty || !taskElements.isEmpty)
+    }
     // A new width rewraps the text: attachment frames, tooltips and cursor rectangles follow.
     package override func setFrameSize(_ size: NSSize) {
         let rewraps = size.width != frame.width
@@ -86,10 +114,67 @@ package final class TextArea: NSTextView {
     // A press reaches the node and its ancestors as a web textarea's does
     // (`tracksPointer`); the selection is AppKit's tracking.
     package override func mouseDown(with event: NSEvent) {
-        guard let owner else { return super.mouseDown(with: event) }
-        if owner.pressesUntracked(self, event) { return }
-        guard let fields = owner.presenter?.fieldSelections else { return owner.tracksPointer(event) { super.mouseDown(with: event) } }
-        fields.pressing(owner, event) { owner.tracksPointer(event) { super.mouseDown(with: event) } }
+        // A press the editor does not track is the node's, whose up comes later: no caret, no reveal.
+        if let owner, owner.pressesUntracked(self, event) { return }
+        let tracked = markup == nil ? event : landing(event)
+        pressGeneration &+= 1
+        inMouseDown = true
+        if markup?.pressing == false { scriptedDuringPress = false; editedDuringPress = false; keyMovedDuringPress = false }
+        markup?.pressing = true
+        defer {
+            inMouseDown = false
+            if markup != nil { pressEnded(event) }
+        }
+        guard let owner else { return super.mouseDown(with: tracked) }
+        guard let fields = owner.presenter?.fieldSelections else { return owner.tracksPointer(event) { super.mouseDown(with: tracked) } }
+        fields.pressing(owner, event) { owner.tracksPointer(event) { super.mouseDown(with: tracked) } }
+    }
+    /// The character a single click was on, where it was drawn as the click
+    /// ended (before the restyle that showed its block's syntax), and its
+    /// event timestamp and window number so stale clicks never warp later ones.
+    private var clicked: (character: Int, drawn: NSPoint, timestamp: TimeInterval, windowNumber: Int)?
+    func clearClicked() { clicked = nil }
+    /// `event` where it lands on what the click before it was on, for a
+    /// press that makes that click a double or triple one: the click's end
+    /// showed its block's syntax, which moved the text under the pointer.
+    func landing(_ event: NSEvent) -> NSEvent {
+        guard event.clickCount > 1, let clicked,
+              event.windowNumber == clicked.windowNumber,
+              event.timestamp >= clicked.timestamp,
+              event.timestamp - clicked.timestamp <= NSEvent.doubleClickInterval * TimeInterval(event.clickCount - 1),
+              let now = drawnOrigin(clicked.character), now != clicked.drawn else { return event }
+        let at = NSPoint(x: event.locationInWindow.x + now.x - clicked.drawn.x, y: event.locationInWindow.y + now.y - clicked.drawn.y)
+        return NSEvent.mouseEvent(with: event.type, location: at, modifierFlags: event.modifierFlags, timestamp: event.timestamp,
+                                  windowNumber: event.windowNumber, context: nil, eventNumber: event.eventNumber,
+                                  clickCount: event.clickCount, pressure: event.pressure) ?? event
+    }
+    /// The end of the press `event` began: its block's syntax shows.
+    func pressEnded(_ event: NSEvent) {
+        if event.clickCount == 1 {
+            let character = window.map { characterIndex(for: $0.convertPoint(toScreen: event.locationInWindow)) } ?? NSNotFound
+            clicked = drawnOrigin(character).map { (character, $0, event.timestamp, event.windowNumber) }
+        }
+        let scripted = scriptedDuringPress, edited = editedDuringPress, keyMoved = keyMovedDuringPress
+        scriptedDuringPress = false
+        editedDuringPress = false
+        keyMovedDuringPress = false
+        if !scripted, !edited, !keyMoved, let markup, focused, !hasMarkedText(), let storage = textStorage {
+            let live = selectedRange()
+            let placed = markup.place(live, from: nil, in: storage, press: true)
+            if placed != live {
+                placingCaret = true
+                setSelectedRange(placed)
+                placingCaret = false
+            }
+        }
+        markup?.pressing = false
+        owner?.restyleMarkup(selectionMoved: true)
+        owner?.presenter?.flushDeferredBlurs()
+    }
+    /// The screen origin of the character at `p` as it is drawn.
+    private func drawnOrigin(_ p: Int) -> NSPoint? {
+        guard p != NSNotFound, p < (string as NSString).length else { return nil }
+        return firstRect(forCharacterRange: NSRange(location: p, length: 1), actualRange: nil).origin
     }
     // The agent's window is never key: its every click counts, as at a node (`NodeView.everyClickCounts`).
     package override func acceptsFirstMouse(for event: NSEvent?) -> Bool { NodeView.countsFirstMouse(event) || super.acceptsFirstMouse(for: event) }
@@ -136,13 +221,144 @@ package final class TextArea: NSTextView {
         if let markup, !hasMarkedText() { markup.bookmark = selectedRange() }
         let ok = super.resignFirstResponder()
         if ok { noteFocusRingMaskChanged(); owner?.textAreaScroll?.noteFocusRingMaskChanged() }
+        if ok {
+            focused = false
+            clicked = nil
+            scriptedDuringPress = false
+            editedDuringPress = false
+            keyMovedDuringPress = false
+            if let markup {
+                if shouldDeferBlurRestyle {
+                    deferBlurRestyle()
+                } else {
+                    clearDeferredBlur()
+                    pressGeneration &+= 1
+                    markup.pressing = false
+                    owner?.restyleMarkup()
+                }
+            }
+        }
         return ok
+    }
+    /// Monotonic counter of presses started on this field so an undelivered
+    /// earlier focus click's async turn cannot end a newer press.
+    private var pressGeneration: UInt64 = 0
+    /// Whether `mouseDown(with:)` is currently tracking a press on this field.
+    var inMouseDown = false
+    /// Blur restyle/reflow is held while a press elsewhere in the window runs.
+    private var deferredBlur = false
+    /// Whether a press elsewhere in this window is being dispatched so blur
+    /// reflow must wait until release instead of shifting the clicked target.
+    /// AppKit's current event is the press's down or, once it moves, a drag
+    /// (`Presenter.hasActivePress`); a drag's point is not where its press began.
+    private var shouldDeferBlurRestyle: Bool {
+        if let presenter = owner?.presenter {
+            let chain = presenter.mouseChain
+            if chain.early != nil || chain.earlyArea != nil || chain.tracked != nil || presenter.pointerHolds { return true }
+        }
+        guard let event = NSApp.currentEvent, event.window === window else { return false }
+        if event.type == .leftMouseDragged { return true }
+        return event.type == .leftMouseDown && !isMousePoint(convert(event.locationInWindow, from: nil), in: visibleRect)
+    }
+    private func deferBlurRestyle() {
+        guard let markup else { return }
+        deferredBlur = true
+        pressGeneration &+= 1
+        let generation = pressGeneration
+        markup.pressing = true
+        owner?.presenter?.mouseChain.deferredBlurs.add(self)
+        DispatchQueue.main.async { [weak self] in
+            guard let self, deferredBlur, pressGeneration == generation else { return }
+            if let presenter = owner?.presenter {
+                if presenter.hasActivePress(in: window, excluding: self) { return }
+            } else if let first = window?.firstResponder as? TextArea, first !== self,
+                      first.inMouseDown || first.markup?.pressing == true {
+                return
+            }
+            flushDeferredBlur()
+        }
+    }
+    func flushDeferredBlur() {
+        guard deferredBlur else { return }
+        clearDeferredBlur()
+        guard !focused, let markup else { return }
+        pressGeneration &+= 1
+        markup.pressing = false
+        owner?.restyleMarkup()
+    }
+    func clearDeferredBlur() {
+        deferredBlur = false
+        owner?.presenter?.mouseChain.deferredBlurs.remove(self)
+    }
+    /// The window monitor is about to dispatch `pointerdown` for a press on
+    /// this field, before AppKit focuses or hit-tests it: freeze syntax reveal
+    /// so a `pointerdown` handler cannot shift text under the pointer.
+    func earlyPressBegan() {
+        guard let markup else { return }
+        clearDeferredBlur()
+        pressGeneration &+= 1
+        if !markup.pressing { scriptedDuringPress = false; editedDuringPress = false; keyMovedDuringPress = false }
+        markup.pressing = true
+    }
+    /// An early press ended without reaching `mouseDown` (prevented, cancelled,
+    /// or released before tracking began): thaw syntax reveal and restyle.
+    func earlyPressEnded() {
+        guard !inMouseDown, !deferredBlur, let markup, markup.pressing else { return }
+        pressGeneration &+= 1
+        scriptedDuringPress = false
+        editedDuringPress = false
+        keyMovedDuringPress = false
+        markup.pressing = false
+        owner?.restyleMarkup(selectionMoved: true)
+        owner?.presenter?.flushDeferredBlurs()
+    }
+    /// A press focused the field and goes on in its `mouseDown`. AppKit may
+    /// focus the field with a first click it does not deliver (one into a
+    /// window that is not key, when `acceptsFirstMouse` is false, or a click on
+    /// an inline atom pill): if `mouseDown` is not tracking it by the next turn,
+    /// the press ends.
+    func focusedByPress() {
+        clicked = nil
+        pressGeneration &+= 1
+        let generation = pressGeneration
+        scriptedDuringPress = false
+        editedDuringPress = false
+        keyMovedDuringPress = false
+        markup?.pressing = true
+        DispatchQueue.main.async { [weak self] in
+            guard let self, pressGeneration == generation, !inMouseDown, !deferredBlur, markup?.pressing == true else { return }
+            scriptedDuringPress = false
+            editedDuringPress = false
+            keyMovedDuringPress = false
+            markup?.pressing = false
+            owner?.restyleMarkup(selectionMoved: true)
+            owner?.presenter?.flushDeferredBlurs()
+        }
+    }
+    /// The current event if it is a press in the field.
+    private var pressHere: NSEvent? {
+        guard let event = NSApp.currentEvent, event.type == .leftMouseDown, event.window === window,
+              isMousePoint(convert(event.locationInWindow, from: nil), in: visibleRect) else { return nil }
+        return event
     }
     /// `focus` as the web fires it: when the editor takes the focus, not at
     /// its first edit (`textDidBeginEditing`; jukebox F23). `blur` is
     /// `textDidEndEditing`, which AppKit posts whenever the focus leaves.
     package override func becomeFirstResponder() -> Bool {
         let ok = super.becomeFirstResponder()
+        if ok {
+            if deferredBlur {
+                clearDeferredBlur()
+                if !inMouseDown, owner?.presenter?.mouseChain.earlyArea !== self { markup?.pressing = false }
+            }
+            focused = true
+            // The press goes on in `mouseDown`, after the selection below.
+            if markup != nil {
+                if inMouseDown || markup?.pressing == true { clicked = nil }
+                else if pressHere != nil { focusedByPress() }
+                else { owner?.restyleMarkup() }
+            }
+        }
         // A selection a script set while it had no focus (x2apps codeedit #2).
         if ok, let owner { owner.presenter?.fieldSelections.focused(owner) }
         if ok { owner?.showFieldFocus(true) }
@@ -151,19 +367,51 @@ package final class TextArea: NSTextView {
         return ok
     }
 
+    private func withDeleteIntent(_ intent: MarkupEditIntent, _ body: () -> Void) {
+        let old = pendingDeleteIntent
+        pendingDeleteIntent = intent
+        defer { pendingDeleteIntent = old }
+        body()
+    }
+    package override func keyDown(with event: NSEvent) {
+        let wasKey = handlingKey
+        handlingKey = true
+        defer { handlingKey = wasKey }
+        super.keyDown(with: event)
+    }
+    package override func deleteBackward(_ sender: Any?) {
+        let wasKey = handlingKey
+        handlingKey = true
+        defer { handlingKey = wasKey }
+        withDeleteIntent(.deleteBackward) { super.deleteBackward(sender) }
+    }
+    package override func deleteForward(_ sender: Any?) {
+        let wasKey = handlingKey
+        handlingKey = true
+        defer { handlingKey = wasKey }
+        withDeleteIntent(.deleteForward) { super.deleteForward(sender) }
+    }
     package override func doCommand(by selector: Selector) {
         owner?.presenter?.flushKeyViewLoop()
         let types = ["deleteBackward:": "deleteContentBackward", "deleteForward:": "deleteContentForward", "deleteWordBackward:": "deleteWordBackward", "deleteWordForward:": "deleteWordForward", "deleteToBeginningOfLine:": "deleteSoftLineBackward", "deleteToEndOfLine:": "deleteSoftLineForward", "deleteToBeginningOfParagraph:": "deleteHardLineBackward", "deleteToEndOfParagraph:": "deleteHardLineForward"]
         let name = NSStringFromSelector(selector)
         crossHidden(backward: Self.backwardSteps.contains(name), forward: Self.forwardSteps.contains(name))
-        if let type = types[name], let fields = owner?.presenter?.fieldSelections {
-            fields.withIntent(owner, type) { super.doCommand(by: selector) }
-        } else { super.doCommand(by: selector) }
+        let intent: MarkupEditIntent = Self.backwardDeletes.contains(name) ? .deleteBackward
+            : Self.forwardDeletes.contains(name) ? .deleteForward : .replace
+        let wasKey = handlingKey
+        handlingKey = true
+        defer { handlingKey = wasKey }
+        withDeleteIntent(intent) {
+            if let type = types[name], let fields = owner?.presenter?.fieldSelections {
+                fields.withIntent(owner, type) { super.doCommand(by: selector) }
+            } else { super.doCommand(by: selector) }
+        }
     }
-    private static let backwardSteps: Set = ["moveLeft:", "moveBackward:", "moveWordLeft:", "moveWordBackward:", "deleteBackward:", "deleteWordBackward:",
-                                             "deleteBackwardByDecomposingPreviousCharacter:", "deleteToBeginningOfLine:", "deleteToBeginningOfParagraph:"]
-    private static let forwardSteps: Set = ["moveRight:", "moveForward:", "moveWordRight:", "moveWordForward:", "deleteForward:", "deleteWordForward:",
-                                            "deleteToEndOfLine:", "deleteToEndOfParagraph:"]
+    private static let backwardDeletes: Set = ["deleteBackward:", "deleteWordBackward:", "deleteBackwardByDecomposingPreviousCharacter:",
+                                               "deleteToBeginningOfLine:", "deleteToBeginningOfParagraph:"]
+    private static let forwardDeletes: Set = ["deleteForward:", "deleteWordForward:", "deleteToEndOfLine:", "deleteToEndOfParagraph:"]
+    private static let backwardSteps: Set = Set(["moveLeft:", "moveBackward:", "moveWordLeft:", "moveWordBackward:"]).union(backwardDeletes)
+    private static let forwardSteps: Set = Set(["moveRight:", "moveForward:", "moveWordRight:", "moveWordForward:"]).union(forwardDeletes)
     /// A caret at a hidden link destination's edge steps, or deletes, from
     /// its other edge, so the step is over visible text (LLP 1045 D5).
     private func crossHidden(backward: Bool, forward: Bool) {
@@ -177,11 +425,51 @@ package final class TextArea: NSTextView {
     package override func shouldChangeText(in affectedCharRange: NSRange, replacementString: String?) -> Bool {
         // Asked before `super`, which registers the native edit's undo: the
         // editor's own edit replaces it and registers its own.
-        if let markup, !markup.applying, !hasMarkedText(), !markingText, let text = replacementString, let storage = textStorage,
-           let rewrite = markup.rewrite(affectedCharRange, with: text, caret: selectedRange().length == 0 ? selectedRange().location : nil, in: storage) {
-            if let owner, owner.presenter?.fieldSelections.shouldEdit(owner, range: affectedCharRange, replacement: text, marked: false) == false { return false }
-            apply(rewrite, markup)
-            return false
+        if isEditable, let markup, !markup.applying, !hasMarkedText(), !markingText, let text = replacementString, let storage = textStorage,
+           affectedCharRange.location != NSNotFound, NSMaxRange(affectedCharRange) <= storage.length {
+            let replacing = { self.owner.map { $0.presenter?.fieldSelections.replacing.contains($0.id) == true } ?? false }
+            let initial = markup.rewrite(affectedCharRange, with: text, selection: selectedRange(), intent: pendingDeleteIntent, in: storage)
+            if let owner, !replacing() {
+                let allowed = initial.map { TextInputLimit.allows(length: storage.length, rewrite: $0, props: owner.props) }
+                    ?? TextInputLimit.allows(storage.string, range: affectedCharRange, replacement: text, props: owner.props)
+                guard allowed else { return false }
+            }
+            let before = storage.string
+            if let owner, owner.presenter?.fieldSelections.shouldEdit(owner, range: affectedCharRange, replacement: text, marked: false, stands: { [weak self, weak owner] in owner?.textArea === self }) == false {
+                return false
+            }
+            let clearInput = {
+                if let owner = self.owner { owner.presenter?.fieldSelections.inputDetails[owner.id] = nil }
+            }
+            // `beforeinput` may have changed `maxlength`, editability, markup mode,
+            // selection, or source UTF-16 units.
+            guard isEditable, !hasMarkedText(), !markingText, self.textStorage === storage,
+                  owner == nil || owner?.textArea === self,
+                  storage.string.utf16.elementsEqual(before.utf16) else {
+                clearInput()
+                return false
+            }
+            if let active = self.markup {
+                guard !active.applying else {
+                    clearInput()
+                    return false
+                }
+                if let rewrite = active.rewrite(affectedCharRange, with: text, selection: selectedRange(), intent: pendingDeleteIntent, in: storage) {
+                    if let owner, !replacing(), !TextInputLimit.allows(length: storage.length, rewrite: rewrite, props: owner.props) {
+                        clearInput()
+                        return false
+                    }
+                    apply(rewrite, active)
+                    return false
+                }
+            }
+            guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else {
+                clearInput()
+                return false
+            }
+            changingText = true
+            DispatchQueue.main.async { [weak self] in self?.changingText = false }
+            return true
         }
         guard super.shouldChangeText(in: affectedCharRange, replacementString: replacementString) else { return false }
         guard let owner else { return true }
@@ -194,6 +482,11 @@ package final class TextArea: NSTextView {
     /// step through native insertion.
     private func apply(_ rewrite: MarkupRewrite, _ markup: MarkdownEditing) {
         markup.applying = true
+        applyingRewrite = true
+        defer {
+            applyingRewrite = false
+            markup.applying = false
+        }
         breakUndoCoalescing()
         undoManager?.beginUndoGrouping()
         // Each part its own native edit: typing coalescing would merge two
@@ -205,29 +498,152 @@ package final class TextArea: NSTextView {
         if let caret = rewrite.caret { setSelectedRange(NSRange(location: caret, length: 0)) }
         undoManager?.endUndoGrouping()
         breakUndoCoalescing()
+        applyingRewrite = false
         markup.applying = false
         if !rewrite.edits.isEmpty { owner?.textDidChange(Notification(name: NSText.didChangeNotification, object: self)) }
+        else if let owner { owner.presenter?.fieldSelections.inputDetails[owner.id] = nil }
     }
     /// AppKit posts no change while text is marked: the owner hears each one
     /// here, and a commit's steps as one (`settlingComposition`).
     package override func setMarkedText(_ string: Any, selectedRange: NSRange, replacementRange: NSRange) {
-        // A composition that starts over a selection holding a hidden link
-        // destination first deletes what the selection shows, as the editor
-        // deletes it, and then composes at the caret.
-        if let markup, !markup.applying, !hasMarkedText(), replacementRange.location == NSNotFound, let storage = textStorage,
-           self.selectedRange().length > 0, let rewrite = markup.rewrite(self.selectedRange(), with: "", caret: nil, in: storage) {
-            // The app hears the deletion as its own input first.
-            let fields = owner?.presenter?.fieldSelections, range = self.selectedRange()
-            let heard = fields.map { fields in fields.withIntent(owner, "deleteByComposition") {
-                fields.shouldEdit(owner!, range: range, replacement: "", marked: false)
-            } } ?? true
-            if heard { apply(rewrite, markup) }
+        // A composition that starts over a range holding hidden source first
+        // deletes what that range shows, as the editor deletes it, and then
+        // composes at the resulting caret. The deletion's `input` callback may
+        // move the selection over more hidden source, so the live selection is
+        // revalidated before `super.setMarkedText`.
+        var replace = replacementRange
+        if isEditable, markup != nil, !hasMarkedText(), let storage = textStorage {
+            let marked = (string as? NSAttributedString)?.string ?? string as? String ?? ""
+            // AppKit puts the marked text in after the deletion, and commits it
+            // by taking it out and putting it back, each step under `maxlength`:
+            // it must fit before anything goes.
+            let allowsLimit = { (removed: Int) -> Bool in
+                assert(removed <= storage.length)
+                guard let owner = self.owner else { return true }
+                return owner.presenter?.fieldSelections.replacing.contains(owner.id) == true
+                    || TextInputLimit.allows(length: storage.length - removed, replacing: 0, with: marked.utf16.count, props: owner.props)
+            }
+            let clearInput = { if let owner = self.owner { owner.presenter?.fieldSelections.inputDetails[owner.id] = nil } }
+            var revalidated = false
+            var completed = false
+            for _ in 0..<8 {
+                let explicit = replace.location != NSNotFound
+                let target = explicit ? replace : self.selectedRange()
+                guard isEditable, !hasMarkedText(), self.textStorage === storage, owner == nil || owner?.textArea === self,
+                      target.location != NSNotFound, NSMaxRange(target) <= storage.length else {
+                    if revalidated { clearInput(); return }
+                    completed = true
+                    break
+                }
+                guard let active = self.markup else {
+                    if revalidated, !allowsLimit(target.length) { clearInput(); return }
+                    completed = true
+                    break
+                }
+                guard !active.applying else {
+                    if revalidated { clearInput(); return }
+                    completed = true
+                    break
+                }
+                if !revalidated, target.length == 0, !explicit {
+                    completed = true
+                    break
+                }
+                guard let rewrite = active.rewrite(target, with: marked, selection: self.selectedRange(), intent: .replace, in: storage) else {
+                    if revalidated, !allowsLimit(target.length) { clearInput(); return }
+                    completed = true
+                    break
+                }
+                let before = storage.string
+                let removed = rewrite.edits.reduce(0) { $0 + $1.range.length }
+                if !allowsLimit(removed) { clearInput(); return }
+                if rewrite.edits.contains(where: { $0.range.length > 0 }) {
+                    // The app hears the deletion as its own input first.
+                    let heard: Bool
+                    if let owner, let fields = owner.presenter?.fieldSelections {
+                        heard = fields.withIntent(owner, "deleteByComposition") {
+                            fields.shouldEdit(owner, range: target, replacement: "", marked: false,
+                                              stands: { [weak self, weak owner] in owner?.textArea === self })
+                        }
+                    } else {
+                        heard = true
+                    }
+                    if !heard { return }
+                    // `beforeinput` may have changed `maxlength`, editability, markup mode, selection, or source
+                    // UTF-16 units: the edit is worked out again from the live field.
+                    let liveTarget = explicit ? replace : self.selectedRange()
+                    guard isEditable, !hasMarkedText(), self.textStorage === storage, owner == nil || owner?.textArea === self,
+                          storage.string.utf16.elementsEqual(before.utf16),
+                          liveTarget.location != NSNotFound, NSMaxRange(liveTarget) <= storage.length else {
+                        clearInput()
+                        return
+                    }
+                    var liveRewrite: MarkupRewrite?
+                    if let active = self.markup {
+                        guard !active.applying else {
+                            clearInput()
+                            return
+                        }
+                        liveRewrite = active.rewrite(liveTarget, with: marked, selection: self.selectedRange(), intent: .replace, in: storage)
+                    }
+                    if let liveRewrite, let active = self.markup {
+                        let liveRemoved = liveRewrite.edits.reduce(0) { $0 + $1.range.length }
+                        guard allowsLimit(liveRemoved) else {
+                            clearInput()
+                            return
+                        }
+                        if liveRewrite.edits.contains(where: { $0.range.length > 0 }) {
+                            let deletion = MarkupRewrite(edits: liveRewrite.edits.map { ($0.range, "") },
+                                                         caret: liveRewrite.edits.first?.range.location)
+                            apply(deletion, active)
+                            replace = NSRange(location: NSNotFound, length: 0)
+                            revalidated = true
+                            continue
+                        } else if let place = liveRewrite.edits.first?.range.location {
+                            clearInput()
+                            placingCaret = true
+                            setSelectedRange(NSRange(location: place, length: 0))
+                            placingCaret = false
+                            replace = NSRange(location: NSNotFound, length: 0)
+                            revalidated = true
+                            continue
+                        } else {
+                            clearInput()
+                            return
+                        }
+                    } else {
+                        // Markdown turned off, or no hidden source left under the live
+                        // range: the composition replaces it natively.
+                        clearInput()
+                        guard allowsLimit(liveTarget.length) else { return }
+                        completed = true
+                        break
+                    }
+                } else if let place = rewrite.edits.first?.range.location {
+                    // `target` held only kept hidden source (or an interior point):
+                    // move the caret to the rewritten insertion point and compose there.
+                    placingCaret = true
+                    setSelectedRange(NSRange(location: place, length: 0))
+                    placingCaret = false
+                    replace = NSRange(location: NSNotFound, length: 0)
+                    revalidated = true
+                    continue
+                } else {
+                    // Empty marked text over only kept hidden source changes nothing.
+                    clearInput()
+                    return
+                }
+            }
+            if !completed {
+                clearInput()
+                return
+            }
         }
         markingText = true
         defer { markingText = false }
         if let selections = owner?.presenter?.fieldSelections {
-            selections.withComposition(owner) { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange) }
-        } else { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replacementRange) }
+            selections.withComposition(owner) { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replace) }
+        } else { super.setMarkedText(string, selectedRange: selectedRange, replacementRange: replace) }
         owner?.markedTextChanged(self)
     }
     package override func unmarkText() {
@@ -254,9 +670,15 @@ package final class TextArea: NSTextView {
     /// Return: the app's `beforeinput` first, then the Markdown editor's
     /// list continuation, else a line break (LLP 1045 D6).
     package override func insertNewline(_ sender: Any?) {
-        guard markup != nil, !hasMarkedText(), let owner else { super.insertNewline(sender); return }
-        let line = { if !owner.formatMarkup("newline") { super.insertNewline(sender) } }
-        if let fields = owner.presenter?.fieldSelections { fields.nativeEdit(owner, replacement: "\n", marked: false, line) } else { line() }
+        guard isEditable, markup != nil, !hasMarkedText(), let owner else { super.insertNewline(sender); return }
+        let line = {
+            if !owner.formatMarkup("newline"), self.markup == nil, owner.textArea === self, self.isEditable {
+                super.insertNewline(sender)
+            }
+        }
+        if let fields = owner.presenter?.fieldSelections {
+            fields.nativeEdit(owner, replacement: "\n", marked: false, stands: { [weak self, weak owner] in owner?.textArea === self }, line)
+        } else { line() }
     }
 
     package override func performKeyEquivalent(with event: NSEvent) -> Bool {
@@ -436,6 +858,7 @@ extension NodeView {
 
     func makeTextArea() {
         let f = TextArea(usingTextLayoutManager: true)
+        f.replaceTextContainer(TextAreaContainer(size: f.textContainer?.size ?? .zero))
         f.owner = self
         f.allowsUndo = true
         f.isRichText = false
@@ -487,26 +910,39 @@ extension NodeView {
         let selection = f.selectedRange()
         let quiet = f is TextArea && f.window?.firstResponder === f && f.isAccessibilityElement()
         if quiet { f.setAccessibilityElement(false) }
-        if let storage = f.textStorage, storage.length > 0, edit.range.length < storage.length {
-            storage.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.text, attributes: f.typingAttributes))
+        let applyEdit = {
+            if let storage = f.textStorage, storage.length > 0, edit.range.length < storage.length {
+                storage.replaceCharacters(in: edit.range, with: NSAttributedString(string: edit.text, attributes: f.typingAttributes))
+            } else {
+                f.string = value
+            }
+        }
+        if let editor = (f as? TextArea)?.markup {
+            editor.carryingFrozenReveal(through: edit, filtered: filtered, applyEdit)
         } else {
-            f.string = value
+            applyEdit()
         }
         f.setSelectedRange(carrySelection(selection, through: edit, filtered: filtered))
         presenter?.fieldSelections.carried(self, direction: direction)
         if quiet { f.setAccessibilityElement(true) }
+        (f as? TextArea)?.clearClicked()
         (f as? TextArea)?.markup?.bookmark = f.selectedRange()
         restyleMarkup()
     }
     func configureMarkup() {
         guard let f = textArea as? TextArea else { return }
         if props["markup"] == "markdown" {
-            if f.markup == nil { f.markup = MarkdownLink.installed?.editor() }
+            if f.markup == nil {
+                f.markup = MarkdownLink.installed?.editor()
+                claimEditorReveal()
+            }
         } else if let editor = f.markup, !f.hasMarkedText() {
             guard let storage = f.textStorage else { return }
+            f.clearDeferredBlur()
             editor.detach(storage)
             f.typingAttributes = editor.plainAttributes
             f.markup = nil
+            clearEditorReveal()
             applyBaseDirection(to: f) // the field's own, which the editor's plain look does not say
             f.atomsChanged()
         }
@@ -580,12 +1016,18 @@ extension NodeView {
     }
     package func textView(_ textView: NSTextView, shouldChangeTextIn affectedCharRange: NSRange, replacementString: String?) -> Bool {
         presenter?.fieldSelections.replacing.contains(id) == true
+            || (textView as? TextArea)?.applyingRewrite == true
             || TextInputLimit.allows(textView.string, range: affectedCharRange, replacement: replacementString ?? "", props: props)
     }
     package func textDidChange(_ notification: Notification) {
         guard let f = textArea else { return }
         if let editor = (f as? TextArea)?.markup, editor.applying || editor.styling { return }
+        (f as? TextArea)?.clearClicked()
         f.needsDisplay = true
+        if let area = f as? TextArea, let editor = area.markup {
+            if editor.pressing { area.editedDuringPress = true }
+            else { setEditorReveal(area.focused ? area.selectedRange() : nil) }
+        }
         // What AppKit says of the app's own value going in, or of a
         // composition's commit in its steps, is not typing.
         if !disabled, !writingValue { typedText(f.string) }
@@ -606,12 +1048,23 @@ extension NodeView {
         f.markupLength = storage.length
         guard !edited, !editor.applying, !editor.styling, !f.changingText, !f.placingCaret, !f.hasMarkedText(),
               NSMaxRange(new) <= storage.length else { return new }
-        return editor.place(new, from: old, in: storage)
+        let keyDriven = f.handlingKey
+        let pointerPress = editor.pressing && !f.settingScriptSelection && !keyDriven
+        if editor.pressing {
+            if keyDriven {
+                f.keyMovedDuringPress = true
+                f.scriptedDuringPress = false
+            } else if pointerPress {
+                f.keyMovedDuringPress = false
+                f.scriptedDuringPress = false
+            }
+        }
+        return editor.place(new, from: old, in: storage, press: pointerPress)
     }
     package func textViewDidChangeSelection(_ notification: Notification) {
         guard let f = textArea as? TextArea, let editor = f.markup, !editor.applying, !editor.styling, !f.hasMarkedText() else { return }
         if f.window?.firstResponder === f { editor.bookmark = f.selectedRange() }
-        restyleMarkup()
+        if !editor.pressing { restyleMarkup(selectionMoved: true) }
         publishMarkupSelection()
     }
     package func textDidEndEditing(_ notification: Notification) {

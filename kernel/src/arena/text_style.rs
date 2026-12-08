@@ -215,10 +215,11 @@ impl NodeArena {
             .get(usize::from(family))
             .copied()
             .unwrap_or(family < GENERIC_STACKS)
-            || self
-                .control_styles
-                .as_ref()
-                .is_some_and(|starts| starts.iter().any(|s| s.font_family == family))
+            || self.control_styles.as_ref().is_some_and(|starts| {
+                starts
+                    .iter()
+                    .any(|s| s.mask.has(StyleId::FontFamily) && s.font_family == family)
+            })
     }
 
     /// Whether `slot`'s weight is the platform's control font's, as its host

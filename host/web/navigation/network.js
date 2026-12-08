@@ -100,3 +100,97 @@ export const isLocalNetwork = (host, loopback) => {
   return /.\.local$/.test(name);
 };
 export { address };
+
+// The network tuples validated by admission and read by the test driver.
+const networkGrants = new Set([
+  "fetch",
+  "fetch-subdomains",
+  "websocket",
+  "websocket-subdomains"
+]);
+export const schemeGrants = {
+  "fetch-scheme": ["http", "https"],
+  "websocket-scheme": ["ws", "wss"]
+};
+// `local-network` (LLP 1133.036 D5): a host on the local network as the URL writes it; with `development`, loopback too.
+const localGrants = new Set(["fetch-local-network", "websocket-local-network"]);
+// `loopback` (LLP 1016 D6): a loopback host as the URL writes it, at any port, with no trailing modifier.
+const loopbackGrants = new Set(["fetch-loopback", "websocket-loopback"]);
+export function validNetworkGrant(grant) {
+  if (globalThis.__exactFetchSelf !== false && grant[0] === "fetch-self") return grant.length === 1;
+  if (networkGrants.has(grant[0])) {
+    const [kind, scheme, host, port] = grant;
+    if (grant.length !== 4 || typeof host !== "string" || !host || host !== host.toLowerCase()
+        || !/^[a-z][a-z0-9+.-]*$/.test(scheme) || !Number.isInteger(port) || port < 0 || port > 65535) return false;
+    if (!kind.endsWith("-subdomains")) return true;
+    const address = host.startsWith("[") || /^(?:https?|wss?|ftp)$/.test(scheme) && /^[\d.]+$/.test(host);
+    return (kind !== "websocket-subdomains" || /^(ws|wss)$/.test(scheme))
+      && !address && !host.endsWith(".") && host.split(".").filter(Boolean).length >= 2;
+  }
+  if (Object.hasOwn(schemeGrants, grant[0])) {
+    return grant.length === 2 && schemeGrants[grant[0]].includes(grant[1]);
+  }
+  if (localGrants.has(grant[0])) {
+    return grant.length === 1 || grant.length === 2 && grant[1] === "development";
+  }
+  if (loopbackGrants.has(grant[0])) {
+    return grant.length === 1;
+  }
+  return false;
+}
+
+const networkTuple = (kind, target) => {
+  const wildcard = kind.endsWith("-subdomains");
+  if (wildcard && !target.includes("://*.")) {
+    return null;
+  }
+  // Userinfo is refused, as in Rust: `https://a.example@evil.com` is evil.com.
+  if (target.includes("@") || (wildcard ? target.replace("://*.", "://") : target).includes("*")) {
+    return null;
+  }
+  try {
+    const url = new URL(wildcard ? target.replace("://*.", "://") : target);
+    const port = Number(url.port || {
+      "http:": 80,
+      "https:": 443,
+      "ws:": 80,
+      "wss:": 443,
+      "ftp:": 21
+    }[url.protocol]);
+    if (!url.hostname || !Number.isInteger(port)) {
+      return null;
+    }
+    if (wildcard && (!["", "/"].includes(url.pathname) || url.search || url.hash)) {
+      return null;
+    }
+    return [
+      kind,
+      url.protocol.slice(0, -1).toLowerCase(),
+      url.hostname.toLowerCase(),
+      port
+    ];
+  } catch {
+    return null;
+  }
+};
+export function networkGrantTuple(words) {
+  const [capability, target] = words;
+  if (capability !== "net.fetch" && capability !== "net.websocket") return null;
+  if (target === "local-network") {
+    return words.length === 2 || words.length === 3 && words[2] === "development" ? [capability === "net.fetch" ? "fetch-local-network" : "websocket-local-network", ...words.slice(2)] : null;
+  }
+  if (target === "loopback") {
+    return words.length === 2 ? [capability === "net.fetch" ? "fetch-loopback" : "websocket-loopback"] : null;
+  }
+  if (words.length !== 2) return null;
+  const scheme = /^[a-z][a-z0-9+.-]*:$/i.test(target) ? target.slice(0, -1).toLowerCase() : null;
+  if (scheme != null) {
+    const kind = capability === "net.fetch" ? "fetch-scheme" : "websocket-scheme";
+    return schemeGrants[kind].includes(scheme) ? [kind, scheme] : null;
+  }
+  if (capability === "net.fetch") {
+    if (globalThis.__exactFetchSelf !== false && target === "self") return ["fetch-self"];
+    return networkTuple(target.includes("://*.") ? "fetch-subdomains" : "fetch", target);
+  }
+  return networkTuple(target.includes("://*.") ? "websocket-subdomains" : "websocket", target);
+}

@@ -624,6 +624,7 @@ component App
         &Default::default(),
         None,
         Some(&tables),
+        Some(js_shell),
     )
     .unwrap();
     // #2543: no wake query for authored @media on JS pages.
@@ -731,6 +732,7 @@ component App
         &Default::default(),
         None,
         Some(&tables),
+        None,
     )
     .unwrap();
     assert!(!wasm_rendered.document.root.contains("data-exact-media"));
@@ -743,3 +745,6 @@ component App
         wasm_rendered.document.root
     );
 }
+
+#[path = "serve_faults_tests.rs"]
+mod faults_tests;

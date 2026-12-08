@@ -1,5 +1,10 @@
 import CoreText
 import Foundation
+#if canImport(UIKit)
+import UIKit
+#else
+import AppKit
+#endif
 
 /// CSS extents size the line; the platform baseline positions its glyphs.
 /// Aggregating these separately keeps a run's native baseline from adding
@@ -21,11 +26,28 @@ package struct TextLineBox: Sendable {
     }
 
     /// `scale`: the device pixels a point the box rounds to (`CSSLineBox`).
-    package init(_ font: CTFont, height: CGFloat?, scale: CGFloat = 1) {
-        (above, below) = CSSLineBox.extents(font, height: height, scale: scale)
-        aboveExplicit = height != nil; belowExplicit = aboveExplicit
+    /// When `textKit` is set with normal line-height, match TextKit 2:
+    /// unrounded metrics on UIKit (`UIFont.lineHeight`) and whole points
+    /// (`scale: 1`) on AppKit.
+    package init(_ font: CTFont, height: CGFloat?, scale: CGFloat = 1, baselineOffset: CGFloat = 0, textKit: Bool = false) {
         #if canImport(UIKit)
-        baseline = height == nil ? CTFontGetAscent(font) : above
+        if textKit, height == nil {
+            let gap = CTFontGetLeading(font)
+            above = CTFontGetAscent(font) + gap / 2
+            below = CTFontGetDescent(font) + gap / 2
+        } else {
+            (above, below) = CSSLineBox.extents(font, height: height, scale: scale)
+        }
+        #else
+        (above, below) = CSSLineBox.extents(font, height: height, scale: textKit && height == nil ? 1 : scale)
+        #endif
+        aboveExplicit = height != nil; belowExplicit = aboveExplicit
+        if height == nil, baselineOffset != 0 {
+            above = max(0, above + baselineOffset)
+            below = max(0, below - baselineOffset)
+        }
+        #if canImport(UIKit)
+        baseline = height == nil ? max(0, CTFontGetAscent(font) + baselineOffset) : above
         #else
         baseline = above
         #endif
@@ -49,8 +71,10 @@ package struct TextLineBox: Sendable {
             for explicit in boxes where explicit.explicit { box.include(explicit) }
             if boxes.isEmpty && strut.explicit { continue }
             if !boxes.isEmpty && boxes.allSatisfy(\.explicit) { continue }
-            let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName] as! CTFont
-            box.include(TextLineBox(font, height: nil, scale: scale))
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            let font = attributes[kCTFontAttributeName] as! CTFont
+            let shift = (attributes[NSAttributedString.Key.baselineOffset] as? NSNumber).map { CGFloat($0.doubleValue) } ?? 0
+            box.include(TextLineBox(font, height: nil, scale: scale, baselineOffset: shift))
         }
         return box
     }

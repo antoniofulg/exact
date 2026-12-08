@@ -364,7 +364,7 @@ impl Collection {
                         plan.str(s.name),
                     ));
                 }
-                slots.borrow_mut().slots.insert(i, value);
+                super::super::region::write_initializer(u, i, value, &slots, &inner);
             }
         }
         row.slots = Some(slots);

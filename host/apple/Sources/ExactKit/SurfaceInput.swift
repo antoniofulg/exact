@@ -46,16 +46,25 @@ extension NodeView {
         var ancestor: UIView? = self
         #endif
         while let view = ancestor {
-            if let node = view as? NodeView, node.canvasInput != nil { return node }
+            if let node = view as? NodeView, node.canvasInput != nil || node.kind == "canvas" {
+                return node.canvasInput != nil ? node : nil
+            }
             ancestor = view.superview
         }
         return nil
     }
     package var isSurfaceControl: Bool { props["action"] != nil && inputCanvas != nil }
-    /// The contact of a control pressed without a pointer, by a declared
-    /// shortcut, as the web's assistive click (gpu-glue.js): it moves no
-    /// focus, so a focused world keeps its keyboard and held keys.
+    /// A form input or selector whose focus belongs to form entry rather than its enclosing canvas.
+    package var isFormEditor: Bool {
+        field != nil || textArea != nil || (kind == "control" && !isNativeButton && props["type"] != "progress")
+    }
+    /// Reserved non-pointer control contact IDs (pointer contacts are strictly below `firstReservedContact`).
+    /// `assistiveContact` is a control pressed without a pointer, by a declared shortcut,
+    /// as the web's assistive click (gpu-glue.js): it moves no focus, so a focused world keeps its keyboard and held keys.
     package static let assistiveContact = 4_294_967_292
+    package static let enterContact = 4_294_967_293
+    package static let spaceContact = 4_294_967_294
+    package static let firstReservedContact = assistiveContact
     package var ownsSurfaceControl: Bool { presenter?.session?.canvases.ownsControl(id) == true }
     func cancelSurfaceControls() { presenter?.session?.canvases.cancelControls(of: id) }
     @discardableResult
@@ -85,13 +94,27 @@ extension NodeView {
             guard isFirstResponder else { return false }
             #endif
         }
-        return control(down ? "down" : "up", id:code == "Space" ? 4294967294 : 4294967293, timestamp:timestamp)
+        return control(down ? "down" : "up", id: code == "Space" ? Self.spaceContact : Self.enterContact, timestamp: timestamp)
     }
-    package func forwardsCanvasKey(_ code: String, command: Bool = false) -> Bool {
-        guard !disabled, !inert, field == nil, textArea == nil, !command, code != "Tab" else { return false }
+    #if os(macOS)
+    package func forwardsCanvasKey(_ code: String, command: Bool = false, responder: NSResponder? = nil) -> Bool {
+        guard !disabled, !inert, !isFormEditor, !command, code != "Tab" else { return false }
+        if let inline = responder as? InlineKeyView {
+            guard let run = inline.run, presenter?.inlineInert(inline.id) == false else { return false }
+            let activates = run.props["href"] != nil || run.handlers.contains("press")
+                || ["button", "link"].contains(run.props["accessibilityRole"] ?? "")
+            return !(["Space", "Enter", "NumpadEnter"].contains(code) && activates)
+        }
         return !(["Space", "Enter", "NumpadEnter"].contains(code)
-            && (kind == "button" || ["button", "link"].contains(props["accessibilityRole"] ?? "")))
+            && (isButton || ["button", "link"].contains(props["accessibilityRole"] ?? "")))
     }
+    #else
+    package func forwardsCanvasKey(_ code: String, command: Bool = false) -> Bool {
+        guard !disabled, !inert, !isFormEditor, !command, code != "Tab" else { return false }
+        return !(["Space", "Enter", "NumpadEnter"].contains(code)
+            && (isButton || ["button", "link"].contains(props["accessibilityRole"] ?? "")))
+    }
+    #endif
 }
 
 #if EXACT_AGENT
@@ -297,6 +320,21 @@ extension Agent {
 
 #if os(iOS) || os(tvOS)
 extension NodeView {
+    package static func firstResponder(in view: UIView) -> UIView? {
+        if view.isFirstResponder { return view }
+        for child in view.subviews {
+            if let found = firstResponder(in: child) { return found }
+        }
+        return nil
+    }
+    /// The non-editor `NodeView` holding first responder inside `self`, if any.
+    package func canvasFocusOwner() -> NodeView? {
+        guard window != nil,
+              let responder = Self.firstResponder(in: self),
+              let focused = NodeView.innermost(responder),
+              responder === focused, !focused.isFormEditor else { return nil }
+        return focused
+    }
     func pressedControls(_ presses: Set<UIPress>, down: Bool) -> Set<UIPress> {
         Set(presses.filter { press in
             guard let key=press.key, key.modifierFlags.intersection([.command,.control]).isEmpty else {return true}
@@ -309,6 +347,17 @@ extension NodeView {
 #if os(macOS)
 extension NodeView {
     package var canvasScale: CGFloat { metal?.layer?.contentsScale ?? pixelScale ?? 1 }
+    /// The non-editor `NodeView` owning `responder` for canvas focus, if `responder`
+    /// is that node itself, its native button control, or one of its `InlineKeyView` runs.
+    package static func canvasFocusOwner(for responder: NSResponder?, in presenter: Presenter?) -> NodeView? {
+        guard let responder = responder as? NSView,
+              let owner = presenter?.keyTarget(responder),
+              !owner.isFormEditor else { return nil }
+        if responder === owner || owner.isNativeButton || (responder as? InlineKeyView)?.owner === owner {
+            return owner
+        }
+        return nil
+    }
     package func focusCanvas() -> Bool {
         guard canvases?.wantsInput(id) == true, acceptsFirstResponder, let window else { return false }
         if window.firstResponder !== self { window.makeFirstResponder(self) }

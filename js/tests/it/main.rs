@@ -12,6 +12,8 @@ mod canvas_capture;
 mod castle;
 mod compress;
 mod context;
+mod device_facts;
+mod device_facts_ssr;
 mod doc_copy;
 mod ecdsa;
 mod entropy;

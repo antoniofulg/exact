@@ -71,14 +71,15 @@ fn clipboard_events_run_with_their_record() {
     assert_eq!(r.slot("cuts"), Some(&Value::str("B2[]")));
 }
 
-/// A paste's files (`clipboardData.files`): the `doc:` handles the host
-/// minted, beside the text (ABI kind 57); a paste of text alone has none.
+/// A paste's files (`clipboardData.files`): each a `Picked` whose `path` is
+/// the `doc:` handle the host minted, beside the text (ABI kind 57); a paste of
+/// text alone has none.
 #[test]
 fn a_paste_hears_its_files() {
     const COMPOSER: &str = r#"component App
   state got = ""
   action pasted(e: ClipboardEvent)
-    got = `${e.files.length}:${e.files.join("+")}:${e.text}`
+    got = `${e.files.length}:${e.files.map(f => `${f.path}|${f.name}|${f.type}|${f.size}`).join("+")}:${e.text}`
     if e.files.length > 0
       preventDefault()
   view
@@ -104,14 +105,39 @@ fn a_paste_hears_its_files() {
     assert!(!r.take_commands().iter().any(|c| c.name == "preventDefault"));
     r.dispatch(
         field,
-        Event::of_host_kind(57, "2\ndoc:/1/image.png\ndoc:/2/notes.txt\nnotes.txt").unwrap(),
+        Event::of_host_kind(
+            57,
+            r#"[[["doc:/1/image.png","image.png","image/png",9],["doc:/2/notes.txt","notes.txt","text/plain",14]],"notes.txt"]"#,
+        )
+        .unwrap(),
     )
     .unwrap();
     assert_eq!(
         r.slot("got"),
-        Some(&Value::str("2:doc:/1/image.png+doc:/2/notes.txt:notes.txt"))
+        Some(&Value::str(
+            "2:doc:/1/image.png|image.png|image/png|9+doc:/2/notes.txt|notes.txt|text/plain|14:notes.txt"
+        ))
     );
     assert!(r.take_commands().iter().any(|c| c.name == "preventDefault"));
+    // The runner refuses to dispatch a paste with an unreadable size, mismatched handle name,
+    // or positive size with the folder-only empty MIME type.
+    let base = exact_runner::Picked::from_document("doc:/1/image.png".into(), 9, false);
+    for mutate in [
+        (|f: &mut exact_runner::Picked| f.size = f64::NAN) as fn(&mut exact_runner::Picked),
+        |f| f.name = "other.png".into(),
+        |f| f.mime.clear(),
+        |f| f.path = "doc:/oops/image.png".into(),
+        |f| f.path = "doc:/1/../image.png".into(),
+    ] {
+        let mut bad = base.clone();
+        mutate(&mut bad);
+        assert!(r
+            .dispatch(
+                field,
+                Event::Clipboard(EventKind::Paste, String::new(), vec![bad])
+            )
+            .is_err());
+    }
 }
 
 #[test]

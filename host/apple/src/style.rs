@@ -514,10 +514,32 @@ fn style_json_rows_into(
             | RowValue::TimelineScope(_)
             | RowValue::TimelineName(_)
             | RowValue::ViewTimelineInset(_) => false,
+            // @ref LLP 1055.000 D5 — a box's `transform` list as its matrix
+            // `[a, b, c, d, e, f]`, which the presenter composes after the
+            // box's `scale`. A singular one crosses as the zero matrix: the
+            // box draws nothing and takes no press (CSS Transforms 1 §6).
+            // In `f64`, as the kernel tests hits: rounding to `f32` can make
+            // an invertible matrix singular.
+            RowValue::Transform(list) if !list.0.is_empty() => {
+                let m = match list.is_singular() {
+                    true => [0.0; 6],
+                    false => list.matrix_f64(),
+                };
+                debug_assert!(m.iter().all(|v| v.is_finite()), "{m:?}");
+                out.push('[');
+                for (i, v) in m.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    let _ = write!(out, "{v}");
+                }
+                out.push(']');
+                true
+            }
+            RowValue::Transform(_) => false, // `none`
             // @ref LLP 1055 D4/D7 — the `svg` scene and CA specs carry these.
             RowValue::Paint(_)
             | RowValue::DashArray(_)
-            | RowValue::Transform(_)
             | RowValue::PaintOrder(_)
             | RowValue::Marker(_) => false,
             // A route's own entrance or exit (LLP 1013.001): only that it
@@ -1197,11 +1219,13 @@ fn style_json_shown(
     // PlaceholderColor's and BackdropColor's initial payloads are unread
     // sentinels; absence selects the platform's placeholder colour or dim,
     // including after a clear. So for the pressed paint: a cleared row is no
-    // pressed look (LLP 1061 D7). And for the edge effect's style and hidden
-    // edges: unset rows stay absent so only authored values cross (LLP 1123 D14).
+    // pressed look (LLP 1061 D7). And for ControlSize and the edge effect's
+    // style and hidden edges: unset rows stay absent so only authored values
+    // cross (LLP 1069.011.001 D8, LLP 1123 D14).
     static UNWRITTEN_SENTINELS: std::sync::LazyLock<StyleMask> = std::sync::LazyLock::new(|| {
         StyleMask::of(StyleId::PlaceholderColor)
             .union(StyleMask::of(StyleId::BackdropColor))
+            .union(StyleMask::of(StyleId::ControlSize))
             .union(StyleMask::of(StyleId::ScrollEdgeEffectSoft))
             .union(StyleMask::of(StyleId::ScrollEdgeEffectHard))
             .union(StyleMask::of(StyleId::ScrollEdgeEffectHidden))
@@ -1210,6 +1234,12 @@ fn style_json_shown(
     computed.mask = computed
         .mask
         .union(computed.written.minus(*UNWRITTEN_SENTINELS));
+    // An SVG child element's `transform` belongs to its SVG scene (LLP 1055 D4),
+    // while an outer `svg` viewport transforms its box like any other element.
+    if node.node_type.is_svg_element() {
+        computed.mask.clear(StyleId::Transform);
+        computed.written.clear(StyleId::Transform);
+    }
     computed.mask.set(StyleId::TextColor);
     // `normal` is the surrounding scheme, which a view has when it is sent
     // none: a hosted readout's, the bar's (LLP 1141.004 D3).

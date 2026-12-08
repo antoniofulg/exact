@@ -426,7 +426,7 @@ mod tests {
         p.after_commit();
         p.frame();
         let mut ops = FINISHED.with(|f| f.borrow_mut().take()).unwrap();
-        super::super::tracks::Tracks::default().send(&p, 0, &mut ops);
+        super::super::tracks::Tracks::default().send(&p, 0, &[], &mut ops);
         let (mut base, mut tracks) = (None, Vec::new());
         let mut at = 0;
         while at < ops.len() {

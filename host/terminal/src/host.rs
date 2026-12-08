@@ -126,7 +126,7 @@ pub struct LogChild {
 enum ById {
     ShowModal(String),
     Close(String),
-    Focus(String),
+    Focus(String, bool),
     /// `scrollIntoView("id", block=…)`: the node, and where in each
     /// scroller above it it lands (`start`, `center`, `end`, `nearest`).
     IntoView(String, String),
@@ -144,7 +144,7 @@ impl ById {
         match self {
             ById::ShowModal(id)
             | ById::Close(id)
-            | ById::Focus(id)
+            | ById::Focus(id, _)
             | ById::IntoView(id, _)
             | ById::ScrollBy(id, _)
             | ById::PictureInPictureRefused(id)
@@ -495,7 +495,14 @@ impl<D: DataSource> Host<D> {
                 ("close", None) => self.quit = true,
                 ("close", Some(id)) => layer_ops.push(ById::Close(id)),
                 ("showModal", Some(id)) => layer_ops.push(ById::ShowModal(id)),
-                ("focus", Some(id)) => layer_ops.push(ById::Focus(id)),
+                ("focus", Some(id)) => {
+                    let prevent = command
+                        .args
+                        .get(1)
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    layer_ops.push(ById::Focus(id, prevent));
+                }
                 ("scrollIntoView", Some(id)) => {
                     // The options come as `none` where the author gave none.
                     let block = match command.args.get(1) {
@@ -606,7 +613,7 @@ impl<D: DataSource> Host<D> {
                 ById::ShowModal(_) if self.open_mode(node).is_none() => self.open_layer(node, true),
                 // HTML's `close` does nothing to a dialog shown as a popover.
                 ById::Close(_) if self.open_mode(node) == Some(true) => self.close_layer(node),
-                ById::Focus(_) => self.focus(Some(node)),
+                ById::Focus(_, prevent) => self.focus_with(Some(node), !prevent),
                 ById::IntoView(_, block) => self.reveal_to(node, &block),
                 ById::ScrollBy(_, y) => self.scroll_node_by(node, y),
                 ById::PictureInPictureRefused(id) => {
@@ -640,19 +647,6 @@ impl<D: DataSource> Host<D> {
                 t0.elapsed() - t_focus,
                 self.runner.kernel().live_count()
             ));
-        }
-    }
-
-    /// Deliver the geometry facts the last layout changed: whether a commit answered them.
-    pub(crate) fn refreshed_geometry(&mut self) -> bool {
-        match self.runner.refresh_geometry() {
-            Ok(receipt) => receipt.is_some(),
-            Err(error) => {
-                crate::term::diagnostic(format_args!(
-                    "terminal geometry: the commit that answered the geometry facts again failed, so they keep their last answers: {error:?}"
-                ));
-                false
-            }
         }
     }
 
@@ -1039,63 +1033,8 @@ impl<D: DataSource> Host<D> {
         fresh.first().map(|(id, _)| *id)
     }
 
-    /// Move the focus to a node (or nowhere), telling the app.
-    pub fn focus(&mut self, to: Option<ViewId>) {
-        if to.is_some_and(|id| !self.input_eligible(id)) || to == self.focus {
-            return;
-        }
-        if let Some(old) = self.focus.take() {
-            if self.runner.handlers_of(old).contains(&EventKind::Blur) {
-                self.dispatch(old, Event::Blur);
-            }
-        }
-        // The blur's commit may have focused something (`focus()`, a
-        // dialog's autofocus), or made the target ineligible: that stands.
-        if self.focus.is_some() || to.is_some_and(|id| !self.input_eligible(id)) {
-            self.changed();
-            self.settle_collections();
-            return;
-        }
-        self.focus = to;
-        if let Some(new) = to {
-            self.caret = self.value(new).graphemes(true).count();
-            if self.runner.handlers_of(new).contains(&EventKind::Focus) {
-                self.dispatch(new, Event::Focus);
-            }
-            self.reveal(new);
-        }
-        self.changed();
-        self.settle_collections();
-    }
-
-    pub(crate) fn step_focus(&mut self, back: bool) {
-        if self.step_collection_focus(back) {
-            return;
-        }
-        let all = self.focusables();
-        if all.is_empty() {
-            return;
-        }
-        let at = self.focus.and_then(|f| all.iter().position(|id| *id == f));
-        let next = match (at, back) {
-            (None, false) => 0,
-            (None, true) => all.len() - 1,
-            (Some(i), false) => (i + 1) % all.len(),
-            (Some(i), true) => (i + all.len() - 1) % all.len(),
-        };
-        self.focus(Some(all[next]));
-    }
-
-    pub(crate) fn is_scroller(n: &exact_kernel::NodeRef<'_>) -> bool {
-        matches!(n.node_type, NodeType::ScrollView | NodeType::List)
-            || matches!(
-                n.style.overflow_y,
-                exact_kernel::Overflow::Scroll | exact_kernel::Overflow::Auto
-            )
-    }
-
     /// Scroll every scroller above `id` so its frame is in view.
-    fn reveal(&mut self, id: ViewId) {
+    pub(crate) fn reveal(&mut self, id: ViewId) {
         self.reveal_to(id, "nearest");
     }
 
@@ -1254,10 +1193,11 @@ impl<D: DataSource> Host<D> {
             } else if take && self.layers.is_empty() {
                 self.focus(None);
             }
-            let mouse = exact_runner::MouseEvent::from_point(
-                self.press_point.map(|(x, y)| (x.into(), y.into())),
+            let mut mouse = exact_runner::MouseEvent::from_point(
+                self.press_point.take().map(|(x, y)| (x.into(), y.into())),
                 Default::default(),
             );
+            mouse.pointer_type = if mouse.detail != 0 { "mouse" } else { "" };
             self.dispatch(target, Event::pressed(mouse));
         }
         if let Some(key) = key {

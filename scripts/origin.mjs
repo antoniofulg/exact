@@ -190,6 +190,9 @@ export function openOrigin(spec) {
 
 const APPDROP_PATH = /^https?:\/\/[^/]+\/u\/[0-9a-f]{32}\/?$/;
 
+/** Whether `spec` names an AppDrop origin: `"appdrop"` or an explicit `<base>/u/<32 hex>` URL. */
+export const isAppdropSpec = (spec) => spec === 'appdrop' || (typeof spec === 'string' && APPDROP_PATH.test(spec));
+
 /** AppDrop's origin for the app's update key (`deploy.signing.key`, or the
  * only key): `<base>/u/<key id>`, the base `https://appdrop.app` unless
  * `EXACT_APPDROP_ORIGIN` names another. Resolved by `exact-bake appdrop-origin`

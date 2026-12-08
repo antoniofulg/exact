@@ -1,7 +1,32 @@
 //! Which of a plan's nodes are rows (LLP 1048.007 D5): repeated by a `for`
 //! that lists items, not one that shows pages.
 
-use exact_plan::Plan;
+use exact_kernel::{NodeType, PropId};
+use exact_plan::{BindingKind, NodesRow, Plan};
+
+/// A row element that can hold focus or be the target of an early press or edit.
+/// An edit can bubble from a field that has no handler of its own.
+pub fn replay_control(plan: &Plan, row: &NodesRow) -> bool {
+    !row.handlers.is_empty()
+        || matches!(
+            NodeType::from_wire(row.node_type),
+            Some(
+                NodeType::Pressable
+                    | NodeType::TextInput
+                    | NodeType::Control
+                    | NodeType::WebView
+                    | NodeType::Video
+            )
+        )
+        || row.bindings.iter().any(|id| {
+            let binding = plan.binding(id);
+            binding.kind == BindingKind::Prop
+                && matches!(
+                    PropId::from_wire(binding.id),
+                    Some(PropId::Href | PropId::PanelHref | PropId::TabIndex)
+                )
+        })
+}
 
 /// Whether plan node `node` is repeated by a `for`, at any depth: a row of
 /// a list or grid, whose image loads as the row comes into view (LLP

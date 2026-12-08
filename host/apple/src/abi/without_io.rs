@@ -107,6 +107,7 @@ impl<D: DataSource> Bridge<D> {
             let unkept = r
                 .request
                 .timeout_refusal()
+                .or(r.request.keepalive_refusal())
                 .or(r.request.long_poll_refusal());
             if let Some(why) = unkept {
                 h.refuse_request(r.ticket, why, r.request.is_ordered());

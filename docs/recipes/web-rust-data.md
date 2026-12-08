@@ -1,4 +1,4 @@
-# Async work in a Rust data source on the web
+# Recipe: async work in a Rust data source on the web
 
 `Request::continuation` runs only on native hosts (`exact_runner::HostWork`). Across the Rust Wasm seam (web JS and native `wasmi`, LLP 1029.000 §3), closures cannot cross the ABI or survive replacement, so `Answer::Later(Request::continuation::<Self>(...))` is refused; `wasm_bindgen_futures::spawn_local` is refused because it bypasses grants, `fail fetch`, cancellation, the agent clock, baking and reload.
 

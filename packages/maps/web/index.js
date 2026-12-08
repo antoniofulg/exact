@@ -1,8 +1,9 @@
-// @exact/maps on the web (LLP 1133.021 D1-D3, §12; amended 2026-12-02): `exact-map`, raster
+// @exact/maps on the web (LLP 1133.021 D1-D3, §12; amended 2026-12-07): `exact-map`, raster
 // tiles in Web Mercator from the source the app names in `app.json`
 // (`packages["@exact/maps"].web.tiles`, an XYZ template), with the source's
 // attribution, the package's pins, structured text-pill badges (`MapMarker.badge`),
-// stacking (`MapMarker.zIndex`), and zoom buttons.
+// asset-backed marker images (`MapMarker.image`), stacking (`MapMarker.zIndex`),
+// and zoom buttons.
 //
 // - Props are strings (`markers` its JSON). A camera prop moves the map
 //   only when its value changes, and only that prop: a new `zoom` zooms
@@ -23,11 +24,12 @@ const MIN_ZOOM = 1;
 const REST_MS = 250;
 const STYLE = `
 :where(exact-map) { position: relative; }
-.exact-map { position: absolute; inset: 0; overflow: hidden; background: #dfe6ea; touch-action: none; user-select: none; cursor: grab; outline-offset: -2px; color-scheme: inherit; }
+.exact-map { position: absolute; inset: 0; overflow: hidden; isolation: isolate; background: #dfe6ea; touch-action: none; user-select: none; cursor: grab; outline-offset: -2px; color-scheme: inherit; }
 .exact-map.dragging { cursor: grabbing; }
 .exact-map .tile { position: absolute; width: ${TILE}px; height: ${TILE}px; transform-origin: 0 0; pointer-events: none; }
 .exact-map .plain { box-sizing: border-box; background: #e8ecef; border-right: 1px solid #c9d1d8; border-bottom: 1px solid #c9d1d8; }
-.exact-map .marker { position: absolute; transform: translate(-50%, -100%); border: 0; padding: 0; margin: 0; background: none; cursor: pointer; }
+.exact-map .markers { position: absolute; inset: 0; pointer-events: none; z-index: 0; }
+.exact-map .marker { position: absolute; transform: translate(-50%, -100%); border: 0; padding: 0; margin: 0; background: none; cursor: pointer; pointer-events: auto; }
 .exact-map .marker svg { display: block; filter: drop-shadow(0 1px 2px rgba(0,0,0,.35)); }
 .exact-map .marker .label { position: absolute; left: 50%; top: 100%; transform: translateX(-50%); white-space: nowrap; font: 600 12px system-ui, sans-serif; color: #15171c; text-shadow: 0 0 2px #fff, 0 0 2px #fff; pointer-events: none; }
 .exact-map .marker.pill { transform: translate(-50%, -50%); border-radius: 999px; outline: none; }
@@ -36,10 +38,14 @@ const STYLE = `
 .exact-map .marker.pill .pill-body { display: inline-flex; align-items: center; justify-content: center; box-sizing: border-box; min-height: 28px; max-width: 180px; padding: 4px 10px; border-radius: 999px; font: 600 13px/1.25 system-ui, -apple-system, sans-serif; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; background: var(--pill-bg, light-dark(#ffffff, #1f242c)); color: var(--pill-fg, light-dark(#15171c, #f5f7fa)); border: 1px solid var(--pill-border, light-dark(rgba(0,0,0,.14), rgba(255,255,255,.2))); box-shadow: 0 2px 6px rgba(0,0,0,.22); transition: transform .12s ease, box-shadow .12s ease; pointer-events: none; }
 .exact-map .marker.pill.selected .pill-body { background: var(--pill-selected-bg, light-dark(#15171c, #ffffff)); color: var(--pill-selected-fg, light-dark(#ffffff, #15171c)); border-color: var(--pill-selected-border, light-dark(#15171c, #ffffff)); box-shadow: 0 3px 10px rgba(0,0,0,.32); transform: scale(1.06); }
 .exact-map .marker.pill.selected.authored .pill-body { box-shadow: 0 0 0 2px light-dark(#0a66ff, #60a5fa), 0 3px 10px rgba(0,0,0,.32); }
-.exact-map .zoom { position: absolute; left: 10px; bottom: 10px; display: flex; flex-direction: column; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
+.exact-map .marker.image { outline: none; }
+.exact-map .marker.image:focus-visible { outline: 2px solid light-dark(#0a66ff, #60a5fa); outline-offset: 2px; border-radius: 4px; }
+.exact-map .marker.image::after { content: ""; position: absolute; left: 50%; top: 50%; min-width: 44px; min-height: 44px; width: 100%; height: 100%; transform: translate(-50%, -50%); }
+.exact-map .marker.image img { display: block; width: 100%; height: 100%; pointer-events: none; -webkit-user-drag: none; }
+.exact-map .zoom { position: absolute; left: 10px; bottom: 10px; z-index: 1; display: flex; flex-direction: column; border-radius: 8px; overflow: hidden; box-shadow: 0 1px 4px rgba(0,0,0,.3); }
 .exact-map .zoom button { display: grid; place-items: center; padding: 0; width: 32px; height: 32px; border: 0; background: #fff; font: 600 18px system-ui, sans-serif; color: #15171c; cursor: pointer; }
 .exact-map .zoom button + button { border-top: 1px solid #d5d9de; }
-.exact-map .credit { position: absolute; right: 0; bottom: 0; font: 11px system-ui, sans-serif; background: rgba(255,255,255,.8); padding: 2px 6px; color: #333; }
+.exact-map .credit { position: absolute; right: 0; bottom: 0; z-index: 1; font: 11px system-ui, sans-serif; background: rgba(255,255,255,.8); padding: 2px 6px; color: #333; }
 `;
 // The platform-red pin (D2's marker colour), selected darker and larger.
 const pin = () => `<svg viewBox="0 0 28 38" aria-hidden="true"><path d="M14 37C14 37 27 22 27 13.5A13 13 0 0 0 1 13.5C1 22 14 37 14 37Z" stroke="#fff" stroke-width="2"/><circle cx="14" cy="13.5" r="4.5" fill="#fff"/></svg>`;
@@ -119,9 +125,87 @@ function contrastFor(parsed) {
 /** WCAG 2.5.3 accessible name combining marker identity and visible pill text. */
 export function accessibleMarkerName(marker) {
   const title = typeof marker.title === 'string' ? marker.title.trim() : '';
-  const badge = normalizeBadgeLabel(marker.badge?.label);
+  const badge = marker.imageAuthored || marker.image ? '' : normalizeBadgeLabel(marker.badge?.label);
   if (title && badge) return title.toLowerCase() === badge.toLowerCase() ? title : `${title}, ${badge}`;
   return title || badge || marker.id;
+}
+
+const IMAGE_MIN_PX = 1;
+const IMAGE_MAX_PX = 128;
+const IMAGE_MAX_SOURCE_SIDE = 16384;
+const IMAGE_SELECTED_SCALE = 1.06;
+const MAX_WARNINGS = 256;
+const PILL_VARS = ['--pill-bg', '--pill-fg', '--pill-border', '--pill-selected-bg', '--pill-selected-fg', '--pill-selected-border'];
+
+/** Abort any in-flight image load and detach handlers so obsolete requests stop downloading. */
+function cancelImage(img) {
+  if (!img) return;
+  img.onload = img.onerror = null;
+  img.removeAttribute?.('src');
+}
+
+function cancelMarkerImage(button) {
+  if (button?.dataset?.drawn === 'image' && button.firstChild?.tagName === 'IMG') {
+    cancelImage(button.firstChild);
+  }
+}
+
+/** Assign dense 1..N base z-orders sorted by authored zIndex, preserving input order on ties. */
+function rankMarkerZOrder(markers) {
+  const n = markers.length;
+  const indices = Array.from({ length: n }, (_, i) => i);
+  indices.sort((a, b) => {
+    const za = Number.isFinite(markers[a].zIndex) ? markers[a].zIndex : 0;
+    const zb = Number.isFinite(markers[b].zIndex) ? markers[b].zIndex : 0;
+    return za < zb ? -1 : za > zb ? 1 : a - b;
+  });
+  const ranks = new Int32Array(n);
+  for (let rank = 0; rank < n; rank++) ranks[indices[rank]] = rank + 1;
+  return ranks;
+}
+
+/** Validate and resolve a `MapMarkerImage` strictly through `context.asset(path)`. */
+export function parseMarkerImage(raw, warn, resolveAsset) {
+  if (raw == null) return { imageAuthored: false, image: null };
+  if (typeof raw !== 'object' || typeof raw.src !== 'string' || !raw.src.length ||
+    typeof raw.width !== 'number' || !Number.isFinite(raw.width) || raw.width < IMAGE_MIN_PX || raw.width > IMAGE_MAX_PX ||
+    typeof raw.height !== 'number' || !Number.isFinite(raw.height) || raw.height < IMAGE_MIN_PX || raw.height > IMAGE_MAX_PX) {
+    warn?.(`marker image: expected non-empty src and width/height in ${IMAGE_MIN_PX}..${IMAGE_MAX_PX}`);
+    return { imageAuthored: true, image: null };
+  }
+  let anchor = { x: 0.5, y: 1.0 };
+  if (raw.anchor != null) {
+    const a = raw.anchor;
+    if (typeof a === 'object' && typeof a.x === 'number' && typeof a.y === 'number' &&
+      Number.isFinite(a.x) && Number.isFinite(a.y) && a.x >= 0 && a.x <= 1 && a.y >= 0 && a.y <= 1) {
+      anchor = { x: a.x, y: a.y };
+    } else {
+      warn?.('marker image.anchor: expected {x, y} in [0, 1]');
+    }
+  }
+  const srcUrl = typeof resolveAsset === 'function' ? resolveAsset(raw.src) : null;
+  if (typeof srcUrl !== 'string' || !srcUrl.length) {
+    warn?.('marker image.src: missing or disallowed asset');
+    return { imageAuthored: true, image: null };
+  }
+  let selected = null, selectedUrl = null;
+  if (raw.selected != null && raw.selected !== '') {
+    if (typeof raw.selected !== 'string') {
+      warn?.('marker image.selected: expected string asset path');
+    } else {
+      const resolvedSel = typeof resolveAsset === 'function' ? resolveAsset(raw.selected) : null;
+      if (typeof resolvedSel === 'string' && resolvedSel.length) {
+        selected = raw.selected;
+        selectedUrl = resolvedSel;
+      } else {
+        warn?.('marker image.selected: missing or disallowed asset');
+      }
+    }
+  }
+  return {
+    imageAuthored: true,
+    image: { src: raw.src, srcUrl, width: raw.width, height: raw.height, anchor, selected, selectedUrl },
+  };
 }
 
 const cleanBadge = (raw, warn) => {
@@ -142,17 +226,30 @@ const cleanBadge = (raw, warn) => {
   return { label, ...colors(raw), selected: colors(raw.selected) };
 };
 
-const markersOf = (text, warn) => {
+const markersOf = (text, warn, resolveAsset) => {
   try {
     const list = JSON.parse(text || '[]');
-    return Array.isArray(list) ? list.filter(m => typeof m?.id === 'string' && Number.isFinite(m.latitude) && Number.isFinite(m.longitude)).map(m => ({
-      id: m.id,
-      latitude: m.latitude,
-      longitude: m.longitude,
-      title: typeof m.title === 'string' && m.title.length ? m.title : null,
-      zIndex: Number.isFinite(m.zIndex) ? Math.trunc(m.zIndex) : 0,
-      badge: cleanBadge(m.badge, warn),
-    })) : [];
+    if (!Array.isArray(list)) return [];
+    const memo = new Map();
+    const lookup = path => {
+      if (memo.has(path)) return memo.get(path);
+      const url = typeof resolveAsset === 'function' ? resolveAsset(path) : null;
+      memo.set(path, url);
+      return url;
+    };
+    return list.filter(m => typeof m?.id === 'string' && Number.isFinite(m.latitude) && Number.isFinite(m.longitude)).map(m => {
+      const { imageAuthored, image } = parseMarkerImage(m.image, warn, lookup);
+      return {
+        id: m.id,
+        latitude: m.latitude,
+        longitude: m.longitude,
+        title: typeof m.title === 'string' && m.title.length ? m.title : null,
+        zIndex: Number.isFinite(m.zIndex) ? Math.trunc(m.zIndex) : 0,
+        badge: cleanBadge(m.badge, warn),
+        imageAuthored,
+        image,
+      };
+    });
   } catch { return []; }
 };
 let styled = null;
@@ -166,6 +263,13 @@ class ExactMap {
     this.plain = !!implementation?.plain();
     this.maxZoom = Number(this.config.maxZoom) || 19;
     this.warned = new Set();
+    this.destroyed = false;
+    // Per-URL decode status (`'loading' | 'loaded' | 'failed'`) scoped strictly to mounted marker URLs.
+    this.urlState = new Map();
+    this.urlProbes = new Map();
+    this.failedRoles = new Map();
+    this.activeUrls = new Set();
+    this.baseZ = new Int32Array(0);
     this.map = doc.createElement('div');
     this.map.className = 'exact-map';
     this.map.tabIndex = 0;
@@ -173,6 +277,7 @@ class ExactMap {
     this.map.setAttribute('aria-roledescription', 'map');
     this.tiles = doc.createElement('div');
     this.layer = doc.createElement('div');
+    this.layer.className = 'markers';
     this.zoomBox = doc.createElement('div');
     this.zoomBox.className = 'zoom';
     this.zoomBox.innerHTML = '<button type="button" aria-label="Zoom in">+</button><button type="button" aria-label="Zoom out">−</button>';
@@ -189,15 +294,136 @@ class ExactMap {
     this.resize = new ResizeObserver(() => { const r = this.map.getBoundingClientRect(); this.size = { w: r.width, h: r.height }; this.draw(); });
     this.resize.observe(this.map);
     this.listen();
-    this.setProps(props, true);
     implementation?.made(view, this);
+    this.setProps(props, true);
     events.load();
   }
 
   warn(message) {
-    if (this.warned.has(message)) return;
+    if (this.warned.has(message) || this.warned.size >= MAX_WARNINGS) return;
     this.warned.add(message);
     console.warn(`exact-map: ${message}`);
+  }
+
+  syncUrlState() {
+    const active = new Set();
+    const liveIds = new Set();
+    for (const m of this.markers) {
+      liveIds.add(m.id);
+      if (!m.image) continue;
+      active.add(m.image.srcUrl);
+      if (m.image.selectedUrl) active.add(m.image.selectedUrl);
+    }
+    this.activeUrls = active;
+    for (const url of this.urlState.keys()) {
+      if (!active.has(url)) {
+        this.urlState.delete(url);
+        this.failedRoles.delete(url);
+      }
+    }
+    for (const [url, entry] of this.urlProbes) {
+      if (!active.has(url)) {
+        cancelImage(entry.probe);
+        this.urlProbes.delete(url);
+      }
+    }
+    if (this.parts) {
+      for (const [id, el] of this.parts) {
+        if (!liveIds.has(id)) {
+          cancelMarkerImage(el);
+          el.remove?.();
+          this.parts.delete(id);
+        }
+      }
+    }
+    this.syncImageLoads();
+  }
+
+  failUrl(url, roles, reason = 'unreadable image') {
+    if (this.destroyed || !url || !this.activeUrls.has(url)) return;
+    const probeEntry = this.urlProbes.get(url);
+    if (probeEntry) {
+      cancelImage(probeEntry.probe);
+      this.urlProbes.delete(url);
+      for (const r of probeEntry.roles) roles.add(r);
+    }
+    const alreadyFailed = this.urlState.get(url) === 'failed';
+    this.urlState.set(url, 'failed');
+    let failed = this.failedRoles.get(url);
+    if (!failed) {
+      failed = { roles: new Set(), reason };
+      this.failedRoles.set(url, failed);
+    }
+    for (const r of roles) {
+      if (!failed.roles.has(r)) {
+        failed.roles.add(r);
+        this.warn(`marker image.${r === 'selected' ? 'selected' : 'src'}: ${failed.reason}`);
+      }
+    }
+    if (!alreadyFailed) this.onUrlSettled(url, false);
+  }
+
+  syncImageLoads() {
+    for (const m of this.markers) {
+      if (!m.image) continue;
+      this.ensureUrlLoaded(m.image.srcUrl, 'src');
+      if (m.id === this.selected && m.image.selectedUrl && this.urlState.get(m.image.srcUrl) === 'loaded') {
+        this.ensureUrlLoaded(m.image.selectedUrl, 'selected');
+      }
+    }
+  }
+
+  ensureUrlLoaded(url, role) {
+    if (!url || !this.activeUrls.has(url)) return;
+    const status = this.urlState.get(url);
+    if (status === 'loaded') return;
+    if (status === 'failed') {
+      const failed = this.failedRoles.get(url);
+      if (failed && !failed.roles.has(role)) {
+        failed.roles.add(role);
+        this.warn(`marker image.${role === 'selected' ? 'selected' : 'src'}: ${failed.reason}`);
+      }
+      return;
+    }
+    const existing = this.urlProbes.get(url);
+    if (existing) {
+      existing.roles.add(role);
+      return;
+    }
+    const doc = this.map?.ownerDocument;
+    if (!doc) return;
+    const probe = doc.createElement('img');
+    const entry = { probe, roles: new Set([role]) };
+    this.urlState.set(url, 'loading');
+    this.urlProbes.set(url, entry);
+    probe.onload = () => {
+      if (this.destroyed || this.urlProbes.get(url) !== entry) return;
+      if (probe.naturalWidth > IMAGE_MAX_SOURCE_SIDE || probe.naturalHeight > IMAGE_MAX_SOURCE_SIDE) {
+        this.failUrl(url, entry.roles, `exceeds ${IMAGE_MAX_SOURCE_SIDE} px side limit`);
+        return;
+      }
+      this.urlProbes.delete(url);
+      probe.onload = probe.onerror = null;
+      this.urlState.set(url, 'loaded');
+      this.onUrlSettled(url, true);
+    };
+    probe.onerror = () => {
+      if (this.destroyed || this.urlProbes.get(url) !== entry) return;
+      this.failUrl(url, entry.roles);
+    };
+    probe.src = url;
+  }
+
+  onUrlSettled(url, loaded) {
+    if (!this.activeUrls.has(url)) return;
+    if (loaded) this.syncImageLoads();
+    // Update only the buttons referencing this URL in place so focus on other markers stays intact.
+    for (const m of this.markers) {
+      if (!m.image || (m.image.srcUrl !== url && m.image.selectedUrl !== url)) continue;
+      const b = this.parts?.get(m.id);
+      if (b) this.renderMarkerVisual(b, m, m.id === this.selected);
+    }
+    this.implementation?.propsOf(this.view, this.camera(), this.markers, this.selected, this.urlState);
   }
 
   setProps(props, first = false) {
@@ -211,11 +437,18 @@ class ExactMap {
       const z = props.zoomLevel == null ? 12 : Number(props.zoomLevel);
       if (Number.isFinite(z) && z !== this.zoom) { this.zoom = this.clamp(z); moved = true; }
     }
-    if (changed('markers')) this.markers = markersOf(props.markers, msg => this.warn(msg));
-    if (changed('selected')) this.selected = props.selected ?? '';
+    const markersChanged = changed('markers');
+    const selectedChanged = changed('selected');
+    if (markersChanged) {
+      this.markers = markersOf(props.markers, msg => this.warn(msg), path => this.implementation?.asset?.(path) ?? null);
+      this.baseZ = rankMarkerZOrder(this.markers);
+    }
+    if (selectedChanged) this.selected = props.selected ?? '';
+    if (markersChanged) this.syncUrlState();
+    else if (selectedChanged) this.syncImageLoads();
     this.last = { ...props };
     this.draw();
-    this.implementation?.propsOf(this.view, this.camera(), this.markers, this.selected);
+    this.implementation?.propsOf(this.view, this.camera(), this.markers, this.selected, this.urlState);
     if (moved && !first) this.rest();
   }
 
@@ -227,7 +460,7 @@ class ExactMap {
     clearTimeout(this.resting);
     this.resting = setTimeout(() => {
       const camera = this.camera();
-      this.implementation?.propsOf(this.view, camera, this.markers, this.selected);
+      this.implementation?.propsOf(this.view, camera, this.markers, this.selected, this.urlState);
       this.events.emit('moveend', camera);
     }, REST_MS);
   }
@@ -250,13 +483,109 @@ class ExactMap {
   select(id) {
     if (id === this.selected) return;
     this.selected = id;
+    this.syncImageLoads();
     this.draw();
-    this.implementation?.propsOf(this.view, this.camera(), this.markers, this.selected);
+    this.implementation?.propsOf(this.view, this.camera(), this.markers, this.selected, this.urlState);
     this.events.change(id);
   }
 
   tileURL(z, x, y) {
     return String(this.config.tiles ?? '').replace('{z}', z).replace('{x}', x).replace('{y}', y);
+  }
+
+  renderMarkerVisual(b, m, on) {
+    const doc = this.map.ownerDocument;
+    const urlState = this.urlState;
+    const srcStatus = m.image ? urlState?.get(m.image.srcUrl) : undefined;
+    // Keep the fallback pin visible while base src is pending or failed; draw the image only once src loads.
+    const image = m.image && srcStatus === 'loaded' ? m.image : null;
+    const badge = !m.imageAuthored && !image ? m.badge : null;
+    b.setAttribute('aria-label', accessibleMarkerName(m));
+    b.setAttribute('aria-pressed', String(on));
+    if (image) {
+      const selStatus = image.selectedUrl ? urlState?.get(image.selectedUrl) : undefined;
+      const hasSelected = !!(image.selectedUrl && selStatus !== 'failed');
+      // Keep base src visible while the selected variant loads; swap only once it has loaded.
+      const useSelected = !!(on && image.selectedUrl && selStatus === 'loaded');
+      const activeUrl = useSelected ? image.selectedUrl : image.srcUrl;
+      const scale = on && !hasSelected ? IMAGE_SELECTED_SCALE : 1;
+      for (const prop of PILL_VARS) b.style.removeProperty?.(prop);
+      b.className = `marker image${on ? ' selected' : ''}`;
+      // Size the button itself to the scaled image so pointer hit-testing covers the enlarged edges while keeping the anchor fixed.
+      b.style.width = `${round(image.width * scale, 4)}px`;
+      b.style.height = `${round(image.height * scale, 4)}px`;
+      b.style.transform = `translate(${-image.anchor.x * 100}%, ${-image.anchor.y * 100}%)`;
+      let img;
+      if (b.dataset.drawn === 'image' && b.firstChild?.tagName === 'IMG') {
+        img = b.firstChild;
+      } else {
+        b.dataset.drawn = 'image';
+        b.innerHTML = '';
+        img = doc.createElement('img');
+        img.alt = '';
+        img.draggable = false;
+        b.append(img);
+      }
+      if (img.dataset.url !== activeUrl) {
+        const markerId = m.id;
+        const url = activeUrl;
+        const role = useSelected ? 'selected' : 'src';
+        img.onload = () => {
+          if (this.destroyed || this.parts?.get(markerId) !== b || img.parentNode !== b || img.dataset.url !== url) return;
+          if (img.naturalWidth > IMAGE_MAX_SOURCE_SIDE || img.naturalHeight > IMAGE_MAX_SOURCE_SIDE) {
+            this.failUrl(url, new Set([role]), `exceeds ${IMAGE_MAX_SOURCE_SIDE} px side limit`);
+          }
+        };
+        img.onerror = () => {
+          if (this.destroyed || this.parts?.get(markerId) !== b || img.parentNode !== b || img.dataset.url !== url || !img.complete || img.naturalWidth > 0) return;
+          this.failUrl(url, new Set([role]));
+        };
+        img.dataset.url = url;
+        img.src = url;
+      }
+    } else if (badge) {
+      b.style.width = ''; b.style.height = ''; b.style.transform = '';
+      const authored = !!(badge.backgroundColor || badge.color || badge.borderColor);
+      const sel = badge.selected;
+      const explicitSel = !!(sel?.backgroundColor || sel?.color || sel?.borderColor);
+      b.className = `marker pill${on ? ' selected' : ''}${authored && !explicitSel ? ' authored' : ''}`;
+      const setVar = (name, value) => value ? b.style.setProperty?.(name, value) : b.style.removeProperty?.(name);
+      const restBg = badge.backgroundColor?.css ?? '';
+      const restFg = badge.color?.css ?? (badge.backgroundColor ? contrastFor(badge.backgroundColor) : '');
+      const restBorder = badge.borderColor?.css ?? '';
+      const selBg = sel?.backgroundColor?.css ?? (authored ? restBg : '');
+      const selFg = sel?.color?.css ?? (sel?.backgroundColor ? contrastFor(sel.backgroundColor) : authored ? restFg : '');
+      const selBorder = sel?.borderColor?.css ?? (authored ? restBorder : '');
+      setVar('--pill-bg', restBg);
+      setVar('--pill-fg', restFg);
+      setVar('--pill-border', restBorder);
+      setVar('--pill-selected-bg', selBg);
+      setVar('--pill-selected-fg', selFg);
+      setVar('--pill-selected-border', selBorder);
+      const key = `badge:${badge.label}`;
+      if (b.dataset.drawn !== key) {
+        cancelMarkerImage(b);
+        b.dataset.drawn = key;
+        b.innerHTML = '';
+        const span = doc.createElement('span');
+        span.className = 'pill-body';
+        span.setAttribute('aria-hidden', 'true');
+        span.textContent = badge.label;
+        b.append(span);
+      }
+    } else {
+      b.style.width = ''; b.style.height = ''; b.style.transform = '';
+      b.className = 'marker';
+      for (const prop of PILL_VARS) b.style.removeProperty?.(prop);
+      const key = `pin:${m.title ?? ''}`;
+      if (b.dataset.drawn !== key) {
+        cancelMarkerImage(b);
+        b.dataset.drawn = key;
+        b.innerHTML = pin();
+        if (m.title) { const label = doc.createElement('span'); label.className = 'label'; label.textContent = m.title; b.append(label); }
+      }
+      restyle(b.firstChild, on);
+    }
   }
 
   draw() {
@@ -282,65 +611,44 @@ class ExactMap {
       }
     }
     for (const [key, tile] of this.images) if (!seen.has(key)) { tile.remove(); this.images.delete(key); }
-    // Each marker keeps its element while its id stays, so a part a drive aimed at is the one its input lands on.
+    // Each marker keeps its connected button while its id stays so focus and drive targets survive redraws.
     const was = this.parts ?? new Map();
     this.parts = new Map();
-    this.layer.replaceChildren(...this.markers.map(m => {
+    const count = this.markers.length;
+    const baseZ = this.baseZ?.length === count ? this.baseZ : rankMarkerZOrder(this.markers);
+    const buttons = this.markers.map((m, i) => {
       const [px, y] = project(m.latitude, m.longitude, z), b = was.get(m.id) ?? doc.createElement('button'), on = m.id === this.selected;
       // The tiles repeat the world east and west; the marker goes on the copy nearest the centre.
       const x = px + Math.round((cx - px) / (TILE * n)) * TILE * n;
-      const badge = m.badge;
-      const zOrder = (Number.isFinite(m.zIndex) ? Math.trunc(m.zIndex) : 0) + (on ? 1_000_000 : 0);
+      const zOrder = on ? count + 1 : baseZ[i];
       b.type = 'button';
       b.dataset.marker = m.id;
-      b.setAttribute('aria-label', accessibleMarkerName(m));
-      b.setAttribute('aria-pressed', String(on));
       b.style.left = `${(x - left) * k}px`; b.style.top = `${(y - top) * k}px`;
       b.style.zIndex = String(zOrder);
-      if (badge) {
-        const authored = !!(badge.backgroundColor || badge.color || badge.borderColor);
-        const sel = badge.selected;
-        const explicitSel = !!(sel?.backgroundColor || sel?.color || sel?.borderColor);
-        b.className = `marker pill${on ? ' selected' : ''}${authored && !explicitSel ? ' authored' : ''}`;
-        const setVar = (name, value) => value ? b.style.setProperty?.(name, value) : b.style.removeProperty?.(name);
-        const restBg = badge.backgroundColor?.css ?? '';
-        const restFg = badge.color?.css ?? (badge.backgroundColor ? contrastFor(badge.backgroundColor) : '');
-        const restBorder = badge.borderColor?.css ?? '';
-        const selBg = sel?.backgroundColor?.css ?? (authored ? restBg : '');
-        const selFg = sel?.color?.css ?? (sel?.backgroundColor ? contrastFor(sel.backgroundColor) : authored ? restFg : '');
-        const selBorder = sel?.borderColor?.css ?? (authored ? restBorder : '');
-        setVar('--pill-bg', restBg);
-        setVar('--pill-fg', restFg);
-        setVar('--pill-border', restBorder);
-        setVar('--pill-selected-bg', selBg);
-        setVar('--pill-selected-fg', selFg);
-        setVar('--pill-selected-border', selBorder);
-        const key = `badge:${badge.label}`;
-        if (b.dataset.drawn !== key) {
-          b.dataset.drawn = key;
-          b.innerHTML = '';
-          const span = doc.createElement('span');
-          span.className = 'pill-body';
-          span.setAttribute('aria-hidden', 'true');
-          span.textContent = badge.label;
-          b.append(span);
-        }
-      } else {
-        b.className = 'marker';
-        for (const prop of ['--pill-bg', '--pill-fg', '--pill-border', '--pill-selected-bg', '--pill-selected-fg', '--pill-selected-border']) {
-          b.style.removeProperty?.(prop);
-        }
-        const key = `pin:${m.title ?? ''}`;
-        if (b.dataset.drawn !== key) {
-          b.dataset.drawn = key;
-          b.innerHTML = pin();
-          if (m.title) { const label = doc.createElement('span'); label.className = 'label'; label.textContent = m.title; b.append(label); }
-        }
-        restyle(b.firstChild, on);
-      }
+      this.renderMarkerVisual(b, m, on);
       this.parts.set(m.id, b);
       return b;
-    }));
+    });
+    for (const [id, old] of was) {
+      if (!this.parts.has(id)) {
+        cancelMarkerImage(old);
+        old.remove?.();
+      }
+    }
+    // Reconcile children in place without detaching surviving buttons, preserving keyboard focus.
+    let cursor = this.layer.firstChild ?? null;
+    for (const b of buttons) {
+      if (b === cursor) {
+        cursor = cursor.nextSibling;
+      } else {
+        this.layer.insertBefore(b, cursor);
+      }
+    }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      cursor.remove();
+      cursor = next;
+    }
   }
 
   /** The element of marker `id`, a part a drive taps (§12). */
@@ -404,8 +712,17 @@ class ExactMap {
   }
 
   destroy() {
+    this.destroyed = true;
     clearTimeout(this.resting);
     this.resize.disconnect();
+    for (const entry of this.urlProbes.values()) cancelImage(entry.probe);
+    this.urlProbes.clear();
+    if (this.parts) {
+      for (const el of this.parts.values()) cancelMarkerImage(el);
+    }
+    this.urlState.clear();
+    this.failedRoles.clear();
+    this.activeUrls.clear();
     this.implementation?.gone(this.view);
     this.map.remove();
   }
@@ -416,23 +733,37 @@ export const roster = { 'exact-map': { view: ExactMap } };
 /** The session's maps: their cameras, markers, badges and selection for
  * `state.extensions`, and whether tiles are plain (under the agent unless
  * `prefer extension maps.tiles=live`). */
-export function implementation({ agent, config } = {}) {
+export function implementation({ agent, config, asset } = {}) {
   const maps = new Map();
   let live = false;
   return {
     config: config ?? {},
+    asset: typeof asset === 'function' ? asset : () => null,
     plain: () => !!agent && !live,
     preferred(values) { live = values?.['maps.tiles'] === 'live' || values?.tiles === 'live'; },
     made(view, map) { maps.set(view, { map }); },
     gone(view) { maps.delete(view); },
-    propsOf(view, camera, markers, selected) {
+    propsOf(view, camera, markers, selected, urlState) {
       const m = maps.get(view);
       if (!m) return;
       const badges = {};
+      const images = {};
       for (const item of markers) {
-        if (item.badge) badges[item.id] = { label: item.badge.label, zIndex: item.zIndex ?? 0 };
+        if (item.image && urlState?.get(item.image.srcUrl) === 'loaded') {
+          const sel = item.image.selected && urlState?.get(item.image.selectedUrl) === 'loaded' ? item.image.selected : null;
+          images[item.id] = {
+            src: item.image.src,
+            width: item.image.width,
+            height: item.image.height,
+            anchor: item.image.anchor,
+            ...(sel ? { selected: sel } : {}),
+            zIndex: item.zIndex ?? 0,
+          };
+        } else if (!item.imageAuthored && item.badge) {
+          badges[item.id] = { label: item.badge.label, zIndex: item.zIndex ?? 0 };
+        }
       }
-      Object.assign(m, { camera, markers: markers.map(x => x.id), badges, selected });
+      Object.assign(m, { camera, markers: markers.map(x => x.id), badges, images, selected });
     },
     state() {
       return {
@@ -441,6 +772,7 @@ export function implementation({ agent, config } = {}) {
           camera: m.camera,
           markers: m.markers ?? [],
           ...(m.badges && Object.keys(m.badges).length ? { badges: m.badges } : {}),
+          ...(m.images && Object.keys(m.images).length ? { images: m.images } : {}),
           selected: m.selected ?? '',
           tiles: m.map.plain ? 'plain' : 'live',
         })),

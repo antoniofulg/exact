@@ -739,7 +739,7 @@ fn choosing_a_select_item_does_not_focus_or_press_the_button_under_it() {
 }
 
 #[test]
-fn direct_control_contacts_keep_their_original_activation_policy() {
+fn direct_controls_keep_their_own_activation_through_press_feedback() {
     let mut actual = Vec::new();
     let mut expected = Vec::new();
     for pointer in [PointerKind::Touch, PointerKind::Pen] {
@@ -772,12 +772,12 @@ fn direct_control_contacts_keep_their_original_activation_policy() {
                     let down = p.focus;
                     p.pointer_up(x, y, 1.).unwrap();
                     actual.push((pointer, kind, own, feedback, down, log(&p)));
-                    let heard = if !feedback.is_empty() {
-                        "press "
-                    } else if kind == "checkbox" && own {
-                        "press change "
-                    } else {
-                        "change "
+                    let heard = match (own, kind, feedback.is_empty()) {
+                        (true, "range", _) => "change press ",
+                        (true, _, _) => "press change ",
+                        (false, _, true) => "change ",
+                        // The styled ancestor owns this activation.
+                        (false, _, false) => "press ",
                     };
                     expected.push((pointer, kind, own, feedback, None, heard.to_string()));
                 }

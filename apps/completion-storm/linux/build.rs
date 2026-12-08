@@ -30,4 +30,9 @@ fn main() {
     )
     .expect("compatibility receipt");
     std::fs::write(out.join("compat.json"), compat.to_json()).unwrap();
+    let entry = format!(
+        "type AppData = completion_storm_data::Storm;\n{}",
+        compat.linux_main("Default::default()")
+    );
+    std::fs::write(out.join("entry.rs"), entry).unwrap();
 }

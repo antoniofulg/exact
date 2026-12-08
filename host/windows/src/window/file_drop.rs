@@ -562,6 +562,8 @@ pub(super) struct Window<D: DataSource, const DEVELOPMENT: bool> {
     /// The lift id currently running inside `DoDragDrop`, so same-window drops
     /// preserve D16's `dragstart` -> `drop` -> `dragend` order.
     own_lift: Rc<Cell<Option<u32>>>,
+    /// Entered by each method, for the wake window (`super::wake`).
+    handler: super::wake::Handler,
 }
 
 impl<D: DataSource, const DEVELOPMENT: bool> Drop for Window<D, DEVELOPMENT> {
@@ -578,12 +580,14 @@ impl<D: DataSource, const DEVELOPMENT: bool> Drop for Window<D, DEVELOPMENT> {
 impl<D: DataSource + Default + 'static, const DEVELOPMENT: bool> Window<D, DEVELOPMENT> {
     pub(super) fn new(app: Rc<RefCell<App<D>>>) -> Self {
         let wake = app.borrow().proxy.clone();
+        let handler = app.borrow().wakes.handler().clone();
         Self {
             app,
             registration: None,
             owed: Rc::default(),
             wake,
             own_lift: Rc::default(),
+            handler,
         }
     }
 
@@ -703,6 +707,7 @@ impl<D: DataSource + Default + 'static, const DEVELOPMENT: bool> ApplicationHand
     for Window<D, DEVELOPMENT>
 {
     fn new_events(&mut self, events: &ActiveEventLoop, cause: StartCause) {
+        let _running = self.handler.enter();
         let mut app = self.app.borrow_mut();
         app.new_events::<DEVELOPMENT>(events, cause);
         if self.owed.replace(false) {
@@ -718,6 +723,7 @@ impl<D: DataSource + Default + 'static, const DEVELOPMENT: bool> ApplicationHand
         }
     }
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        let _running = self.handler.enter();
         {
             let mut app = self.app.borrow_mut();
             app.flush_wheel_and_sync();
@@ -753,6 +759,7 @@ impl<D: DataSource + Default + 'static, const DEVELOPMENT: bool> ApplicationHand
         }
     }
     fn user_event(&mut self, events: &ActiveEventLoop, event: Event) {
+        let _running = self.handler.enter();
         if matches!(event, Event::Exit) {
             if let Ok(mut app) = self.app.try_borrow_mut() {
                 app.flush_wheel();
@@ -783,11 +790,13 @@ impl<D: DataSource + Default + 'static, const DEVELOPMENT: bool> ApplicationHand
             .service_event::<DEVELOPMENT>(events, event);
     }
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        let _running = self.handler.enter();
         self.app
             .borrow_mut()
             .window_event::<DEVELOPMENT>(events, id, event);
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        let _running = self.handler.enter();
         self.app.borrow_mut().about_to_wait::<DEVELOPMENT>(events);
     }
 }
@@ -845,7 +854,7 @@ pub(super) mod tests {
   state names = ""
   action received(e: DragEvent)
     calls = calls + 1
-    names = e.files.join("|")
+    names = e.files.map(f => f.path).join("|")
   view
     column drop=received width=140 height=70
       textarea testId="editor" value="Original text" width=100 height=40
@@ -949,7 +958,7 @@ pub(super) mod tests {
     drops = drops + 1
     lastText = e.text
     lastUrl = e.url
-    lastFiles = e.files.join("|")
+    lastFiles = e.files.map(f => f.path).join("|")
   view
     column dragenter=entered dragleave=left drop=received width=180 height=90
       textarea testId="editor" value="Keep me" width=120 height=50

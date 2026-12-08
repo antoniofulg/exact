@@ -1,6 +1,7 @@
-// @exact/maps on Apple (LLP 1133.021 D1-D5, §12; amended 2026-12-02): `exact-map` is an
-// `MKMapView`, its pins MapKit's `MKMarkerAnnotationView`s and its badged markers reusable
-// native pill `MKAnnotationView` subviews reacting live to Dark Mode and Dynamic Type.
+// @exact/maps on Apple (LLP 1133.021 D1-D5, §12; amended 2026-12-07): `exact-map` is an
+// `MKMapView`, its pins MapKit's `MKMarkerAnnotationView`s, its badged markers reusable
+// native pill `MKAnnotationView` subviews reacting live to Dark Mode and Dynamic Type, and
+// its image markers reusable `MKAnnotationView` subviews decoded from `context.asset(_:)`.
 //
 // - The camera is a centre and a Web Mercator zoom (D1): MapKit's world is
 //   `MKMapSize.world.width` (2^28) map points wide, which is 256 × 2^20, so
@@ -50,7 +51,7 @@ public final class MapsModule: NSObject, ExactPackage {
     public func view(_ tag: String, id: String, props: [String: String], events: ExactPackageEvents) throws -> ExactPackageView {
         guard tag == "exact-map" else { throw ExactPackageRefusal("no view \(tag)") }
         let style = try MapStyle.parse(props)
-        let map = MapView(id: id, plain: context.agent, style: style, events: events, log: context.log)
+        let map = MapView(id: id, plain: context.agent, style: style, events: events, asset: context.asset, log: context.log)
         maps[id] = map
         try map.setProps(props)
         events.load()
@@ -180,17 +181,230 @@ struct BadgeSpec: Equatable {
     let selected: BadgeColorsSpec?
 }
 
+enum MarkerImageLimits {
+    static let minSizePx: Double = 1
+    static let maxSizePx: Double = 128
+    static let defaultAnchorX: Double = 0.5
+    static let defaultAnchorY: Double = 1.0
+    static let selectedScale: CGFloat = 1.06
+    static let maxCacheEntries = 64
+    static let maxWarnings = 256
+    static let maxSourceSide = 16_384
+    static let maxDecodePixels = 4_194_304 // 16 MiB intermediate RGBA decode cap.
+}
+
+struct MarkerAnchorSpec: Equatable {
+    let x: Double
+    let y: Double
+
+    init(x: Double, y: Double) {
+        assert(x.isFinite && x >= 0 && x <= 1, "marker anchor x out of [0, 1]")
+        assert(y.isFinite && y >= 0 && y <= 1, "marker anchor y out of [0, 1]")
+        self.x = x
+        self.y = y
+    }
+
+    static let defaultPin = MarkerAnchorSpec(x: MarkerImageLimits.defaultAnchorX, y: MarkerImageLimits.defaultAnchorY)
+}
+
+struct MarkerImageSpec: Equatable {
+    let src: String
+    let width: Double
+    let height: Double
+    let anchor: MarkerAnchorSpec
+    let selected: String?
+
+    init(src: String, width: Double, height: Double, anchor: MarkerAnchorSpec, selected: String?) {
+        assert(!src.isEmpty)
+        assert(width.isFinite && width >= MarkerImageLimits.minSizePx && width <= MarkerImageLimits.maxSizePx)
+        assert(height.isFinite && height >= MarkerImageLimits.minSizePx && height <= MarkerImageLimits.maxSizePx)
+        self.src = src
+        self.width = width
+        self.height = height
+        self.anchor = anchor
+        self.selected = selected
+    }
+}
+
+struct ResolvedMarkerImage: Equatable {
+    let spec: MarkerImageSpec
+    let baseKey: MarkerImageCache.Key
+    let base: CGImage
+    let selectedKey: MarkerImageCache.Key?
+    let selected: CGImage?
+
+    init(
+        spec: MarkerImageSpec,
+        baseKey: MarkerImageCache.Key,
+        base: CGImage,
+        selectedKey: MarkerImageCache.Key? = nil,
+        selected: CGImage? = nil
+    ) {
+        assert((selected != nil) == (selectedKey != nil), "selected image and key must match")
+        self.spec = spec
+        self.baseKey = baseKey
+        self.base = base
+        self.selectedKey = selectedKey
+        self.selected = selected
+    }
+
+    static func == (lhs: ResolvedMarkerImage, rhs: ResolvedMarkerImage) -> Bool {
+        lhs.spec == rhs.spec
+            && lhs.baseKey == rhs.baseKey
+            && lhs.base === rhs.base
+            && lhs.selectedKey == rhs.selectedKey
+            && lhs.selected === rhs.selected
+    }
+}
+
+enum MarkerKind: Equatable { case pin, badge, image }
+
+/// Bounded LRU cache of decoded marker `CGImage`s keyed by canonical asset path and target pixel dimensions.
+final class MarkerImageCache {
+    struct Key: Hashable {
+        let path: String
+        let targetWidth: Int
+        let targetHeight: Int
+
+        init(url: URL, targetWidth: Int, targetHeight: Int) {
+            assert(targetWidth > 0 && targetHeight > 0)
+            self.path = url.standardizedFileURL.path
+            self.targetWidth = targetWidth
+            self.targetHeight = targetHeight
+        }
+    }
+
+    private let maxEntries: Int
+    private var entries: [Key: CGImage] = [:]
+    private var order: [Key] = []
+    private(set) var decodeCount = 0
+
+    init(maxEntries: Int = MarkerImageLimits.maxCacheEntries) {
+        assert(maxEntries > 0)
+        self.maxEntries = maxEntries
+    }
+
+    var count: Int { entries.count }
+
+    /// EXIF orientations 5..8 apply a 90° or 270° rotation, swapping width and height.
+    static func orientedDimensions(width: Int, height: Int, orientation: UInt32) -> (width: Int, height: Int) {
+        (5...8).contains(orientation) ? (height, width) : (width, height)
+    }
+
+    /// Compute the thumbnail max-pixel bound that covers both target axes for the oriented source dimensions
+    /// while staying within the intermediate decode pixel cap.
+    static func thumbnailMaxPixel(orientedWidth: Int, orientedHeight: Int, targetWidth: Int, targetHeight: Int) -> Int? {
+        assert(targetWidth > 0 && targetHeight > 0)
+        guard orientedWidth > 0, orientedHeight > 0,
+              orientedWidth <= MarkerImageLimits.maxSourceSide,
+              orientedHeight <= MarkerImageLimits.maxSourceSide else { return nil }
+        let scaleX = Double(targetWidth) / Double(orientedWidth)
+        let scaleY = Double(targetHeight) / Double(orientedHeight)
+        var scale = min(1.0, max(scaleX, scaleY))
+        let totalPixels = Double(orientedWidth) * Double(orientedHeight)
+        if totalPixels * scale * scale > Double(MarkerImageLimits.maxDecodePixels) {
+            scale = min(scale, sqrt(Double(MarkerImageLimits.maxDecodePixels) / totalPixels))
+        }
+        return max(1, Int(ceil(Double(max(orientedWidth, orientedHeight)) * scale)))
+    }
+
+    func cached(for key: Key) -> CGImage? {
+        guard let hit = entries[key] else { return nil }
+        promote(key)
+        return hit
+    }
+
+    func decode(url: URL, targetWidth: Int, targetHeight: Int) -> CGImage? {
+        let key = Key(url: url, targetWidth: targetWidth, targetHeight: targetHeight)
+        if let hit = cached(for: key) { return hit }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pw = props[kCGImagePropertyPixelWidth] as? Int,
+              let ph = props[kCGImagePropertyPixelHeight] as? Int else { return nil }
+        let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.uint32Value
+            ?? (tiff?[kCGImagePropertyTIFFOrientation] as? NSNumber)?.uint32Value
+            ?? 1
+        let oriented = Self.orientedDimensions(width: pw, height: ph, orientation: orientation)
+        guard let thumbMax = Self.thumbnailMaxPixel(
+            orientedWidth: oriented.width,
+            orientedHeight: oriented.height,
+            targetWidth: targetWidth,
+            targetHeight: targetHeight
+        ) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: thumbMax,
+        ]
+        guard let decoded = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+        let outW = min(decoded.width, targetWidth)
+        let outH = min(decoded.height, targetHeight)
+        let image: CGImage
+        if decoded.width == outW && decoded.height == outH {
+            image = decoded
+        } else if let resized = Self.resize(decoded, width: outW, height: outH) {
+            image = resized
+        } else {
+            return nil
+        }
+        decodeCount += 1
+        if entries.count >= maxEntries, let evicted = order.first {
+            order.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+        entries[key] = image
+        order.append(key)
+        assert(entries.count <= maxEntries && entries.count == order.count)
+        return image
+    }
+
+    private static func resize(_ image: CGImage, width: Int, height: Int) -> CGImage? {
+        assert(width > 0 && height > 0)
+        let space = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let info = CGImageAlphaInfo.premultipliedFirst.rawValue | CGBitmapInfo.byteOrder32Little.rawValue
+        guard let ctx = CGContext(
+            data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+            space: space, bitmapInfo: info
+        ) else { return nil }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return ctx.makeImage()
+    }
+
+    func clear() {
+        entries.removeAll()
+        order.removeAll()
+    }
+
+    private func promote(_ key: Key) {
+        if let idx = order.firstIndex(of: key) {
+            order.remove(at: idx)
+            order.append(key)
+        }
+    }
+}
+
 struct MarkerSpec: Equatable {
     let id: String
     let latitude: Double
     let longitude: Double
     let title: String?
     let badge: BadgeSpec?
+    let image: ResolvedMarkerImage?
+    let imageAuthored: Bool
     let zIndex: Int
+
+    var kind: MarkerKind {
+        if image != nil { return .image }
+        if !imageAuthored && badge != nil { return .badge }
+        return .pin
+    }
 
     var accessibleName: String {
         let t = title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        let b = badge?.label ?? ""
+        let b = imageAuthored ? "" : (badge?.label ?? "")
         if !t.isEmpty && !b.isEmpty {
             return t.caseInsensitiveCompare(b) == .orderedSame ? t : "\(t), \(b)"
         }
@@ -209,19 +423,38 @@ func mapZPriority(_ zIndex: Int) -> MKAnnotationViewZPriority {
 final class Marker: MKPointAnnotation {
     let id: String
     var badge: BadgeSpec?
+    var image: ResolvedMarkerImage?
+    var imageAuthored: Bool
     var zIndex: Int
 
     init(spec: MarkerSpec) {
         self.id = spec.id
         self.badge = spec.badge
+        self.image = spec.image
+        self.imageAuthored = spec.imageAuthored
         self.zIndex = spec.zIndex
         super.init()
         self.title = spec.title
         self.coordinate = CLLocationCoordinate2D(latitude: spec.latitude, longitude: spec.longitude)
     }
 
+    var kind: MarkerKind {
+        if image != nil { return .image }
+        if !imageAuthored && badge != nil { return .badge }
+        return .pin
+    }
+
     var accessibleName: String {
-        MarkerSpec(id: id, latitude: coordinate.latitude, longitude: coordinate.longitude, title: title, badge: badge, zIndex: zIndex).accessibleName
+        MarkerSpec(
+            id: id,
+            latitude: coordinate.latitude,
+            longitude: coordinate.longitude,
+            title: title,
+            badge: badge,
+            image: image,
+            imageAuthored: imageAuthored,
+            zIndex: zIndex
+        ).accessibleName
     }
 }
 
@@ -418,6 +651,156 @@ final class BadgeAnnotationView: MKAnnotationView {
     }
 }
 
+// MARK: Reusable image annotation view (iOS, tvOS, macOS — public API only)
+
+final class ImageAnnotationView: MKAnnotationView {
+    static let reuseId = "image"
+    private static let minTouchSide: CGFloat = 44
+
+    private var resolved: ResolvedMarkerImage?
+    private var shownImage: CGImage?
+    #if os(macOS)
+    private final class PassiveImageView: NSImageView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+    private let imageView = PassiveImageView(frame: .zero)
+    private var shownSize: CGSize = .zero
+    #else
+    private let imageView = UIImageView(frame: .zero)
+    #endif
+
+    var renderedImageFrame: CGRect { imageView.frame }
+    var renderedCGImage: CGImage? { shownImage }
+
+    /// Hit-testing rect in local coordinates covering both annotation bounds and the
+    /// scaled image frame (expanded to a 44 pt minimum touch target on touch platforms).
+    var hitBounds: CGRect {
+        let visual = imageView.frame.isEmpty ? bounds : bounds.union(imageView.frame)
+        #if os(macOS)
+        return visual
+        #else
+        let dx = min(0, (visual.width - Self.minTouchSide) / 2)
+        let dy = min(0, (visual.height - Self.minTouchSide) / 2)
+        return visual.insetBy(dx: dx, dy: dy)
+        #endif
+    }
+
+    override init(annotation: MKAnnotation?, reuseIdentifier: String?) {
+        super.init(annotation: annotation, reuseIdentifier: reuseIdentifier)
+        setup()
+    }
+
+    @available(*, unavailable)
+    required init?(coder aDecoder: NSCoder) { fatalError("init(coder:) unavailable") }
+
+    private func setup() {
+        canShowCallout = false
+        displayPriority = .required
+        collisionMode = .rectangle
+        selectedZPriority = .max
+        #if os(macOS)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        imageView.wantsLayer = true
+        imageView.imageScaling = .scaleAxesIndependently
+        addSubview(imageView)
+        #else
+        clipsToBounds = false
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        imageView.contentMode = .scaleToFill
+        imageView.isUserInteractionEnabled = false
+        addSubview(imageView)
+        #endif
+    }
+
+    static func anchorCenterOffset(width: CGFloat, height: CGFloat, anchor: MarkerAnchorSpec) -> CGPoint {
+        // MKAnnotationView is flipped on macOS and top-down on UIKit, so negative y moves the view up.
+        CGPoint(x: (0.5 - CGFloat(anchor.x)) * width, y: (0.5 - CGFloat(anchor.y)) * height)
+    }
+
+    static func scaledImageFrame(width: CGFloat, height: CGFloat, anchor: MarkerAnchorSpec, scale: CGFloat, flippedY: Bool) -> CGRect {
+        assert(scale > 0 && scale.isFinite)
+        let sw = width * scale
+        let sh = height * scale
+        let x = -CGFloat(anchor.x) * (sw - width)
+        let fy = flippedY ? CGFloat(anchor.y) : CGFloat(1.0 - anchor.y)
+        let y = -fy * (sh - height)
+        return CGRect(x: x, y: y, width: sw, height: sh)
+    }
+
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        resolved = nil
+        shownImage = nil
+        imageView.image = nil
+        imageView.frame = .zero
+        #if os(macOS)
+        shownSize = .zero
+        #endif
+    }
+
+    func configure(marker: Marker) {
+        self.annotation = marker
+        self.resolved = marker.image
+        self.zPriority = mapZPriority(marker.zIndex)
+        self.selectedZPriority = .max
+        #if os(macOS)
+        setAccessibilityLabel(marker.accessibleName)
+        #else
+        accessibilityLabel = marker.accessibleName
+        #endif
+        applyAppearance()
+    }
+
+    override func setSelected(_ selected: Bool, animated: Bool) {
+        super.setSelected(selected, animated: animated)
+        applyAppearance()
+    }
+
+    #if os(macOS)
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue > 0 else { return nil }
+        let local = superview != nil
+            ? convert(point, from: superview)
+            : NSPoint(x: point.x - frame.origin.x, y: point.y - frame.origin.y)
+        return hitBounds.contains(local) ? self : nil
+    }
+    #else
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        hitBounds.contains(point)
+    }
+    #endif
+
+    private func applyAppearance() {
+        guard let resolved else { return }
+        let w = CGFloat(resolved.spec.width)
+        let h = CGFloat(resolved.spec.height)
+        let useSelectedImage = isSelected && resolved.selected != nil
+        let cg = useSelectedImage ? resolved.selected! : resolved.base
+        let scale: CGFloat = (isSelected && !useSelectedImage) ? MarkerImageLimits.selectedScale : 1.0
+        centerOffset = Self.anchorCenterOffset(width: w, height: h, anchor: resolved.spec.anchor)
+        #if os(macOS)
+        frame = CGRect(x: frame.origin.x, y: frame.origin.y, width: w, height: h)
+        let targetFrame = Self.scaledImageFrame(width: w, height: h, anchor: resolved.spec.anchor, scale: scale, flippedY: isFlipped)
+        imageView.frame = targetFrame
+        if shownImage !== cg || shownSize != targetFrame.size {
+            imageView.image = NSImage(cgImage: cg, size: targetFrame.size)
+            shownImage = cg
+            shownSize = targetFrame.size
+        }
+        #else
+        bounds = CGRect(x: 0, y: 0, width: w, height: h)
+        imageView.frame = Self.scaledImageFrame(width: w, height: h, anchor: resolved.spec.anchor, scale: scale, flippedY: true)
+        if shownImage !== cg {
+            imageView.image = UIImage(cgImage: cg)
+            shownImage = cg
+        }
+        accessibilityTraits = isSelected ? [.button, .selected] : .button
+        #endif
+    }
+}
+
 enum MapStyle: Equatable {
     case none
     case standard(muted: Bool)
@@ -480,6 +863,12 @@ final class PartedMap: MKMapView {
         guard let marker = markers().first(where: { $0.id == name }) else { return nil }
         return view(for: marker)
     }
+    static func annotationView(_ view: MKAnnotationView, containsWindowPoint point: CGPoint) -> Bool {
+        let local = view.convert(point, from: nil)
+        let rect = (view as? ImageAnnotationView)?.hitBounds ?? view.bounds
+        return rect.contains(local)
+    }
+
     /// The marker whose view holds `at`, a point in the window: sorted topmost-first
     /// (selected first, then descending `zIndex`) so overlapping taps hit the front marker.
     @objc func exactPartAt(_ at: NSValue) -> AnyObject? {
@@ -496,7 +885,7 @@ final class PartedMap: MKMapView {
         }
         let hit = ordered.first { marker in
             guard let v = view(for: marker), !v.isHidden else { return false }
-            return v.bounds.contains(v.convert(point, from: nil))
+            return Self.annotationView(v, containsWindowPoint: point)
         }
         return hit.map { $0.id as NSString }
     }
@@ -506,9 +895,11 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
     private let map = PartedMap(frame: .zero)
     private let id: String
     private let events: ExactPackageEvents
+    private let asset: (String) -> URL?
     private let log: (String) -> Void
     private var props: [String: String] = [:]
-    private var warnedColors: Set<String> = []
+    private var warned: Set<String> = []
+    let imageCache = MarkerImageCache()
     /// The camera props asked for and not yet laid out: a map with no size
     /// yet cannot place a zoom.
     private var pending: (CLLocationCoordinate2D?, Double?)?
@@ -517,8 +908,8 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
     private var applying = false
     private var first = true
 
-    init(id: String, plain: Bool, style: MapStyle, events: ExactPackageEvents, log: @escaping (String) -> Void) {
-        self.id = id; self.events = events; self.log = log
+    init(id: String, plain: Bool, style: MapStyle, events: ExactPackageEvents, asset: @escaping (String) -> URL?, log: @escaping (String) -> Void) {
+        self.id = id; self.events = events; self.asset = asset; self.log = log
         super.init()
         map.delegate = self
         map.markers = { [weak self] in self?.markers ?? [] }
@@ -580,7 +971,18 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         if changed("zoomLevel") { zoom = Double(next["zoomLevel"] ?? "") ?? (first ? 12 : nil) }
         if centre != nil || zoom != nil { move(centre, zoom, animated: !first) }
         if changed("markers") {
-            reconcileMarkers(parseMarkers(next["markers"] ?? ""))
+            let existingMarkers = markers
+            let existingById = Dictionary(existingMarkers.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+            var retainedImages: [MarkerImageCache.Key: CGImage] = [:]
+            for m in existingMarkers {
+                if let img = m.image {
+                    retainedImages[img.baseKey] = img.base
+                    if let selKey = img.selectedKey, let selCg = img.selected {
+                        retainedImages[selKey] = selCg
+                    }
+                }
+            }
+            reconcileMarkers(parseMarkers(next["markers"] ?? "", retainedImages: retainedImages), existingById: existingById)
         }
         let selected = next["selected"] ?? ""
         if changed("selected") || changed("markers") {
@@ -604,11 +1006,9 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         MapsModule.hatch?(map)
     }
 
-    /// Diff markers by id so live badge/price updates keep annotation identity and avoid flicker.
-    /// A marker flipping between pin and badge is replaced so MapKit picks the other reuse identifier.
-    private func reconcileMarkers(_ specs: [MarkerSpec]) {
-        var existingById: [String: Marker] = [:]
-        for m in markers { existingById[m.id] = m }
+    /// Diff markers by id so live updates keep annotation identity and avoid flicker.
+    /// A marker flipping between pin, badge, and image is replaced so MapKit picks the right reuse identifier.
+    private func reconcileMarkers(_ specs: [MarkerSpec], existingById: [String: Marker]) {
         var nextIds: Set<String> = []
         var toRemove: [Marker] = []
         var toAdd: [Marker] = []
@@ -616,21 +1016,31 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         for spec in specs {
             nextIds.insert(spec.id)
             if let current = existingById[spec.id] {
-                let kindFlipped = (current.badge != nil) != (spec.badge != nil)
-                if kindFlipped {
+                if current.kind != spec.kind {
                     toRemove.append(current)
                     toAdd.append(Marker(spec: spec))
                 } else {
                     if current.coordinate.latitude != spec.latitude || current.coordinate.longitude != spec.longitude {
                         current.coordinate = CLLocationCoordinate2D(latitude: spec.latitude, longitude: spec.longitude)
                     }
-                    current.title = spec.title
-                    current.badge = spec.badge
-                    current.zIndex = spec.zIndex
-                    if let badgeView = map.view(for: current) as? BadgeAnnotationView {
-                        badgeView.configure(marker: current)
-                    } else if let pinView = map.view(for: current) as? MKMarkerAnnotationView {
-                        configurePin(pinView, marker: current)
+                    let metaChanged = current.title != spec.title
+                        || current.badge != spec.badge
+                        || current.image != spec.image
+                        || current.imageAuthored != spec.imageAuthored
+                        || current.zIndex != spec.zIndex
+                    if metaChanged {
+                        current.title = spec.title
+                        current.badge = spec.badge
+                        current.image = spec.image
+                        current.imageAuthored = spec.imageAuthored
+                        current.zIndex = spec.zIndex
+                        if let imageView = map.view(for: current) as? ImageAnnotationView {
+                            imageView.configure(marker: current)
+                        } else if let badgeView = map.view(for: current) as? BadgeAnnotationView {
+                            badgeView.configure(marker: current)
+                        } else if let pinView = map.view(for: current) as? MKMarkerAnnotationView {
+                            configurePin(pinView, marker: current)
+                        }
                     }
                 }
             } else {
@@ -644,12 +1054,121 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         if !toAdd.isEmpty { map.addAnnotations(toAdd) }
     }
 
+    private func warnOnce(_ key: String, _ message: String) {
+        guard !warned.contains(key), warned.count < MarkerImageLimits.maxWarnings else { return }
+        warned.insert(key)
+        log("map \(id): \(message)")
+    }
+
+    private func jsonDouble(_ raw: Any?) -> Double? {
+        guard let num = raw as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { return nil }
+        let value = num.doubleValue
+        return value.isFinite ? value : nil
+    }
+
+    private var imageDisplayScale: Double {
+        #if os(macOS)
+        let scale = Double(map.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0)
+        #else
+        let scale = Double(map.traitCollection.displayScale)
+        #endif
+        return max(2.0, scale > 0 ? scale : 2.0)
+    }
+
+    private func resolveAsset(_ path: String, memo: inout [String: URL?]) -> URL? {
+        if let cached = memo[path] { return cached }
+        let resolved = asset(path)
+        // `memo[path] = nil` removes the key on `[String: URL?]`; `updateValue` caches a miss too.
+        memo.updateValue(resolved, forKey: path)
+        return resolved
+    }
+
+    private func parseAnchor(_ raw: Any?) -> MarkerAnchorSpec {
+        guard let raw, !(raw is NSNull) else { return .defaultPin }
+        guard let dict = raw as? [String: Any],
+              let x = jsonDouble(dict["x"]),
+              let y = jsonDouble(dict["y"]),
+              x >= 0, x <= 1, y >= 0, y <= 1 else {
+            warnOnce("img-anchor", "marker image.anchor: expected {x, y} in [0, 1]")
+            return .defaultPin
+        }
+        return MarkerAnchorSpec(x: x, y: y)
+    }
+
+    private func resolveDecodedImage(
+        url: URL,
+        targetWidth: Int,
+        targetHeight: Int,
+        retained: [MarkerImageCache.Key: CGImage]
+    ) -> (MarkerImageCache.Key, CGImage)? {
+        let key = MarkerImageCache.Key(url: url, targetWidth: targetWidth, targetHeight: targetHeight)
+        if let kept = retained[key] { return (key, kept) }
+        guard let decoded = imageCache.decode(url: url, targetWidth: targetWidth, targetHeight: targetHeight) else { return nil }
+        return (key, decoded)
+    }
+
+    private func parseImage(
+        _ raw: Any?,
+        memo: inout [String: URL?],
+        retained: [MarkerImageCache.Key: CGImage]
+    ) -> (authored: Bool, resolved: ResolvedMarkerImage?) {
+        guard let raw, !(raw is NSNull) else { return (false, nil) }
+        guard let dict = raw as? [String: Any],
+              let src = dict["src"] as? String, !src.isEmpty,
+              let width = jsonDouble(dict["width"]),
+              let height = jsonDouble(dict["height"]),
+              width >= MarkerImageLimits.minSizePx, width <= MarkerImageLimits.maxSizePx,
+              height >= MarkerImageLimits.minSizePx, height <= MarkerImageLimits.maxSizePx else {
+            warnOnce("img-spec", "marker image: expected non-empty src and width/height in 1..128")
+            return (true, nil)
+        }
+        let anchor = parseAnchor(dict["anchor"])
+        let selectedSrc: String?
+        if let selRaw = dict["selected"], !(selRaw is NSNull) {
+            if let s = selRaw as? String {
+                selectedSrc = s.isEmpty ? nil : s
+            } else {
+                warnOnce("img-sel-type", "marker image.selected: expected string asset path")
+                selectedSrc = nil
+            }
+        } else {
+            selectedSrc = nil
+        }
+        let scale = imageDisplayScale
+        let baseWidthPx = max(1, Int(ceil(width * Double(MarkerImageLimits.selectedScale) * scale)))
+        let baseHeightPx = max(1, Int(ceil(height * Double(MarkerImageLimits.selectedScale) * scale)))
+        let selectedWidthPx = max(1, Int(ceil(width * scale)))
+        let selectedHeightPx = max(1, Int(ceil(height * scale)))
+        guard let srcUrl = resolveAsset(src, memo: &memo) else {
+            warnOnce("img-src-missing", "marker image.src: missing or disallowed asset")
+            return (true, nil)
+        }
+        guard let (baseKey, baseCg) = resolveDecodedImage(url: srcUrl, targetWidth: baseWidthPx, targetHeight: baseHeightPx, retained: retained) else {
+            warnOnce("img-src-decode", "marker image.src: unreadable or oversized image")
+            return (true, nil)
+        }
+        var selectedKey: MarkerImageCache.Key?
+        var selectedCg: CGImage?
+        if let selectedSrc {
+            if let selUrl = resolveAsset(selectedSrc, memo: &memo) {
+                if let (selKey, selImg) = resolveDecodedImage(url: selUrl, targetWidth: selectedWidthPx, targetHeight: selectedHeightPx, retained: retained) {
+                    selectedKey = selKey
+                    selectedCg = selImg
+                } else {
+                    warnOnce("img-sel-decode", "marker image.selected: unreadable or oversized image")
+                }
+            } else {
+                warnOnce("img-sel-missing", "marker image.selected: missing or disallowed asset")
+            }
+        }
+        let spec = MarkerImageSpec(src: src, width: width, height: height, anchor: anchor, selected: selectedCg != nil ? selectedSrc : nil)
+        return (true, ResolvedMarkerImage(spec: spec, baseKey: baseKey, base: baseCg, selectedKey: selectedKey, selected: selectedCg))
+    }
+
     private func parseColor(_ raw: Any?) -> SchemeColor? {
         guard let str = raw as? String, !str.isEmpty else { return nil }
         if let parsed = SchemeColor.parse(str) { return parsed }
-        if warnedColors.insert(str).inserted {
-            log("map \(id): invalid badge color \(str)")
-        }
+        warnOnce("color:\(str)", "invalid badge color \(str)")
         return nil
     }
 
@@ -670,12 +1189,23 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         return BadgeSpec(label: label, base: base, selected: parseBadgeColors(dict["selected"]))
     }
 
-    private func parseMarkers(_ text: String) -> [MarkerSpec] {
+    private func parseMarkers(_ text: String, retainedImages: [MarkerImageCache.Key: CGImage]) -> [MarkerSpec] {
         guard let data = text.data(using: .utf8), let list = (try? JSONSerialization.jsonObject(with: data)) as? [[String: Any]] else { return [] }
+        var urlMemo: [String: URL?] = [:]
         return list.compactMap { m in
-            guard let id = m["id"] as? String, let lat = m["latitude"] as? Double, let lon = m["longitude"] as? Double else { return nil }
-            let z = (m["zIndex"] as? NSNumber)?.intValue ?? 0
-            return MarkerSpec(id: id, latitude: lat, longitude: lon, title: m["title"] as? String, badge: parseBadge(m["badge"]), zIndex: z)
+            guard let id = m["id"] as? String, let lat = jsonDouble(m["latitude"]), let lon = jsonDouble(m["longitude"]) else { return nil }
+            let z = jsonDouble(m["zIndex"]).map { Int(max(Double(Int32.min), min(Double(Int32.max), $0.rounded(.towardZero)))) } ?? 0
+            let (imageAuthored, resolvedImage) = parseImage(m["image"], memo: &urlMemo, retained: retainedImages)
+            return MarkerSpec(
+                id: id,
+                latitude: lat,
+                longitude: lon,
+                title: m["title"] as? String,
+                badge: parseBadge(m["badge"]),
+                image: resolvedImage,
+                imageAuthored: imageAuthored,
+                zIndex: z
+            )
         }
     }
 
@@ -751,16 +1281,23 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
 
     func mapView(_ mapView: MKMapView, viewFor annotation: MKAnnotation) -> MKAnnotationView? {
         guard let marker = annotation as? Marker else { return nil }
-        if marker.badge != nil {
+        switch marker.kind {
+        case .image:
+            let view = mapView.dequeueReusableAnnotationView(withIdentifier: ImageAnnotationView.reuseId) as? ImageAnnotationView
+                ?? ImageAnnotationView(annotation: marker, reuseIdentifier: ImageAnnotationView.reuseId)
+            view.configure(marker: marker)
+            return view
+        case .badge:
             let view = mapView.dequeueReusableAnnotationView(withIdentifier: BadgeAnnotationView.reuseId) as? BadgeAnnotationView
                 ?? BadgeAnnotationView(annotation: marker, reuseIdentifier: BadgeAnnotationView.reuseId)
             view.configure(marker: marker)
             return view
+        case .pin:
+            let view = mapView.dequeueReusableAnnotationView(withIdentifier: "marker") as? MKMarkerAnnotationView
+                ?? MKMarkerAnnotationView(annotation: marker, reuseIdentifier: "marker")
+            configurePin(view, marker: marker)
+            return view
         }
-        let view = mapView.dequeueReusableAnnotationView(withIdentifier: "marker") as? MKMarkerAnnotationView
-            ?? MKMarkerAnnotationView(annotation: marker, reuseIdentifier: "marker")
-        configurePin(view, marker: marker)
-        return view
     }
 
     func mapView(_ mapView: MKMapView, rendererFor overlay: MKOverlay) -> MKOverlayRenderer {
@@ -772,6 +1309,7 @@ final class MapView: NSObject, ExactPackageView, MKMapViewDelegate {
         map.delegate = nil
         map.removeAnnotations(map.annotations)
         map.removeOverlays(map.overlays)
+        imageCache.clear()
     }
 }
 

@@ -1,9 +1,9 @@
-//! A task's timer row: its schedule and, for a gated task, its gate
-//! and key as plan code (LLP 1092 D9), compiled the way a slot's
-//! initializer is and evaluated by the runner at each commit.
+//! A task's timer row: its schedule and, for a gated or keyed task, its gate,
+//! key and any computed `after` delay as plan code (LLP 1092 D8, D9), compiled
+//! the way a slot's initializer is and evaluated by the runner at commits.
 
 use crate::{err_one, LowerError, Lowerer};
-use contract_syntax::{Expr, Sequence, Task, TaskKind};
+use contract_syntax::{Expr, Sequence, Task, TaskKind, UnOp};
 use contract_types::Scope;
 use exact_plan::{SequencesRow, Value};
 
@@ -33,12 +33,13 @@ impl Lowerer<'_> {
             let scope = &scope;
             self.sharing.instance = ex.task_instances[i];
             self.sharing.arm = owner;
-            let action = self.actions[self
+            let action_idx = self
                 .root
                 .actions
                 .iter()
                 .position(|a| a.name == t.timer.1)
-                .unwrap()];
+                .unwrap();
+            let action = self.actions[action_idx];
             let word = match t.kind {
                 TaskKind::Every => "every",
                 TaskKind::After => "after",
@@ -56,21 +57,24 @@ impl Lowerer<'_> {
                 self.b.change_task(action)
             } else if t.kind == TaskKind::Frame {
                 self.b.frame_timer(action)
-            } else {
-                let Expr::Number(ms, _) = &t.timer.0 else {
-                    return Err(err_one(
-                        "lower-timer-literal",
-                        format!("`{word}` needs a literal number of milliseconds (`{word}(1000, …)`). For bounded retry backoff, use one gated task per step: `task retry1 when waiting and attempt == 1` with `after(250, again)`, then steps with `after(500, again)` and `after(1000, again)` (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"),
-                        t.timer.2,
-                    ));
+            } else if t.literal_delay
+                && (matches!(&t.timer.0, Expr::Number(..)) || t.allows_computed_delay())
+            {
+                let ms = match &t.timer.0 {
+                    Expr::Number(ms, _) => *ms,
+                    Expr::Unary(UnOp::Neg, x, _) => match x.as_ref() {
+                        Expr::Number(n, _) => -n,
+                        _ => unreachable!("a literal task delay that passed typing is a number"),
+                    },
+                    _ => unreachable!("a literal task delay that passed typing is a number"),
                 };
-                if !(ms.is_finite() && ms.fract() == 0.0 && *ms >= 1.0 && *ms <= u32::MAX as f64) {
+                if !(ms.is_finite() && ms.fract() == 0.0 && ms >= 1.0 && ms <= u32::MAX as f64) {
                     // A timer is due when the clock passes it, so 0 would be due
                     // in the commit that armed it; the web's `setTimeout(f, 0)`
                     // runs after the current task, as 1 does here.
                     let soonest = match t.kind {
-                        TaskKind::After if *ms < 1.0 => ": write `after(1, …)`, the soonest, which runs a commit after the one that armed it, as the web's `setTimeout(f, 0)` runs after the current task",
-                        TaskKind::Every if *ms < 1.0 => ": a tick each display frame is `every(frame, …)`",
+                        TaskKind::After if ms < 1.0 => ": write `after(1, …)`, the soonest, which runs a commit after the one that armed it, as the web's `setTimeout(f, 0)` runs after the current task",
+                        TaskKind::Every if ms < 1.0 => ": a tick each display frame is `every(frame, …)`",
                         _ => "",
                     };
                     return Err(err_one(
@@ -81,7 +85,17 @@ impl Lowerer<'_> {
                         t.timer.2,
                     ));
                 }
-                self.b.timer(*ms as u32, action, t.kind == TaskKind::After)
+                self.b.timer(ms as u32, action, t.kind == TaskKind::After)
+            } else if t.allows_computed_delay() {
+                let delay = self.expr_code(&t.timer.0, scope, 0).map_err(|e| vec![e])?;
+                self.b.computed_after(action, delay)
+            } else {
+                let message = if t.kind == TaskKind::After {
+                    "`after` on a `mount` task needs a literal number of milliseconds (`after(1000, …)`): a `mount` task arms once at boot and has no key to read the delay again. Add `when cond` or `key=expr` to use a computed delay (docs/contract-for-agents.md, \"Retry backoff\")"
+                } else {
+                    "`every` needs a literal number of milliseconds (`every(1000, …)`). Only `after(expr, …)` under `when` or `key=` takes a computed delay (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"
+                };
+                return Err(err_one("lower-timer-literal", message, t.timer.2));
             };
             let mut wait = 0;
             let mut maximum = 0;

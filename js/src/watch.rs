@@ -4,12 +4,57 @@
 use crate::engine::{Engine, Raw};
 use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 #[derive(Default)]
 pub(crate) struct Watch {
     engine: Mutex<Option<Raw>>,
     interrupted: AtomicBool,
+}
+
+/// Runs `work` with an interruptible deadline on `watch`, returning `(output,
+/// timed_out)`. Wakes and joins the watchdog immediately when `work` finishes.
+pub(crate) fn run_with_deadline<T>(
+    watch: Arc<Watch>,
+    limit: Duration,
+    work: impl FnOnce() -> T,
+) -> (T, bool) {
+    let state = Arc::new((Mutex::new((false, false)), Condvar::new()));
+    let thread_state = state.clone();
+    let handle = std::thread::spawn(move || {
+        let (lock, cvar) = &*thread_state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        while !guard.0 {
+            let Some(left) = limit.checked_sub(started.elapsed()) else {
+                guard.1 = true;
+                drop(guard);
+                watch.trigger();
+                return;
+            };
+            let (next, result) = cvar
+                .wait_timeout(guard, left)
+                .unwrap_or_else(|e| e.into_inner());
+            guard = next;
+            if !guard.0 && result.timed_out() && started.elapsed() >= limit {
+                guard.1 = true;
+                drop(guard);
+                watch.trigger();
+                return;
+            }
+        }
+    });
+    let output = work();
+    let timed_out = {
+        let (lock, cvar) = &*state;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = true;
+        cvar.notify_one();
+        guard.1
+    };
+    let _ = handle.join();
+    (output, timed_out)
 }
 
 impl Watch {

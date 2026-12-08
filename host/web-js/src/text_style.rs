@@ -52,13 +52,14 @@ pub(super) fn font_size(
     row: &NodesRow,
     parts: &Parts,
     styles: &[(String, String)],
+    control_size: bool,
     share: &mut impl FnMut(String) -> String,
 ) -> Writes {
     let shorthand = parts.props.contains_key("data-fontshorthand");
     let mut writes = vec![(
         "font-size".into(),
-        "px".into(),
-        Some(share(style::TEXT_STYLE_MAP.to_string())),
+        if control_size { "" } else { "px" }.into(),
+        (!control_size).then(|| share(style::TEXT_STYLE_MAP.to_string())),
     )];
     for ((id, name), map) in exact_web::css::text_style::ROWS
         .into_iter()
@@ -155,4 +156,21 @@ pub(super) fn longhand(
             "v=>v==null?{absent}:/^\\s*(unset|inherit)\\s*$/i.test(v)||!{normal}({name:?},String(v))?\"inherit\":\" \""
         )),
     ));
+}
+
+/// Optional module imports driven by `Uses` outside `rt.js` (`budget.js` and
+/// `control-font-size.js`), keeping apps that never use them at zero bytes.
+pub(crate) fn extra_imports(uses: &crate::code::Uses) -> String {
+    let mut out = String::new();
+    if !uses.budget.is_empty() {
+        let names: Vec<_> = uses.budget.iter().map(String::as_str).collect();
+        out.push_str(&format!(
+            "import{{{}}}from\"./budget.js\";",
+            names.join(",")
+        ));
+    }
+    if uses.consts.contains_key("$textStyles") {
+        out.push_str("import{controlFontSize as $controlFontSize}from\"./control-font-size.js\";");
+    }
+    out
 }

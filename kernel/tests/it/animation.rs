@@ -532,6 +532,65 @@ fn scale_presence_follows_row_changes_removal_and_reset() {
     assert!(!k.has_scale());
 }
 
+/// A box's and an outer `svg`'s `transform` list makes it a transformed descendant, as a scale
+/// does; inner SVG elements' (`is_svg_element()`) belong to their SVG scene and do not (LLP 1055.000 D5).
+#[test]
+fn transformed_descendants_follow_box_transform_lists() {
+    let transform = |id, value: &str| {
+        let mut patch = StyleProps::default();
+        patch
+            .set_dynamic(StyleId::Transform, &StyleValue::Text(value.into()))
+            .unwrap();
+        Op::SetStyle {
+            id,
+            patch: Box::new(patch),
+        }
+    };
+    let mut k = Kernel::with_monospace();
+    let created = [
+        NodeType::View,
+        NodeType::View,
+        NodeType::Svg,
+        NodeType::SvgRect,
+    ];
+    let mut ops: Vec<Op> = (1..)
+        .zip(created)
+        .map(|(id, node_type)| Op::CreateView { id, node_type })
+        .collect();
+    ops.extend([
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 3],
+        },
+        Op::SetChildren {
+            id: 3,
+            children: vec![4],
+        },
+        Op::AttachRoot { id: 1 },
+        transform(4, "skewX(20)"),
+    ]);
+    k.apply(0, 1, &ops).unwrap();
+    let root = k.node(1).unwrap().key;
+    assert!(!k.has_transformed_descendant(root));
+    // An outer `svg` viewport's `transform` is tracked as a transformed descendant.
+    k.apply(0, 2, &[transform(3, "translate(120,0)")]).unwrap();
+    assert!(k.has_transformed_descendant(root));
+    k.apply(0, 3, &[transform(3, "none")]).unwrap();
+    assert!(!k.has_transformed_descendant(root));
+    for (batch, value, listed) in [
+        (4, "skewX(20deg)", true),
+        (5, "none", false),
+        (6, "matrix(1, 0, 0, 1, 0, 0)", true),
+    ] {
+        k.apply(0, batch, &[transform(2, value)]).unwrap();
+        assert_eq!(k.has_transformed_descendant(root), listed, "{value}");
+        assert!(!k.has_scaled_descendant(root));
+        assert!(!k.has_transformed_descendant(k.node(2).unwrap().key));
+    }
+    k.apply(0, 7, &[Op::DestroyView { id: 2 }]).unwrap();
+    assert!(!k.has_transformed_descendant(root));
+}
+
 /// `clip-path` keyframes (expo/exact#3616) travel under tag 30 with a typed
 /// payload: every kind round-trips, and a payload that is no clip is
 /// refused, a count past its bound before anything it counts is read.

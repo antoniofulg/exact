@@ -56,13 +56,13 @@ extension CollectionHost {
         let bounds = node.layoutBounds, insets = scroll.adjustedContentInset, portInsets = node.scrollPortInsets(scroll), outset = node.scrollOutset
         let through = drawnThrough(id, node, scroll)
         let records = rowRecords(id)
-        let key = CollectionRecords.Port(bounds: bounds, insets: portInsets, outset: outset, through: through)
+        let key = CollectionRecords.Port(size: bounds.size, insets: portInsets, outset: outset, through: through)
         let at = (animating.contains(id) ? owedTargets[id] ?? animationTargets[id] : nil) ?? scroll.contentOffset
         if records?.port == key, var facts = records?.facts {
             facts.offset = Double(listOffset(node, at: at, insets: insets, through: through, horizontal: horizontal, content: records!.content))
             return facts
         }
-        let content = node.contentBox()
+        let content = node.laidOutContentBox()
         func keep(_ facts: CollectionFacts) -> CollectionFacts {
             records?.port = key; records?.facts = facts; records?.content = content
             return facts
@@ -101,26 +101,51 @@ extension CollectionHost {
     }
     func portMark(_ id: UInt32) -> ListPortMark? {
         guard entries[id] != nil, let node = presenter?.views[id], let scroll = node.scroll else { return nil }
-        return ListPortMark(css: CGPoint(x: node.scrollLeftInset(scroll), y: node.scrollTopInset(scroll)),
-                            list: unclampedOffset(id, node, scroll))
+        let css = CGPoint(x: node.scrollLeftInset(scroll), y: node.scrollTopInset(scroll))
+        let list = unclampedOffset(id, node, scroll)
+        portMarks[id, default: []].append((css: css, list: list))
+        return ListPortMark(css: css, list: list)
     }
-    /// A page band or reach that changed since `mark` (LLP 1130 D3, LLP 1123 D13) keeps CSS `scrollTop` and `scrollLeft`
-    /// (`NodeView.setPageBand`, `setReach`): a smooth correction's native targets, which are positions in CSS terms, move
-    /// by as much as that keeps them, whatever clamp or end the live offset took. Where the batch found the port moves with
-    /// the list's offset before `geometry`'s clamp (`batchOffset`) at the live port, which a row correction counts from.
-    func portMoved(_ id: UInt32, since mark: ListPortMark) {
-        guard let node = presenter?.views[id], let scroll = node.scroll else { return }
-        let moved = CGPoint(x: mark.css.x - node.scrollLeftInset(scroll), y: mark.css.y - node.scrollTopInset(scroll))
+    /// A page band, reach, or D14 inset write that changed since `mark` (LLP 1130 D3, LLP 1123 D13, D14) keeps CSS
+    /// `scrollTop` and `scrollLeft` (`NodeView.setReach`, `ScrollInsetsIOS.write`, `ScrollInsetsIOS.release`): a smooth
+    /// correction's native targets, which are positions in CSS terms, move by as much as that keeps them, whatever
+    /// clamp or end the live offset took. Where the batch found the port moves with the list's offset before
+    /// `geometry`'s clamp (`batchOffset`) at `offset` (when the writer supplies its unclamped target before writing
+    /// `contentOffset`) or at the live port, which a row correction counts from. Each popped mark applies its own delta
+    /// at once and advances any enclosing marks on the stack so nested writes telescope without double-counting or
+    /// dropping inner updates.
+    func portMoved(_ id: UInt32, since mark: ListPortMark, at offset: CGPoint?) {
+        guard var stack = portMarks[id], let base = stack.popLast() else { return }
+        guard let node = presenter?.views[id], let scroll = node.scroll else {
+            portMarks[id] = stack.isEmpty ? nil : stack
+            return
+        }
+        let nowCSS = CGPoint(x: node.scrollLeftInset(scroll), y: node.scrollTopInset(scroll))
+        let nowList = unclampedOffset(id, node, scroll, at: offset)
+        let cssDelta = CGPoint(x: nowCSS.x - base.css.x, y: nowCSS.y - base.css.y)
+        let listDelta = nowList - base.list
+        if !stack.isEmpty {
+            for i in stack.indices {
+                stack[i].css.x += cssDelta.x
+                stack[i].css.y += cssDelta.y
+                stack[i].list += listDelta
+            }
+            portMarks[id] = stack
+        } else {
+            portMarks[id] = nil
+        }
+        guard entries[id] != nil else { return }
+        let moved = CGPoint(x: -cssDelta.x, y: -cssDelta.y)
         animationTargets[id]?.x += moved.x; animationTargets[id]?.y += moved.y
         owedTargets[id]?.x += moved.x; owedTargets[id]?.y += moved.y
         offsetDrivers[id]?.moveOffsets(by: moved)
-        entries[id]?.batchStart? += Double(unclampedOffset(id, node, scroll) - mark.list)
+        entries[id]?.batchStart? += Double(listDelta)
     }
-    /// `batchOffset` for the port where it is now.
-    private func unclampedOffset(_ id: UInt32, _ node: NodeView, _ scroll: UIScrollView) -> CGFloat {
+    /// `batchOffset` for the port at `offset` (or where it is now).
+    private func unclampedOffset(_ id: UInt32, _ node: NodeView, _ scroll: UIScrollView, at offset: CGPoint? = nil) -> CGFloat {
         let horizontal = entries[id]?.snapshot.horizontal == true
-        return listOffset(node, at: scroll.contentOffset, insets: scroll.adjustedContentInset, through: drawnThrough(id, node, scroll),
-                          horizontal: horizontal, content: node.contentBox(), clamped: false)
+        return listOffset(node, at: offset ?? scroll.contentOffset, insets: scroll.adjustedContentInset, through: drawnThrough(id, node, scroll),
+                          horizontal: horizontal, content: node.laidOutContentBox(), clamped: false)
     }
     /// A list's offset along its axis, from its first item: negative in the padding before it, down to that padding
     /// (LLP 1010 §6.9), which counts what the list draws through, unless not `clamped`.
@@ -162,7 +187,7 @@ extension CollectionHost {
     /// `layoutBelowIfNeeded()` when the list's layer needs no layout.
     func batchPortInsets(_ id: UInt32) -> [Double]? {
         guard let node = presenter?.views[id], let scroll = node.scroll,
-              !animating.contains(id), !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return nil }
+              !animating.contains(id), !scroll.scrollsItself else { return nil }
         if node.layer.needsLayout() { node.layoutIfNeeded() }
         let through = drawnThrough(id, node, scroll), i = scroll.adjustedContentInset
         return [Double(i.top - through.top), Double(i.left - through.left)]
@@ -184,14 +209,14 @@ extension CollectionHost {
     /// what it can reach, unless the reader or a smooth correction is moving it.
     func keepStart(_ id: UInt32, at top: Double) {
         guard let node = presenter?.views[id], let scroll = node.scroll, !animating.contains(id),
-              !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
-        let content = node.contentBox(), i = scroll.adjustedContentInset
+              !scroll.scrollsItself else { return }
+        let content = node.laidOutContentBox(), i = scroll.adjustedContentInset
         var target = scroll.contentOffset
         let through = drawnThrough(id, node, scroll)
         if entries[id]?.snapshot.horizontal ?? false { target.x = CGFloat(top) + content.minX - i.left + through.left }
         else { target.y = CGFloat(top) + content.minY - i.top + through.top }
         target = Self.reachable(target, in: scroll)
-        if scroll.contentOffset != target { scroll.setContentOffset(target, animated: false) }
+        if !PixelGrid.same(scroll.contentOffset, target, in: scroll) { scroll.setContentOffset(target, animated: false) }
     }
     /// An anchor's correction (`CollectionCursor.takeShift`): the offset
     /// moves by `delta` from `start` (where the batch began) in the layout
@@ -201,6 +226,7 @@ extension CollectionHost {
     /// invalidation does with its content offset adjustment.
     func shift(_ id: UInt32, by delta: Double, extent: Double, from start: Double?) {
         guard let node = presenter?.views[id], let scroll = node.scroll else { return }
+        let beforeFit = scroll.contentOffset
         fit(node, scroll, extent: extent)
         guard delta != 0, delta.isFinite else { return }
         let horizontal = entries[id]?.snapshot.horizontal ?? false
@@ -215,24 +241,25 @@ extension CollectionHost {
         // An element reveal heads for where its target now is instead (`IntoView.swift`).
         if presenter?.retargetReveal(scroll) == true { return }
         let insets = scroll.adjustedContentInset
-        var target = scroll.contentOffset
-        if let start {
-            // From where the batch began (`batchOffset`): UIKit has
-            // already pulled the offset in to content that shrank under it.
-            let content = node.contentBox(), through = drawnThrough(id, node, scroll)
+        let moving = scroll.scrollsItself
+        var target = moving ? beforeFit : scroll.contentOffset
+        if !moving, let start {
+            // At rest, shift from where the batch began (`batchOffset`): UIKit may have pulled the offset in to content that shrank under it.
+            // While moving, `beforeFit` already keeps the live physical offset across any bar-collapse inset change.
+            let content = node.laidOutContentBox(), through = drawnThrough(id, node, scroll)
             if horizontal { target.x = CGFloat(start) - insets.left + through.left + content.minX } else { target.y = CGFloat(start) - insets.top + through.top + content.minY }
         }
         if horizontal { target.x += CGFloat(delta) } else { target.y += CGFloat(delta) }
-        if scroll.isTracking || scroll.isDragging || scroll.isDecelerating {
-            // Past the end under a finger or a fling, a correction back toward
-            // the end that stays past it is UIKit's rubber band coming back on
+        if moving {
+            // Past either end under a finger or a fling, a correction back toward
+            // that edge that stays past it is UIKit's rubber band coming back on
             // its own.
-            // Corrected each report, a fling stopped dead at the end (r27's
-            // tasks list).
-            let end = horizontal ? scroll.contentSize.width + insets.right - scroll.bounds.width
-                : scroll.contentSize.height + insets.bottom - scroll.bounds.height
+            let startEdge = horizontal ? -insets.left : -insets.top
+            let endEdge = max(startEdge, horizontal ? scroll.contentSize.width + insets.right - scroll.bounds.width
+                : scroll.contentSize.height + insets.bottom - scroll.bounds.height)
             let at = horizontal ? scroll.contentOffset.x : scroll.contentOffset.y, to = horizontal ? target.x : target.y
-            if at > end + 0.5, to < at, to >= end - 0.5 { return }
+            if at > endEdge + 0.5, to < at, to >= endEdge - 0.5 { return }
+            if at < startEdge - 0.5, to > at, to <= startEdge + 0.5 { return }
         } else {
             // At rest the port stays inside the content (under a finger or
             // a fling UIKit's own rubber band owns the overshoot).
@@ -243,17 +270,17 @@ extension CollectionHost {
                 let maximum = max(-insets.top, scroll.contentSize.height + insets.bottom - scroll.bounds.height)
                 target.y = min(maximum, max(-insets.top, target.y))
             }
+            target = PixelGrid.offset(target, in: scroll)
         }
-        target = PixelGrid.offset(target, in: scroll, clamped: !(scroll.isTracking || scroll.isDragging || scroll.isDecelerating))
-        guard scroll.contentOffset != target else { return }
+        guard !PixelGrid.same(scroll.contentOffset, target, in: scroll) else { return }
         let moved = horizontal ? target.x - scroll.contentOffset.x : target.y - scroll.contentOffset.y
-        scroll.contentOffset = target
+        ScrollView.writingOffset { scroll.contentOffset = target }
         // Not the reader's travel: the fill's velocity reads on from here.
         presenter?.shifted(id, by: moved)
     }
     /// The content size the list's extent needs.
     private func fit(_ node: NodeView, _ scroll: UIScrollView, extent: Double) {
-        let content = node.contentBox(), origin = node.contentGridOrigin
+        let content = node.laidOutContentBox(), origin = node.contentGridOrigin
         if entries[node.id]?.snapshot.horizontal ?? false {
             let right = node.layoutBounds.width - content.maxX
             let width = max(node.scrollFloorWidth(scroll), PixelGrid.length(max(CGFloat(extent) + content.minX + right, node.content.width), from: origin, vertical: false, scale: presenter?.gridScale ?? 1))
@@ -269,7 +296,7 @@ extension CollectionHost {
     /// A smooth correction's target that arrived while one was animating.
     func landAnimation(_ id: UInt32) {
         guard let target = owedTargets.removeValue(forKey: id), let scroll = presenter?.views[id]?.scroll,
-              !scroll.isTracking, !scroll.isDragging, !scroll.isDecelerating else { return }
+              !scroll.scrollsItself else { return }
         let gap = abs(target.y - scroll.contentOffset.y) + abs(target.x - scroll.contentOffset.x)
         guard gap > 0.5 else { return }
         if ExactEnv.agentFreezes {
@@ -313,9 +340,9 @@ extension CollectionHost {
             self.startOwed.remove(id); self.pendingToken[id] = nil
             let serial = self.pendingSerial.removeValue(forKey: id)
             guard self.animationSerial[id] == serial, let latest = self.animationTargets[id] else { return }
-            guard let scroll, scroll.window != nil, self.presenter?.views[id]?.scroll === scroll else {
-                // Its view went away before it began: nothing is in flight,
-                // and the list reports where it is.
+            guard let scroll, scroll.window != nil, self.presenter?.views[id]?.scroll === scroll,
+                  !Self.activelyMoving(scroll) else {
+                // Its view went away or UIKit started moving it before it began: stop and report where it is
                 self.stopAnimation(id)
                 self.reportAgain(id)
                 return
@@ -323,12 +350,20 @@ extension CollectionHost {
             // Its target folded to where the port already is (an estimate,
             // then the measured row): no motion.
             if abs(latest.y - scroll.contentOffset.y) + abs(latest.x - scroll.contentOffset.x) < 0.5 {
-                if scroll.contentOffset != latest { scroll.setContentOffset(latest, animated: false) }
+                if !PixelGrid.same(scroll.contentOffset, latest, in: scroll) {
+                    ScrollView.writingOffset { scroll.setContentOffset(latest, animated: false) }
+                }
                 self.animationEnded(id, atTarget: true)
                 return
             }
             self.startOffsetDriver(id, scroll, to: latest)
         }
+    }
+    /// Whether UIKit is actively dragging, decelerating, zooming, or animating `scroll` (still-finger tracking excluded).
+    static func activelyMoving(_ scroll: UIScrollView) -> Bool {
+        if scroll.isDragging || scroll.isDecelerating || scroll.isZooming || scroll.isZoomBouncing { return true }
+        if #available(iOS 17.4, tvOS 17.4, *) { return scroll.isScrollAnimating || scroll.isZoomAnimating }
+        return false
     }
     /// `target` within the offsets the port can reach now.
     static func reachable(_ target: CGPoint, in scroll: UIScrollView) -> CGPoint {
@@ -358,7 +393,7 @@ extension CollectionHost {
     static let smoothDuration: TimeInterval = 0.3
     func correct(_ id: UInt32, top: Double, extent: Double, smooth: Bool = false, authored: Bool = false, toEnd: Bool = false) {
         guard let node = presenter?.views[id], let scroll = node.scroll else { return }
-        let content = node.contentBox(), insets = scroll.adjustedContentInset
+        let content = node.laidOutContentBox(), insets = scroll.adjustedContentInset
         let horizontal = entries[id]?.snapshot.horizontal ?? false
         fit(node, scroll, extent: extent)
         // UIKit owns dragging/deceleration. An authored position is not
@@ -369,7 +404,7 @@ extension CollectionHost {
         // `scrollToItem` is (LLP 1070.000 §2.6): `setContentOffset(_:animated:
         // false)` ends a deceleration and lands, and a finger down drags on
         // from there.
-        let moving = scroll.isTracking || scroll.isDragging || scroll.isDecelerating
+        let moving = scroll.scrollsItself
         guard authored || !moving else { return }
         // Under Reduce Motion a smooth correction lands at once, as an
         // element's reveal does (LLP 1070.000 §14)
@@ -414,7 +449,9 @@ extension CollectionHost {
         if !animate, animating.contains(id) {
             // An ordinary correction stops it, even where it already is.
             stopAnimation(id)
-            scroll.setContentOffset(target, animated: false)
+            if !PixelGrid.same(scroll.contentOffset, target, in: scroll) {
+                ScrollView.writingOffset { scroll.setContentOffset(target, animated: false) }
+            }
             return
         }
         if animate {
@@ -423,14 +460,16 @@ extension CollectionHost {
             // A gap under half a point is no motion: 0.3 s of frames for it
             // moved nothing anyone could see.
             if !animating.contains(id), abs(scroll.contentOffset.y - target.y) + abs(scroll.contentOffset.x - target.x) < 0.5 {
-                if scroll.contentOffset != target { scroll.setContentOffset(target, animated: false) }
+                if !PixelGrid.same(scroll.contentOffset, target, in: scroll) {
+                    ScrollView.writingOffset { scroll.setContentOffset(target, animated: false) }
+                }
                 return
             }
             animateOffset(id, scroll, to: target)
             return
         }
-        guard scroll.contentOffset != target else { return }
-        scroll.setContentOffset(target, animated: false)
+        guard !PixelGrid.same(scroll.contentOffset, target, in: scroll) else { return }
+        ScrollView.writingOffset { scroll.setContentOffset(target, animated: false) }
     }
     func covers(_ id: UInt32) -> Bool { covers(id, ahead: 0) }
     /// Coverage runs retain gaps and outlying pins. An offset-only frame
@@ -511,6 +550,9 @@ extension CollectionHost {
 /// where it is headed, the offset set each display frame. A retarget once a
 /// frame has shown begins a fresh ease from where the port is; one before
 /// is still the motion's one target (`retarget`).
+/// Workaround: animates `contentOffset` frame-by-frame only because UIKit's
+/// `setContentOffset(_:animated: true)` cannot change its destination mid-flight
+/// as row measurements arrive; relying on UIKit's animated scroll is the goal.
 final class OffsetDriver: NSObject {
     weak var scroll: UIScrollView?
     private var from: CGPoint
@@ -542,7 +584,7 @@ final class OffsetDriver: NSObject {
         if !drawn, PixelGrid.same(scroll.contentOffset, from, in: scroll) {
             // Folded back onto the port: no motion at all.
             if abs(target.y - from.y) + abs(target.x - from.x) < 0.5 {
-                scroll.contentOffset = target
+                ScrollView.writingOffset { scroll.contentOffset = target }
                 cancel(); done(serial, true)
                 return
             }
@@ -561,7 +603,7 @@ final class OffsetDriver: NSObject {
         return bez(0, 1, (lo + hi) / 2)
     }
     private func frame(_ link: CADisplayLink) {
-        guard let scroll, scroll.window != nil else { cancel(); done(serial, false); return }
+        guard let scroll, scroll.window != nil, !CollectionHost.activelyMoving(scroll) else { cancel(); done(serial, false); return }
         // Content that shrank under it: from where the port can be now,
         // toward the edge it can reach; every frame stays inside the range.
         let reached = CollectionHost.reachable(to, in: scroll)
@@ -569,12 +611,15 @@ final class OffsetDriver: NSObject {
         // (within a hundredth of a pixel: UIKit's read-back is a ULP off the grid; PixelGrid.same)
         if !PixelGrid.same(reached, to, in: scroll) || !PixelGrid.same(here, scroll.contentOffset, in: scroll) {
             from = here; to = reached; began = link.targetTimestamp; reclamp(reached)
-            if here == reached { scroll.contentOffset = here; cancel(); done(serial, true); return }
+            if PixelGrid.same(here, reached, in: scroll) {
+                ScrollView.writingOffset { scroll.contentOffset = here }
+                cancel(); done(serial, true); return
+            }
         }
         let x = min(1, (link.targetTimestamp - began) / duration)
         let e = CGFloat(Self.ease(max(0, x)))
         let point = CGPoint(x: from.x + (to.x - from.x) * e, y: from.y + (to.y - from.y) * e)
-        scroll.contentOffset = CollectionHost.reachable(point, in: scroll)
+        ScrollView.writingOffset { scroll.contentOffset = CollectionHost.reachable(point, in: scroll) }
         drawn = true
         if x >= 1 { cancel(); done(serial, true) }
     }

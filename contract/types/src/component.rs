@@ -11,8 +11,13 @@ pub(super) mod subtree;
 
 use crate::calls::CAPTURE;
 use contract_syntax::inline::calls::shown;
-use contract_syntax::{Binding, Component, Expanded, Expr, Node, Owner, Param, Span, Stmt};
-use std::{collections::BTreeMap, sync::Arc};
+use contract_syntax::{
+    Binding, Component, Expanded, Expr, Node, Owner, Param, PrunedCaptures, Span, Stmt,
+};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+};
 
 /// What expansion adds to the root's declarations and view.
 #[derive(Default)]
@@ -23,7 +28,9 @@ pub(crate) struct Expansion<'a> {
     pub(crate) mutation_then_args: &'a [Vec<Expr>],
     pub(crate) task_owners: &'a [Owner],
     pub(crate) task_args: &'a [Vec<Expr>],
+    pub(crate) action_instances: &'a [u32],
     pub(crate) curried_args: Option<&'a BTreeMap<String, (Expr, Owner)>>,
+    pub(crate) pruned_captures: Option<&'a PrunedCaptures>,
     pub(crate) component_params: Vec<Option<&'a [Ty]>>,
 }
 
@@ -36,6 +43,8 @@ impl<'a> Expansion<'a> {
             mutation_then_args: &expanded.mutation_then_args,
             task_owners: &expanded.task_owners,
             task_args: &expanded.task_args,
+            action_instances: &expanded.action_instances,
+            pruned_captures: Some(&expanded.pruned_captures),
             ..Self::default()
         }
     }
@@ -385,6 +394,7 @@ pub(crate) fn check_component(
     // action-prop arguments must see those types too, not the earlier scope.
     let scope = types.component_scope(c, &ct);
     let mut miscounted = Vec::new();
+    let mut bound_view = BTreeSet::new();
     sink.keep_unit(refine_params_from_view(
         &c.view,
         &scope,
@@ -393,8 +403,9 @@ pub(crate) fn check_component(
         &mut ct,
         shapes,
         &mut miscounted,
+        &mut bound_view,
     ));
-    refine_params_from_captures(c, expansion, &scope, &names, &mut ct, types);
+    refine_params_from_captures(c, expansion, &scope, &names, &bound_view, &mut ct, types);
     // Then the calls in action bodies (LLP 1089 D8), before any body is checked.
     crate::calls::refine(c, &mut ct, types);
     share_captures(c, &mut ct);
@@ -745,7 +756,13 @@ fn expression_call(c: &Component, name: &str) -> Option<Span> {
         .chain(&c.states)
         .chain(&c.provides)
         .chain(&c.exposes)
-        .find_map(|b| in_expr(&b.expr, name))
+        .map(|b| &b.expr)
+        .chain(
+            c.tasks
+                .iter()
+                .flat_map(|t| t.gate.iter().chain(&t.key).chain([&t.timer.0])),
+        )
+        .find_map(|e| in_expr(e, name))
         .or_else(|| in_nodes(&c.view, name))
 }
 
@@ -894,6 +911,7 @@ fn probe_writes(c: &Component, ct: &mut ComponentTypes, types: &Types) -> bool {
     changed
 }
 
+#[allow(clippy::too_many_arguments)]
 fn refine_params_from_view(
     nodes: &[Node],
     scope: &Scope,
@@ -902,6 +920,7 @@ fn refine_params_from_view(
     ct: &mut ComponentTypes,
     shapes: &Shapes,
     miscounted: &mut Vec<(usize, TypeError)>,
+    bound: &mut BTreeSet<usize>,
 ) -> Result<(), TypeError> {
     for (n, scope) in Node::walk_with(nodes, std::sync::Arc::new(scope.clone()), |node, scope| {
         crate::view_frames(node, scope, shapes)
@@ -939,6 +958,7 @@ fn refine_params_from_view(
                         _ => continue,
                     };
                     if let Some(ai) = names.actions.get(name).copied() {
+                        bound.insert(ai);
                         for (i, arg) in args.iter().enumerate() {
                             if i < ct.actions[ai].len() {
                                 let t = infer(arg, scope, shapes)?;
@@ -1148,6 +1168,7 @@ fn refine_params_from_captures(
     expansion: &Expansion<'_>,
     scope: &Scope,
     names: &crate::actions::Names<'_>,
+    bound_view: &BTreeSet<usize>,
     ct: &mut ComponentTypes,
     types: &Types,
 ) {
@@ -1209,6 +1230,18 @@ fn refine_params_from_captures(
                 refine(ai, args, arg_scope, ct);
             }
         }
+    }
+    if let Some(pruned) = expansion.pruned_captures {
+        crate::calls::refine_pruned_captures(
+            c,
+            expansion.action_instances,
+            pruned,
+            bound_view,
+            scope,
+            names,
+            ct,
+            types,
+        );
     }
 }
 

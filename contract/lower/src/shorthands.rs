@@ -972,6 +972,13 @@ pub fn style_values(name: &str, value: &Expr) -> Result<Vec<(StyleId, Expr)>, Lo
             .enumerate()
             .map(|(i, row)| Ok((*row, super::shorthands::component(value, name, i)?)))
             .collect(),
+        Some(tags::AttrTarget::Flex) => {
+            [StyleId::FlexGrow, StyleId::FlexShrink, StyleId::FlexBasis]
+                .into_iter()
+                .enumerate()
+                .map(|(i, row)| Ok((row, crate::values::flex_component(value, i)?)))
+                .collect()
+        }
         _ => Ok(Vec::new()),
     }
 }

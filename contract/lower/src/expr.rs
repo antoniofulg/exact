@@ -83,6 +83,11 @@ pub fn command_args<'e>(name: &str, args: &'e [Expr]) -> Vec<Option<&'e Expr>> {
     if name == "reload" && !args.is_empty() {
         return vec![args.first(), named("ignoreCache")];
     }
+    // `focus(id, preventScroll=)`: `(id, preventScroll)` when given; plain
+    // `focus()` and `focus(id)` stay unchanged.
+    if name == "focus" && args.len() > 1 {
+        return vec![args.first(), named("preventScroll")];
+    }
     // @ref LLP 1020.002 D7 — the id, the `app:/` path, then the clip (`none`
     // for the whole viewport).
     if name == "captureScreenshot" {

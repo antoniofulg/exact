@@ -14,6 +14,7 @@ use std::time::{Duration, Instant};
 struct TestWork;
 impl exact_runner::HostWork for TestWork {}
 
+mod auth_callback;
 mod boot;
 mod build;
 mod checkpoints;
@@ -632,7 +633,8 @@ fn a_page_is_the_shell_around_the_document() {
     assert!(chosen.find(meta) < chosen.find(&capture));
     assert_eq!(html.matches("<meta name=\"viewport\"").count(), 1);
     // An idle page's runtime downloads with the document (LLP 1048.000 D3).
-    assert!(html.contains("<link rel=\"preload\" href=\"./app.wasm\" as=\"fetch\" crossorigin>"));
+    assert!(html
+        .contains("<link rel=\"preload\" href=\"./app.wasm\" as=\"fetch\" crossorigin data-wasm>"));
     assert!(html.contains("<link rel=\"modulepreload\" href=\"./navigation.js\">"));
     assert!(!html.contains("<title>Exact</title>"));
     assert!(exact_render::page("<!doctype html><title>x</title>\n", &r).is_err());
@@ -1036,6 +1038,14 @@ fn a_wasm_page_keeps_head_script_text_that_spells_the_shells_places() {
     let after = "<script>const a = '<div id=\"exact-root\"';</script>\n";
     let root = "<div id=\"exact-root\"></div>\n";
     let shell = shell.replacen(root, &format!("{entries}{root}{after}"), 1);
+    let lookalike =
+        "<link rel=\"preload\" href=\"./app.wasm-guide.html\" as=\"fetch\" crossorigin>\n";
+    let runtime = "<link rel=\"preload\" href=\"./app.wasm?v=fixture\"";
+    let shell = shell.replacen(
+        "<link rel=\"preload\" href=\"./app.wasm\"",
+        &format!("{lookalike}{runtime}"),
+        1,
+    );
     for activate in [
         exact_plan::ActivatePolicy::Inferred,
         exact_plan::ActivatePolicy::Interaction,
@@ -1047,6 +1057,13 @@ fn a_wasm_page_keeps_head_script_text_that_spells_the_shells_places() {
         let html = exact_render::page(&shell, &r).unwrap();
         assert_eq!(html.matches(entries).count(), 1, "{html}");
         assert_eq!(html.matches(after).count(), 1, "{html}");
+        assert!(html.contains(lookalike));
+        if activate == exact_plan::ActivatePolicy::Interaction {
+            assert!(!html.contains(runtime));
+            assert!(html.contains("data-wasm=\"./app.wasm?v=fixture\""));
+        } else {
+            assert!(html.contains(&format!("{runtime} as=\"fetch\" crossorigin data-wasm>")));
+        }
         let document = format!("<div id=\"exact-root\">{}</div>", r.document.root);
         assert!(html.find(entries) < html.find(&document), "{html}");
     }

@@ -47,6 +47,7 @@ pub(crate) struct Flights {
     pub landed: bool,
     /// The node a `focus()` named while it flew, focused when it lands.
     pub focus: Option<NodeKey>,
+    pub focus_prevent_scroll: bool,
 }
 
 impl<D: DataSource> Host<D> {

@@ -161,8 +161,8 @@ fn popup_keyboard_delivery_leaves_android_touch_mode_before_restoring_focus() {
         tap(&mut p, "more").unwrap();
         let serial = p.top.open.as_ref().unwrap().serial;
         assert!(p.brush.pointer_modality);
-        p.surface_event(serial, step, 0., 0., 1.);
-        p.surface_event(serial, event::ENTER, 0., 0., 2.);
+        p.surface_tool(serial, step, (0., 0.), 0, 1.);
+        p.surface_tool(serial, event::ENTER, (0., 0.), 0, 2.);
         assert!(p.surface().is_none());
         assert_eq!(p.focus, Some(id(&p, "more")));
         assert_eq!(p.brush.ringless, None, "surface key {step}");
@@ -187,17 +187,17 @@ fn a_surface_touch_after_a_surface_key_restores_the_opener_ringless() {
         let open = p.top.open.as_ref().unwrap();
         let (serial, (x, y, w, h)) = (open.serial, open.layout.targets[0].rect);
         let (x, y) = (x + w / 2., y + h / 2.);
-        p.surface_event(serial, event::DOWN, 0., 0., 1.);
+        p.surface_tool(serial, event::DOWN, (0., 0.), 0, 1.);
         assert!(!p.brush.pointer_modality);
         if winui {
             // A move over the surface, then a dismissal: the restore is a
             // scripted focus after pointer input.
-            p.surface_event(serial, 2, x, y, 2.);
-            p.surface_event(serial, event::DISMISSED, 0., 0., 3.);
+            p.surface_tool(serial, 2, (x, y), 3, 2.);
+            p.surface_tool(serial, event::DISMISSED, (0., 0.), 0, 3.);
         } else {
-            p.surface_event(serial, 0, x, y, 2.);
+            p.surface_tool(serial, 0, (x, y), 1, 2.);
             assert_eq!(p.interaction_hold(), Some("pointer")); // its own window's press
-            p.surface_event(serial, 1, x, y, 3.);
+            p.surface_tool(serial, 1, (x, y), 1, 3.);
         }
         p.run_commands(|| ());
         assert!(p.surface().is_none());
@@ -325,7 +325,7 @@ fn desktop_alerts_focus_cancel_or_ok_on_open_and_replacement() {
     tap(&mut p, "ask").unwrap();
     let notice = named(&p, "notice");
     let key = p.host.kernel().node(notice).unwrap().key;
-    assert!(p.present(Some(key), "notice", None, None, true, 3.));
+    assert!(p.present(Some(key), "notice", None, None, SurfaceOpen::Modal, 3.));
     assert_eq!(p.top.open.as_ref().unwrap().focused, Some(0));
     assert!(p.surface_key("Enter", 4.));
     assert!(p.surface().is_none());
@@ -376,7 +376,7 @@ fn choose(p: &mut Presenter<()>, name: &str) {
     let (serial, target) = (shown.serial, shown.targets.iter().find(|t| t.node == node));
     let (x, y, w, h) = target.expect("a row for the node").rect;
     for action in [0, 1] {
-        p.surface_event(serial, action, x + w / 2.0, y + h / 2.0, 0.0);
+        p.surface_tool(serial, action, (x + w / 2.0, y + h / 2.0), 1, 0.0);
     }
     p.run_commands(|| ());
 }
@@ -438,7 +438,7 @@ fn the_shape_rule_is_the_one_the_apple_hosts_follow() {
 
     // Read from the tree: the cancel first, then the actions as written.
     let p = boot();
-    let plan = |name: &str| p.surface_plan(named(&p, name), true);
+    let plan = |name: &str| p.surface_plan(named(&p, name), SurfaceOpen::Modal);
     let Some(Plan::Alert {
         title,
         message,
@@ -651,7 +651,7 @@ fn an_alert_opens_by_show_modal_and_by_a_command_and_each_button_does_its_own() 
     let shown = p.surface().unwrap();
     let (serial, row) = (shown.serial, shown.targets[1]);
     let (x, y) = (row.rect.0 + 4.0, row.rect.1 + 4.0);
-    p.surface_event(serial, 0, x, y, 0.0);
+    p.surface_tool(serial, 0, (x, y), 1, 0.0);
     assert_eq!(p.surface().unwrap().pressed, Some(1));
     let lit = told(&mut p);
     assert_eq!(
@@ -659,9 +659,9 @@ fn an_alert_opens_by_show_modal_and_by_a_command_and_each_button_does_its_own() 
         Some((serial, 1)),
         "a press lights the row: told again"
     );
-    p.surface_event(serial, 2, x, y - 60.0, 0.0);
+    p.surface_tool(serial, 2, (x, y - 60.0), 1, 0.0);
     assert_eq!(p.surface().unwrap().pressed, None);
-    p.surface_event(serial, 1, x, y - 60.0, 0.0);
+    p.surface_tool(serial, 1, (x, y - 60.0), 1, 0.0);
     assert!(p.surface().is_some(), "nothing was chosen");
     // `close(id)` from an action closes it as its cancel does.
     let shut = id(&p, "shut");
@@ -808,7 +808,7 @@ fn the_page_is_inert_under_an_alert_and_the_focus_moves_in_and_back() {
         let serial = p.surface().expect("open").serial;
         match dismiss {
             0 => p.key_down("Escape", 6.0),
-            _ => p.surface_event(serial, event::DISMISSED, 0.0, 0.0, 6.0),
+            _ => p.surface_tool(serial, event::DISMISSED, (0.0, 0.0), 0, 6.0),
         }
         assert!(p.surface().is_none());
         assert_eq!(p.focus(), Some(field));
@@ -1301,7 +1301,7 @@ fn shell_top_layer_reports_viewport_frames_and_modal_visibility_to_reads() {
         Some(&Value::list(vec![Value::str("confirm")]))
     );
     let serial = p.surface().unwrap().serial;
-    p.surface_event(serial, event::REFUSED, 0.0, 0.0, 2.0);
+    p.surface_tool(serial, event::REFUSED, (0.0, 0.0), 0, 2.0);
     probe(&mut p, 1.0, 1.0);
     assert_eq!(
         p.host.runner().slot("shown"),
@@ -1492,8 +1492,8 @@ fn rtl_alert_buttons_follow_the_dialog_direction() {
         let target = targets[1];
         let serial = open.serial;
         let (x, y, w, h) = target.rect;
-        p.surface_event(serial, 0, x + w / 2., y + h / 2., 1.);
-        p.surface_event(serial, 1, x + w / 2., y + h / 2., 2.);
+        p.surface_tool(serial, 0, (x + w / 2., y + h / 2.), 1, 1.);
+        p.surface_tool(serial, 1, (x + w / 2., y + h / 2.), 1, 2.);
         p.run_commands(|| ());
         assert_eq!(text(&p, "said"), "removed");
     }

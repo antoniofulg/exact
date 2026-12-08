@@ -95,6 +95,11 @@ pub enum PlanError {
     FrameTimer {
         timer: u32,
     },
+    /// A computed delay (LLP 1092 D8) is admitted only on a gated or keyed
+    /// one-shot millisecond timer with `interval_ms == 0`.
+    TimerDelay {
+        timer: u32,
+    },
     /// A mutation's result slot is owned otherwise than the mutation: a
     /// root mutation's is a root slot, a child's its arm's (LLP
     /// 1035.005.004 D6).

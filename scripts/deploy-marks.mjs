@@ -3,7 +3,7 @@
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, fsyncSync, lstatSync, mkdirSync, openSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { dirname, resolve } from 'node:path';
+import { dirname, relative, resolve } from 'node:path';
 import { takeLock } from '../host/web/build-lock.mjs';
 import { Refusal, refuse } from './deploy-signing.mjs';
 import { filesystem } from './filesystem.mjs';
@@ -13,7 +13,15 @@ import { within } from './paths.mjs';
 const MAX_MARK_BYTES = 64, PROBE_BYTES = 4096, MAX_SEGMENT_LEN = 180, NOFOLLOW = constants.O_NOFOLLOW ?? 0;
 const UTF8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const has = (v) => v !== undefined && v !== null, isNonNegInt = (n) => Number.isSafeInteger(n) && n >= 0;
-const canon = (p) => { try { return realpathSync(p); } catch { return p; } }, sameDir = (a, b) => a === b || canon(a) === canon(b);
+function canon(path) {
+  const absolute = resolve(path);
+  for (let parent = absolute, steps = 0; steps < 4096; steps++) {
+    try { return resolve(realpathSync(parent), relative(parent, absolute)); }
+    catch (e) { if (e.code !== 'ENOENT' || dirname(parent) === parent) return absolute; parent = dirname(parent); }
+  }
+  return absolute;
+}
+const sameDir = (a, b) => a === b || canon(a) === canon(b);
 function fail(path, action, e) {
   if (e instanceof Refusal) throw e;
   refuse(`${path}: cannot ${action} stream mark (${e.code && e.code !== 'EXACT_FS_REFUSED' ? `${e.code}: ${e.message}` : e.message})`);
@@ -77,24 +85,36 @@ function writeDurable(mark, root, body, probe = false) {
     fail(mark.file, 'write', e);
   }
 }
-function withMarkLock(keysDir, app, stream, fn) {
-  const mark = resolveMark(keysDir, app, stream);
-  let root, release;
+const inProcessLocks = new Map();
+async function withMarkLock(keysDir, app, stream, fn) {
+  const mark = resolveMark(keysDir, app, stream), key = resolve(canon(mark.keysRoot), mark.rel);
+  const prior = inProcessLocks.get(key) ?? Promise.resolve();
+  let done;
+  const gate = new Promise((ok) => { done = ok; });
+  const tail = prior.then(() => gate);
+  inProcessLocks.set(key, tail);
+  await prior;
   try {
-    mkdirSync(mark.keysRoot, { recursive: true, mode: 0o700 });
-    root = realpathSync(mark.keysRoot);
-    if (filesystem({ root, directRoot: true, op: 'list', path: mark.dirRels[2] }) === null) {
-      for (const rel of mark.dirRels) {
-        try { mkdirSync(resolve(root, rel), { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
-        if (filesystem({ root, directRoot: true, op: 'list', path: rel }) === null) throw new Error(`missing directory ${rel}`);
+    let root, release;
+    try {
+      mkdirSync(mark.keysRoot, { recursive: true, mode: 0o700 });
+      root = realpathSync(mark.keysRoot);
+      if (filesystem({ root, directRoot: true, op: 'list', path: mark.dirRels[2] }) === null) {
+        for (const rel of mark.dirRels) {
+          try { mkdirSync(resolve(root, rel), { mode: 0o700 }); } catch (e) { if (e.code !== 'EEXIST') throw e; }
+          if (filesystem({ root, directRoot: true, op: 'list', path: rel }) === null) throw new Error(`missing directory ${rel}`);
+        }
       }
-    }
-  } catch (e) { fail(mark.file, 'write', e); }
-  try { release = takeLock(resolve(root, `${mark.rel}.lock`), { noFollow: true, writePid: false }); } catch (e) { fail(`${mark.file}.lock`, 'lock', e); }
-  try {
-    try { if (!lstatSync(resolve(root, mark.dirRels[2])).isDirectory()) throw new Error('stream mark directory disappeared'); } catch (e) { fail(mark.file, 'lock', e); }
-    return fn(mark, root, readMarkFile(mark, root));
-  } finally { release(); }
+    } catch (e) { fail(mark.file, 'write', e); }
+    try { release = takeLock(resolve(root, `${mark.rel}.lock`), { noFollow: true, writePid: false }); } catch (e) { fail(`${mark.file}.lock`, 'lock', e); }
+    try {
+      try { if (!lstatSync(resolve(root, mark.dirRels[2])).isDirectory()) throw new Error('stream mark directory disappeared'); } catch (e) { fail(mark.file, 'lock', e); }
+      return await fn(mark, root, readMarkFile(mark, root));
+    } finally { release(); }
+  } finally {
+    if (inProcessLocks.get(key) === tail) inProcessLocks.delete(key);
+    done();
+  }
 }
 
 export const markPath = (keysDir, app, stream) => resolveMark(keysDir, app, stream).file;
@@ -104,6 +124,10 @@ export const behindMarkNotice = (stream, originSeq, mark, seq) => `${streamPath(
 const firstUseNotice = (stream, originSeq, detail, file) => `${streamPath(stream)}: this machine had no record of signing this stream (origin shows seq ${originSeq}); ${detail} at ${file}`;
 
 export function allocateSeq(originSeq, above = 0, mark = null, at = 'the stream') {
+  if (typeof originSeq === 'bigint' && originSeq >= 0n) {
+    if (originSeq >= BigInt(Number.MAX_SAFE_INTEGER)) refuse(`${at} is at seq ${originSeq}, above the largest exact JavaScript seq; a higher repair seq cannot be allocated safely`);
+    originSeq = Number(originSeq);
+  }
   if (!isNonNegInt(originSeq)) refuse(`${at}: invalid origin sequence floor ${originSeq}`);
   if (!isNonNegInt(above)) refuse('--seq-above needs a nonnegative safe integer with room for the next sequence');
   if (mark !== null && !isNonNegInt(mark)) refuse(`${at}: invalid stream mark ${mark}`);
@@ -113,19 +137,23 @@ export function allocateSeq(originSeq, above = 0, mark = null, at = 'the stream'
   if (!Number.isSafeInteger(seq) || seq <= originSeq || seq <= above || (mark !== null && seq <= mark)) throw new Error(`${at}: allocated seq ${seq} is not above floors`);
   return seq;
 }
-export function verifyMarksWritable(keysDir, app, streams, { above = 0, signer = null } = {}) {
+export async function verifyMarksWritable(keysDir, app, streams, { above = 0, signer = null, write = true } = {}) {
   const keysRoot = resolveKeysDir(keysDir, signer);
   const check = (e, cur) => {
     const floorAbove = e.above ?? above, headSeq = e.headSeq !== undefined ? e.headSeq : e.originSeq;
-    if (e.unchanged === false || (e.unchanged === true && needsMarkAdvance(headSeq, floorAbove, cur))) allocateSeq(e.originSeq ?? headSeq ?? 0, floorAbove, cur, e.at ?? streamPath(e));
+    if (e.unchanged === false || (e.unchanged === true && needsMarkAdvance(headSeq, floorAbove, cur))) {
+      const seq = allocateSeq(e.originSeq ?? headSeq ?? 0, floorAbove, cur, e.at ?? streamPath(e));
+      e.validate?.(seq);
+    }
   };
   for (const stream of streams) check(stream, readMark(keysRoot, app, stream));
-  for (const stream of streams) withMarkLock(keysRoot, app, stream, (mark, root, current) => {
+  if (!write) return;
+  for (const stream of streams) await withMarkLock(keysRoot, app, stream, (mark, root, current) => {
     check(stream, current);
     writeDurable(mark, root, current !== null ? `${current}\n` : Buffer.alloc(PROBE_BYTES, 0x30), current === null);
   });
 }
-export function recordCurrentMark(keysDir, app, stream, headSeq, { authenticated = false } = {}) {
+export async function recordCurrentMark(keysDir, app, stream, headSeq, { authenticated = false } = {}) {
   if (!isNonNegInt(headSeq)) refuse(`${streamPath(stream)}: invalid head sequence ${headSeq}`);
   return withMarkLock(keysDir, app, stream, (mark, root, previous) => {
     if (previous !== null && headSeq < previous) return { current: false, mark: previous, notes: [] };
@@ -135,15 +163,13 @@ export function recordCurrentMark(keysDir, app, stream, headSeq, { authenticated
   });
 }
 export function reserveMark(keysDir, app, stream, { originSeq, above = 0, at = 'the stream', validate, onNotice }, onReserved) {
-  return withMarkLock(keysDir, app, stream, (mark, root, previous) => {
+  return withMarkLock(keysDir, app, stream, async (mark, root, previous) => {
     const seq = allocateSeq(originSeq, above, previous, at);
     validate?.(seq);
     writeDurable(mark, root, `${seq}\n`);
     const notes = previous !== null && originSeq < previous ? [behindMarkNotice(stream, originSeq, previous, seq)]
       : previous === null && originSeq > 0 ? [firstUseNotice(stream, originSeq, `publishing seq ${seq} and recording it`, mark.file)] : [];
     for (const notice of notes) onNotice?.(notice);
-    const value = onReserved?.(seq);
-    if (value && typeof value.then === 'function') throw new Error(`${at}: reserveMark callback must be synchronous`);
-    return { seq, previousMark: previous, notes, value };
+    return { seq, previousMark: previous, notes, value: await onReserved?.(seq) };
   });
 }

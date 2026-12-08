@@ -117,8 +117,8 @@ enum Keyboard {
 #[derive(Default)]
 pub(super) struct State {
     pub(super) status_bar: status_bar::State,
-    window: Option<Window>,
-    feature: Option<folding::Feature>,
+    pub(super) window: Option<Window>,
+    pub(super) feature: Option<folding::Feature>,
     pub(super) has_hinge: bool,
     /// The page's frame in the window as last fitted.
     frame: Option<[f32; 4]>,
@@ -171,6 +171,23 @@ impl<D: DataSource> Presenter<D> {
             bounds,
         });
         self.window.has_hinge |= self.window.feature.is_some();
+    }
+
+    /// Update display scale before [`Presenter::set_window`] lays out the page at the new window size.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn set_scale(&mut self, scale: f32) -> Option<String> {
+        if !scale.is_finite() || scale <= 0.0 {
+            return Some("display scale must be finite and positive".into());
+        }
+        #[cfg(target_os = "android")]
+        if self.text.borrow_mut().set_advance_density(scale) {
+            self.host.runner_mut().kernel_mut().remeasure_text();
+        }
+        self.brush.scale = scale;
+        self.dirty = true;
+        crate::desktop::surface(self.viewport, scale, self.pointer);
+        self.images.fit(self.viewport, scale);
+        self.host.set_display_scale(f64::from(scale))
     }
 
     /// The shell's window and its insets, whenever either changes: the page
@@ -323,7 +340,9 @@ impl<D: DataSource> Presenter<D> {
         let session_band = window_safe;
         let rose = keyboard > self.window.keyboard;
         let moved = self.window.keyboard != keyboard;
-        self.dirty |= self.window.frame != Some(frame) || moved || self.brush.bands != bands;
+        let bands_moved = self.brush.bands != bands;
+        let synced = self.window.owner_syncs;
+        self.dirty |= self.window.frame != Some(frame) || moved || bands_moved;
         self.brush.bands = bands;
         self.window.frame = Some(frame);
         // The size, the insets and the keyboard's overlap in one commit (LLP
@@ -355,6 +374,9 @@ impl<D: DataSource> Presenter<D> {
         if error.is_none() {
             self.window.keyboard = keyboard;
             self.did_accept_keyboard_overlap(keyboard);
+            if bands_moved && self.window.owner_syncs == synced {
+                self.sync_owners();
+            }
         }
         // The shell's bars take their room of the page as it is now placed.
         error = error.or(self.fit_bars());
@@ -527,7 +549,7 @@ impl<D: DataSource> Presenter<D> {
 
     /// Where the page's top left is in the window, points: (0, 0) where
     /// the shell told no window or the page covers it.
-    pub(super) fn page_origin(&self) -> (f32, f32) {
+    pub(crate) fn page_origin(&self) -> (f32, f32) {
         self.window
             .frame
             .map_or((0.0, 0.0), |frame| (frame[0], frame[1]))

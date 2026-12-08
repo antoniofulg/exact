@@ -256,3 +256,36 @@ impl NodeArena {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_runs_flatten_inline_children() {
+        let mut arena = NodeArena::new();
+        let p = arena.alloc(1, NodeType::Text).unwrap();
+        let r1 = arena.alloc(2, NodeType::Text).unwrap();
+        let r2 = arena.alloc(3, NodeType::Text).unwrap();
+        arena.set_children(p, vec![r1, r2]);
+        arena.set_parent(r1, Some(p));
+        arena.set_parent(r2, Some(p));
+        arena.set_prop(r1, PropId::Text, "Hello ".into());
+        arena.set_prop(r2, PropId::Text, "world".into());
+        arena.style_mut(r2).font_size = 20.0;
+        let mut runs = Vec::new();
+        arena.text_runs(p, &mut runs);
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0].text, "Hello ");
+        assert_eq!(runs[1].text, "world");
+        assert_eq!(runs[1].style.font_size, 20.0);
+        assert!(arena.is_inline_run(r1));
+        assert_eq!(arena.measure_owner(r2), p);
+        // An own `text` prop suppresses the children.
+        arena.set_prop(p, PropId::Text, "override".into());
+        let mut runs = Vec::new();
+        arena.text_runs(p, &mut runs);
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].text, "override");
+    }
+}

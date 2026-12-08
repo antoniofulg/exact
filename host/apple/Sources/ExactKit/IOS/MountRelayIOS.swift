@@ -96,7 +96,10 @@ package final class MountRelay: NSObject, UIGestureRecognizerDelegate {
     }
     @objc private func longPressed(_ g: UILongPressGestureRecognizer) { pressed?.openContext(g) }
     @objc private func doubleTapped(_ g: UITapGestureRecognizer) { doubled?.doubleClicked(g) }
-    func remove() { for g in [pointer, press, double] as [UIGestureRecognizer] { mount.removeGestureRecognizer(g) } }
+    func remove() {
+        pointer.releaseEarlyPresses()
+        for g in [pointer, press, double] as [UIGestureRecognizer] { mount.removeGestureRecognizer(g) }
+    }
 }
 
 extension NodeView {

@@ -118,6 +118,13 @@ impl Em<'_> {
                     Some(r) => format!("{r}.p()"),
                     None => continue,
                 },
+                Input::CurrentResource(i) if plan.resources[i].owner.is_none() => {
+                    format!("r_{i}.c()")
+                }
+                Input::CurrentResource(i) => match owned_resource(i) {
+                    Some(r) => format!("{r}.c()"),
+                    None => continue,
+                },
                 Input::PendingMutation(i) if plan.mutations[i].owner.is_none() => {
                     format!("[m_{i}.p(),m_{i}.e()]")
                 }

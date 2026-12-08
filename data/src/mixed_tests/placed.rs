@@ -523,3 +523,51 @@ fn mixed_inline_main_child_preserves_fetch_body_pull_in_ordered_set() {
         "Mixed must preserve fetch_body_pull across an inline Main child's ordered turn envelope"
     );
 }
+
+/// A worker child whose own work asks for keepalive.
+struct KeptAlive(Request);
+
+impl DataSource for KeptAlive {
+    fn placement(&self) -> Placement {
+        Placement::Worker
+    }
+    fn app_id(&self) -> &str {
+        "com.exact.test"
+    }
+    fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+        Ok(Value::Unit)
+    }
+    fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+        Ok(Answer::Later(self.0.clone()))
+    }
+}
+
+#[test]
+fn keepalive_on_a_worker_child_s_work_reaches_parse_refused_on_its_own_lane() {
+    let work = || Request::continuation::<TestWork>(1);
+    for (asked, why) in [
+        (
+            work().independent(4096).keepalive(),
+            "keepalive: only HTTP takes keepalive",
+        ),
+        (
+            work().timeout(5_000).keepalive(),
+            "only HTTP takes a timeout",
+        ),
+    ] {
+        let ordered = asked.is_ordered();
+        let mut mixed =
+            Mixed::new(KeptAlive(asked), Source::new("rust"), &["kept"], &["rust"]).unwrap();
+        let mut store = Store::new("secret.keep rust", []);
+        let target = exact_runner::Target::Resource(0);
+        let turn = token(mixed.answer_for(target, &mut store, "kept", &[]).unwrap());
+        let outcome = run(mixed.dispatch(turn, &store));
+        let Answer::Later(crossed) = envelope::apply(outcome, &mut store, &mut Vec::new()).unwrap()
+        else {
+            panic!("a request for the host to refuse");
+        };
+        let refusal = crossed.timeout_refusal().or(crossed.keepalive_refusal());
+        assert_eq!(refusal, Some(why));
+        assert_eq!(crossed.is_ordered(), ordered, "{why}");
+    }
+}

@@ -40,22 +40,20 @@ impl ModuleInstance {
 
 impl<D: DataSource> Runner<D> {
     pub(super) fn match_failed_requests(&mut self) {
-        let mut failed: Vec<_> = self
-            .pending
-            .iter()
-            .filter_map(|p| Some((p.ticket, p.module.as_ref()?.failure()?.to_owned())))
-            .collect();
+        let mut failed: Vec<_> = if self.pending.has_failed_module() {
+            self.pending
+                .iter()
+                .filter_map(|p| Some((p.ticket, p.module.as_ref()?.failure()?.to_owned())))
+                .collect()
+        } else {
+            Vec::new()
+        };
         failed.extend(self.failed_module_work());
         failed.extend(self.failed_tool_tickets());
         self.discard_failed_tools();
         failed.extend(self.failed_background());
         for (ticket, message) in failed {
-            if let Some(token) = self
-                .pending
-                .iter()
-                .find(|p| p.ticket == ticket)
-                .and_then(|p| p.continuation)
-            {
+            if let Some(token) = self.pending.get(ticket).and_then(|p| p.continuation) {
                 self.data.discard(token);
             }
             self.fail_mapper_turn(ticket, &message);
@@ -72,10 +70,10 @@ impl<D: DataSource> Runner<D> {
         message: String,
     ) -> Result<Option<CommitReceipt>, RunnerError> {
         self.explicit_aborts.push(ticket);
-        if let Some(p) = self.pending.iter().find(|p| p.ticket == ticket) {
+        if let Some(target) = self.pending.get(ticket).map(|p| p.target) {
             return self.release_failed_as_asked(
                 ticket,
-                p.target,
+                target,
                 crate::failure::Failure::error(message),
             );
         }

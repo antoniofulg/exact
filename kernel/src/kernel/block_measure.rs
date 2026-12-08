@@ -505,8 +505,7 @@ impl Kernel {
             .arena
             .slot_of(view)
             .ok_or(LayoutError::UnknownView(view))?;
-        let lengths = [block.width.length(), block.height.length()];
-        if !lengths.iter().all(|l| l.is_finite() && *l >= 0.0) {
+        if !block.width.valid() || !block.height.valid() {
             return Err(LayoutError::InvalidOffer.into());
         }
         // A candidate's block is refused where its host's would be, before the copy, which holds no content region
@@ -672,6 +671,70 @@ impl Kernel {
             margin: [l.margin.top, l.margin.right, l.margin.bottom, l.margin.left],
         })
     }
+
+    /// Swap in a private copy of the arena and layout tree so a host probe can
+    /// re-lay out candidate host blocks and paint against them without mutating
+    /// committed state. Pair with [`Kernel::exit_trial`].
+    pub fn enter_trial(&mut self) -> Result<TrialState, KernelError> {
+        let Some(tree) = self.layout.as_deref().and_then(LayoutMirror::tree_ref) else {
+            return Err(LayoutError::HostBlock("not laid out yet").into());
+        };
+        let (arena, trial) = (self.arena.trial_copy(), tree.clone());
+        Ok(TrialState {
+            arena: std::mem::replace(&mut self.arena, arena),
+            layout: self.layout.replace(Box::new(trial)),
+            region: self.region.take(),
+        })
+    }
+
+    /// Apply `block` to `view` inside an active trial ([`Kernel::enter_trial`])
+    /// and lay out `view`'s subtree in its effective block so children reflect
+    /// the new containing block before the probe reads their frames.
+    pub fn apply_trial_block(
+        &mut self,
+        view: ViewId,
+        block: Option<HostBlock>,
+    ) -> Result<(), KernelError> {
+        let slot = self
+            .arena
+            .slot_of(view)
+            .ok_or(LayoutError::UnknownView(view))?;
+        if !self.arena.blocks.holds(slot) {
+            return Err(
+                LayoutError::HostBlock("only a block's root is measured in a block").into(),
+            );
+        }
+        if let Some(b) = block {
+            self.check_host_block(slot, b)?;
+        }
+        let Some(node) = self.arena.taffy(slot) else {
+            return Err(LayoutError::HostBlock("not laid out yet").into());
+        };
+        let before = self.arena.blocks.get(slot);
+        self.arena.blocks.set(slot, block);
+        self.block_changed(slot, before);
+        if let Some(effective) = self.arena.blocks.get(slot) {
+            self.measure_trial(slot, node, effective)?;
+        }
+        Ok(())
+    }
+
+    /// Restore the kernel state saved by [`Kernel::enter_trial`] and advance
+    /// text revisions spent by the trial.
+    pub fn exit_trial(&mut self, saved: TrialState) {
+        let trial = std::mem::replace(&mut self.arena, saved.arena);
+        self.layout = saved.layout;
+        self.region = saved.region;
+        self.arena.spend_text_revisions(&trial);
+    }
+}
+
+/// Saved kernel state held while a host probe runs against a trial layout copy
+/// ([`Kernel::enter_trial`], [`Kernel::exit_trial`]).
+pub struct TrialState {
+    arena: crate::arena::NodeArena,
+    layout: Option<Box<dyn LayoutMirror>>,
+    region: Option<crate::region::RegionState>,
 }
 
 /// One candidate of a fitted owner's value, as its host would give its allocation (LLP 1123 D7, "The candidates").

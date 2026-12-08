@@ -688,9 +688,10 @@ final class ReplacementHoldTests: XCTestCase {
     /// A remote's or a controller's button is a press with no touch
     /// (`UIPressesEvent`; tvOS's Select). It holds a replacement until it
     /// ends, heard at the app's window and, in an embedder's window, by the
-    /// session view's recognizer.
+    /// window's recognizer.
     func testAButtonPressWithNoTouchHoldsAReplacement() throws {
-        let recognizers = session.presenter.viewport.gestureRecognizers ?? []
+        let recognizers = (session.presenter.viewport.window?.gestureRecognizers ?? []).filter { $0 is ReplacementContact }
+        XCTAssertEqual(recognizers.count, 1, "the embedder's window has one")
         for (embedded, plan, shows) in [(false, try after(), "after"), (true, try fixturePlan("REPLACEMENT_HOLD"), "before")] {
             let press = Press(), event = Presses()
             event.all = [press]

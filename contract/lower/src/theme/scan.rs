@@ -318,7 +318,10 @@ fn prepared(
     let canonical_type = crate::controls::canonical_type_attrs(tag, expanded);
     let expanded = canonical_type.as_deref().unwrap_or(expanded);
     crate::controls::check_search_results_placement(tag, parent, expanded).ok()?;
-    let control = crate::controls::control(tag, expanded, native_button).ok()?;
+    let empty_spans = std::collections::BTreeSet::new();
+    let empty_styles = std::collections::BTreeMap::new();
+    let branches = crate::controls::ClassBranches::new(&[], &empty_spans, &empty_styles);
+    let control = crate::controls::control(tag, expanded, native_button, &branches).ok()?;
     crate::media::check_session(tag, expanded).ok()?;
     crate::media::audio_rows(tag, expanded, span).ok()?;
     let next_menu_parent = crate::menu_rows::Parent::of_children(

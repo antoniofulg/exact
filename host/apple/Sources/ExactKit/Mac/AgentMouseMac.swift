@@ -10,6 +10,12 @@
 import AppKit
 
 extension Agent {
+    /// Parse finite `[x, y]` local `at` coordinates from a tap request.
+    static func pointAt(_ req: [String: Any]) -> CGPoint? {
+        guard let raw = req["at"] as? [Double], raw.count == 2, raw.allSatisfy(\.isFinite) else { return nil }
+        return CGPoint(x: raw[0], y: raw[1])
+    }
+
     /// Agent coordinates are relative to the page viewport, including a node
     /// shown in a popover or sheet. AppKit takes points in the receiving window.
     func pointerPoint(_ point: CGPoint, in window: NSWindow) -> NSPoint {

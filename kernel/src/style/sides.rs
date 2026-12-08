@@ -389,9 +389,11 @@ impl Dimension {
 /// `width` and `height` name no edge.
 pub fn reads_edge(text: &str) -> bool {
     use super::calc::{Family, SegmentRead};
-    use super::env::{Edge, Region, SegmentVar, ENV_NAMES};
+    use super::env::{Edge, KeyboardInsetVar, Region, SegmentVar, ENV_NAMES};
     use cssparser::{ParseError, Parser, Token};
     let segment_edge = |var: SegmentVar| !matches!(var, SegmentVar::Width | SegmentVar::Height);
+    let keyboard_edge =
+        |var: KeyboardInsetVar| !matches!(var, KeyboardInsetVar::Width | KeyboardInsetVar::Height);
     let named = |function: &str, name: &str| match function {
         "env" => {
             name.strip_prefix(ENV_NAMES[0].0)
@@ -401,6 +403,7 @@ pub fn reads_edge(text: &str) -> bool {
                 || (name.strip_prefix(ENV_NAMES[1].0))
                     .and_then(SegmentVar::from_name)
                     .is_some_and(segment_edge)
+                || KeyboardInsetVar::from_name(name).is_some_and(keyboard_edge)
         }
         _ => {
             Family::observed(name).is_some_and(|(_, _, side)| !side.logical())
@@ -458,6 +461,8 @@ mod tests {
             "calc(env(safe-area-inset-right) + 8px)",
             "env(-exact-layout-margins-inset-left)",
             "env(viewport-segment-left 1 0)",
+            "env(keyboard-inset-left)",
+            "calc(env(keyboard-inset-right) + 8px)",
             "var(--exact-viewport-segment-left-1-0, 4px)",
             "max(8px, var(--exact-keyboard-inset-bottom))",
             "var(--exact-window-safe-area-inset-right)",
@@ -469,6 +474,8 @@ mod tests {
             "8px",
             "calc(50% - 4px)",
             "env(titlebar-area-width, 8px)",
+            "env(keyboard-inset-width)",
+            "env(keyboard-inset-height, 0px)",
             "env(viewport-segment-width 0 0)",
             "var(--exact-viewport-segment-height-0-0)",
             "var(--exact-bar-inset-start)",

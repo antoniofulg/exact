@@ -46,7 +46,9 @@ pub(crate) use handles::{calc_handle_in, calc_has_percent, resolve_calc, tree_ha
 pub mod env;
 pub mod targets;
 pub use env::link as link_segments;
-pub use env::{uses_env, Edge, Env, EnvRefusal, Rect, Region, SegmentVar, TitleBarVar};
+pub use env::{
+    uses_env, Edge, Env, EnvRefusal, KeyboardInsetVar, Rect, Region, SegmentVar, TitleBarVar,
+};
 /// Link the wide colour forms (`lab()`, `lch()`, `oklab()`, `oklch()`,
 /// `color()`) into every colour row's grammar: native hosts and the compiler
 /// at start, a web artifact by use (LLP 1047 D2, LLP 1056 §8.2).
@@ -1431,7 +1433,7 @@ pub(crate) fn style_in_block(
     table::apply(arena, slot, &mut s);
     // After the mirror and a table's padding: a reservation is physical
     let reserved = crate::kernel::block::reservation::lay_out(arena, slot, &style, &env, &mut s);
-    crate::kernel::bar::lay_out(arena, slot, reserved, &mut s);
+    crate::kernel::bar::lay_out(arena, slot, &style, &env, reserved, &mut s);
     crate::kernel::ignore::lay_out(arena, slot, &mut s);
     crate::kernel::apply_block(arena, slot, block, &mut s);
     fixed::apply(arena, slot, block, &mut s);

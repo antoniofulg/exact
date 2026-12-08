@@ -317,12 +317,14 @@ impl Parser {
                     .into(),
             span,
         })?;
+        let literal_delay = is_literal_delay(&timer.0);
         Ok(Task {
             name,
             kind,
             gate,
             key,
             timer,
+            literal_delay,
             options,
             span,
         })
@@ -426,6 +428,28 @@ impl Parser {
             ty = TypeExpr::List(Box::new(ty), span);
         }
         Ok((ty, depth))
+    }
+}
+
+/// Whether a task's delay expression is written as a literal (numbers, signed
+/// numbers, strings, templates without holes, booleans, `none`, lists, `some`,
+/// and record constructors of literals).
+fn is_literal_delay(e: &Expr) -> bool {
+    let named = |a: &Expr| matches!(a, Expr::NamedArg(_, v, _) if is_literal_delay(v));
+    match e {
+        Expr::Number(..) | Expr::Str(..) | Expr::Bool(..) | Expr::None(_) => true,
+        Expr::Unary(UnOp::Neg, x, _) => matches!(&**x, Expr::Number(..)),
+        Expr::Template(parts, _) => parts.iter().all(|p| matches!(p, TemplatePart::Text(_))),
+        Expr::List(xs, _) => xs.iter().all(is_literal_delay),
+        Expr::Some(x, _) => is_literal_delay(x),
+        Expr::Call(_, args, _) => match args.as_slice() {
+            [first, rest @ ..] if named(first) => rest.iter().all(named),
+            [base @ Expr::Call(..), rest @ ..] if !rest.is_empty() => {
+                is_literal_delay(base) && rest.iter().all(named)
+            }
+            _ => false,
+        },
+        _ => false,
     }
 }
 

@@ -240,6 +240,8 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
     /// moves its location, and is a new detail all the same (`show`).
     var rule: StackSplit?
     var topLocation: String?
+    /// D15 properties Exact currently owns on `controller` (`SplitControlsIOS.swift`).
+    var controls = SplitControlsState()
     /// The latest requested stack, root first, reapplied when the move settles.
     private var stack: [RouteController] = []
     /// What `changed` last reported.
@@ -731,7 +733,7 @@ final class SplitIOS: NSObject, UISplitViewControllerDelegate {
             let within = !current.isEmpty && !projected.isEmpty
                 && NavigationRules.isPushOrPop(from: current.map(ObjectIdentifier.init), to: projected.map(ObjectIdentifier.init))
             #if os(iOS)
-            let choosingResult = detail.topViewController is HeaderSearchResults && next.count > 1
+            let choosingResult = detail.topViewController is HeaderSearchResults && next.first is HeaderSearchResults && next.count > 1
             #else
             let choosingResult = false
             #endif

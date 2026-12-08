@@ -242,8 +242,8 @@ fn the_sheet_choices_take_their_words() {
         ),
         (
             "navigationSizing",
-            &["page", "form", "automatic"],
-            &["fitted", "full", ""],
+            &["page", "form", "automatic", "fitted"],
+            &["full", ""],
         ),
     ] {
         for value in good {
@@ -260,6 +260,51 @@ fn the_sheet_choices_take_their_words() {
             );
         }
     }
+}
+
+/// `navigationSizing="fitted"` refuses explicit `navigationDetent` stops and defaults its sole
+/// height to `fit-content` for initial/selected/undimmed checks (LLP 1123 D7).
+#[test]
+fn fitted_sizing_refuses_explicit_detents_and_accepts_fit_content_selection() {
+    let compile = |route: &str| contract::compile(&sheet(route, ""));
+    compile("navigationSizing=\"fitted\"").unwrap();
+    compile("navigationSizing=\"fitted\" navigationDetent=\"\"").unwrap();
+    compile("navigationSizing=\"fitted\" navigationUndimmedDetent=\"fit-content\"").unwrap();
+    for bad in [
+        "navigationSizing=\"fitted\" navigationDetent=\"large\"",
+        "navigationSizing=\"fitted\" navigationDetent=\"fit-content\"",
+        "navigationSizing=\"fitted\" navigationDetent=\"medium large\"",
+        "navigationSizing=\"fitted\" navigationDetent=(detents)",
+    ] {
+        let error = compile(bad).unwrap_err().to_string();
+        assert!(
+            error.contains("lower-attr-value")
+                && error.contains("refuses explicit `navigationDetent`"),
+            "{bad}: {error}"
+        );
+    }
+    let bad_initial = compile("navigationSizing=\"fitted\" navigationInitialDetent=\"large\"")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        bad_initial
+            .contains("`fit-content` alone, as the sheet says `navigationSizing=\"fitted\"`"),
+        "{bad_initial}"
+    );
+    // Conditional sizing paired with an unconditional non-empty detent is refused, while a paired conditional detent builds
+    let dynamic_pair = |attrs: &str| {
+        contract::compile(&format!(
+            "component App\n  state fit = false\n  view\n    column navigationKey=\"a\" navigationPresentation=\"modal\" {attrs}\n"
+        ))
+    };
+    assert!(dynamic_pair(
+        "navigationSizing=(fit ? \"fitted\" : \"page\") navigationDetent=\"medium\""
+    )
+    .is_err());
+    dynamic_pair(
+        "navigationSizing=(fit ? \"fitted\" : \"page\") navigationDetent=(fit ? \"\" : \"medium large\")",
+    )
+    .unwrap();
 }
 
 /// An undimmed detent is one of the sheet's heights, on a route (LLP 1123 D7).

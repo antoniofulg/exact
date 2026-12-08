@@ -1,5 +1,6 @@
 //! A field's caret and selection use the same visual lines as its text.
 use super::{field::PaintedField, Rect4, Shape};
+use exact_kernel::NodeRef;
 use exact_runner::FieldSelection;
 use std::ops::Range;
 use tiny_skia::Transform;
@@ -88,5 +89,17 @@ impl super::Painter {
         for part in super::border::border_fills(outer, [2.0; 4], [accent; 4]) {
             self.backend.fill_border(&part, ts);
         }
+    }
+
+    /// A focused field's ring in its accent over `edge`, or just outside it
+    /// where one of the field's looks colours a border, as the web draws its
+    /// outline outside the border: that colour then shows, and the ring
+    /// stays put as the look comes and goes.
+    pub(super) fn look_ring(&mut self, node: &NodeRef<'_>, edge: &Shape, ts: Transform) {
+        let colours = exact_kernel::style::sides::FAMILIES[4];
+        let outside = (node.looks().iter())
+            .any(|(_, l)| colours.iter().any(|id| l.mask.union(l.written).has(*id)));
+        let edge = if outside { edge.inset(-2.0) } else { *edge };
+        self.field_ring(&edge, super::control::ring(node, self.dark), ts);
     }
 }

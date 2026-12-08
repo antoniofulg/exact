@@ -186,6 +186,20 @@ fn fixture_documents_keep_not_found_status() {
 
 #[test]
 fn render_refuses_a_fault_table_with_hold_source() {
+    const CHILD: &str = "EXACT_RENDER_HOLD_ENV_CHILD";
+    let with_faults = |addr, path, raw: &[u8]| {
+        let e = exact_data::envelope::base64(raw);
+        fetch(addr, &format!("GET {path}?agent=1&failFetch=1 HTTP/1.1\r\nHost: localhost\r\nX-Exact-Faults: {e}\r\n\r\n"))
+    };
+    if std::env::var_os(CHILD).is_some() {
+        let s = start("hold-source-env", 1, 8, 300);
+        let (st, _, b) = get(s.addr, "/post/cache-probe");
+        assert!(st == 200 && b.contains("Read 1"), "{st}: {b}");
+        let ans = br#"post	-	-	0	1	{"source":true,"answer":{"title":"FromHeader"}}	0"#;
+        let (st, _, hb) = with_faults(s.addr, "/live/7", ans);
+        assert!(st == 200 && hb.contains("FromHeader"), "{st}: {hb}");
+        return;
+    }
     let served = start("hold-source-render", 1, 8, 120);
     let table = "posts\t-\t-\t0\t1\t{\"holdSource\":true}\t0";
     let encoded = exact_data::envelope::base64(table.as_bytes());
@@ -198,4 +212,15 @@ fn render_refuses_a_fault_table_with_hold_source() {
     assert_eq!(status, 400);
     assert_eq!(header(&headers, "cache-control"), Some("no-store"));
     assert_eq!(body, "hold source is unavailable in a render\n");
+    let raw = b"posts\t-\t-\t0\t0\t{\"holdSource\":true}\t0";
+    let (st, h, b) = with_faults(served.addr, "/", raw);
+    assert!(st == 400 && header(&h, "cache-control") == Some("no-store") && b == body);
+    let t = "serve::crawl::render_refuses_a_fault_table_with_hold_source";
+    for spec in ["post\t-\t-\t0\t1\t{\"holdSource\":true}\t0", "post\t0"] {
+        let mut c = std::process::Command::new(std::env::current_exe().unwrap());
+        c.args(["--exact", t]).env(CHILD, "1");
+        c.env("EXACT_AGENT", "1")
+            .env("EXACT_AGENT_FAIL_FETCH", spec);
+        assert!(c.status().unwrap().success(), "{spec}");
+    }
 }

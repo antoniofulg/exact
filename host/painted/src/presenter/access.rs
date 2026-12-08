@@ -294,6 +294,7 @@ struct Key {
     scroll: Vec<(ViewId, i32, i32)>,
     page: (i32, i32),
     surface: Option<(u32, u32)>,
+    alerts: Vec<u32>,
     bars: u32,
     frame: [i32; 4],
     menu: Option<(ViewId, u32)>,
@@ -891,6 +892,7 @@ impl<D: DataSource> Presenter<D> {
                 .collect(),
             page: (ten(self.page.0), ten(self.page.1)),
             surface,
+            alerts: self.alerts.iter().map(|a| a.serial).collect(),
             bars,
             frame: self.chrome().frame.map(ten),
             menu: (self.menu).map(|id| (id, self.menu_scroll.to_bits())),
@@ -913,9 +915,30 @@ impl<D: DataSource> Presenter<D> {
             limits: self.collection_scroll_limits(),
             top: Vec::new(),
         };
-        // A select list can be in front of a painted modal box.
-        if self.shape_surface_open() {
+        if self.surface_tree() {
             let serial = self.access_surface(&mut b);
+            if self.boxes_join_surface_tree() {
+                let alerts = self.surface_access_alerts();
+                if !alerts.is_empty() {
+                    let origin = self.access_origin();
+                    b.origin = (frame[0] - origin.0, frame[1] - origin.1);
+                    let all_alerts = self.alert_roots();
+                    let scope = Scope {
+                        parent: 0,
+                        hash: None,
+                        shift: (0., 0.),
+                        clip: (0., 0., self.viewport.0, self.viewport.1),
+                        inside: false,
+                        disabled: false,
+                        live: 0,
+                    };
+                    for top in alerts {
+                        b.top = all_alerts.iter().copied().filter(|&id| id != top).collect();
+                        self.access_walk(&mut b, top, scope);
+                    }
+                    self.access_sets(&mut b.out);
+                }
+            }
             return (b.out, serial, (0, String::new()));
         }
         // A modal box is the whole tree; under a popover the page is live.
@@ -935,6 +958,7 @@ impl<D: DataSource> Presenter<D> {
                 },
             );
             self.access_menu(&mut b);
+            self.access_manual_select(&mut b);
             self.access_sets(&mut b.out);
             return (b.out, 0, (0, String::new()));
         }
@@ -985,6 +1009,7 @@ impl<D: DataSource> Presenter<D> {
         }
         self.access_bottom(&mut b);
         self.access_menu(&mut b);
+        self.access_manual_select(&mut b);
         self.access_sets(&mut b.out);
         (b.out, 0, pane)
     }
@@ -1244,7 +1269,8 @@ impl<D: DataSource> Presenter<D> {
 
     /// A service acts on node `id` of the tree last told ([`act`]):
     /// whether anything took it. A press is the presenter's own, at the
-    /// node's middle, as the agent's `tap` is; a held press opens the
+    /// node's middle, as the agent's `tap` is, with `detail` 0, `pointerType`
+    /// `""`, and `(0, 0)` (LLP 1021 D2); a held press opens the
     /// node's context menu, as a finger held on it does; a scroller scrolls
     /// by what it shows, less a little kept in view; a range steps, or is
     /// set to `value`, and a drawn slider or spin button steps by its
@@ -1271,7 +1297,7 @@ impl<D: DataSource> Presenter<D> {
                 self.access_menu_scroll(action == act::FORWARD)
             }
             (act::CLICK, _) if node.flags & flag::CLICK != 0 && live(self) => {
-                let done = self.tap(node.view);
+                let done = self.tap_as(node.view, None, false);
                 if let Err(e) = &done {
                     self.host.log(format!("accessibility: press: {e}"));
                 }

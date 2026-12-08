@@ -438,6 +438,9 @@ impl<D: DataSource> Presenter<D> {
         self.host
             .motion_due_ms()
             .is_some_and(|due| due <= self.host.now())
+            || self
+                .lowered_svg_hover_due_ms()
+                .is_some_and(|due| due <= self.live_time().unwrap_or_else(|| self.host.now()))
             || self.host.canvas_wants_frame()
             || self.wants_frames()
             || self.arrange_edge().is_some()

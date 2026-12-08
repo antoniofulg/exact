@@ -7,6 +7,12 @@ pub struct RouterChange {
     pub top: u64,
     /// Its canonical location.
     pub url: String,
+    /// Whether an external entry at `url` (a push's tap, a universal link)
+    /// keeps it: the route table's `external=` policy admits it, neither
+    /// redirected nor refused (LLP 1038 D8). A host decides from this, with
+    /// the change it presented and where its tap goes, whether a push's tap
+    /// would open the visit on screen (LLP 1133.004 §9 P5).
+    pub external: bool,
     /// Its fragment, `""` when it has none (LLP 1153 D5).
     pub fragment: String,
     /// Whether the host scrolls to that fragment once the route's content

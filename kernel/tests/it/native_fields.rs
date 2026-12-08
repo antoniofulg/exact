@@ -1021,3 +1021,354 @@ fn a_native_field_in_a_grouped_row_asks_for_the_cells_field() {
         );
     }
 }
+
+/// LLP 1069.011.001 D8 (#3641): per-size `env.field_fonts` govern single-line
+/// native text inputs (`font-size`, `em` resolution, `FieldChromeRequest.control_size`),
+/// ignore `textarea`, yield to authored `font-size`, override an implied (unwritten)
+/// `font-size` such as a grouped row's body font, and restore cleanly on clear.
+#[test]
+fn field_fonts_size_single_line_fields_not_textareas_and_invalidate_on_change() {
+    use exact_kernel::{ButtonFonts, ControlSize, StyleMask};
+    let (mut k, state) = tree(chrome());
+    let mut e = env(13.0);
+    let sized = |px| ControlFont {
+        family: "Platform 7".into(),
+        family_id: 7,
+        size: px,
+        weight: 400,
+        style: FontStyle::Normal,
+    };
+    e.field_fonts = Some(ButtonFonts {
+        mini: Some(sized(9.0)),
+        small: Some(sized(11.0)),
+        medium: Some(sized(13.0)),
+        large: Some(sized(14.0)),
+    });
+    assert!(k.set_env(e.clone()).unwrap());
+    // Set `padding-left: 1em` on the single-line input (id 2) so `em` resolution is exercised.
+    patch(&mut k, 2, &[(StyleId::PaddingLeft, "1em")]);
+    patch(&mut k, 5, &[(StyleId::ControlSize, "small")]);
+    layout(&mut k);
+
+    let cases = [
+        ("mini", ControlSize::Mini, 9.0),
+        ("small", ControlSize::Small, 11.0),
+        ("medium", ControlSize::Medium, 13.0),
+        ("large", ControlSize::Large, 14.0),
+    ];
+    for (name, expected_size, expected_px) in cases {
+        state.borrow_mut().1.clear();
+        let mut p = StyleProps::default();
+        p.set_dynamic(StyleId::ControlSize, &StyleValue::Text(name.into()))
+            .unwrap();
+        p.written.set(StyleId::ControlSize);
+        let receipt = k
+            .apply(
+                0,
+                0,
+                &[Op::SetStyle {
+                    id: 2,
+                    patch: Box::new(p),
+                }],
+            )
+            .unwrap();
+        assert!(receipt.layout_invalidated, "{name}");
+        layout(&mut k);
+        let input = k.node(2).unwrap();
+        assert_eq!(input.text_style().font_size, expected_px, "{name}");
+        assert_eq!(
+            input.style.padding_left,
+            exact_kernel::Dimension::Points(expected_px),
+            "{name}: 1em resolves against field_fonts"
+        );
+        let req = state
+            .borrow()
+            .1
+            .iter()
+            .find(|r| r.kind == FieldKind::Field)
+            .cloned()
+            .expect("single-line field chrome request");
+        assert_eq!(req.control_size, expected_size, "{name}");
+        assert_eq!(req.font.size, expected_px, "{name}");
+        // Textarea ignores ControlSize and always sends Medium with its own font (`13 + 2`).
+        let area_req = state
+            .borrow()
+            .1
+            .iter()
+            .find(|r| r.kind == FieldKind::Textarea)
+            .cloned()
+            .expect("textarea chrome request");
+        assert_eq!(area_req.control_size, ControlSize::Medium, "{name}");
+        assert_eq!(area_req.font.size, 15.0, "{name}");
+    }
+
+    // Implied (unwritten) font-size (grouped list row) yields to authored ControlSize,
+    // while authored font-size wins over ControlSize.
+    let mut small = StyleProps::default();
+    small
+        .set_dynamic(StyleId::ControlSize, &StyleValue::Text("small".into()))
+        .unwrap();
+    small.written.set(StyleId::ControlSize);
+    small
+        .set_dynamic(StyleId::FontSize, &StyleValue::Number(17.0))
+        .unwrap();
+    k.apply(
+        0,
+        0,
+        &[Op::SetStyle {
+            id: 2,
+            patch: Box::new(small),
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    assert_eq!(k.node(2).unwrap().text_style().font_size, 11.0);
+    assert_eq!(
+        k.node(2).unwrap().style.padding_left,
+        exact_kernel::Dimension::Points(11.0)
+    );
+
+    let mut authored = StyleProps::default();
+    authored
+        .set_dynamic(StyleId::FontSize, &StyleValue::Number(20.0))
+        .unwrap();
+    authored.written.set(StyleId::FontSize);
+    k.apply(
+        0,
+        0,
+        &[Op::SetStyle {
+            id: 2,
+            patch: Box::new(authored),
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    assert_eq!(k.node(2).unwrap().text_style().font_size, 20.0);
+
+    // Clearing authored FontSize and ControlSize restores medium (13pt).
+    k.apply(
+        0,
+        0,
+        &[Op::ClearStyle {
+            id: 2,
+            mask: StyleMask::of(StyleId::FontSize).union(StyleMask::of(StyleId::ControlSize)),
+            written: false,
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    assert_eq!(k.node(2).unwrap().text_style().font_size, 13.0);
+    assert_eq!(
+        k.node(2).unwrap().style.padding_left,
+        exact_kernel::Dimension::Points(13.0)
+    );
+
+    // An unsized single-line input uses `ControlTextStyles::field` even when
+    // `env.field_fonts.medium` carries a different size; applying `medium`
+    // switches to `field_fonts.medium` and clearing restores `ControlTextStyles::field`.
+    let mut updated = e.clone();
+    updated.control_text_styles = env(28.0).control_text_styles;
+    assert!(k.set_env(updated).unwrap());
+    layout(&mut k);
+    assert_eq!(k.node(2).unwrap().text_style().font_size, 28.0);
+    assert_eq!(
+        k.node(2).unwrap().style.padding_left,
+        exact_kernel::Dimension::Points(28.0)
+    );
+    assert_eq!(k.node(5).unwrap().text_style().font_size, 30.0);
+    let mut medium = StyleProps::default();
+    medium
+        .set_dynamic(StyleId::ControlSize, &StyleValue::Text("medium".into()))
+        .unwrap();
+    medium.written.set(StyleId::ControlSize);
+    k.apply(
+        0,
+        0,
+        &[Op::SetStyle {
+            id: 2,
+            patch: Box::new(medium),
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    assert_eq!(k.node(2).unwrap().text_style().font_size, 13.0);
+    assert_eq!(
+        k.node(2).unwrap().style.padding_left,
+        exact_kernel::Dimension::Points(13.0)
+    );
+    k.apply(
+        0,
+        0,
+        &[Op::ClearStyle {
+            id: 2,
+            mask: StyleMask::of(StyleId::ControlSize),
+            written: false,
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    assert_eq!(k.node(2).unwrap().text_style().font_size, 28.0);
+    assert_eq!(
+        k.node(2).unwrap().style.padding_left,
+        exact_kernel::Dimension::Points(28.0)
+    );
+
+    // Non-finite field_fonts entries are refused by set_env.
+    let mut bad = e;
+    bad.field_fonts.as_mut().unwrap().mini = Some(sized(f32::NAN));
+    assert!(k.set_env(bad).is_err());
+}
+
+/// Descendants of a native control whose authored `-exact-control-size`
+/// overrides an implied (unwritten) `font-size` inherit the control's sized
+/// font across `computed_source`, `computed_style`, `text_style`,
+/// `inherited_source`, `text_style_source`, and `button_face_style`.
+#[test]
+fn control_size_implied_font_override_propagates_to_descendants() {
+    use exact_kernel::{ButtonFonts, StyleMask};
+    let mut k = Kernel::with_monospace();
+    let mut e = env(13.0);
+    let sized = |px| ControlFont {
+        family: "Platform 7".into(),
+        family_id: 7,
+        size: px,
+        weight: 400,
+        style: FontStyle::Normal,
+    };
+    e.button_fonts = Some(ButtonFonts {
+        mini: Some(sized(9.0)),
+        small: Some(sized(11.0)),
+        medium: Some(sized(13.0)),
+        large: Some(sized(17.0)),
+    });
+    k.set_env(e).unwrap();
+
+    // Native button (id 2) with child text (id 3) and relative-sized child (id 4).
+    let mut implied_and_mini = StyleProps::default();
+    implied_and_mini
+        .set_dynamic(StyleId::FontSize, &StyleValue::Number(13.0))
+        .unwrap();
+    implied_and_mini
+        .set_dynamic(StyleId::ControlSize, &StyleValue::Text("mini".into()))
+        .unwrap();
+    // Only ControlSize is authored; FontSize is compiler-implied (unwritten),
+    // as on a grouped-list destructive button inside a section.
+    implied_and_mini.written.set(StyleId::ControlSize);
+
+    let mut em_child = StyleProps::default();
+    em_child
+        .set_dynamic(StyleId::PaddingLeft, &StyleValue::Text("1em".into()))
+        .unwrap();
+    em_child.written.set(StyleId::PaddingLeft);
+
+    k.apply(
+        0,
+        0,
+        &[
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            Op::CreateView {
+                id: 2,
+                node_type: NodeType::Control,
+            },
+            prop(2, PropId::Type, "button"),
+            Op::SetStyle {
+                id: 2,
+                patch: Box::new(implied_and_mini),
+            },
+            Op::CreateView {
+                id: 3,
+                node_type: NodeType::Text,
+            },
+            prop(3, PropId::Text, "Delete"),
+            Op::CreateView {
+                id: 4,
+                node_type: NodeType::View,
+            },
+            Op::SetStyle {
+                id: 4,
+                patch: Box::new(em_child),
+            },
+            Op::SetChildren {
+                id: 2,
+                children: vec![3, 4],
+            },
+            Op::SetChildren {
+                id: 1,
+                children: vec![2],
+            },
+            Op::AttachRoot { id: 1 },
+        ],
+    )
+    .unwrap();
+    layout(&mut k);
+
+    let arena = k.arena();
+    let button_slot = arena.slot_of(2).unwrap();
+    let text_slot = arena.slot_of(3).unwrap();
+    assert_eq!(
+        arena
+            .computed_source(button_slot, StyleId::FontSize)
+            .font_size,
+        9.0
+    );
+    assert_eq!(
+        arena
+            .computed_source(text_slot, StyleId::FontSize)
+            .font_size,
+        9.0
+    );
+    assert_eq!(
+        arena
+            .computed_style(text_slot, StyleMask::of(StyleId::FontSize))
+            .font_size,
+        9.0
+    );
+    assert_eq!(arena.text_style(text_slot).font_size, 9.0);
+    assert_eq!(arena.inherited_source(button_slot, StyleId::FontSize), None);
+    assert_eq!(arena.inherited_source(text_slot, StyleId::FontSize), None);
+    assert_eq!(arena.text_style_source(text_slot, StyleId::FontSize), None);
+    assert_eq!(
+        k.node(4).unwrap().style.padding_left,
+        exact_kernel::Dimension::Points(9.0),
+        "child 1em agrees with parent's overridden control-size font"
+    );
+    let face = k.button_face_style(2).expect("native button face");
+    assert_eq!(face.title.font_size, 9.0);
+    assert!(
+        !face.title.mask.has(StyleId::FontSize),
+        "implied button font-size must not mask control-size font on face title"
+    );
+
+    // An authored font-size on the button still wins and propagates to children.
+    let mut authored = StyleProps::default();
+    authored
+        .set_dynamic(StyleId::FontSize, &StyleValue::Number(20.0))
+        .unwrap();
+    authored.written.set(StyleId::FontSize);
+    k.apply(
+        0,
+        0,
+        &[Op::SetStyle {
+            id: 2,
+            patch: Box::new(authored),
+        }],
+    )
+    .unwrap();
+    layout(&mut k);
+    let arena = k.arena();
+    assert_eq!(
+        arena
+            .computed_source(text_slot, StyleId::FontSize)
+            .font_size,
+        20.0
+    );
+    assert_eq!(arena.text_style(text_slot).font_size, 20.0);
+    assert_eq!(
+        arena.inherited_source(text_slot, StyleId::FontSize),
+        Some(button_slot)
+    );
+    assert_eq!(k.button_face_style(2).unwrap().title.font_size, 20.0);
+}

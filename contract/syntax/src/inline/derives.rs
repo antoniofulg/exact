@@ -543,7 +543,11 @@ pub(super) fn read_outside_derives(c: &Component) -> BTreeSet<&str> {
         }
     }
     for t in &c.tasks {
-        t.gate.iter().chain(&t.key).for_each(|e| expr(e, &mut out));
+        t.gate
+            .iter()
+            .chain(&t.key)
+            .chain(std::iter::once(&t.timer.0))
+            .for_each(|e| expr(e, &mut out));
     }
     out
 }

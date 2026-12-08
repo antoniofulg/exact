@@ -2,7 +2,7 @@
 use exact_kernel::Rect;
 use exact_runner::{Fold, Posture};
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub(super) struct Feature {
     pub posture: Posture,
     pub axis: i32,

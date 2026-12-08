@@ -122,7 +122,9 @@ impl<D: DataSource + Default + 'static> App<D> {
                         continue;
                     };
                     match tray::does(heard.event, item.press, item.menu, item.disabled) {
-                        Does::Press => p.status_press(item.node, now),
+                        Does::Press { keyboard } => {
+                            p.person(now, |p| p.status_press(item.node, now, !keyboard))
+                        }
                         Does::Menu { keyboard } => {
                             let icon = tray.shell.as_ref().and_then(|shell| shell.rect(heard.icon));
                             let (anchor, scale) = Flyout::anchor(icon, heard.at);
@@ -130,7 +132,9 @@ impl<D: DataSource + Default + 'static> App<D> {
                             let room = (width as f32 / scale, height as f32 / scale);
                             // The menu ends with Exit whenever an icon is
                             // placed, as this one is (D7).
-                            if p.open_status_menu(item.node, room, true, keyboard, now) {
+                            if p.person(now, |p| {
+                                p.open_status_menu(item.node, room, true, keyboard, now)
+                            }) {
                                 tray.anchor = (anchor, scale);
                             }
                         }
@@ -142,13 +146,13 @@ impl<D: DataSource + Default + 'static> App<D> {
         let scale = tray.anchor.1;
         for input in inputs {
             match input {
-                Input::Pointer(phase, x, y) => {
+                Input::Pointer(phase, x, y) => p.person(now, |p| {
                     p.status_menu_pointer(phase, x / scale, y / scale, now)
-                }
+                }),
                 Input::Left => p.status_menu_left(),
                 Input::Wheel(delta) => p.status_menu_wheel(delta),
-                Input::Key(name) => p.status_menu_key(&name, now),
-                Input::Dismissed => p.dismiss_status_menu(now),
+                Input::Key(name) => p.person(now, |p| p.status_menu_key(&name, now)),
+                Input::Dismissed => p.person(now, |p| p.dismiss_status_menu(now)),
             }
         }
         self.tray_exit(events);
@@ -160,9 +164,9 @@ impl<D: DataSource + Default + 'static> App<D> {
         request: accesskit::ActionRequest,
     ) {
         if let (Some(tray), Some(p)) = (&mut self.tray, &mut self.presenter) {
-            Self::input_time(p, self.started, self.config.agent);
+            let now = Self::input_time(p, self.started, self.config.agent);
             if let Some(flyout) = &mut tray.flyout {
-                flyout.access_action(p, request);
+                p.person(now, |p| flyout.access_action(p, request));
             }
         }
         self.tray_exit(events);

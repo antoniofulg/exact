@@ -193,7 +193,7 @@ impl Module {
                 engine,
                 source,
                 reply,
-                self.host.deferring(),
+                self.host.defer_code(),
             ))
         })();
         self.host.store = None;
@@ -389,7 +389,7 @@ impl Module {
                 engine,
                 source,
                 reply,
-                self.host.deferring(),
+                self.host.defer_code(),
             ))
         })();
         self.host.store = None;

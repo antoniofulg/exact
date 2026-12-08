@@ -436,6 +436,21 @@ test('where a stopped animation shows a frame later is not the reader\'s scroll;
   expect(result).toEqual({ running: true, stopped: [false, false], reader: true });
 });
 
+test('a relative scroll reports the new port before a later keyed reveal and interrupts the old request', async () => {
+  const result = await evaluate(`(() => {
+    const f = (${fixture})();
+    f.controller.commit([f.snapshot('2', { seeking: true, request: 1 })]);
+    f.report();
+    const before = f.seen.length;
+    f.list.scrollBy(0, 100);
+    f.controller.reportRelativeScroll(f.list);
+    const moved = f.seen.at(-1);
+    f.controller.reportRelativeScroll(f.list);
+    return { top: moved.top, scrolling: moved.scrolling, interrupted: moved.gesture, reports: f.seen.length - before };
+  })()`);
+  expect(result).toEqual({ top: 100, scrolling: false, interrupted: true, reports: 1 });
+});
+
 test('the lists in one scrollport share the reader\'s scroll: one list\'s own write owns the next scrollend for both', async () => {
   const result = await evaluate(`(() => { const { controller, port, seen, timers, snapshot, run } = (${sharedPort})();
     port.scrollTop = 300; port.dispatchEvent(new Event('scroll')); run();

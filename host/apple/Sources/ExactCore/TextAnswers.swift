@@ -73,12 +73,23 @@ package enum TextAnswerKey {
             fields(single(r.size), Int32(truncatingIfNeeded: r.weight), Int32(truncatingIfNeeded: r.family), r.italic,
                    r.lineHeight.map(single), single(r.letterSpacing), Int32(truncatingIfNeeded: r.numeric),
                    Int32(truncatingIfNeeded: r.ligatures), single(r.stretch), r.variations, r.features, &out)
-            // A list item's lines start at its indent (LLP 1045 D4): only an
+            // A list item's lines start at its indent (LLP 1045 D4, D5): only an
             // expanded Markdown spec has one, never a request's plain runs.
-            if r.indent != 0 || r.hang { out.append(r.hang ? 2 : 1); put(single(r.indent).bitPattern, &out) }
+            // Its tag (6 or 7 with a continuation indent) is none of `box`'s,
+            // `edges`' or `cloneEdges`' (3, 4, 5).
+            if r.indent != 0 || r.continuationIndent != 0 || r.hang {
+                out.append(r.continuationIndent != 0 ? (r.hang ? 7 : 6) : (r.hang ? 2 : 1))
+                put(single(r.indent).bitPattern, &out)
+                if r.continuationIndent != 0 { put(single(r.continuationIndent).bitPattern, &out) }
+            }
             if let b = r.box { box(single(b.width), single(b.height), b.align, single(b.shift), &out) }
             edges(single(r.inlineStart), single(r.inlineEnd), &out)
             cloneEdges(single(r.cloneEdges.start), single(r.cloneEdges.end), single(r.cloneEdges.joinStart), single(r.cloneEdges.joinEnd), &out)
+            if r.baselineOffset != 0 {
+                out.append(8)
+                put(single(r.baselineOffset).bitPattern, &out)
+            }
+            if r.ignoresStrut { out.append(9) }
         }
         out.append(spec.strut == nil ? 0 : 1)
         if let s = spec.strut {
@@ -94,6 +105,8 @@ package enum TextAnswerKey {
         out.append(spec.balance ? 1 : 0)
         put(UInt32(spec.emergencyBreaks.count), &out)
         for point in spec.emergencyBreaks { put(UInt32(point), &out) }
+        // Only an editor's spec has it, never a request's plain runs.
+        if spec.textKitLines { out.append(1) }
         return finish(out)
     }
     /// The same bytes from the kernel's request, before any `String` is made

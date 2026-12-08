@@ -154,11 +154,21 @@ final class RouteChromeButton: NSButton, InspectionOwned {
     override var canBecomeKeyView: Bool { acceptsFirstResponder && !isHiddenOrHasHiddenAncestor }
 }
 
+/// The title row's label, which shows the heading the sheet takes out of its header: the heading's element
+/// (LLP 1080.002 D5), as each push button is its authored button's. Its name is the heading's, read when asked, so
+/// it follows a batch that changed only the text the heading is labelled by (`aria-labelledby`). AppKit exposes the
+/// label's cell, and serves it this typed label.
+final class RouteChromeTitle: NSTextField, InspectionOwned {
+    weak var heading: NodeView?
+    var inspectionViewId: UInt32? { heading?.id }
+    override func accessibilityLabel() -> String? { heading?.accessibleName ?? super.accessibilityLabel() }
+}
+
 /// A modal route's sheet, as its window's content: the title row, the
 /// route's own content, and the row of buttons, in SwiftUI's measures.
 final class RouteChrome: NSView, SheetChrome {
     private(set) weak var content: BlockView?
-    package let title = NSTextField(labelWithString: "")
+    package let title = RouteChromeTitle(labelWithString: "")
     let back = RouteChromeButton(title: "Back", target: nil, action: nil)
     var onBack: (() -> Void)?
     let cancel: NSButton = RouteChromeButton(title: "", target: nil, action: nil), confirm: NSButton = RouteChromeButton(title: "", target: nil, action: nil)
@@ -417,6 +427,7 @@ extension DialogHost {
         // A dialog's Escape is its own close request, which fires `cancel` (DialogsMac.swift), not its Cancel's press.
         let changed = chrome.show(title: header?.title, font: font, back: back, cancel: back ? nil : row(header?.cancel), confirm: row(header?.confirm),
                                   escapes: entry.route && dismissalOwner(of: entry.dialog).props["closedby"] != "none")
+        chrome.title.heading = header?.heading
         chrome.cancel.setAccessibilityIdentifier(back ? nil : header?.cancel?.props["testId"])
         chrome.confirm.setAccessibilityIdentifier(header?.confirm?.props["testId"])
         guard fits, changed else { return }

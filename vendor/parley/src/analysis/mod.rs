@@ -12,7 +12,6 @@ use crate::{Brush, LayoutContext, WordBreak};
 
 use icu_normalizer::properties::{
     CanonicalComposition, CanonicalCompositionBorrowed, CanonicalDecomposition,
-    CanonicalDecompositionBorrowed,
 };
 use icu_properties::props::{BidiMirroringGlyph, GeneralCategory, GraphemeClusterBreak, Script};
 use icu_properties::{
@@ -87,8 +86,9 @@ impl AnalysisDataSources {
     }
 
     #[inline(always)]
-    fn decomposing_normalizer(&self) -> CanonicalDecompositionBorrowed<'_> {
-        const { CanonicalDecomposition::new() }
+    fn decomposing_normalizer(&self) -> CanonicalDecomposition {
+        CanonicalDecomposition::try_new_unstable(&icu_normalizer::provider::Baked)
+            .expect("compiled NFD data")
     }
 
     #[inline(always)]

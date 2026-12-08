@@ -5,6 +5,9 @@ use super::*;
 impl<D: DataSource> Runner<D> {
     pub(super) fn instance_update<'a>(&'a self, ids: &'a mut Ids) -> Update<'a> {
         let mut update = Update::new(self.env(&[], &[]), &self.sites, ids);
+        if self.data.rendering_document() {
+            update.initializer_facts = Some(self);
+        }
         update.fonts = Some(self.fonts.clone());
         update.roles = Some(self.roles());
         update.viewport_width = self.viewport.width;

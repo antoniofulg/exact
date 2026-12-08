@@ -202,7 +202,8 @@ impl Lowerer<'_> {
             (!kept).then(|| format!("`{source}` is read from a native module (LLP 1067), which can answer from a store the platform protects (Health, contacts, a calendar, the photo library), so `keep` cannot say its answer holds none. Leave `keep` off: only a module source its declaration marks `\"kept\": true` takes it"))
         } else if source == "exactSurface" {
             None
-        } else if exact_plan::runner_owned_source(source) {
+        } else if exact_plan::runner_owned_source(source) || exact_plan::is_geometry_source(source)
+        {
             Some(format!("`{source}` is the runner's, this launch's own fact, and no answer of it is kept, so `keep` has nothing to keep. `keep` marks a data source's resource or an `exactSurface` reader"))
         } else if plan.fetch_named(source).is_some() {
             Some(format!("`{source}` is declared in Contract, and the launch asks it at boot and keeps no answer (LLP 1162.001 D4), so `keep` has nothing to keep"))

@@ -37,6 +37,7 @@ impl<D: DataSource> Runner<D> {
         // requests and tasks must roll back together if preparation refuses.
         let was_poisoned = self.poisoned;
         let checkpoint = self.checkpoint();
+        let prev = std::mem::replace(&mut self.projecting_tabs, panels.is_none());
         let result = match panels {
             Some(panels) => self.update_tree(true, |tree, u| tree.open_panels(u, panels)),
             None => {
@@ -44,6 +45,7 @@ impl<D: DataSource> Runner<D> {
                 self.update_tree(true, |tree, u| tree.open_every_tab(u))
             }
         };
+        self.projecting_tabs = prev;
         self.conclude(checkpoint, &result, was_poisoned);
         result
     }

@@ -140,6 +140,9 @@ fn to_lower_case_links_the_case_tables_and_slice_links_nothing() {
     assert_eq!(lower.to_string(), "text_transform");
     let upper = used("component A\n  state s = \"Ab\"\n  view\n    text s.toUpperCase()\n");
     assert_eq!(upper.to_string(), "text_transform");
+    let fold = used("component A\n  state s = \"é\"\n  view\n    text foldAccents(s)\n");
+    assert_eq!(fold.to_string(), "fold_accents");
+    assert!(!cut.has(Capability::FoldAccents));
 }
 
 #[test]

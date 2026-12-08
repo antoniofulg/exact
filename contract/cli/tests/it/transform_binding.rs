@@ -1285,3 +1285,46 @@ fn confined_axis_accepts_transformrelease_without_transformgeometry_and_rejects_
         );
     }
 }
+
+#[test]
+fn rem_translate_on_transform_drag_path_warns_only_when_provably_nonzero() {
+    // Unconditionally nonzero rem translates on a non-target path ancestor warn and do not bind.
+    for value in [
+        "1rem",
+        "-0.5rem 0px",
+        "calc(1rem + 4px) 0px",
+        "calc(-1rem - 4px) 0px",
+        "calc(1rem - 16px) 1px",
+    ] {
+        let src = eligibility_source(&format!("{CLIP} translate=\"{value}\""), FULL);
+        let warnings = eligibility(&src, false);
+        assert!(
+            warnings.iter().any(|w| w
+                .message
+                .contains("must have an identity transform; write `translate=\"0px 0px\"`")),
+            "expected transform-drag warning for {value:?}: {warnings:?}"
+        );
+    }
+    // Cancelling sums can resolve to 0px at runtime (e.g. 16px root) and stay undecided.
+    for (value, binds) in [
+        ("calc(1rem - 16px) 0px", true),
+        ("calc(1rem - 4px) 0px", false),
+        ("calc(1rem - 1rem) 0px", true),
+    ] {
+        let src = eligibility_source(&format!("{CLIP} translate=\"{value}\""), FULL);
+        let warnings = eligibility(&src, binds);
+        assert!(
+            warnings.is_empty(),
+            "unexpected warning for {value:?}: {warnings:?}"
+        );
+    }
+    // A rem translate on the target itself is allowed (only percentages are refused there).
+    let target_rem = eligibility_source(CLIP, &format!("{FULL} translate=\"1rem 0px\""));
+    assert!(eligibility(&target_rem, true).is_empty());
+    // A `@media` override makes the effective translate unknown at compile time.
+    let media_override = source("transformgeometry", GEOMETRY, "receive", "\"photo\"").replace(
+        "column overflow=\"hidden\"",
+        "column id=\"viewport\" overflow=\"hidden\" translate=\"1rem\"\n      @media (min-width: 600px)\n        translate = \"0px\"",
+    );
+    assert!(eligibility(&media_override, false).is_empty());
+}

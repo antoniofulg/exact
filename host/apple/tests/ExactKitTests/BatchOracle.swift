@@ -148,7 +148,7 @@ struct OracleBatch: Decodable {
 }
 
 struct OracleBatchMetadata: Decodable {
-    let canvas, waitContinue, frames, canvasOwed, controls, layoutProvisional: Bool?
+    let canvas, waitContinue, needsApply, frames, canvasOwed, controls, layoutProvisional: Bool?
     let unchanged, storeReadPending, storeActivationPending, busy, requests, spatial: Bool?
     let landing, stored, unsupported, facts, wakelock, mustFinish, presentOnly: Bool?
     let waits: [Double]?

@@ -7,4 +7,6 @@ pub const PLAN: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/app.plan"));
 /// The compatibility id and its inputs, written by `build.rs`.
 pub const COMPAT: &str = include_str!(concat!(env!("OUT_DIR"), "/compat.json"));
 
-exact_apple::host!(exact_bounded_data::Heavy, PLAN, COMPAT);
+include!(concat!(env!("OUT_DIR"), "/linked.rs"));
+
+exact_apple::host!(exact_bounded_data::Heavy, PLAN, COMPAT; linked = EXACT_LINKED);

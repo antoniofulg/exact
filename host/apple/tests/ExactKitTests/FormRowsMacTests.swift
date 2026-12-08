@@ -60,7 +60,7 @@ final class FormRowsMacTests: XCTestCase {
         engine.registerControlFont(cache.body, family: family)
         cache.prefill(family: family, font: cache.body, weight: weight, italic: false)
         func chrome(_ kind: UInt8) -> ExactFieldChrome {
-            cache.answer(ExactFieldChromeRequest(kind: kind, family_id: family, size: Float(cache.body.pointSize), weight: weight, italic: 0), font: cache.body)
+            cache.answer(ExactFieldChromeRequest(kind: kind, control_size: 2, family_id: family, size: Float(cache.body.pointSize), weight: weight, italic: 0), font: cache.body)
         }
         for kind in [UInt8(4), 5] {
             let bare = kind == 5 ? NSSecureTextField() : NSTextField()
@@ -179,6 +179,247 @@ final class FormRowsMacTests: XCTestCase {
         p.apply(wireBatch([["op": "style", "id": 2, "style": ["appearance": "none", "padding_left": 12.0]]]))
         remove.layoutSubtreeIfNeeded()
         XCTAssertNil(bezel(remove))
+    }
+
+    /// LLP 1069.011.001 D8 (#3641): `-exact-control-size` maps to AppKit
+    /// `NSControl.controlSize` across native single-line fields, number steppers,
+    /// pop-up selects, sliders, date pickers, switches, checkboxes and radios,
+    /// updating `NSPopUpButton`/`NSDatePicker` fonts and restoring pristine size
+    /// on clear.
+    func testControlSizeMapsToAppKitControlSizeAcrossFieldsAndControls() throws {
+        let p = form([
+            ["op": "create", "id": 2, "kind": "input", "props": ["type": "text", "value": "Hi"]],
+            ["op": "create", "id": 3, "kind": "input", "props": ["type": "password", "value": "pw"]],
+            ["op": "create", "id": 4, "kind": "input", "props": ["type": "search", "value": "q"]],
+            ["op": "create", "id": 5, "kind": "input", "props": ["type": "number", "value": "5"]],
+            ["op": "create", "id": 6, "kind": "control", "props": ["type": "select"], "handlers": ["change"]],
+            ["op": "create", "id": 7, "kind": "control", "props": ["type": "range", "value": "50"], "handlers": ["change"]],
+            ["op": "create", "id": 8, "kind": "control", "props": ["type": "date", "value": "2026-12-06"], "handlers": ["change"]],
+            ["op": "create", "id": 9, "kind": "control", "props": ["type": "checkbox", "accessibilityRole": "switch"], "handlers": ["change"]],
+            ["op": "create", "id": 10, "kind": "control", "props": ["type": "checkbox"], "handlers": ["change"]],
+            ["op": "create", "id": 11, "kind": "control", "props": ["type": "radio"], "handlers": ["change"]],
+            ["op": "children", "id": 1, "ids": [2, 3, 4, 5, 6, 7, 8, 9, 10, 11]],
+        ])
+        p.selectOptions = { _ in SelectMenu(options: [.init(value: "a", label: "Alpha", disabled: false)], chosen: 0) }
+        p.apply(wireBatch([["op": "props", "id": 6, "set": ["value": "a"]]]))
+
+        let text = try XCTUnwrap(p.views[2]?.field)
+        let secure = try XCTUnwrap(p.views[3]?.field)
+        let search = try XCTUnwrap(p.views[4]?.field)
+        let numberField = try XCTUnwrap(p.views[5]?.field)
+        let stepper = try XCTUnwrap(p.views[5]?.stepper)
+        let popup = try XCTUnwrap(p.controls.controls[6] as? NSPopUpButton)
+        let slider = try XCTUnwrap(p.controls.controls[7] as? NSSlider)
+        let picker = try XCTUnwrap(p.controls.controls[8] as? NSDatePicker)
+        let sw = try XCTUnwrap(p.controls.controls[9] as? NSSwitch)
+        let checkbox = try XCTUnwrap(p.controls.controls[10] as? NSButton)
+        let radio = try XCTUnwrap(p.controls.controls[11] as? NSButton)
+        let all: [NSControl] = [text, secure, search, numberField, stepper, popup, slider, picker, sw, checkbox, radio]
+
+        // Hatch-set pristine controlSize on an untouched control is preserved when cleared,
+        // and hatch-set stepper settings (including its cell subclass, formatter, and action
+        // mask) survive both ordinary text edits and controlSize cell replacement.
+        final class HatchStepperCell: NSStepperCell {
+            var hatchNote = "custom"
+            override func copy(with zone: NSZone? = nil) -> Any {
+                let copy = super.copy(with: zone) as! HatchStepperCell
+                copy.hatchNote = hatchNote
+                return copy
+            }
+        }
+        let readActionMask: (NSStepper) -> NSEvent.EventTypeMask = { s in
+            let raw = s.sendAction(on: [])
+            let mask = NSEvent.EventTypeMask(rawValue: UInt64(bitPattern: Int64(raw)))
+            let wasContinuous = s.isContinuous
+            _ = s.sendAction(on: mask)
+            s.isContinuous = wasContinuous
+            return mask
+        }
+        slider.controlSize = .small
+        let hatchCell = HatchStepperCell()
+        hatchCell.hatchNote = "preserved"
+        let stepperFormatter = NumberFormatter()
+        stepperFormatter.minimumFractionDigits = 2
+        let origTarget = stepper.target
+        let origAction = stepper.action
+        stepper.cell = hatchCell
+        stepper.target = origTarget
+        stepper.action = origAction
+        stepper.autorepeat = true
+        stepper.valueWraps = false
+        stepper.formatter = stepperFormatter
+        XCTAssertTrue(stepper.autorepeat)
+        XCTAssertFalse(stepper.valueWraps)
+        // With autorepeat left at its default `true`, `sendAction(on: .leftMouseUp)` must
+        // survive cell replacement (setting `autorepeat = true` alone resets the mask to
+        // `.leftMouseDown`).
+        stepper.tag = 42
+        _ = stepper.sendAction(on: .leftMouseUp)
+        XCTAssertEqual(readActionMask(stepper), .leftMouseUp)
+        p.apply(wireBatch([["op": "props", "id": 5, "set": ["value": "6"]]]))
+        XCTAssertTrue(stepper.autorepeat, "ordinary text edit preserves stepper autorepeat")
+        XCTAssertEqual(readActionMask(stepper), .leftMouseUp, "ordinary text edit preserves hatch-set stepper action mask")
+        XCTAssertEqual((stepper.cell as? HatchStepperCell)?.hatchNote, "preserved")
+        XCTAssertTrue(stepper.formatter === stepperFormatter)
+        var prevHeights: [UInt32: CGFloat] = [:]
+        var prevStepperHeight: CGFloat = 0
+        for (name, expected, label) in [
+            ("mini", NSControl.ControlSize.mini, "mini"),
+            ("small", NSControl.ControlSize.small, "small"),
+            ("medium", NSControl.ControlSize.regular, "regular"),
+            ("large", NSControl.ControlSize.large, "large"),
+        ] {
+            let ops = (2...11).map { id -> [String: Any] in
+                ["op": "style", "id": id, "style": ["control_size": name, "written": ["control_size"]]]
+            }
+            p.apply(wireBatch(ops))
+            for control in all {
+                XCTAssertEqual(control.controlSize, expected, "\(name): \(type(of: control))")
+            }
+            let expectedFont = NSFont.systemFontSize(for: expected)
+            XCTAssertEqual(popup.font?.pointSize, expectedFont, "\(name): popup font")
+            XCTAssertEqual(picker.font?.pointSize, expectedFont, "\(name): date picker font")
+            XCTAssertEqual(p.views[2]?.fieldControlSizeObservation, label)
+            XCTAssertEqual(p.views[5]?.stepperObservation?["controlSize"] as? String, label)
+            XCTAssertEqual((stepper.cell as? HatchStepperCell)?.hatchNote, "preserved", "\(name): size change preserves hatch stepper cell subclass")
+            XCTAssertTrue(stepper.formatter === stepperFormatter, "\(name): size change preserves hatch stepper formatter")
+            XCTAssertTrue(stepper.autorepeat, "\(name): size cell replacement preserves autorepeat")
+            XCTAssertEqual(stepper.tag, 42, "\(name): size cell replacement preserves hatch-set tag")
+            XCTAssertEqual(readActionMask(stepper), .leftMouseUp, "\(name): size cell replacement preserves hatch-set action mask")
+            XCTAssertFalse(stepper.isContinuous, "\(name): size cell replacement preserves non-continuous state for .leftMouseUp")
+            XCTAssertEqual(p.controls.observation(try XCTUnwrap(p.views[6]))?["controlSize"] as? String, label)
+            let freshStepper = NSStepper()
+            freshStepper.controlSize = expected
+            XCTAssertEqual(stepper.fittingSize, freshStepper.fittingSize, "\(name): stepper fittingSize matches a fresh stepper")
+            XCTAssertGreaterThan(stepper.fittingSize.height, prevStepperHeight, "stepper height strictly grows at \(name)")
+            prevStepperHeight = stepper.fittingSize.height
+            for id in UInt32(6)...UInt32(11) {
+                let h = p.controls.naturalSize(try XCTUnwrap(p.controls.controls[id])).height
+                if let prev = prevHeights[id] {
+                    XCTAssertGreaterThanOrEqual(h, prev, "id \(id) height monotonic at \(name)")
+                }
+                prevHeights[id] = h
+            }
+        }
+        // Now override `autorepeat = false`, `valueWraps = true`, and `.leftMouseDown` together
+        // before clearing `control_size` to verify each survives cell replacement independently.
+        stepper.autorepeat = false
+        stepper.valueWraps = true
+        _ = stepper.sendAction(on: .leftMouseDown)
+        p.apply(wireBatch([["op": "props", "id": 5, "set": ["value": "6"]]]))
+        XCTAssertFalse(stepper.autorepeat, "ordinary text edit preserves hatch-set stepper autorepeat")
+        XCTAssertTrue(stepper.valueWraps, "ordinary text edit preserves hatch-set stepper valueWraps")
+        XCTAssertEqual(readActionMask(stepper), .leftMouseDown, "ordinary text edit preserves hatch-set .leftMouseDown mask")
+        // Clearing control_size restores each control's pristine size (including slider's .small).
+        let clearOps = (2...11).map { id -> [String: Any] in ["op": "style", "id": id, "style": [String: Any]()] }
+        p.apply(wireBatch(clearOps))
+        XCTAssertEqual(slider.controlSize, .small, "clearing restores pristine hatch size")
+        XCTAssertEqual((stepper.cell as? HatchStepperCell)?.hatchNote, "preserved", "clearing size preserves hatch stepper cell subclass")
+        XCTAssertTrue(stepper.formatter === stepperFormatter, "clearing size preserves hatch stepper formatter")
+        let freshRegularStepper = NSStepper()
+        freshRegularStepper.controlSize = .regular
+        XCTAssertEqual(stepper.fittingSize, freshRegularStepper.fittingSize, "clearing size restores fresh regular stepper fittingSize")
+        XCTAssertFalse(stepper.autorepeat, "clearing size preserves hatch-set stepper autorepeat")
+        XCTAssertTrue(stepper.valueWraps, "clearing size preserves hatch-set stepper valueWraps")
+        XCTAssertEqual(stepper.tag, 42, "clearing size preserves hatch-set stepper tag")
+        XCTAssertEqual(readActionMask(stepper), .leftMouseDown, "clearing size preserves hatch-set .leftMouseDown mask")
+        stepper.doubleValue = stepper.shown + 1
+        stepper.sendAction(stepper.action, to: stepper.target)
+        XCTAssertEqual(numberField.stringValue, "7", "stepper target/action survives size cell replacement")
+        for control in [text, secure, search, numberField, stepper, popup, picker, sw, checkbox, radio] {
+            XCTAssertEqual(control.controlSize, .regular, "clearing restores default size on \(type(of: control))")
+        }
+        XCTAssertEqual(popup.font?.pointSize, NSFont.systemFontSize(for: .regular))
+        XCTAssertEqual(picker.font?.pointSize, NSFont.systemFontSize(for: .regular))
+
+        // With a live TextEngine, authored font-size on a sized select or date picker
+        // wins over the control-size system font while keeping controlSize on the chrome.
+        let session = ExactApp.shared.makeSession(label: "select-authored-font")
+        defer { session.destroy() }
+        let sp = session.presenter
+        sp.selectOptions = { _ in SelectMenu(options: [.init(value: "a", label: "Alpha", disabled: false)], chosen: 0) }
+        sp.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "control", "props": ["type": "select"], "handlers": ["change"],
+             "style": ["control_size": "small", "font_size": 20, "written": ["control_size", "font_size"]]],
+            ["op": "create", "id": 3, "kind": "control", "props": ["type": "date", "value": "2026-12-06"], "handlers": ["change"],
+             "style": ["control_size": "small", "font_size": 20, "written": ["control_size", "font_size"]]],
+            ["op": "children", "id": 1, "ids": [2, 3]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": 400.0, "h": 120.0],
+            ["op": "roots", "ids": [1]],
+        ]))
+        let sPopup = try XCTUnwrap(sp.controls.controls[2] as? NSPopUpButton)
+        let sPicker = try XCTUnwrap(sp.controls.controls[3] as? NSDatePicker)
+        XCTAssertEqual(sPopup.controlSize, .small)
+        XCTAssertEqual(sPopup.font?.pointSize, 20)
+        XCTAssertEqual(sPicker.controlSize, .small)
+        XCTAssertEqual(sPicker.font?.pointSize, 20)
+        sp.apply(wireBatch([
+            ["op": "style", "id": 2, "style": ["control_size": "small", "written": ["control_size"]]],
+            ["op": "style", "id": 3, "style": ["control_size": "small", "written": ["control_size"]]],
+        ]))
+        XCTAssertEqual(sPopup.controlSize, .small)
+        XCTAssertEqual(sPopup.font?.pointSize, NSFont.systemFontSize(for: .small))
+        XCTAssertEqual(sPicker.controlSize, .small)
+        XCTAssertEqual(sPicker.font?.pointSize, NSFont.systemFontSize(for: .small))
+
+        // A hatch-set `font = nil` is captured across repeated size passes and restored on clear.
+        let nilPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        let nilPicker = NSDatePicker(frame: .zero)
+        nilPopup.font = nil
+        nilPicker.font = nil
+        let nilOwner = NodeView(id: 99, kind: "control", presenter: sp)
+        nilOwner.applyStyle(["control_size": .string("small"), "written": .array([.string("control_size")])])
+        for c in [nilPopup as NSControl, nilPicker as NSControl] {
+            c.applyExactControlSize("small")
+            c.applyExactControlFont(owner: nilOwner, authoredSize: "small")
+            XCTAssertEqual(c.font?.pointSize, NSFont.systemFontSize(for: .small))
+            // Second pass with the override already applied must not overwrite the captured nil.
+            c.applyExactControlFont(owner: nilOwner, authoredSize: "small")
+            XCTAssertEqual(c.font?.pointSize, NSFont.systemFontSize(for: .small))
+        }
+        nilOwner.applyStyle([:])
+        for c in [nilPopup as NSControl, nilPicker as NSControl] {
+            c.applyExactControlSize(nil)
+            c.applyExactControlFont(owner: nilOwner, authoredSize: nil)
+            XCTAssertNil(c.font, "clearing restores hatch-set nil font on \(type(of: c))")
+        }
+    }
+
+    func testFieldChromeCacheDistinguishesControlSizeAndMeasuresSearchInsets() throws {
+        let engine = TextEngine.pair(resolve: { _ in nil })
+        let cache = FieldChromeCache()
+        cache.configure(NSAppearance(named: .aqua)!, scale: 2)
+        engine.fieldChrome = cache
+        Owner.shared.sync { engine.measuring.fieldChrome = cache }
+        let family: UInt16 = 9
+        let body = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, 0, family) }
+        XCTAssertEqual(body.size, Float(NSFont.systemFontSize(for: .regular)))
+        let expectedSizes: [NSControl.ControlSize] = [.mini, .small, .regular, .large]
+        for (i, sz) in expectedSizes.enumerated() {
+            let answer = Owner.shared.sync { TextEngine.controlText(engine.measuring.opaque, UInt8(6 + i), family) }
+            XCTAssertEqual(answer.size, Float(NSFont.systemFontSize(for: sz)), "kind \(6 + i)")
+        }
+        // Search field chrome insets and minimum heights vary with control_size.
+        var searchHeights: [Float] = []
+        var searchLefts: [Float] = []
+        for (code, sz) in expectedSizes.enumerated() {
+            let font = NSFont.systemFont(ofSize: NSFont.systemFontSize(for: sz))
+            let req = ExactFieldChromeRequest(kind: 2, control_size: UInt8(code), family_id: family,
+                                              size: Float(font.pointSize), weight: 400, italic: 0)
+            _ = cache.answer(req, font: font)
+            let exact = cache.answer(req, font: font)
+            XCTAssertEqual(exact.provisional, 0)
+            let probe = NSSearchField(frame: .zero)
+            probe.controlSize = sz; probe.font = font; probe.stringValue = "Hg"
+            XCTAssertEqual(exact.minimum_height, Float(probe.fittingSize.height), accuracy: 0.01)
+            searchHeights.append(exact.minimum_height)
+            searchLefts.append(exact.left)
+        }
+        XCTAssertLessThan(searchHeights[0], searchHeights[1])
+        XCTAssertLessThan(searchHeights[1], searchHeights[2])
+        XCTAssertLessThan(searchHeights[2], searchHeights[3])
+        XCTAssertLessThan(searchLefts[0], searchLefts[3], "search magnifier inset grows with controlSize")
     }
 }
 #endif

@@ -4,9 +4,6 @@ import AppKit
 
 /// The same AppKit configuration is used for measurement and presentation.
 enum ButtonConfigurationMac {
-    // Weak keys retain each pristine control's value only while our authored
-    // override is active. An absent row on an untouched control writes nothing.
-    private static let pristineSizes = NSMapTable<NSButton, NSNumber>.weakToStrongObjects()
     static func look(_ face: ButtonFace) -> (name: String, standIn: Bool) {
         face.macMenuRow ? ("borderless", false) : ButtonFace.drawn(face.macos)
     }
@@ -86,20 +83,7 @@ enum ButtonConfigurationMac {
         if !glass { button.bezelStyle = .push }
         button.appearance = appearance
         button.isBordered = look != "borderless"
-        if rows.button["control_size"] != nil, pristineSizes.object(forKey: button) == nil {
-            pristineSizes.setObject(NSNumber(value: button.controlSize.rawValue), forKey: button)
-        }
-        switch rows.button["control_size"]?.string {
-        case "mini": button.controlSize = .mini
-        case "small": button.controlSize = .small
-        case "large": button.controlSize = .large
-        case "medium": button.controlSize = .regular
-        default:
-            if let pristine = pristineSizes.object(forKey: button) {
-                button.controlSize = NSControl.ControlSize(rawValue: pristine.uintValue)!
-                pristineSizes.removeObject(forKey: button)
-            }
-        }
+        button.applyExactControlSize(rows.button["control_size"]?.string)
         let titleFont = Self.titleFont(face, button: button)
         button.font = titleFont
         // The destructive role (LLP 1116.008): AppKit's own flag, which is all it draws on a plain push button of

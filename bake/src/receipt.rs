@@ -109,9 +109,10 @@ pub(crate) fn emit(
         compat.id = crate::compat::compatibility_digest(&compat.inputs);
     }
     let pictures = asset_islands(app, &assets);
+    let typescript = compat.embedded["typescript"] == true;
     let (widget_assets, plans) = crate::widgets::emit(
         out,
-        matches!(platform, "ios" | "macos" | "android" | "linux") && app.join("app.ts").is_file(),
+        matches!(platform, "ios" | "macos" | "android" | "linux") && typescript,
         entries,
     )?;
     assets.extend(widget_assets);
@@ -149,7 +150,7 @@ pub(crate) fn emit(
     apply_android_permissions(&mut graph, app, &plan, &compat.inputs, true)?;
     // What the binary links for its plan and, on Apple, its entries' plans,
     // as `link::name_into` decides it.
-    let entry_plans = entries.values().map(|entry| &entry.plan);
+    let entry_plans = crate::compat::entry_plans(platform, entries);
     let uses =
         crate::link::production_uses(app, &plan, entry_plans, &compat.inputs, compat.host_work);
     graph["uses"] = json!(uses.iter().map(|c| c.name()).collect::<Vec<_>>());
@@ -177,14 +178,25 @@ pub(crate) fn emit(
             "atomFace",
             "viewportFullscreen",
             "eventRecordFields",
+            "compositionEvents",
             "dropAcceptEndings",
+            "unbakedSourceFallbacks",
             "listedInput",
             "forgetState",
+            "fieldControlSize",
         ] {
             let value = &entry_graph["artifacts"][0]["requires"][key];
             if !value.is_null() {
                 card["requires"][key] = value.clone();
             }
+        }
+        if platform == "android"
+            && crate::compat::is_android_widget(entry)
+            && entry_graph["artifacts"][0]["requires"]["androidUses"]
+                .as_array()
+                .is_some_and(|uses| uses.iter().any(|u| u == "fold_accents"))
+        {
+            card["requires"]["androidUses"] = json!(["fold_accents"]);
         }
     }
     // Handwritten Rust and TypeScript builds reach the receipt without the generated host's scan.
@@ -221,6 +233,9 @@ pub(crate) fn emit(
     compat.embedded = json!({"seq":0,"plan":plan_card,"assets":assets,"entryDigest":null,
         "genesis":true,"trust":trust,
         "version":compat.embedded["version"],"buildNumber":compat.embedded["buildNumber"]});
+    if typescript {
+        compat.embedded["typescript"] = json!(true);
+    }
     if platform == "linux" {
         compat.embedded["displayName"] = json!(manifest.name);
         if let Some(window) = manifest.json.pointer("/host/linux/window") {
@@ -403,21 +418,7 @@ pub(crate) fn asset_cards(
     // publisher and every client parse refuse the same names.
     exact_update::check_asset_names(cards.iter().filter_map(|c| c["name"].as_str()))
         .map_err(|e| format!("bake asset gate: {e}"))?;
-    // The helper has its own target directory. Other known bake destinations
-    // may also be beneath an external app: never broaden a watch over them.
-    let mut outputs = vec![
-        out.to_path_buf(),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../target"),
-    ];
-    for name in [
-        "EXACT_BAKE_OUTPUT",
-        "CARGO_TARGET_DIR",
-        "CARGO_BUILD_BUILD_DIR",
-    ] {
-        if let Some(path) = std::env::var_os(name) {
-            outputs.push(PathBuf::from(path));
-        }
-    }
+    let outputs = watch::bake_outputs(out);
     println!("cargo:rerun-if-env-changed=EXACT_ASSET_ROOTS");
     let declared = std::env::var("EXACT_ASSET_ROOTS").ok();
     let roots = ["assets", "deck"]
@@ -731,10 +732,34 @@ pub fn plan_graph_entry(
     let manifest = contract::Manifest::read(app)?;
     let plan = decode_graph_plan(plan_bytes, &manifest, entry)?;
     let p = inputs["platform"].as_str();
+    let check_platform = if target.contains("android") {
+        Some("android")
+    } else {
+        p.filter(|s| !s.is_empty()).or_else(|| {
+            if target.contains("darwin") || target.contains("macos") {
+                Some("macos")
+            } else if target.contains("tvos") {
+                Some("tvos")
+            } else if target.contains("watchos") {
+                Some("watchos")
+            } else if target.contains("ios") {
+                Some("ios")
+            } else if target.contains("windows") {
+                Some("windows")
+            } else if target.contains("linux") {
+                Some("linux")
+            } else {
+                None
+            }
+        })
+    };
     if let Some(c) = [p, Some("android")][usize::from(target.contains("android"))] {
         crate::colors::check_plan(app, &plan, c)?;
     }
-    crate::compat::check_web_only(app, p, target, [&plan])?;
+    if let Some(c) = check_platform {
+        crate::compat::check_control_size(app, c, [&plan])?;
+    }
+    crate::web_only::check(app, p, target, [&plan])?;
     let mut inputs = inputs.clone();
     if !target.contains("watchos") {
         crate::icon_rules::raster_inputs(app, &mut inputs, [&plan])?;
@@ -995,14 +1020,28 @@ fn artifact_graph(
     if plan.needs_extended_event_records() {
         requires.insert("eventRecordFields".into(), json!(true));
     }
+    if binds_composition(plan) {
+        requires.insert("compositionEvents".into(), json!(true));
+    }
     if exact_runner::uses::forgets_state(plan) {
         requires.insert("forgetState".into(), json!(true));
     }
     let platform = inputs["platform"].as_str().unwrap_or("");
+    if (platform != "web" || target.contains("android"))
+        && exact_runner::uses::field_uses_control_size(plan)
+    {
+        requires.insert("fieldControlSize".into(), json!(true));
+    }
     if crate::drop_accept_endings::required(plan, platform, target) {
         requires.insert("dropAcceptEndings".into(), json!(true));
     }
-    let platform = inputs["platform"].as_str().unwrap_or("");
+    // @ref LLP 1048.003 D6 — an older runner cannot boot an empty source fallback.
+    if plan.resources.iter().any(|r| {
+        r.placeholder
+            .is_some_and(|id| plan.resources[id.0 as usize].initial.len == 0)
+    }) {
+        requires.insert("unbakedSourceFallbacks".into(), json!(true));
+    }
     if crate::compat::check_listed_input(platform, [(artifact_name(plan), plan)])? {
         requires.insert(
             "listedInput".into(),
@@ -1053,6 +1092,10 @@ fn artifact_graph(
             "androidExtensions".into(),
             json!(crate::compat::plan_extensions(plan)),
         );
+    } else if matches!(inputs["platform"].as_str(), Some("linux" | "windows"))
+        && exact_runner::uses(plan).has(exact_runner::Capability::FoldAccents)
+    {
+        requires.insert("linkedUses".into(), json!(["fold_accents"]));
     }
     // What a TypeScript module may ask of the binary's prelude (compat.rs
     // `TYPESCRIPT_RUNTIME`): an older cohort's prelude would ignore it
@@ -1405,6 +1448,16 @@ fn surface_arguments(plan: &exact_plan::Plan, declared: &Declared) -> Result<(),
         "{}: a source changed after the GPU product compiled and before the Contract bake read it (an edit while the build ran); build again",
         each.collect::<Vec<_>>().join("; ")
     ))
+}
+
+/// Whether `plan` binds `compositionstart=` or `compositionend=`.
+pub(crate) fn binds_composition(plan: &exact_plan::Plan) -> bool {
+    plan.handlers.iter().any(|h| {
+        matches!(
+            h.event,
+            exact_plan::EventKind::Compositionstart | exact_plan::EventKind::Compositionend
+        )
+    })
 }
 
 fn hash(bytes: &[u8]) -> String {

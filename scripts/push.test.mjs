@@ -5,18 +5,18 @@ import * as fs from 'node:fs';
 import {tmpdir, homedir} from 'node:os';
 import {resolve, relative} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {bakedEntryAssets, classifyArtifacts, nativeManifestMetadata} from './app.mjs';
+import {bakedEntryAssets, classifyArtifacts, compatibilityId, nativeManifestMetadata} from './app.mjs';
 import {retainBinarySources} from './source-compat.mjs';
 import {spawnSync as realSpawnSync} from 'node:child_process';
 import {canonicalBytes, classify} from './deploy.mjs';
-import {publicSnapshot, publishedModule, publishStream, streamHead} from './publisher.mjs';
-import {admitHead, authenticatedReleaseFloor, binaryInputFile, cohortFiles, cohortReceipt, latestRecord, readCohortReceiptBlob, recoverCohort} from './deploy-heads.mjs';
+import {publicSnapshot, publishedModule, publishStream, streamHead, streamHeadValidator} from './publisher.mjs';
+import {admitHead, authenticatedReleaseFloor, binaryInputFile, cohortFiles, cohortReceipt, latestRecord, originFloor, readCohortReceiptBlob, recoverCohort} from './deploy-heads.mjs';
 import {needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable} from './deploy-marks.mjs';
 import {createHash, generateKeyPairSync, sign} from 'node:crypto';
 import {filesystem, filesystemRead, filesystemTree} from './filesystem.mjs';
 import {streamBundle, unbundledTextures} from './texture-families.mjs';
 import {rustAbi, rustBundle, tieredBytes, tieredNative} from './rust.mjs';
-import {canonicalJson} from './deploy-signing.mjs';
+import {canonicalJson, parseJson, stringifyExactJson} from './deploy-signing.mjs';
 import {verifyRetiredHead} from './verify-heads.mjs';
 import {binarySourceInputs, buildInputCollector, directoryInputNames, swiftTargetInputs, watchOutput} from './cargo-dep-info.mjs';
 import {appleAssetCatalogInventory, launchImageInventory, nativeResourceInventory} from '../host/apple/assets.mjs';
@@ -36,10 +36,11 @@ const built = (...tools) => {
 // needs `runtime` (its receipt's). Bun's native subprocess import bypasses
 // module mocks; explicit bindings also isolate deployment tests.
 // `entries`: the named entries (name to text) the Rust or TypeScript bake makes beside the plan.
+const withInputs = (compat, fields) => Object.assign(compat, { id: compatibilityId(Object.assign(compat.inputs, fields)) });
 function harness(classify=()=>({bundle:true}), runtime=4, {appBake, bake, graphTool, compatForEnv, cohortRuntime=4, grants='', watch=fs.watch, targets, entries={}, planRequires={}, replaceableSources, rustSources, moduleGrants='', rustModule=true, produced, reuseSignature, graphs, computed=c=>c, bytecodeVersion, openOrigin}={}) {
   const root=fs.mkdtempSync(resolve(tmpdir(),'exact-push-profile-'));
   const app={id:'fixture',name:'fixture',displayName:'Fixture',dir:root,target:root,manifest:{app:{origin:root},deploy:{signing:{keys:{test:'public'}}}}};
-  const compat={id:'a'.repeat(32),target:'fixture',inputs:{app:'fixture',platform:'linux',store:{L:'A'},rustMode:'native',grantCeiling:grants,keys:{test:'public'},typescriptRuntime:cohortRuntime}};
+  const compat={id:'a'.repeat(32),target:'fixture',inputs:{app:'fixture',platform:'linux',store:{L:'A'},rustMode:'native',grantCeiling:grants,trust:'production',keys:{test:'public'},typescriptRuntime:cohortRuntime}};
   const graph={version:1,sources:{},...(replaceableSources?{replaceableSources}:{}),artifacts:[{name:'app.plan',requires:{sources:{},...planRequires},sha256:sha256(Buffer.from('plan')),bytes:4,kind:'bundle'}]};
   const cohort={version:1,compat,binary:'binary',sources:{}};
   const build={trust:'production',compat,graph};
@@ -65,8 +66,8 @@ function harness(classify=()=>({bundle:true}), runtime=4, {appBake, bake, graphT
     buildBake:appBake ?? ((app,platform,target,opts)=>{sealed('app',opts.env);fs.writeFileSync(resolve(opts.output,`${platform}-${target}.plan`),'plan');return {compat:{target,inputs:{platform}},graph:{artifacts:[]}}}),
     cohortReceipt:b=>b===build?cohort:{version:1,compat:b.compat,binary:'binary',sources:{}},classifyArtifacts:classify,
     openOrigin:openOrigin ?? mock(spec=>({writable:true,list:async path=>{destinations.push({origin:spec,path});return []},describe:()=>spec})),
-    appdropOrigin,channelOrigin,checkAppdropSigning,sha256,blobPath,streamPath,authenticatedReleaseFloor,recoverCohort,canonicalJson,
-    defaultRelease:()=> 'r-fixture',admitHead,readCohortReceiptBlob,verifyRetiredHead,publishedModule,
+    appdropOrigin,channelOrigin,checkAppdropSigning,sha256,blobPath,streamPath,authenticatedReleaseFloor,originFloor,recoverCohort,canonicalJson,parseJson,stringifyExactJson,
+    defaultRelease:()=> 'r-fixture',admitHead,readCohortReceiptBlob,verifyRetiredHead,publishedModule,streamHeadValidator,validateCohort(){},
     publishedSignature: reuseSignature ?? (() => null),
     requireReleasePins(){}, // the release pins' gate (game/inputs.mjs), not what this seals
     async publishStream({build,bundle,row}){
@@ -273,7 +274,7 @@ test.each([
     if (!fallback) delete app.manifest.app.origin;
     Object.assign(app.manifest.deploy, deploy);
     expect(await pusher({ _: [root], channel, keys: root })).toBe(0);
-    expect(destinations).toEqual([{ origin: origin ?? root, path: `.exact/${expected}` }]);
+    expect(destinations).toEqual([`.exact/${expected}`, `.exact/${expected}/${'a'.repeat(32)}/releases`].map((path) => ({ origin: origin ?? root, path })));
     expect(rows.map(row => row.channel)).toEqual([expected]);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
@@ -550,13 +551,13 @@ const bundleCandidates = async real => {
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.displayName = 'Fixture';
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    Object.assign(cohort.compat.inputs, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: cohort.compat.inputs.formatVersion ?? 4, kernelSchema: cohort.compat.inputs.kernelSchema ?? '0'.repeat(16), executors: [] });
+    withInputs(cohort.compat, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: cohort.compat.inputs.formatVersion ?? 4, kernelSchema: cohort.compat.inputs.kernelSchema ?? '0'.repeat(16), executors: [] });
     if (real) {
       // The installed binary was built from these sources: its cohort's inputs are the ones they compute.
       fs.writeFileSync(resolve(root, 'app.json'), JSON.stringify({ name: 'fixture', app: { id: 'fixture', name: 'Fixture' }, deploy: { signing: { key: 'test', keys: { test: raw } } } }));
       const computed = realSpawnSync(graphTool, ['compat', root, '--platform', 'ios', '--target', cohort.compat.target, '--json', '--grants', ''], { env: { ...process.env, EXACT_UPDATE_TRUST: 'production' }, encoding: 'utf8' });
       expect(computed.status, computed.stderr).toBe(0);
-      cohort.compat.inputs = JSON.parse(computed.stdout).inputs;
+      cohort.compat = JSON.parse(computed.stdout);
     }
     const signer = { keyId: 'test', sign: head => ({ keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }) };
     const stream = { channel: 'prod', compatibilityId: cohort.compat.id };
@@ -720,15 +721,14 @@ test.each([
   const { root, app, cohort, streamCandidates } = harness(classifyArtifacts, runtime, { moduleGrants, planRequires });
   try {
     fs.writeFileSync(resolve(root, 'app.ts'), '');
-    cohort.compat.inputs.platform = 'ios';
+    const [mine, other] = [generateKeyPairSync('ed25519'), generateKeyPairSync('ed25519')];
+    const [raw, otherRaw] = [mine, other].map((pair) => pair.publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64'));
+    app.manifest.deploy.signing = { key: 'test', keys: key ? { test: raw, other: otherRaw } : { test: raw } };
+    withInputs(cohort.compat, { platform: 'ios', keys: key ? { other: otherRaw } : { test: raw } });
     const stream = { channel: 'prod', compatibilityId: cohort.compat.id };
-    const { privateKey, publicKey } = generateKeyPairSync('ed25519');
-    const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
-    app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    cohort.compat.inputs.keys = key ? {} : { test: raw };
     const head = streamHead({ app, bundle: { plan: { sha256: '0'.repeat(64), bytes: Buffer.from('old'), formatVersion: 4, kernelSchema: '0'.repeat(16) }, assets: [] }, stream, seq: 1, release: 'old' });
     head.cohort = cohort;
-    head.signature = { keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') };
+    head.signature = { keyId: key ? 'other' : 'test', ed25519: sign(null, canonicalBytes(head), (key ? other : mine).privateKey).toString('base64') };
     const bytes = Buffer.from(JSON.stringify(head));
     const origin = { kind: 'directory', describe: () => root, list: async () => [], get: async () => null, head: async () => ({ json: head, bytes, sha256: sha256(bytes) }) };
     const asset = { name: 'shaders/changed.wgsl', bytes: Buffer.from('changed'), sha256: sha256(Buffer.from('changed')) };
@@ -882,7 +882,7 @@ test.each(['native', 'tiered'])('an unchanged macOS %s candidate reuses its auth
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    cohort.compat.inputs.keys = { test: raw };
+    withInputs(cohort.compat, { keys: { test: raw } });
     const signer = { keyId: 'test', sign: head => ({ keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }) };
     const origin = new DirectoryOrigin(resolve(root, 'origin'));
     const stream = { channel: 'prod', compatibilityId: cohort.compat.id };
@@ -975,7 +975,7 @@ test('signed binary source evidence detects changed inputs and refuses damaged r
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    Object.assign(cohort.compat.inputs, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(cohort.compat, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     const metadata = { ...nativeManifestMetadata(app.manifest, 'ios'), store: cohort.compat.inputs.store, keys: cohort.compat.inputs.keys };
     build.version = 1;
     build.binary = { sha256: cohort.binary, sourceInputs: binarySourceInputs({
@@ -1053,7 +1053,7 @@ test('a first push from a production build publishes the evidence its cohort nam
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    Object.assign(cohort.compat.inputs, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(cohort.compat, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     const metadata = { ...nativeManifestMetadata(app.manifest, 'ios'), store: cohort.compat.inputs.store, keys: cohort.compat.inputs.keys };
     build.version = 1;
     build.binary = { sha256: cohort.binary, sourceInputs: binarySourceInputs({ files: [{ path: code, sha256: sha256(fs.readFileSync(code)) }],
@@ -1109,7 +1109,7 @@ test.each(['head', 'history', 'late history'])('a first push rechecks the frozen
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    Object.assign(build.compat.inputs, { rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(build.compat, { rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     build.version = 1;
     build.binary = { sha256: '0'.repeat(64) };
     const origin = new DirectoryOrigin(resolve(root, 'origin'));
@@ -1153,7 +1153,7 @@ test.each(['publish', 'repair'])('a recovered inline cohort requires its signed 
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
     app.manifest.deploy.store = { android: 'A' };
-    Object.assign(build.compat.inputs, { platform: 'android', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(build.compat, { platform: 'android', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     const metadata = { ...nativeManifestMetadata(app.manifest, 'android'), store: build.compat.inputs.store, keys: build.compat.inputs.keys };
     const sourceInputs = { version: 1, metadata, files: [], directories: [], absent: [], links: [] };
     Object.assign(build, { version: 1, binary: { sha256: '0'.repeat(64), sourceInputs } });
@@ -1259,7 +1259,7 @@ test('a change to the data crate supersedes its cohort, and another native chang
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
     app.manifest.deploy.store = { android: 'A' };
-    Object.assign(cohort.compat.inputs, { platform: 'android', rustMode: 'off', dataCrate: { tree: crate }, keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(cohort.compat, { platform: 'android', rustMode: 'off', dataCrate: { tree: crate }, keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     app.manifest.host = { android: { permissions: ['android.permission.DETECT_SCREEN_CAPTURE'] } };
     const metadata = { ...nativeManifestMetadata(app.manifest, 'android'), store: cohort.compat.inputs.store, keys: cohort.compat.inputs.keys };
     build.version = 1;
@@ -1305,7 +1305,7 @@ test('a cohort signed before binary input evidence takes a bundle and says its n
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    Object.assign(cohort.compat.inputs, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(cohort.compat, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     expect(cohort.binaryInputs).toBeUndefined();
     const origin = new DirectoryOrigin(resolve(root, 'origin'));
     const stream = { channel: 'prod', compatibilityId: cohort.compat.id };
@@ -1350,7 +1350,7 @@ test('signed binary source evidence holds the consumed SwiftPM targets\' members
     const { privateKey, publicKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     app.manifest.deploy.signing = { key: 'test', keys: { test: raw } };
-    Object.assign(cohort.compat.inputs, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
+    withInputs(cohort.compat, { platform: 'ios', rustMode: 'off', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     const metadata = { ...nativeManifestMetadata(app.manifest, 'ios'), store: cohort.compat.inputs.store, keys: cohort.compat.inputs.keys };
     build.version = 1;
     build.binary = { sha256: cohort.binary, sourceInputs: binarySourceInputs({ files: [...collected.inputs.values()], directories: collected.directories,
@@ -1476,7 +1476,7 @@ test('public release records omit machine identity and dirty file paths (LLP 115
     const { publicKey, privateKey } = generateKeyPairSync('ed25519');
     const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
     const origin = new DirectoryOrigin(resolve(root, 'origin'));
-    const compat = { id: 'a'.repeat(64), target: 'aarch64-apple-ios', inputs: { platform: 'ios', store: { L: 'A' }, keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) } };
+    const compat = withInputs({ target: 'aarch64-apple-ios', inputs: {} }, { app: 'com.exact.d1', platform: 'ios', store: { L: 'A' }, trust: 'production', keys: { test: raw }, formatVersion: 4, kernelSchema: '0'.repeat(16) });
     const app = { id: 'com.exact.d1', name: 'd1', displayName: 'd1', dir: root, target: resolve(root, 'target'), manifest: { deploy: { signing: { keys: { test: raw } } } } };
     const signer = { keyId: 'test', sign: head => ({ keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }) };
     const bundle = { plan: { bytes: Buffer.from('plan'), sha256: sha256(Buffer.from('plan')), formatVersion: 4, kernelSchema: '0'.repeat(16) }, assets: [] };

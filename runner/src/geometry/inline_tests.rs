@@ -511,7 +511,7 @@ fn inline_paragraph_fragments_compose_through_paragraphs_client_map() {
 }
 
 #[test]
-fn page_scroll_metrics_link_forwards_any_view_while_kernel_link_stays_textarea_only() {
+fn scroll_metrics_links_forward_mounted_visible_views_and_filter_hidden_or_invalid() {
     use crate::{Delivery, ModuleLinks, Runner, RunnerLinks};
     use exact_plan::Value;
 
@@ -521,8 +521,22 @@ fn page_scroll_metrics_link_forwards_any_view_while_kernel_link_stays_textarea_o
         fn answer(&self, _: &Kernel, _: NodeKey, _: ViewId) -> InlineAnswer {
             InlineAnswer::Unavailable
         }
-        fn scroll_metrics(&self, _: &Kernel, _: ViewId, _: (f64, f64)) -> Option<[f64; 6]> {
-            Some([0.0, 10.0, 200.0, 600.0, 200.0, 100.0])
+        fn scroll_metrics(
+            &self,
+            kernel: &Kernel,
+            view: ViewId,
+            (x, y): (f64, f64),
+        ) -> Option<[f64; 6]> {
+            match kernel
+                .node(view)
+                .and_then(|n| n.props.str(exact_kernel::PropId::Id))
+            {
+                Some("feed" | "editor" | "pop-feed" | "dlg-feed") => {
+                    Some([x, y, 200.0, 600.0, 200.0, 100.0])
+                }
+                Some("bad") => Some([0.0, 0.0, -1.0, 600.0, 200.0, 100.0]),
+                _ => None,
+            }
         }
     }
 
@@ -530,10 +544,14 @@ fn page_scroll_metrics_link_forwards_any_view_while_kernel_link_stays_textarea_o
   state feed: number[] = []
   state field: number[] = []
   state bad: number[] = []
+  state pop: number[] = []
+  state dlg: number[] = []
   action read
     feed = match scrollMetrics("feed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
     field = match scrollMetrics("editor") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
     bad = match scrollMetrics("bad") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    pop = match scrollMetrics("pop-feed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
+    dlg = match scrollMetrics("dlg-feed") { case some(m) => [m.scrollLeft, m.scrollTop, m.scrollWidth, m.scrollHeight, m.clientWidth, m.clientHeight], case none => [] }
   view
     column
       scroll id="feed" width=200 height=100
@@ -541,10 +559,17 @@ fn page_scroll_metrics_link_forwards_any_view_while_kernel_link_stays_textarea_o
       textarea id="editor" width=200 height=60
       scroll id="bad" width=200 height=100
         box height=600
+      column id="pop" popover="auto"
+        scroll id="pop-feed" width=200 height=100
+          box height=600
+      dialog id="dlg"
+        scroll id="dlg-feed" width=200 height=100
+          box height=600
 "#;
     let plan = contract::compile(source).unwrap();
 
-    // Native KERNEL link keeps origin/main's textarea-only restriction.
+    // Native KERNEL link forwards any mounted, visible view to `InlineGeometry`,
+    // hides closed popovers/dialogs until reported open, and filters invalid metrics.
     let mut native = Runner::boot(
         plan.clone(),
         (),
@@ -553,23 +578,51 @@ fn page_scroll_metrics_link_forwards_any_view_while_kernel_link_stays_textarea_o
         "/",
     )
     .unwrap();
-    native.set_inline_geometry(Some(Rc::new(MetricsRead)));
     let root = native.roots()[0];
     native
         .kernel_mut()
         .compute_layout(root, Offer::definite(400.0, 400.0))
         .unwrap();
+    // Without an `InlineGeometry` reader (terminal host), every target answers `none`.
     native.act("read", vec![]).unwrap();
     assert_eq!(native.slot("feed"), Some(&Value::list(vec![])));
-    assert_eq!(
-        native.slot("field"),
-        Some(&Value::list(
-            [0.0, 10.0, 200.0, 600.0, 200.0, 100.0]
-                .into_iter()
-                .map(Value::Number)
-                .collect()
-        ))
+    assert_eq!(native.slot("field"), Some(&Value::list(vec![])));
+
+    native.set_inline_geometry(Some(Rc::new(MetricsRead)));
+    let feed_id = view_of(native.kernel(), "feed").unwrap();
+    native.scrolled(Some(feed_id), 0.0, 10.0);
+    native.act("read", vec![]).unwrap();
+    let expected_feed = Value::list(
+        [0.0, 10.0, 200.0, 600.0, 200.0, 100.0]
+            .into_iter()
+            .map(Value::Number)
+            .collect(),
     );
+    let expected_zero = Value::list(
+        [0.0, 0.0, 200.0, 600.0, 200.0, 100.0]
+            .into_iter()
+            .map(Value::Number)
+            .collect(),
+    );
+    assert_eq!(native.slot("feed"), Some(&expected_feed));
+    assert_eq!(native.slot("field"), Some(&expected_zero));
+    assert_eq!(native.slot("bad"), Some(&Value::list(vec![])));
+    assert_eq!(native.slot("pop"), Some(&Value::list(vec![])));
+    assert_eq!(native.slot("dlg"), Some(&Value::list(vec![])));
+
+    // Reporting the dialog open lets scrollers inside it answer, while keeping the
+    // scroller behind it readable too.
+    let dlg_id = view_of(native.kernel(), "dlg").unwrap();
+    native.kernel_mut().measure_dialog(dlg_id, true);
+    native
+        .kernel_mut()
+        .compute_layout(root, Offer::definite(400.0, 400.0))
+        .unwrap();
+    native.top_layer_frames(&[(dlg_id, [10.0, 10.0, 220.0, 120.0], None)], Some(0));
+    native.act("read", vec![]).unwrap();
+    assert_eq!(native.slot("dlg"), Some(&expected_zero));
+    assert_eq!(native.slot("feed"), Some(&expected_feed));
+    assert_eq!(native.slot("pop"), Some(&Value::list(vec![])));
 
     // Page link (used by web-geometry) forwards non-textarea views and filters invalid metrics.
     fn page_read(kernel: &Kernel, _: &Scrolled, view: ViewId) -> Option<[f64; 6]> {

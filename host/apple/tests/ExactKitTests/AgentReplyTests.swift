@@ -78,6 +78,10 @@ final class AgentReplyTests: XCTestCase {
 
     @MainActor
     private func boot(_ key: String) throws -> (ExactSession, Agent, [String: Int]) {
+        // Each session boots on an empty fault table, whatever `EXACT_AGENT_FAIL_FETCH` the launch names.
+        let launchFaults = getenv("EXACT_AGENT_FAIL_FETCH").map { String(cString: $0) }
+        unsetenv("EXACT_AGENT_FAIL_FETCH")
+        defer { if let launchFaults { setenv("EXACT_AGENT_FAIL_FETCH", launchFaults, 1) } }
         let session = ExactApp.shared.makeSession(label: "agent-reply-\(key)")
         let plan = try fixturePlan(key)
         let size = CGSize(width: 390, height: 844)
@@ -114,10 +118,10 @@ final class AgentReplyTests: XCTestCase {
     }
 
     @MainActor
-    private func dispatch(_ agent: Agent, _ req: [String: Any]) throws -> [String: Any] {
+    private func dispatch(_ agent: Agent, _ req: [String: Any], line raw: String? = nil) throws -> [String: Any] {
         let op = try XCTUnwrap(req["op"] as? String)
         let reqData = try JSONSerialization.data(withJSONObject: req)
-        let line = String(decoding: reqData, as: UTF8.self)
+        let line = raw ?? String(decoding: reqData, as: UTF8.self)
         let pipe = Pipe()
         let saved = Agent.out
         Agent.out = pipe.fileHandleForWriting
@@ -432,6 +436,8 @@ final class AgentReplyTests: XCTestCase {
 
         let boxes = try dispatch(behindAgent, ["op": "boxes"])
         XCTAssertNil(boxes["error"])
+        let scale = try XCTUnwrap(boxes["scale"] as? Int)
+        XCTAssertGreaterThanOrEqual(scale, 1)
         let boxMap = try XCTUnwrap(boxes["boxes"] as? [String: [Any]])
         for id in [wideId, eyeId] {
             let rect = try XCTUnwrap(boxMap["\(id)"])
@@ -441,6 +447,28 @@ final class AgentReplyTests: XCTestCase {
         let siblingRect = try XCTUnwrap(boxMap["\(siblingId)"] as? [Double])
         XCTAssertEqual(siblingRect.count, 4)
         XCTAssertTrue(siblingRect.allSatisfy(\.isFinite))
+        let originMap = try XCTUnwrap(boxes["origins"] as? [String: [Double]])
+        let siblingOrigin = try XCTUnwrap(originMap["\(siblingId)"])
+        XCTAssertEqual(siblingOrigin.count, 2)
+        XCTAssertTrue(siblingOrigin.allSatisfy(\.isFinite))
+        let sizes = try XCTUnwrap(boxes["sizes"] as? [String: [Double]])
+        XCTAssertEqual(sizes["\(siblingId)"]?.count, 2)
+        let spaceMap = try XCTUnwrap(boxes["spaces"] as? [String: Int])
+        XCTAssertEqual(Set(spaceMap.keys), Set(boxMap.keys))
+        XCTAssertTrue(spaceMap.values.allSatisfy { $0 > 0 })
+        let spaceOwnerMap = try XCTUnwrap(boxes["spaceOwners"] as? [String: Any])
+        XCTAssertEqual(Set(spaceOwnerMap.keys), Set(spaceMap.values.map(String.init)))
+        let spacerMap = try XCTUnwrap(boxes["spacers"] as? [String: [String: Any]])
+        XCTAssertTrue(spacerMap.isEmpty)
+        let stickyMap = try XCTUnwrap(boxes["stickies"] as? [String: [String: Any]])
+        XCTAssertTrue(stickyMap.isEmpty)
+        let anchorMap = try XCTUnwrap(boxes["anchors"] as? [String: [Any]])
+        let stageId = try XCTUnwrap(behindIds["stage"])
+        let spineId = try XCTUnwrap(behindIds["spine"])
+        XCTAssertEqual(anchorMap["\(spineId)"] as? [Int], [stageId, stageId])
+        XCTAssertEqual(anchorMap["\(wideId)"] as? [Int], [spineId, spineId])
+        XCTAssertEqual(anchorMap["\(eyeId)"] as? [Int], [stageId, stageId])
+        XCTAssertNil(anchorMap["\(siblingId)"])
         XCTAssertFalse(try nonFiniteReport(in: boxes).paths.isEmpty)
         #endif
 
@@ -452,6 +480,278 @@ final class AgentReplyTests: XCTestCase {
         XCTAssertEqual(tapSibling["tapped"] as? Int, siblingId)
     }
 
+    @MainActor
+    func testHoldAndReleaseSourceRouteThroughAgent() throws {
+        let (session, agent, _) = try boot("AGENT_PERSPECTIVE_PLAIN")
+        defer { session.destroy() }
+        let send = { (line: String) in try self.dispatch(agent, try self.decode(Data(line.utf8)), line: line) }
+        let held = { (r: [String: Any]) in (r["faults"] as? [[String: Any]])?.contains { $0["family"] as? String == "holdSource" && $0["prefix"] as? String == "feed" } }
+        let rel = #"{"op":"prefer","f\u0061ults":{"release\u0053ource":"feed"}}"#
+        XCTAssertNil(try send(#"{"op":"prefer","faults":{"fail":"/x"},"media":{}}"#)["error"])
+        XCTAssertEqual(held(try send(#"{"op":"prefer","f\u0061ults":{"holdSource":"feed"}}"#)), true)
+        XCTAssertEqual(try decode(Data(session.agent(rel).utf8))["error"] as? String, "release source is unavailable on this host")
+        let combined = "hold source and release source cannot be combined with another prefer group, drop stream or release fetch"
+        XCTAssertEqual(try send(#"{"op":"prefer","extension":{},"faults":{"releaseSource":"feed"}}"#)["error"] as? String, combined)
+        XCTAssertEqual(try send(#"{"op":"prefer","world":true,"media":{},"faults":{"holdSource":"feed"}}"#)["error"] as? String, combined)
+        XCTAssertEqual(try send(#"{"op":"prefer","world":true,"media":{},"faults":{"releaseSource":"feed"}}"#)["error"] as? String, combined)
+        XCTAssertEqual(held(try send(#"{"op":"prefer","world":true,"faults":{"holdSource":"feed"}}"#)), true)
+        XCTAssertEqual(try send(#"{"op":"prefer","faults":{"holdSource":"feed","drop\u0053tream":"/absent","release":"/x"}}"#)["error"] as? String, combined)
+        XCTAssertEqual(held(try send(#"{"op":"prefer","faults":{},"faults":{"releaseSource":"feed"}}"#)), true)
+        XCTAssertEqual(held(try send(rel)), false)
+        XCTAssertEqual(try send(rel)["error"] as? String, "release source feed: no hold is armed for feed")
+    }
+
+    @MainActor
+    func testAdvanceLoopCountsRequestStopsAndApplyYieldsSeparately() {
+        var calls = 0
+        let finished = Agent.advanceLoop(to: 100) { allowStop in
+            calls += 1
+            if calls <= 4096 {
+                XCTAssertTrue(allowStop)
+                return (Batch(ops: [], timers: true, motion: false, clock: 0, error: nil), 100, true, 0)
+            }
+            XCTAssertFalse(allowStop)
+            let needsApply = calls == 4097
+            var batch = Batch(ops: [], timers: needsApply, motion: false, clock: 100, error: nil)
+            batch.needsApply = needsApply
+            return (batch, 100, false, 100)
+        }
+        XCTAssertNil(finished.error)
+        XCTAssertEqual(finished.clock, 100)
+        XCTAssertEqual(calls, 4098)
+
+        var exactCalls = 0
+        let exact = Agent.advanceLoop(to: 100) { _ in
+            exactCalls += 1
+            let needsApply = exactCalls <= 4096
+            var batch = Batch(ops: [], timers: needsApply, motion: false, clock: 100, error: nil)
+            batch.needsApply = needsApply
+            return (batch, 100, false, 100)
+        }
+        XCTAssertNil(exact.error)
+        XCTAssertEqual(exact.clock, 100)
+        XCTAssertEqual(exactCalls, 4097)
+
+        var stuckCalls = 0
+        let stuck = Agent.advanceLoop(to: 100) { _ in
+            stuckCalls += 1
+            var batch = Batch(ops: [], timers: true, motion: false, clock: 50, error: nil)
+            batch.needsApply = true
+            return (batch, 100, false, 50)
+        }
+        XCTAssertEqual(stuck.error, "clock advance exceeded 4096 apply yields")
+        XCTAssertEqual(stuck.clock, 50)
+        XCTAssertEqual(stuckCalls, 4097)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testBufferedAnswerSourceRunsDueChangeActionAcrossClocks() throws {
+        let launchFaults = getenv("EXACT_AGENT_FAIL_FETCH").map { String(cString: $0) }
+        unsetenv("EXACT_AGENT_FAIL_FETCH")
+        defer { if let launchFaults { setenv("EXACT_AGENT_FAIL_FETCH", launchFaults, 1) } }
+        let src = """
+        shape Location
+          lat: number
+          lon: number
+
+        component App
+          state applied = 0
+          resource loc = defaultLocation() as shape Location
+          action apply
+            applied = loc.lat
+          task react key=loc.lat
+            change(apply)
+          view
+            text `${loc.lat}:${applied}`
+        """
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        try src.write(to: dir.appendingPathComponent("app.contract"), atomically: true, encoding: .utf8)
+        let compiler = Process()
+        compiler.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_CONTRACT"]))
+        compiler.arguments = ["build", dir.appendingPathComponent("app.contract").path, "-o", dir.appendingPathComponent("app.plan").path]
+        compiler.standardError = FileHandle.nullDevice
+        try compiler.run(); compiler.waitUntilExit()
+        XCTAssertEqual(compiler.terminationStatus, 0)
+        let plan = try Data(contentsOf: dir.appendingPathComponent("app.plan"))
+
+        let cases: [(String, Double, Bool?)] = [
+            ("land", 0, nil),
+            ("data", 0, true),
+            ("seek", 100, nil),
+            // Two text-mutating commits at `base` throttle `route_overflow` by `WAKE_MS` (100 ms), so `settle` advances there.
+            ("settle", 100, true),
+        ]
+        for (kind, delta, expectedSettled) in cases {
+            _ = NSApplication.shared
+            let session = ExactApp.shared.makeSession(label: "answer-source-change-\(kind)")
+            defer { session.destroy() }
+            session.clock = 0
+            let size = CGSize(width: 390, height: 844)
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = ExactView(session: session)
+            windows.append(window)
+            XCTAssertNil(session.boot(plan: plan, size: size).error)
+            window.orderFront(nil)
+            session.presenter.viewport.layoutSubtreeIfNeeded()
+            let agent = Agent(session: session)
+            let initial = try dispatch(agent, ["op": "clock", "settle": true])
+            XCTAssertEqual(initial["settled"] as? Bool, true)
+            let base = try XCTUnwrap(initial["clock"] as? Double)
+            XCTAssertNil(session.timerDue, "\(kind): expected quiescent timerDue before answerSource")
+            let armed = try dispatch(agent, ["op": "prefer", "faults": ["answerSource": "defaultLocation", "value": ["lat": 5, "lon": 0]]])
+            XCTAssertNil(armed["error"], "\(armed)")
+            XCTAssertEqual(session.timerDue, base, "\(kind): answerSource must update cached timerDue")
+            let req: [String: Any] = switch kind {
+            case "land": ["op": "clock", "land": true]
+            case "data": ["op": "clock", "data": true]
+            case "seek": ["op": "clock", "to": base + delta]
+            default: ["op": "clock", "settle": true]
+            }
+            let reply = try dispatch(agent, req)
+            XCTAssertNil(reply["error"], "\(req): \(reply)")
+            XCTAssertEqual(reply["clock"] as? Double, base + delta, "\(req): \(reply)")
+            if let expectedSettled {
+                XCTAssertEqual(reply["settled"] as? Bool, expectedSettled, "\(req): \(reply)")
+            }
+            let state = try dispatch(agent, ["op": "state"])
+            let slots = try XCTUnwrap(state["slots"] as? [String: Any])
+            let resources = try XCTUnwrap(state["resources"] as? [String: Any])
+            let loc = try XCTUnwrap(resources["loc"] as? [String: Any])
+            XCTAssertEqual(loc["lat"] as? Double, 5, "\(req): \(state)")
+            XCTAssertEqual(slots["applied"] as? Double, 5, "\(req): \(state)")
+        }
+    }
+
+    @MainActor
+    func testClockLandAllowsExact64ApplyYieldsAndRefuses65th() throws {
+        let launchFaults = getenv("EXACT_AGENT_FAIL_FETCH").map { String(cString: $0) }
+        unsetenv("EXACT_AGENT_FAIL_FETCH")
+        defer { if let launchFaults { setenv("EXACT_AGENT_FAIL_FETCH", launchFaults, 1) } }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        for limit in [64, 65] {
+            var lines = ["component App", "  state s0 = 1"]
+            for i in 1...limit { lines.append("  state s\(i) = 0") }
+            for i in 1...limit {
+                lines.append("  action a\(i)\n    s\(i) = 1")
+                lines.append("  task t\(i) when s\(i - 1) == 1 key=s\(i - 1)\n    change(a\(i))")
+            }
+            lines.append("  view\n    text `${s\(limit)}`\n")
+            let src = lines.joined(separator: "\n")
+            let contractFile = dir.appendingPathComponent("app-\(limit).contract")
+            let planFile = dir.appendingPathComponent("app-\(limit).plan")
+            try src.write(to: contractFile, atomically: true, encoding: .utf8)
+            let compiler = Process()
+            compiler.executableURL = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["EXACT_CONTRACT"]))
+            compiler.arguments = ["build", contractFile.path, "-o", planFile.path]
+            compiler.standardError = FileHandle.nullDevice
+            try compiler.run(); compiler.waitUntilExit()
+            XCTAssertEqual(compiler.terminationStatus, 0)
+            let plan = try Data(contentsOf: planFile)
+
+            _ = NSApplication.shared
+            let session = ExactApp.shared.makeSession(label: "clock-land-limit-\(limit)")
+            defer { session.destroy() }
+            session.clock = 0
+            let size = CGSize(width: 390, height: 844)
+            let window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled], backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.contentView = ExactView(session: session)
+            windows.append(window)
+            XCTAssertNil(session.boot(plan: plan, size: size).error)
+            window.orderFront(nil)
+            session.presenter.viewport.layoutSubtreeIfNeeded()
+            let agent = Agent(session: session)
+            let reply = try dispatch(agent, ["op": "clock", "land": true])
+            if limit == 64 {
+                XCTAssertNil(reply["error"], "exact 64 yields must succeed: \(reply)")
+                let state = try dispatch(agent, ["op": "state"])
+                let slots = try XCTUnwrap(state["slots"] as? [String: Any])
+                XCTAssertEqual(slots["s64"] as? Double, 1, "\(state)")
+            } else {
+                let err = try XCTUnwrap(reply["error"] as? String, "65th yield must fail: \(reply)")
+                XCTAssertTrue(err.contains("clock land exceeded 64 apply yields"), "\(err)")
+            }
+        }
+    }
+    #endif
+
+    #if os(iOS)
+    @MainActor
+    func testBoxesReportsVirtualizedSpacerAxesAndExtents() throws {
+        let (session, agent, ids) = try boot("SCROLL_SNAP")
+        defer { session.destroy() }
+        session.presenter.scrollPump.settle()
+        waitForMainQueue("initial list continuations")
+
+        let tree = try decode(Data(session.agent(#"{"op":"tree"}"#).utf8))
+        let nodes = try XCTUnwrap(tree["nodes"] as? [[String: Any]])
+        let boxes = try decode(try XCTUnwrap(Agent.encodeReply(agent.boxes())))
+        XCTAssertNil(boxes["error"])
+        let spacers = try XCTUnwrap(boxes["spacers"] as? [String: [String: Any]])
+        let spaces = try XCTUnwrap(boxes["spaces"] as? [String: Int])
+        let owners = try XCTUnwrap(boxes["spaceOwners"] as? [String: Any])
+        for (name, axis) in [("strip", "x"), ("center-y", "y")] {
+            let list = try XCTUnwrap(ids[name])
+            let spacer = try XCTUnwrap(nodes.first { node in
+                (node["parent"] as? Int) == list
+                    && ((node["props"] as? [String: Any])?["dataset"] as? String) == #"{"exact-list-spacer":""}"#
+            }?["id"] as? Int)
+            let metadata = try XCTUnwrap(spacers[String(spacer)])
+            XCTAssertEqual(metadata["axis"] as? String, axis)
+            let snapshot = try XCTUnwrap(session.presenter.collections.snapshot(UInt32(list)))
+            let unmounted = snapshot.count - snapshot.rows.count
+            XCTAssertGreaterThan(unmounted, 0)
+            XCTAssertEqual(try XCTUnwrap(metadata["extent"] as? Double), 150 * Double(unmounted), accuracy: 0.001)
+            let space = try XCTUnwrap(spaces[String(spacer)])
+            XCTAssertEqual(owners[String(space)] as? Int, list)
+        }
+    }
+
+    @MainActor
+    func testBoxesProjectsKernelStickyTranslationThroughTransformedParent() throws {
+        let (session, agent, ids) = try boot("STICKY_TAP")
+        defer { session.destroy() }
+        let port = try XCTUnwrap(ids["port"])
+        let header = try XCTUnwrap(ids["header"])
+        let portView = try XCTUnwrap(session.presenter.views[UInt32(port)])
+        let headerView = try XCTUnwrap(session.presenter.views[UInt32(header)])
+        let scroll = try XCTUnwrap(portView.scrollView)
+        let parent = try XCTUnwrap(headerView.superview)
+        XCTAssertFalse(parent === scroll)
+        parent.transform = CGAffineTransform(scaleX: 1, y: 2)
+        scroll.contentOffset = CGPoint(x: 0, y: 200)
+        session.presenter.stickies.scrolled(UInt32(port))
+        let drawn = headerView.stickyOffset
+        XCTAssertGreaterThan(drawn.y, 0)
+        let layout = try decode(Data(session.agent(#"{"op":"boxLayout"}"#).utf8))
+        let constraints = try XCTUnwrap(layout["stickies"] as? [String: [String: Any]])
+        var stale = try XCTUnwrap(constraints[String(header)])
+        stale["insets"] = [20, NSNull(), NSNull(), NSNull()] as [Any]
+        session.presenter.stickies.apply(UInt32(header), stale)
+        XCTAssertEqual(headerView.stickyOffset.y, drawn.y + 20, accuracy: 0.001)
+
+        let boxes = try decode(try XCTUnwrap(Agent.encodeReply(agent.boxes())))
+        XCTAssertNil(boxes["error"])
+        let offsets = try XCTUnwrap(boxes["stickies"] as? [String: [String: Any]])
+        let tree = try decode(Data(session.agent(#"{"op":"tree"}"#).utf8))
+        let nodes = try XCTUnwrap(tree["nodes"] as? [[String: Any]])
+        let label = try XCTUnwrap(nodes.first { ($0["parent"] as? Int) == header }?["id"] as? Int)
+        for id in [header, label] {
+            let entry = try XCTUnwrap(offsets[String(id)])
+            XCTAssertEqual(entry["sources"] as? [Int], [header])
+            let point = try XCTUnwrap(entry["offset"] as? [Double])
+            XCTAssertEqual(point[0], Double(drawn.x), accuracy: 0.001)
+            XCTAssertEqual(point[1], 2 * Double(drawn.y), accuracy: 0.001)
+        }
+    }
+    #endif
     /// `op: "layout"` with `targets` resolves targets against the live runner tree,
     /// measures them in one host snapshot via the targeted node-detail path, and rejects malformed requests.
     @MainActor

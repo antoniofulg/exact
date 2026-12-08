@@ -534,6 +534,57 @@ test("a scroll answers a geometry fact again, and what the browser reports of a 
   } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
 });
 
+test('a held geometry feedback loop stops only its own reader while unrelated readers follow scroll and resize reports', async () => {
+  const rects = { loop: { left: 0, top: 0, width: 100, height: 20 }, row: { left: 0, top: 200, width: 100, height: 20 } };
+  const els = Object.fromEntries(Object.entries(rects).map(([id]) => [id, { nodeType: 1, id, isConnected: true, getClientRects: () => [rects[id]], getBoundingClientRect: () => rects[id] }]));
+  const listeners = {}, frames = [];
+  const prior = { document: globalThis.document, scrollX: globalThis.scrollX, scrollY: globalThis.scrollY, addEventListener: globalThis.addEventListener, requestAnimationFrame: globalThis.requestAnimationFrame };
+  Object.assign(globalThis, {
+    document: { getElementById: (id) => els[id] ?? null }, scrollX: 0, scrollY: 0,
+    addEventListener: (type, f) => { (listeners[type] ??= []).push(f); },
+    requestAnimationFrame: (f) => { frames.push(f); return frames.length; },
+  });
+  const fire = (type) => { for (const f of listeners[type] ?? []) f({ type }); };
+  const frame = () => { for (const f of frames.splice(0)) f(); };
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-geometry-per-reader-'));
+  try {
+    writeFileSync(resolve(dir, 'facts.js'), await Bun.file(resolve(import.meta.dir, 'facts.js')).text());
+    writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(resolve(import.meta.dir, '../..'), 'navigation.js'));
+    writeFileSync(resolve(dir, 'rt.js'), `export const deferForReplacement = () => false; export const data = {}, Sounds = {}, After = [], commits = [], said = [];
+      export const Reporting = { now: null, watched: new Set(), own: new Set() };
+      export const Resources = [{ name: 'loop', source: 'exactGeometry', asked: ['loop'] }, { name: 'row', source: 'exactGeometry', asked: ['row'] }];
+      export function R(r) { commits.at(-1).read.push([r.name, data.reserved.exactGeometry(null, r.asked, r.name)]); }
+      export function commit(f, why) { commits.push({ why, read: [] }); f(); for (const a of After) a(); }
+      export const Refusal = Error, Kept = () => '', say = (m) => said.push(m);`);
+    const { geometry } = await import(resolve(dir, 'facts.js'));
+    const { data, commits, Reporting, commit } = await import(resolve(dir, 'rt.js'));
+    geometry({ loop: [['frame'], null], row: [['frame'], null] });
+    data.reserved.exactGeometry(null, ['loop'], 'loop');
+    data.reserved.exactGeometry(null, ['row'], 'row');
+    let w = 100;
+    data.reserved.exactGeometry = ((inner) => (s, args, name) => {
+      const answer = inner(s, args, name);
+      if (name === 'loop') rects.loop = { ...rects.loop, width: ++w };
+      return answer;
+    })(data.reserved.exactGeometry);
+    rects.loop = { ...rects.loop, width: ++w };
+    commit(() => {}, 'commit');
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(8);
+    // Scroll moves only `row`: `row` refreshes while `loop` stays held
+    commits.length = 0;
+    rects.row = { ...rects.row, top: 140 };
+    fire('scroll');
+    frame();
+    expect(commits.map(c => c.read.map(([n]) => n))).toEqual([['row']]);
+    // An unrelated element's resize report moves `row`: `row` refreshes while `loop` stays held
+    commits.length = 0;
+    rects.row = { ...rects.row, top: 120 };
+    Reporting.now = els.row;
+    try { commit(() => {}, 'resize'); } finally { Reporting.now = null; }
+    expect(commits.filter(c => c.why === 'geometry').map(c => c.read.map(([n]) => n))).toEqual([['row']]);
+  } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
+});
+
 test('exactPage answers lang and dir from resolved tables or manifest lang and refreshes selectively', async () => {
   const dir = mkdtempSync(resolve(tmpdir(), 'exact-page-lang-dir-'));
   const prior = globalThis.document;
@@ -874,4 +925,135 @@ test('any-* media queries subscribe only when a viewport reader declares anyPoin
     }
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test('LLP 1123 D17: a deferred scroll after a settled geometry correction continues the loop chain and holds only the looping reader', async () => {
+  const scroller = {
+    nodeType: 1, id: 'scroller', isConnected: true, parentElement: null,
+    scrollLeft: 0, scrollTop: 0, scrollWidth: 200, scrollHeight: 800,
+    getClientRects: () => [{ left: 0, top: 0, width: 200, height: 200 }],
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 200, height: 200 }),
+  };
+  const rects = { loop: { left: 0, top: 10, width: 100, height: 20 }, other: { left: 0, top: 200, width: 100, height: 20 } };
+  const els = {
+    scroller,
+    loop: { nodeType: 1, id: 'loop', isConnected: true, parentElement: scroller, scrollLeft: 0, scrollTop: 0, scrollWidth: 100, scrollHeight: 20, getClientRects: () => [rects.loop], getBoundingClientRect: () => rects.loop },
+    other: { nodeType: 1, id: 'other', isConnected: true, parentElement: null, scrollLeft: 0, scrollTop: 0, scrollWidth: 100, scrollHeight: 20, getClientRects: () => [rects.other], getBoundingClientRect: () => rects.other },
+  };
+  const listeners = {}, frames = [];
+  const prior = { document: globalThis.document, scrollX: globalThis.scrollX, scrollY: globalThis.scrollY, addEventListener: globalThis.addEventListener, requestAnimationFrame: globalThis.requestAnimationFrame };
+  Object.assign(globalThis, {
+    document: { getElementById: (id) => els[id] ?? null, scrollingElement: null }, scrollX: 0, scrollY: 0,
+    addEventListener: (type, f) => { (listeners[type] ??= []).push(f); },
+    requestAnimationFrame: (f) => { frames.push(f); return frames.length; },
+  });
+  const fire = (type, ev = { type }) => { for (const f of listeners[type] ?? []) f(ev); };
+  const frame = () => { for (const f of frames.splice(0)) f(); };
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-geometry-deferred-scroll-'));
+  try {
+    writeFileSync(resolve(dir, 'facts.js'), await Bun.file(resolve(import.meta.dir, 'facts.js')).text());
+    writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(resolve(import.meta.dir, '../..'), 'navigation.js'));
+    writeFileSync(resolve(dir, 'rt.js'), `export const deferForReplacement = () => false; export const data = {}, Sounds = {}, After = [], commits = [], said = [];
+      export const Reporting = { now: null, watched: new Set(), own: new Set(), ownScroll: new Set(), trackingScroll: false };
+      export const Resources = [{ name: 'loop', source: 'exactGeometry', asked: ['loop'] }, { name: 'other', source: 'exactGeometry', asked: ['other'] }];
+      export function R(r) { commits.at(-1).read.push([r.name, data.reserved.exactGeometry(null, r.asked, r.name)]); }
+      export function commit(f, why) { commits.push({ why, read: [] }); f(); for (const a of After) a(); }
+      export const Refusal = Error, Kept = () => '', say = (m) => said.push(m);`);
+    const { geometry } = await import(resolve(dir, 'facts.js'));
+    const { data, commits, said, commit } = await import(resolve(dir, 'rt.js'));
+    geometry({ loop: [['frame'], null], other: [['frame'], null] });
+    data.reserved.exactGeometry(null, ['loop'], 'loop');
+    data.reserved.exactGeometry(null, ['other'], 'other');
+    // Each correction settles cleanly at commit time, shrinking scrollHeight so the browser delivers
+    // a deferred scroll event on the next frame that moves `loop`'s frame again.
+    let step = 0;
+    data.reserved.exactGeometry = ((inner) => (s, args, name) => {
+      const answer = inner(s, args, name);
+      if (name === 'loop') {
+        scroller.scrollHeight -= 10;
+      }
+      return answer;
+    })(data.reserved.exactGeometry);
+    rects.loop = { ...rects.loop, top: ++step };
+    commit(() => {}, 'commit');
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(1);
+    for (let i = 0; i < 12; i++) {
+      rects.loop = { ...rects.loop, top: ++step };
+      fire('scroll', { type: 'scroll', target: scroller });
+      frame();
+    }
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(8);
+    expect(said.filter(m => m.startsWith('geometry-feedback')).length).toBe(1);
+    // An unrelated scroll still refreshes `other` while `loop` remains held
+    commits.length = 0;
+    rects.other = { ...rects.other, top: 150 };
+    fire('scroll', { type: 'scroll', target: els.other });
+    frame();
+    expect(commits.map(c => c.read.map(([n]) => n))).toEqual([['other']]);
+  } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('LLP 1123 D17: authored scroll and visibility deliveries caused by geometry corrections are marked as reports and bounded at eight', async () => {
+  const rects = { loop: { left: 0, top: 0, width: 100, height: 20 }, sentinel: { left: 0, top: 10, width: 20, height: 20 }, other: { left: 0, top: 200, width: 100, height: 20 } };
+  const makeEl = (id) => ({
+    nodeType: 1, id, isConnected: true, parentElement: null,
+    scrollLeft: 0, scrollTop: 0, scrollWidth: 100, scrollHeight: 400,
+    getClientRects: () => [rects[id]], getBoundingClientRect: () => rects[id],
+  });
+  const els = { loop: makeEl('loop'), sentinel: makeEl('sentinel'), other: makeEl('other') };
+  const prior = { document: globalThis.document, scrollX: globalThis.scrollX, scrollY: globalThis.scrollY, addEventListener: globalThis.addEventListener, requestAnimationFrame: globalThis.requestAnimationFrame };
+  Object.assign(globalThis, {
+    document: { getElementById: (id) => els[id] ?? null, scrollingElement: null }, scrollX: 0, scrollY: 0,
+    addEventListener: () => {},
+    requestAnimationFrame: (f) => { f(); return 1; },
+  });
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-geometry-scroll-vis-reports-'));
+  try {
+    writeFileSync(resolve(dir, 'facts.js'), await Bun.file(resolve(import.meta.dir, 'facts.js')).text());
+    writeFileSync(resolve(dir, 'navigation.js'), await bundleHostModule(resolve(import.meta.dir, '../..'), 'navigation.js'));
+    writeFileSync(resolve(dir, 'rt.js'), `export const deferForReplacement = () => false; export const data = {}, Sounds = {}, After = [], commits = [], said = [];
+      export const Reporting = { now: null, watched: new Set(), own: new Set(), ownScroll: new Set(), trackingScroll: false };
+      export const Resources = [{ name: 'loop', source: 'exactGeometry', asked: ['loop'] }, { name: 'other', source: 'exactGeometry', asked: ['other'] }];
+      export function R(r) { commits.at(-1).read.push([r.name, data.reserved.exactGeometry(null, r.asked, r.name)]); }
+      export function commit(f, why) { commits.push({ why, read: [] }); f(); for (const a of After) a(); }
+      export const Refusal = Error, Kept = () => '', say = (m) => said.push(m);`);
+    const { geometry } = await import(resolve(dir, 'facts.js'));
+    const { data, commits, said, Reporting, commit } = await import(resolve(dir, 'rt.js'));
+    geometry({ loop: [['frame'], null], other: [['frame'], null] });
+    data.reserved.exactGeometry(null, ['loop'], 'loop');
+    data.reserved.exactGeometry(null, ['other'], 'other');
+    Reporting.watched.add(els.sentinel);
+    // Geometry correction moves `sentinel` (watched by visibility/scroll handler) without directly moving `loop`;
+    // the handler's marked report commit moves `loop`, forming an indirect loop that stops at 8.
+    let step = 0;
+    data.reserved.exactGeometry = ((inner) => (s, args, name) => {
+      const answer = inner(s, args, name);
+      if (name === 'loop') {
+        rects.sentinel = { ...rects.sentinel, top: rects.sentinel.top + 5 };
+      }
+      return answer;
+    })(data.reserved.exactGeometry);
+    rects.loop = { ...rects.loop, top: ++step };
+    commit(() => {}, 'commit');
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(1);
+    for (let i = 0; i < 12; i++) {
+      Reporting.now = els.sentinel;
+      try {
+        commit(() => { rects.loop = { ...rects.loop, top: ++step }; }, 'visibility');
+      } finally {
+        Reporting.now = null;
+      }
+    }
+    expect(commits.filter(c => c.why === 'geometry').length).toBe(8);
+    expect(said.filter(m => m.startsWith('geometry-feedback')).length).toBe(1);
+    // An external scroll/visibility report on `other` still refreshes `other` while `loop` stays held
+    commits.length = 0;
+    Reporting.now = els.other;
+    try {
+      commit(() => { rects.other = { ...rects.other, top: 180 }; }, 'scroll');
+    } finally {
+      Reporting.now = null;
+    }
+    expect(commits.filter(c => c.why === 'geometry').map(c => c.read.map(([n]) => n))).toEqual([['other']]);
+  } finally { Object.assign(globalThis, prior); rmSync(dir, { recursive: true, force: true }); }
 });

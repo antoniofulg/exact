@@ -1041,3 +1041,84 @@ fn a_roots_copy_handler_hears_one_chord_over_a_selection_once() {
     );
     assert_eq!(*memory.borrow(), "orl");
 }
+
+#[test]
+fn run_link_is_the_front_runs_among_slopped_neighbours() {
+    let src = r#"component App
+  state picked = "none"
+  state paraTaps = 0
+  action pick(w: string)
+    picked = w
+  action onPara
+    paraTaps = paraTaps + 1
+  view
+    column padding=20 gap=16 width=340
+      text testId="para" width=300 font-size=20 line-height=2 press=onPara -exact-press-opacity=0.5
+        text "Plain" testId="plain"
+        text " "
+        text "Btn" testId="btn" press=pick("btn") -exact-hit-slop="16px"
+        text " "
+        text "Docs" testId="docs" href="https://example.com/doc" -exact-hit-slop="12px"
+      text testId="wrap" width=300 font-size=20 line-height=2
+        text href="https://example.com/wrapped"
+          text "Inner" testId="inner" press=pick("inner") -exact-hit-slop="8px"
+"#;
+    let mut p = boot(src);
+    let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+    let log = opened.clone();
+    p.set_url_opener(move |u| {
+        log.borrow_mut().push(u.to_owned());
+        Ok(())
+    });
+    p.frame();
+    let (para, plain, btn, docs) = (
+        view(&p, "para"),
+        view(&p, "plain"),
+        view(&p, "btn"),
+        view(&p, "docs"),
+    );
+    let (pr, br, dr) = (
+        p.rect_of(plain).unwrap(),
+        p.rect_of(btn).unwrap(),
+        p.rect_of(docs).unwrap(),
+    );
+    let plain_pt = (pr.0 + pr.2 * 0.5, pr.1 + pr.3 * 0.5);
+    let btn_pt = (br.0 + br.2 * 0.5, br.1 + br.3 * 0.5);
+    let docs_pt = (dr.0 + dr.2 * 0.5, dr.1 + dr.3 * 0.5);
+
+    assert_eq!(p.run_link(para, btn_pt.0, btn_pt.1), None);
+    // Where Btn's and Docs's slop overlap, Docs, the later run, is in front.
+    assert_eq!(
+        p.run_link(para, br.0 + br.2 + 1.0, br.1 + br.3 + 4.0)
+            .as_deref(),
+        Some("https://example.com/doc")
+    );
+    // Plain, beyond Docs's slop, takes no link though its paragraph has a press.
+    assert_eq!(p.run_link(para, plain_pt.0, plain_pt.1), None);
+    // Mouse down on Docs, drag onto Btn, release: common ancestor para runs onPara, NOT Docs.
+    p.pointer_down(docs_pt.0, docs_pt.1, 1.).unwrap();
+    p.pointer_move(btn_pt.0, btn_pt.1, 2.).unwrap();
+    p.pointer_up(btn_pt.0, btn_pt.1, 3.).unwrap();
+    assert!(opened.borrow().is_empty(), "{:?}", opened.borrow());
+    assert_eq!(
+        p.host.runner().slot("paraTaps"),
+        Some(&exact_plan::Value::Number(1.0))
+    );
+    // Touch down on Plain (para press-opacity), lift on Btn: must NOT open Docs or suppress onPara.
+    p.set_pointer_kind(PointerKind::Touch);
+    p.pointer_down(plain_pt.0, plain_pt.1, 10.).unwrap();
+    p.pointer_up(btn_pt.0, btn_pt.1, 20.).unwrap();
+    assert!(opened.borrow().is_empty());
+    assert_eq!(
+        p.host.runner().slot("paraTaps"),
+        Some(&exact_plan::Value::Number(2.0))
+    );
+    // A pressable child nested inside an enclosing inline href still follows the enclosing href.
+    let (wrap, inner) = (view(&p, "wrap"), view(&p, "inner"));
+    let ir = p.rect_of(inner).unwrap();
+    assert_eq!(
+        p.run_link(wrap, ir.0 + ir.2 * 0.5, ir.1 + ir.3 + 4.0)
+            .as_deref(),
+        Some("https://example.com/wrapped")
+    );
+}

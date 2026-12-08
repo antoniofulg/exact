@@ -131,6 +131,8 @@ struct Shared {
     /// The paths of the build's files named by their content (LLP 1153.004
     /// D6), which a client keeps for good.
     content: std::collections::HashSet<String>,
+    /// The path of the auth callback page (`files::auth_callback`).
+    auth_callback: String,
     /// The shell is the JavaScript runtime's.
     js: bool,
     /// Build-time `data-exact-media` and media asset hash tables (JS builds).
@@ -261,6 +263,7 @@ impl Server {
             .into_values()
             .map(|to| format!("/{to}"))
             .collect();
+        let auth_callback = crate::files::auth_callback(&serve.dist);
         Ok(Server {
             listener,
             stop: Arc::new(AtomicBool::new(false)),
@@ -279,6 +282,7 @@ impl Server {
                 generations,
                 hints,
                 content,
+                auth_callback,
                 js,
                 tables,
                 composed,
@@ -558,9 +562,17 @@ impl Response {
             // granted: the same promise the CSP makes for `connect-src`.
             out.push_str(page_headers);
         }
+        // A browser takes the last valid Referrer-Policy, so a response's own (the auth callback's) is the only one.
+        if !self
+            .headers
+            .iter()
+            .any(|(name, _)| *name == "Referrer-Policy")
+        {
+            out.push_str("Referrer-Policy: strict-origin-when-cross-origin\r\n");
+        }
         let _ = write!(
             out,
-            "X-Content-Type-Options: nosniff\r\nReferrer-Policy: strict-origin-when-cross-origin\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
+            "X-Content-Type-Options: nosniff\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
             self.file.as_ref().map_or(self.body.len() as u64, |(_, size)| *size)
         );
         let _ = stream.write_all(out.as_bytes());
@@ -1310,6 +1322,7 @@ fn document<D: DataSource + 'static>(
             &shared.delivery,
             faults.as_ref(),
             shared.js.then_some(&shared.tables),
+            Some(&shared.shell),
         )
         .and_then(|rendered| {
             let html = match &flush {

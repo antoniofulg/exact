@@ -1,5 +1,6 @@
 //! Admission, wire transport, and reserved-source default descriptors.
-use exact_plan::Plan;
+use crate::code;
+use exact_plan::{Plan, Value};
 
 /// A type for the agent's typed JSON, as a JavaScript literal: `"n"`, `"b"`,
 /// `"s"`, `"u"`, `["?",T]`, `["[",T]`, `{"field":T,…}` in field order.
@@ -112,6 +113,25 @@ fn type_code_kind(plan: &Plan, ty: exact_plan::TypesId, nonfinite: bool, wire: b
                 .map(|f| type_code_kind(plan, plan.fields[f.0 as usize].ty, nonfinite, wire))
                 .collect();
             format!("{{{fields}}}")
+        }
+    }
+}
+
+/// A plan value as a JavaScript literal (records and lists are arrays,
+/// `none` is `null`, `some(x)` is `x`).
+pub fn value_js(v: &Value) -> String {
+    match v {
+        Value::Number(n) => code::number(*n),
+        Value::Bool(b) => if *b { "!0" } else { "!1" }.into(),
+        text @ exact_plan::str_value!() => serde_json::to_string(text.text()).unwrap(),
+        Value::Unit => "null".into(),
+        Value::Option(None) => "null".into(),
+        Value::Option(Some(x)) => value_js(x),
+        Value::List(items) | Value::Record(items) => {
+            format!(
+                "[{}]",
+                items.iter().map(value_js).collect::<Vec<_>>().join(",")
+            )
         }
     }
 }

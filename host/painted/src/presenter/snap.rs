@@ -125,6 +125,7 @@ pub(super) struct WheelSnap {
     moved: (bool, bool),
     touchpad: (bool, bool),
     due: f64,
+    act: bool,
 }
 
 /// A browser's wheel notch, in points (the Linux host's `input::LINE`): a tick
@@ -727,7 +728,7 @@ impl<D: DataSource> Presenter<D> {
                     &node,
                     limits.get(&id).copied(),
                     &|id| self.host.presented(id),
-                    self.host.scaled_presented(),
+                    self.host.transformed_presented(),
                 )
                 .max
         } else {
@@ -982,6 +983,7 @@ impl<D: DataSource> Presenter<D> {
         }
         if fine.0 || fine.1 {
             let due = self.wheel_now() + WHEEL_SNAP_QUIET_MS;
+            let act = self.host.in_act();
             let next = match active {
                 Some(w) => WheelSnap {
                     key,
@@ -1028,6 +1030,7 @@ impl<D: DataSource> Presenter<D> {
                         if fine.1 { touchpad } else { w.touchpad.1 },
                     ),
                     due,
+                    act: w.act || act,
                 },
                 None => WheelSnap {
                     key,
@@ -1038,6 +1041,7 @@ impl<D: DataSource> Presenter<D> {
                     moved: fine,
                     touchpad: (touchpad, touchpad),
                     due,
+                    act,
                 },
             };
             self.wheel_snap.insert(id, next);
@@ -1139,19 +1143,21 @@ impl<D: DataSource> Presenter<D> {
                 }
             }
             if target != at {
-                if self.reveal_glides(None) {
-                    self.scroll_end_moved(id, Completion::Glide);
-                    self.wheel_snap.remove(&id);
-                    self.begin_glide(id, at, target);
-                    if self.host.collection(id).is_some() {
-                        self.queue_collections();
+                self.with_lineage(w.act, |p| {
+                    if p.reveal_glides(None) {
+                        p.scroll_end_moved(id, Completion::Glide);
+                        p.wheel_snap.remove(&id);
+                        p.begin_glide(id, at, target);
+                        if p.host.collection(id).is_some() {
+                            p.queue_collections();
+                        }
+                        p.dirty = true;
+                    } else {
+                        p.set_scroll_offset(id, at, target, Completion::Instant);
+                        p.wheel_snap.remove(&id);
+                        p.snap_motion_landed(id);
                     }
-                    self.dirty = true;
-                } else {
-                    self.set_scroll_offset(id, at, target, Completion::Instant);
-                    self.wheel_snap.remove(&id);
-                    self.snap_motion_landed(id);
-                }
+                });
             } else {
                 self.wheel_snap.remove(&id);
                 self.dirty |= self.snap_probe_needed();

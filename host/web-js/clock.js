@@ -2,14 +2,20 @@
 // the wall clock `drive` and `paint` move it, under the agent the driver does.
 import { rt as Link } from './rt-link.js';
 import { beatAfter, timerOrder } from './beat.js';
-import { commit, journal, say, Poisoned, Rev, Sched, Clocked, Writes, Listener, Now, read, Origin, deferForReplacement } from './rt.js';
-import { Mutations, Ticket } from './resources.js';
+import { commit, journal, say, Poisoned, Rev, Sched, Clocked, Writes, Listener, Now, read, deferForReplacement, FocusQueue } from './rt.js';
+import { Resources, Mutations, Ticket } from './resources.js';
 import { start } from './mount.js';
+import { Sh } from './pieces.js';
 export const clock = { now: 0, timers: [], agent: false, generation: 1, epoch: 0 };
+// Installed by `mut()` so plans without mutations omit continuation scheduling (LLP 1047.002 D1).
+export let Mut = null;
+export const useMutations = m => { Mut = m; Link.mutationHeld = m.mutationHeld; };
+let TimerWait = null;
+export const useTimerWait = control => Link.timerWait = TimerWait = control;
 let Timing = false,
   Instant = null;
-// Where a `then` or queue `next` armed now is due: on the wall clock, a callback's own place (the timers RFC, D2).
-export const armedAt = () => Instant ?? clock.now;
+// Work armed by a timer or a replayed input keeps that turn's deadline.
+export const armedAt = () => Instant ?? Sh?.replayCutoff ?? clock.now;
 // A commit takes its time first (`time`); its clock readers see it once the body has run (`tick`): the body reads the
 // pre-state.
 export function time() {
@@ -75,6 +81,47 @@ export function frames(action, name, index = order()) {
   Tasks.push(clock.timers.at(-1));
   if (!clock.agent) paint();
 }
+/** At one deadline, thens precede queued sends, each in declaration order (LLP 1092 D3). */
+export function mutationDue() {
+  let selected, due = Infinity, queued = false;
+  for (const m of Mutations) {
+    const thenAt = Mut?.heldDeadline(m) ?? m.due ?? Infinity,
+      nextAt = m.next ?? Infinity,
+      isThen = thenAt <= nextAt,
+      at = isThen ? thenAt : nextAt;
+    if (at < due || (at === due && isThen && queued)) {
+      selected = m;
+      due = at;
+      queued = !isThen;
+    }
+  }
+  return [selected, due, queued];
+}
+export const timerExecution = (t, wall) =>
+  t.change || t.presentation ? Math.max(t.due, clock.now) : TimerWait?.execution(t, wall) ?? t.due;
+export const FIRE_LIMIT = 4096;
+let Firings = null, FireRefusal = null;
+export const advancing = () => Firings !== null;
+let drainAdvanceFocus = null, suspendCommands = null;
+export const useAdvanceFocus = (drain, suspend) => { drainAdvanceFocus = drain; suspendCommands = suspend; };
+/** Return null when the focus drain owns the rest of the batch and its completion. */
+export function runCommands(commands, run, finish) {
+  let next = 0;
+  const resume = () => {
+    try {
+      while (next < commands.length && !Poisoned) {
+        run(...commands[next++]);
+        drainAdvanceFocus?.();
+        if (suspendCommands?.(resume, finish)) return null;
+      }
+    } catch (error) {
+      finish(false);
+      throw error;
+    }
+    return finish(!Poisoned);
+  };
+  return resume();
+}
 /** Move the clock to `to`, firing each due timer and armed `then` at its own time, in order; a seek fires frame tasks'
  * virtual frames too, the wall clock's (`wall`) none. `stop()`, asked after each, ends it there (the agent's: one that
  * sent a request): true. A change receipt boundary also yields true; resume toward the same `to`. A refusal or 4096
@@ -85,16 +132,33 @@ export function advance(to, wall, stop, timers = true) {
   if (deferForReplacement(() => advance(to, wall, stop, timers))) return true;
   if (!Number.isFinite(to)) return (say(`refused advance: NonFiniteClock (${to})`), journal.at(-1));
   if (Poisoned) return (say('refused advance: Poisoned'), journal.at(-1));
-  to = Link.timerWait?.cutoff(to, wall) ?? to;
+  // A DOM event raised by an admitted firing cannot run its continuations ahead of its peers (LLP 1147 D4).
+  if (TimerWait?.admitting()) return false;
+  if (!Mut && !TimerWait && !drainAdvanceFocus) return advanceDue(to, wall, stop, timers);
+  const nested = Firings !== null;
+  Firings ??= 0;
+  try {
+    const result = advanceDue(to, wall, stop, timers);
+    if (!nested) drainAdvanceFocus?.();
+    return FireRefusal ?? result;
+  } finally {
+    if (!nested) {
+      drainAdvanceFocus?.(true);
+      Firings = FireRefusal = null;
+    }
+  }
+}
+function advanceDue(to, wall, stop, timers) {
+  to = TimerWait?.cutoff(to, wall) ?? to;
   // A declared list's due entries fire at the cutoff, before authored timers (Runner::listed_due).
   if (to >= clock.now) clock.listedDue?.(to);
   let fired = 0,
-    stopped = false;
+    stopped = false,
+    held = false;
   for (;;) {
-    let next = null,
-      then = null,
-      head = null;
-    const execution = t => (t.change || t.presentation ? Math.max(t.due, clock.now) : (Link.timerWait?.execution(t, wall) ?? t.due)),
+    if (FireRefusal) return FireRefusal;
+    let next = null;
+    const execution = t => timerExecution(t, wall),
       priority = t => (t.presentation ? 3 : t.hatch || t.data || t.streamFixture || t.fetchHold ? 2 : t.wait === 4 ? 1 : 0);
     // Run authored tasks before hatch and data callbacks due at the same time
     for (const t of clock.timers)
@@ -111,22 +175,30 @@ export function advance(to, wall, stop, timers = true) {
               (t.due < next.due || (t.due === next.due && timerOrder(t, next) < 0))))))
       )
         next = t;
-    // An answer's `then` goes before a timer due at the same time: the answer landed first; a queue's `next` between
-    // them (LLP 1092 D3).
-    for (const m of Mutations)
-      if (m.due <= to && (!then || m.due < then.due) && (!next || m.due <= execution(next))) then = m;
-    for (const m of Mutations)
-      if (
-        m.next <= to &&
-        (!head || m.next < head.next) &&
-        (!next || m.next <= execution(next)) &&
-        (!then || m.next < then.due)
-      )
-        head = m;
-    if (head) then = null;
+    let head = null,
+      then = null;
+    const [mutation, mutationAt, queued] = mutationDue();
+    if (mutationAt <= to && (!next || mutationAt <= execution(next))) {
+      if (Mut && !queued && Mut.isHeld(mutation)) {
+        held = true;
+        break;
+      }
+      if (queued) head = mutation;
+      else then = mutation;
+    }
     if (!next && !then && !head) break;
     if (next?.change && !then && !head && fired) return true;
-    if (fired === 4096) return (say('refused advance: 4096 commits in one advance (TIMER_FIRE_LIMIT)'), journal.at(-1));
+    if ((Firings ?? fired) === FIRE_LIMIT) {
+      say(`refused advance: ${FIRE_LIMIT} commits in one advance (TIMER_FIRE_LIMIT)`);
+      const refusal = journal.at(-1);
+      if (Firings !== null) FireRefusal = refusal;
+      return refusal;
+    }
+    // Reserve the firing before its commit can dispatch a nested DOM input.
+    if (head || then || (!next.hatch && !next.data && !next.streamFixture && !next.fetchHold)) {
+      if (Firings !== null) Firings++;
+      fired++;
+    }
     // On the wall clock (the timers RFC, D2, D3) a repeat that missed beats fires once, its firing consumed first; each
     // callback observes the clock as it runs and as it ends, and what it arms takes its place; a repeat's next beat is
     // the first of its phase after the end, unless its callback dropped it, or re-armed it (a gate's step) from there.
@@ -151,43 +223,46 @@ export function advance(to, wall, stop, timers = true) {
       const counts = (clock.timerFirings ??= Array(7).fill(0));
       counts[next.frame ? 6 : wall && next.wait ? 5 : (next.wait ?? 0)]++;
     }
-    const due = next?.due,
+    const due = next?.due, instant = Instant,
       sample = () => {
         if (wall) clock.now = Math.max(clock.now, performance.now() - start);
       };
     sample();
     Instant = wall ? (next?.wait || next?.change ? clock.now : at) : null;
-    const ok = fire(
-      head
-        ? () => Sched.next(head)
+    let ok;
+    try {
+      ok = head
+        ? fire(() => Sched.next(head))
         : then
-          ? () => Origin.as(then.thenCause ?? Origin.none(), () => commit(then.then, `${then.name} then`))
-          : next.cause
-            ? () => Origin.as(next.cause, next.action)
-            : next.action,
-    );
-    Instant = null;
+          ? Mut
+            ? Mut.fireThen(then, wall, at, fire)
+            : fire(() => Origin.as(then.thenCause ?? Origin.none(), () => commit(then.then, `${then.name} then`)))
+          : fire(next.cause ? () => Origin.as(next.cause, next.action) : next.action);
+    } finally {
+      Instant = instant;
+    }
     sample();
     if (repeat && clock.timers.includes(next))
       next.due =
         next.gen === gen && next.due === due
           ? beatAfter(at, next.ms, Math.max(clock.now, wall ? to : clock.now))
           : clock.now + next.ms;
+    drainAdvanceFocus?.();
+    if (FireRefusal) return FireRefusal;
     if (ok !== true) return journal.at(-1);
-    // Hatch, data, stream fixture, and fetch hold callbacks have their own limits
-    if (head || then || (!next.hatch && !next.data && !next.streamFixture && !next.fetchHold)) {
-      fired++;
-    }
     if (!head && !then && next.change) return true;
     if (stop?.()) {
       stopped = true;
       break;
     }
   }
-  if (!stopped) clock.now = Math.max(clock.now, to);
+  if (!stopped && !held) clock.now = Math.max(clock.now, to);
   for (const f of Clocked) f();
+  if (FireRefusal) return FireRefusal;
   // Under the agent only: this journal is not a ring, and a page's own clock would add a line a tick.
   if (fired && clock.agent) say(`advance → ${fired} timer${fired === 1 ? '' : 's'} fired, epoch ${clock.epoch}`);
+  // The driver waits for in-flight work after a firing. A retry that cannot move must end the jump.
+  if (Mut && held && stop) return fired > 0 || Mut.refuseHeld();
   return stopped;
 }
 export function fire(f) {
@@ -202,22 +277,30 @@ export function fire(f) {
 let driving = 0,
   painting = 0;
 export function drive() {
+  const wait = TimerWait;
+  if (wait?.admitting()) return;
   clearTimeout(driving);
   if (clock.agent || Poisoned) return;
-  let next = Infinity;
+  const [mutation, at, queued] = mutationDue();
+  const canWake = Mut && !queued && Mut.isHeld(mutation)
+    ? Mut.timerBeforeHeld(at, Math.max(clock.now, performance.now() - start)) : null;
+  let next = canWake ? Infinity : at;
+  const pending = wait?.pendingCutoff() ?? Infinity;
+  if (!clock.stopped && (!canWake || pending < at)) next = Math.min(next, pending);
   // no timer while a wake runs unseen (wakes.js)
   for (const t of clock.stopped ? clock.timers.filter(t => t.presentation) : clock.timers)
-    if (!t.frame && (!t.change || t.ready))
-      next = Math.min(next, Link.timerWait?.wake(t) ?? t.due + (t.tolerance ?? 0));
-  for (const m of Mutations) next = Math.min(next, m.due, m.next);
+    if (!t.frame && (!t.change || t.ready)) {
+      const wake = wait?.wake(t) ?? t.due + (t.tolerance ?? 0);
+      if (!canWake || canWake(t, wake)) next = Math.min(next, wake);
+    }
   if (!isFinite(next)) return;
-  const token = Link.timerWait?.generation();
+  const token = wait?.generation();
   driving = setTimeout(
     () => {
-      if (clock.agent || token !== Link.timerWait?.generation()) return;
-      advance(performance.now() - start, true);
-      Link.timerWait?.check();
-      drive();
+      if (clock.agent || token !== TimerWait?.generation()) return;
+      const cutoff = Math.max(clock.now, performance.now() - start);
+      if (wait && !clock.stopped) wait.check(false, cutoff, false);
+      else { advance(cutoff, true); drive(); }
     },
     Math.min(2147483647, Math.max(0, next - (performance.now() - start))),
   );
@@ -226,14 +309,18 @@ export function drive() {
 // every frame task once at it (Runner::frame).
 export function paint() {
   if (painting || typeof requestAnimationFrame !== 'function') return;
-  const token = Link.timerWait?.generation();
+  const token = TimerWait?.generation();
   painting = requestAnimationFrame(function frame(ts) {
-    if (Poisoned || token !== Link.timerWait?.generation()) return;
+    if (Poisoned || token !== TimerWait?.generation()) return;
     painting = 0;
     if (clock.agent || !clock.timers.some(t => t.frame)) return;
     painting = requestAnimationFrame(frame);
-    advance(Math.max(clock.now, ts - start), true);
-    Link.timerWait?.check(true);
+    const cutoff = Math.max(clock.now, ts - start), wait = TimerWait,
+      earlierTurn = !clock.stopped && wait?.pendingCutoff() < cutoff;
+    if (wait && !clock.stopped) wait.check(true, cutoff, false);
+    else advance(cutoff, true);
+    if (earlierTurn || Mut?.mutationHeld(cutoff) || wait?.pendingCutoff() <= cutoff) return drive();
+    if (wait?.admitting()) return;
     const at = clock.now,
       rev = Rev,
       ticket = Ticket;
@@ -279,13 +366,21 @@ export function pauseTimers() {
 export function advanceBeforeInput(to, wall) {
   if (deferForReplacement(() => advanceBeforeInput(to, wall))) return false;
   if (!Number.isFinite(to) || Poisoned) return false;
-  for (let steps = 0; steps < 4096; steps++) {
-    const result = advance(to, wall);
-    if (result === false || Poisoned) return false;
-    if (result === true) continue;
-    if (typeof result === 'string' && result.includes('(TIMER_FIRE_LIMIT)')) return true;
+  // Keep queued focus/change events out of `FocusQueue` while due continuations commit ahead of the next event.
+  const saved = FocusQueue.length ? FocusQueue.splice(0) : null;
+  try {
+    const wait = TimerWait, pending = wait?.pendingCutoff();
+    if (Firings === null && wall && pending <= to && !Mut?.mutationHeld(pending)) wait.check();
+    for (let steps = 0; steps < FIRE_LIMIT; steps++) {
+      const result = advance(to, wall);
+      if (result === false || Poisoned) return false;
+      if (result === true) continue;
+      if (typeof result === 'string' && result.includes('(TIMER_FIRE_LIMIT)')) return true;
+    }
+    return true;
+  } finally {
+    if (saved && !Poisoned) FocusQueue.unshift(...saved);
   }
-  return true;
 }
 // Read untracked (an action's body, a handler's curried argument evaluated as the event arrives) it is the clock now:
 // the commit's time, or outside one the time the runner would evaluate the arguments at. A derive, resource or the
@@ -296,3 +391,168 @@ export const x_performanceNow = () => {
   if (!Writes) time();
   return clock.now;
 };
+// Provenance on the JS target (LLP 1133.002 D12, LLP 1133.023 D7a, LLP 1133.035 D16; runner/src/runner/provenance.rs):
+// a single immutable cause value carrying folded origin, invocation/owner, full cause bitset, D4a call flag,
+// background-action flag, data-code flag and user-input flag, restored by one helper (`Origin.as`).
+const ORIGIN_RANK = { device: 0, wake: 1, tool: 2, action: 3, app: 4 };
+const ORIGIN_BIT = { device: 1, wake: 2, tool: 4, action: 8, app: 16 };
+const mkCause = (origin, id = 0, call = false, extra = null) =>
+  Object.freeze({
+    origin,
+    id,
+    owner: id,
+    causes: ORIGIN_BIT[origin] ?? 1,
+    call,
+    backgroundAction: false,
+    data: false,
+    input: false,
+    none: false,
+    ...extra,
+  });
+const PERSON = mkCause('app', 0, false);
+const PERSON_INPUT = mkCause('app', 0, false, { input: true });
+const DEVICE = mkCause('device', 0, false);
+const NO_CAUSE = mkCause('device', 0, false, { none: true });
+const MODEL_TOOL = mkCause('tool', 0, false);
+const defaultNow = () => (Origin.current ?? PERSON).origin;
+const isLive = id => !!id && (!!Origin.callLive?.(id) || !!Origin.wakeLive?.(id));
+export const Origin = {
+  least: (a, b) => ((ORIGIN_RANK[b] ?? 0) < (ORIGIN_RANK[a] ?? 0) ? b : a),
+  current: null,
+  input: false,
+  toolCauses: new Set(),
+  now: defaultNow,
+  person: (input = false) => (input ? PERSON_INPUT : PERSON),
+  boot: () => PERSON,
+  device: () => DEVICE,
+  none: () => NO_CAUSE,
+  wakeCause: id => mkCause('wake', id, false),
+  backgroundAction: id => mkCause('action', id, false, { backgroundAction: true }),
+  callCause: (id, press = false, foreground = true) =>
+    mkCause(press ? 'action' : 'tool', id, true, press && !foreground ? { backgroundAction: true } : null),
+  modelTool: () => MODEL_TOOL,
+  ofOrigin(origin, id = 0, input = false) {
+    if (origin === 'app') return id ? mkCause('app', id, false, { input }) : input ? PERSON_INPUT : PERSON;
+    if (origin === 'action') return mkCause('action', id, false, { backgroundAction: true });
+    if (origin === 'tool') return mkCause('tool', id, true);
+    if (origin === 'wake') return mkCause('wake', id, false);
+    return mkCause('device', id, false);
+  },
+  from: x => (x && typeof x === 'object' && 'causes' in x ? x : Origin.ofOrigin(x ?? 'device')),
+  has: (c, word) => ((c?.causes ?? 0) & (ORIGIN_BIT[word] ?? 0)) !== 0,
+  only: (c, word) => c?.causes === (ORIGIN_BIT[word] ?? 0),
+  unowned: c => (c.owner ? Object.freeze({ ...c, owner: 0 }) : c),
+  ownedBy: (c, owner) => (c.owner === owner ? c : Object.freeze({ ...c, owner })),
+  withoutInvocation: c => (c.id || c.owner ? Object.freeze({ ...c, id: 0, owner: 0 }) : c),
+  noInput: c => (c.input ? Object.freeze({ ...c, input: false }) : c),
+  withInput: (c, on) =>
+    on && Origin.only(c, 'app') ? (c.input ? c : Object.freeze({ ...c, input: true })) : Origin.noInput(c),
+  inputStarted: c => !!c?.input && Origin.only(c, 'app'),
+  persons: c => c.origin === 'app' || (c.origin === 'action' && isLive(c.id)),
+  join(a, b) {
+    if (!a) return b;
+    if (!b) return a;
+    if (a === b) return a;
+    const grants = c => c.origin === 'app' || c.origin === 'action';
+    const ra = ORIGIN_RANK[a.origin] ?? 0, rb = ORIGIN_RANK[b.origin] ?? 0;
+    const pa = !grants(a) || Origin.persons(a), pb = !grants(b) || Origin.persons(b);
+    const least = rb < ra || (rb === ra && !pb && pa) ? b : a;
+    return Object.freeze({
+      origin: least.origin,
+      id: least.id,
+      owner: a.owner === b.owner ? a.owner : 0,
+      causes: a.causes | b.causes,
+      call: a.call || b.call,
+      backgroundAction: a.backgroundAction || b.backgroundAction,
+      data: a.data || b.data,
+      input: a.input && b.input,
+      none: false,
+    });
+  },
+  pageShown: () =>
+    (clock.agent
+      ? (globalThis.exact?.page?.read?.()['visibility-state'] ?? globalThis.document?.visibilityState)
+      : globalThis.document?.visibilityState) !== 'hidden',
+  cause() {
+    if (Origin.now !== defaultNow) return Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input);
+    if (Origin.current) return Origin.current;
+    return Origin.input ? PERSON_INPUT : PERSON;
+  },
+  as(cause, f) {
+    const c = cause ? Origin.from(cause) : null;
+    const prev = Origin.current, prevId = Invocation.id, prevInput = Origin.input;
+    Origin.current = c;
+    Invocation.id = c?.owner ?? 0;
+    Origin.input = !!c?.input;
+    try {
+      return f();
+    } finally {
+      Origin.current = prev;
+      Invocation.id = prevId;
+      Origin.input = prevInput;
+    }
+  },
+  shownCause: shown => shown ? PERSON : (Origin.current ?? NO_CAUSE),
+  asShown: (shown, f) => Origin.as(Origin.shownCause(shown), f),
+  asNone: f => Origin.as(NO_CAUSE, f),
+  run(origin, f, input = false) {
+    const base = Origin.from(origin);
+    return Origin.as(input ? Origin.withInput(base, true) : base, f);
+  },
+  // Data code's cause (runner `data_cause`): folds the running commit (if any), every still-held pending ticket
+  // (including open streams and parallel mutations), and every awaiting module tool handler; none -> device.
+  dataCause(extra = null) {
+    let folded = null;
+    const fold = c => {
+      if (c) folded = folded ? Origin.join(folded, c) : c;
+    };
+    if (Origin.now !== defaultNow) fold(Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input));
+    else if (Origin.current && !Origin.current.none) fold(Origin.current);
+    if (extra) fold(Origin.from(extra));
+    for (const r of Resources) {
+      const t = !r.gone && r.ticket;
+      if (t?.cause && (!t.held || t.held())) fold(t.cause);
+    }
+    for (const m of Mutations) {
+      if (m.gone) continue;
+      const list = m.parallel ? m.tickets : m.ticket ? [m.ticket] : [];
+      for (const t of list) if (t?.cause && (!t.held || t.held())) fold(t.cause);
+    }
+    for (const entry of Origin.toolCauses) if (entry.cause) fold(entry.cause);
+    const base = folded ?? NO_CAUSE;
+    return Object.freeze({ ...base, owner: 0, data: true, none: false });
+  },
+  refused(name, from, args) {
+    const c = Origin.from(from);
+    if (c.call && Origin.callRefuses?.(name, c)) return true;
+    if ((Origin.has(c, 'wake') || Origin.has(c, 'action')) && Origin.wakeRefuses?.(name, c, args)) return true;
+    return false;
+  },
+};
+/** A call's id follows its requests, replies, queued sends and `then`s (LLP 1133.023 D7); a person's commit has 0.
+ * `letGo` is calls.js's once the app has tools: until then every commit is a person's. `pending` is what a
+ * call waits for besides its requests, each with the call's `id`: a supersession a replacing commit has not published,
+ * and a tree update of its own that a view transition defers (shared.js). */
+export const Invocation = {
+  id: 0,
+  pending: new Set(),
+  run(id, f) {
+    const prev = Origin.current, prevId = Invocation.id, nextId = id ?? 0;
+    Invocation.id = nextId;
+    if (Origin.current && Origin.current.owner !== nextId) {
+      Origin.current =
+        nextId && Origin.current.id === 0 && Origin.current.origin === 'tool'
+          ? Origin.callCause(nextId)
+          : Origin.ownedBy(Origin.current, nextId);
+    }
+    try {
+      return f();
+    } finally {
+      Origin.current = prev;
+      Invocation.id = prevId;
+    }
+  },
+  letGo() {},
+};
+// Put on the link here, once both exist: rt.js imports clock.js before resources.js.
+Object.assign(Link, { Origin, Invocation });

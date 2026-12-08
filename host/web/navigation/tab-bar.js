@@ -79,7 +79,7 @@ function place(root, list, wrapper, footer, parent, orientation, siblings, wide,
 function edges(root, { wrapper, list, siblings }) {
   // The server renderer's DOM lays nothing out
   const fitted = fittedRoot(root), bar = (wrapper ?? list)?.getBoundingClientRect?.();
-  return [Number(!!fitted), bottomOf(fitted), bar?.top, bar?.bottom, ...siblings.map(el => el.getBoundingClientRect?.().bottom)].map(v => Math.round(v ?? 0)).join(",");
+  return [Number(!!fitted), bottomOf(fitted), bar?.top, bar?.bottom, ...siblings.map(el => el.getBoundingClientRect?.().bottom)].map(v => Math.round((v ?? 0) * 100) / 100).join(",");
 }
 
 /** Places the bar again where the root or one of its children changes size and the edges its marks read move, as a box

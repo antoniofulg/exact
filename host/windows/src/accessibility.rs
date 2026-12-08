@@ -94,7 +94,8 @@ impl Access {
             AccessEvent::ActionRequested(request) => {
                 self.sync(p, window, title);
                 if let Some(tree) = &self.tree {
-                    tree.action(p, request, crate::wheel::LINE);
+                    let now = p.host().now();
+                    p.person(now, |p| tree.action(p, request, crate::wheel::LINE));
                 }
             }
         }

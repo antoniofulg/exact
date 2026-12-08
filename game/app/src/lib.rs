@@ -1,4 +1,5 @@
 //! The bake for a Contract game UI, optionally with one linked Rust data source.
+pub use exact_bake::hands_out_work;
 use exact_bake::host::{apple_host, empty_entry, Shape};
 use std::{env, fs, path::PathBuf};
 
@@ -15,13 +16,25 @@ pub fn bake_declaration(platform: &str, app_dir: &str) {
 /// generates this call only for a game the shared entry fits.
 pub fn bake_shared_declaration(app_dir: &str) {
     require_declaration(app_dir);
-    bake_source("apple", app_dir, (), "()", "Default::default()", true);
+    bake_empty("apple", app_dir, true);
+}
+
+fn bake_empty(platform: &str, app_dir: &str, shared: bool) {
+    bake_source(
+        platform,
+        app_dir,
+        ((), false),
+        ("()", "Default::default()"),
+        shared,
+    );
 }
 
 /// Bake a host with an ordinary linked data source wrapped by host storage.
-pub fn bake_data_declaration<D: contract::DataSource + Default>(
+pub fn bake_data_declaration<D: contract::DataSource>(
     platform: &str,
     app_dir: &str,
+    data: D,
+    host_work: bool,
     data_type: &str,
 ) {
     require_declaration(app_dir);
@@ -30,9 +43,8 @@ pub fn bake_data_declaration<D: contract::DataSource + Default>(
     bake_source(
         platform,
         app_dir,
-        D::default(),
-        &wrapped,
-        &constructor,
+        (data, host_work),
+        (&wrapped, &constructor),
         false,
     );
 }
@@ -53,23 +65,20 @@ fn require_declaration(app_dir: &str) {
 /// Bake the app named by the generated shell, with no JS or Rust module.
 /// `apple` selects macOS or iOS from Cargo's target OS.
 pub fn bake(platform: &str, app_dir: &str) {
-    bake_source(platform, app_dir, (), "()", "Default::default()", false);
+    bake_empty(platform, app_dir, false);
 }
 
-/// A game's host crates: the Rust replacement off, the desktop packages composed without hatches, and the plain Apple
-/// host.
+/// A game's host crates: the Rust replacement off and the desktop packages composed without hatches.
 const GAME: Shape = Shape {
     replacement: false,
     composed: false,
-    apple_linked: false,
 };
 
 fn bake_source<D: contract::DataSource>(
     platform: &str,
     app_dir: &str,
-    data: D,
-    data_type: &str,
-    constructor: &str,
+    (data, host_work): (D, bool),
+    (data_type, constructor): (&str, &str),
     shared: bool,
 ) {
     exact_bake::host::bake(
@@ -77,27 +86,25 @@ fn bake_source<D: contract::DataSource>(
         app_dir,
         &GAME,
         data,
-        // A game is the plain Apple host (`GAME.apple_linked` is false),
-        // which links every capability.
-        false,
+        host_work,
         data_type,
         constructor,
         |entry| {
-            // The shared shell holds this game's host: the entry it would compile names nothing
+            // The shared shell holds this game's host: it links every capability and names nothing
             // of the game but its app id (`SHARED_ENTRY`). shells.mjs decided that from the build's
             // environment before Cargo ran; a build in another environment finds otherwise.
             shared.then(|| {
-            let own = empty_entry(entry.constructor, entry.inputs, "app_id()")
-                .map(|e| format!("{e}\n{}\n", apple_host("plan()", "compat()")));
-            assert!(
-                own.as_deref() == Ok(SHARED_ENTRY),
-                "this game's Apple entry is not exact-game-apple's (preloads, a link set without SQLite, \
-                 EXACT_NATIVE_SOURCE or EXACT_RUST_BUNDLE), but its .shells workspace was generated in \
-                 another environment to share it; a build through exact.mjs or host/apple/build.mjs \
-                 generates it for its own"
-            );
-            SHARED_SHELL.to_string()
-        })
+                let own = empty_entry(entry.constructor, entry.inputs, "app_id()")
+                    .map(|e| format!("{e}\n{}\n", apple_host("plan()", "compat()")));
+                assert!(
+                    entry.links_all_apple() && own.as_deref() == Ok(SHARED_ENTRY),
+                    "this game's Apple entry is not exact-game-apple's (preloads, a plan-linked \
+                     capability set, EXACT_NATIVE_SOURCE or EXACT_RUST_BUNDLE), but its .shells \
+                     workspace was generated in another environment to share it; a build through \
+                     exact.mjs or host/apple/build.mjs generates it for its own"
+                );
+                SHARED_SHELL.to_string()
+            })
         },
     );
 }
@@ -299,5 +306,106 @@ mod tests {
             assert_eq!(result.is_ok(), valid, "{call}: {:?}", result.as_ref().err());
         }
         fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn data_declaration_links_io_when_source_declares_host_work() {
+        struct Plain;
+        impl contract::DataSource for Plain {
+            fn query(
+                &mut self,
+                source: &str,
+                args: &[Value],
+            ) -> Result<Value, exact_runner::DataError> {
+                contract::DataSource::query(&mut (), source, args)
+            }
+        }
+        struct Working;
+        impl contract::DataSource for Working {
+            fn query(
+                &mut self,
+                source: &str,
+                args: &[Value],
+            ) -> Result<Value, exact_runner::DataError> {
+                contract::DataSource::query(&mut (), source, args)
+            }
+        }
+        impl exact_runner::HostWork for Working {}
+
+        if let Ok(mode) = std::env::var("EXACT_TEST_GAME_HOST_WORK") {
+            if mode == "work" {
+                let source = Working;
+                let host_work = hands_out_work!(source);
+                assert!(host_work);
+                bake_data_declaration("apple", ".", source, host_work, "Working");
+            } else {
+                let source = Plain;
+                let host_work = hands_out_work!(source);
+                assert!(!host_work);
+                bake_data_declaration("apple", ".", source, host_work, "Plain");
+            }
+            return;
+        }
+
+        let dir =
+            TempDir(std::env::temp_dir().join(format!("game-host-work-{}", std::process::id())));
+        let out = dir.join("out");
+        fs::create_dir_all(dir.join(".shells")).unwrap();
+        fs::create_dir_all(&out).unwrap();
+        fs::write(dir.join(".shells/surfaces.json"), "{}").unwrap();
+        fs::write(
+            dir.join("app.json"),
+            r#"{"app":{"id":"dev.exact.work-game","name":"Work"},"rust":false,"deploy":{"store":{"ios":"0"}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("app.contract"),
+            "component App\n  view\n    text \"hi\"\n",
+        )
+        .unwrap();
+
+        let exe = std::env::current_exe().unwrap();
+        for (mode, expects_io) in [("work", true), ("plain", false)] {
+            let mut command = std::process::Command::new(&exe);
+            for (key, _) in std::env::vars_os() {
+                if key.to_string_lossy().starts_with("EXACT_") {
+                    command.env_remove(key);
+                }
+            }
+            let output = command
+                .args([
+                    "--exact",
+                    "tests::data_declaration_links_io_when_source_declares_host_work",
+                ])
+                .env("EXACT_TEST_GAME_HOST_WORK", mode)
+                .env("CARGO_MANIFEST_DIR", dir.as_os_str())
+                .env("OUT_DIR", out.as_os_str())
+                .env("TARGET", "aarch64-apple-ios")
+                .env("CARGO_CFG_TARGET_OS", "ios")
+                .env("EXACT_APPLE_LINK", "plan")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{mode}: {}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let compat: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(out.join("compat.json")).unwrap())
+                    .unwrap();
+            let linked = compat["inputs"]["linked"].as_array().unwrap();
+            assert_eq!(
+                linked.iter().any(|c| c == "io"),
+                expects_io,
+                "{mode}: {linked:?}"
+            );
+            let entry = fs::read_to_string(out.join("entry.rs")).unwrap();
+            assert_eq!(
+                entry.contains("Capability::Io"),
+                expects_io,
+                "{mode}: {entry}"
+            );
+        }
     }
 }

@@ -589,7 +589,7 @@ final class FileDragMacTests: XCTestCase {
           action left
             log = `${log}leave;`
           action dropped(e: DragEvent)
-            log = `${log}drop:${e.files.join(",")};`
+            log = `${log}drop:${e.files.map(f => f.path).join(",")};`
           view
             column testId="column" width="100%" height="100%" dragenter=entered dragleave=left drop=dropped
               textarea testId="field" value="hello" height=80
@@ -617,6 +617,112 @@ final class FileDragMacTests: XCTestCase {
         let log = try XCTUnwrap((state["slots"] as? [String: Any])?["log"] as? String)
         XCTAssertTrue(log.hasPrefix("enter;drop:doc:/") && log.hasSuffix("/\(file.lastPathComponent);"), log)
         XCTAssertFalse(log.contains("leave"), "a drop that lands is the drag's last event: \(log)")
+    }
+
+    /// A drop whose every file is unreadable (a dangling link, which gets no handle) is refused:
+    /// perform returns false and the target hears `dragleave` to clear its hover state. One the
+    /// runner refuses settles false, and one that comes during a batch waits for it.
+    func testADropOfUnreadableFilesIsRefusedAndEndsWithDragleave() throws {
+        _ = NSApplication.shared
+        let source = """
+        component App
+          state log = ""
+          action entered
+            log = `${log}enter;`
+          action left
+            log = `${log}leave;`
+          action dropped(e: DragEvent)
+            log = `${log}drop:${e.files.length};`
+          view
+            column testId="column" width="100%" height="100%" dragenter=entered dragleave=left drop=dropped
+              textarea testId="field" value="hello" height=80
+              text log
+
+        """
+        let dangling = FileManager.default.temporaryDirectory.appendingPathComponent("dangling-\(UUID().uuidString).txt")
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent("missing-\(UUID().uuidString).txt")
+        try FileManager.default.createSymbolicLink(at: dangling, withDestinationURL: missing)
+        defer { try? FileManager.default.removeItem(at: dangling) }
+        let session = ExactApp.shared.makeSession()
+        defer { session.destroy() }
+        let view = ExactView(session: session)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let mount = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        window.contentView = mount
+        view.frame = mount.bounds; mount.addSubview(view)
+        XCTAssertNil(session.boot(plan: try compile(source), size: CGSize(width: 400, height: 300)).error)
+        window.layoutIfNeeded()
+        let editor = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "field" }?.textArea)
+        let info = drag([dangling], at: middle(editor))
+        XCTAssertEqual(editor.draggingEntered(info), .copy)
+        XCTAssertTrue(editor.prepareForDragOperation(info))
+        XCTAssertFalse(editor.performDragOperation(info), "a drop with no readable file reports undelivered")
+        editor.draggingEnded(info)
+        let state = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.agent(#"{"op":"state"}"#).utf8)) as? [String: Any])
+        let log = try XCTUnwrap((state["slots"] as? [String: Any])?["log"] as? String)
+        XCTAssertEqual(log, "enter;leave;", "refused drop clears target hover with dragleave and runs no drop")
+        XCTAssertTrue(session.agent(#"{"op":"logs","since":0}"#).contains("could not be read"))
+
+        // A handle the runner cannot size leaves nothing to deliver: the runner refuses the drop.
+        let column = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "column" })
+        var refused: [Bool] = []
+        session.presenter.drop(column.id, column.dragLine(NSPoint(x: 10, y: 10)) + "\n" + #"[["doc:/999999/gone.txt"],"","",["files"],[]]"#) { refused.append($0) }
+        XCTAssertEqual(refused, [false])
+
+        // A drop that comes while a batch is applying waits for that batch, as the presenter's other events do,
+        // and is delivered once at the end of the next one; the drag settles from the runner's answer then.
+        var settled: [Bool] = []
+        session.presenter.applying = true
+        session.presenter.drop(column.id, column.dragLine(NSPoint(x: 10, y: 10)) + "\n[[],\"hi\",\"\",[\"text/plain\"],[]]") { settled.append($0) }
+        session.presenter.applying = false
+        XCTAssertEqual(settled, [], "a drop does not settle inside the batch")
+        // A `dragenter` whose action changes the shown log applies a batch; the drop goes at its end
+        session.presenter.mouseEvent(column.id, 55, column.dragLine(NSPoint(x: 10, y: 10)) + "\n[\"text/plain\"]")
+        XCTAssertEqual(settled, [true])
+        let after = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.agent(#"{"op":"state"}"#).utf8)) as? [String: Any])
+        XCTAssertEqual((after["slots"] as? [String: Any])?["log"] as? String, "enter;leave;enter;drop:0;")
+    }
+
+    /// A drop the runner received is taken though its batch carries an error, here from its own action
+    /// (`range` of a negative count): no `dragleave` follows it, as none follows a DOM `drop` whose listener throws.
+    func testADropWhoseActionFailsIsStillTheDragsLastEvent() throws {
+        _ = NSApplication.shared
+        let source = """
+        component App
+          state log = ""
+          state count = -1
+          action entered
+            log = `${log}enter;`
+          action left
+            log = `${log}leave;`
+          action dropped(e: DragEvent)
+            count = range(count).length
+          view
+            column testId="column" width="100%" height="100%" dragenter=entered dragleave=left drop=dropped
+              textarea testId="field" value="hello" height=80
+              text log
+
+        """
+        let session = ExactApp.shared.makeSession()
+        defer { session.destroy() }
+        let view = ExactView(session: session)
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 400, height: 300), styleMask: [.titled], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let mount = NSView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        window.contentView = mount
+        view.frame = mount.bounds; mount.addSubview(view)
+        XCTAssertNil(session.boot(plan: try compile(source), size: CGSize(width: 400, height: 300)).error)
+        window.layoutIfNeeded()
+        let editor = try XCTUnwrap(session.presenter.views.values.first { $0.props["testId"] == "field" }?.textArea)
+        let info = drag([file], at: middle(editor))
+        XCTAssertEqual(editor.draggingEntered(info), .copy)
+        XCTAssertTrue(editor.prepareForDragOperation(info))
+        XCTAssertTrue(editor.performDragOperation(info), "the column took the drop")
+        editor.concludeDragOperation(info)
+        editor.draggingEnded(info)
+        let state = try XCTUnwrap(try JSONSerialization.jsonObject(with: Data(session.agent(#"{"op":"state"}"#).utf8)) as? [String: Any])
+        XCTAssertEqual((state["slots"] as? [String: Any])?["log"] as? String, "enter;")
     }
 
     /// A link and its title dropped in a session, as one item, and a text
@@ -741,11 +847,16 @@ final class FileDragMacTests: XCTestCase {
         board.setData(icon, forType: .tiff)
         let converted = try XCTUnwrap(NodeView.pasteClaim(board).png)
         XCTAssertEqual(Array(converted.prefix(4)), [0x89, 0x50, 0x4E, 0x47])
+        // TIFF that does not decode: an image offered, with no PNG.
+        board.clearContents()
+        board.setData(Data("not a tiff".utf8), forType: .tiff)
+        let undecoded = NodeView.pasteClaim(board)
+        XCTAssertTrue(undecoded.image && undecoded.png == nil)
         // Text alone has none.
         board.clearContents()
         board.setString("words", forType: .string)
         let words = NodeView.pasteClaim(board)
-        XCTAssertTrue(words.urls.isEmpty && words.png == nil)
+        XCTAssertTrue(words.urls.isEmpty && words.png == nil && !words.image)
         let written = try XCTUnwrap(NodeView.writePastedImage(converted))
         defer { try? FileManager.default.removeItem(at: written.deletingLastPathComponent()) }
         XCTAssertEqual(written.lastPathComponent, "image.png")

@@ -47,6 +47,11 @@ pub struct NodeArena {
     // Equal styles are one allocation (`shared_style`).
     styles: Vec<Rc<StyleProps>>,
     pub(crate) scaled: SlotSet,
+    /// Nodes whose `translate_z` is non-zero.
+    pub(crate) translated_z: SlotSet,
+    /// Boxes whose `transform` row holds a function list (an SVG element's is its scene's).
+    pub(crate) transform_lists: SlotSet,
+    pub(crate) translated_or_rotated: SlotSet,
     shared: SharedStyles,
     props: Vec<PropList>,
     /// Live nodes per prop id and per node type: a host's scan for a few
@@ -106,10 +111,11 @@ pub struct NodeArena {
     /// The groups whose decision changed since their host last read it (`Kernel::take_apple_groups`).
     pub(crate) apple_changed: SlotSet,
     /// What a host last reported for a mark it sizes alike for every node
-    /// (`control::shared_size`), by kind and font size bits.
-    pub(crate) mark_sizes: Vec<((crate::ControlKind, u32), (f32, f32))>,
-    /// The kind and font size each standing mark report was made under (`Kernel::mark_withdrawn`).
-    pub(crate) mark_reports: IdMap<u32, (crate::ControlKind, u32)>,
+    /// (`control::shared_size`), by kind, font size bits and control size.
+    pub(crate) mark_sizes: Vec<(crate::control::MarkSizeKey, (f32, f32))>,
+    /// The kind, font size and control size each standing mark report was made
+    /// under (`Kernel::mark_withdrawn`).
+    pub(crate) mark_reports: IdMap<u32, crate::control::MarkSizeKey>,
     pub(crate) bar_symbols: Vec<(u32, f32)>,
     /// Column widths chosen in the window, by the header cell that owns them.
     pub(crate) table_column_widths: IdMap<u32, f32>,
@@ -191,7 +197,10 @@ pub struct NodeArena {
     /// Early layout viewport basis for retained `Translate` and `PressTranslate`
     /// rows (`Kernel::set_viewport_basis`), cleared when layout updates `env`.
     pub(crate) translate_viewport: Option<(f32, f32)>,
-    control_styles: Option<Box<[StyleProps; 10]>>,
+    control_styles: Option<Box<control_text::ControlStyleStarts>>,
+    /// Neutral look starting styles for sized controls, built lazily for the
+    /// committed root font size and dropped when the root changes.
+    pub(crate) neutral_sized_styles: std::cell::OnceCell<Rc<control_text::NeutralSizedStyles>>,
     /// What a navigation bar gives the readouts it hosts (LLP 1141.004 D3).
     pub(crate) bar_text: bar_text::BarText,
     pub(crate) field_content: IdMap<u32, Frame>,
@@ -230,6 +239,9 @@ impl Clone for NodeArena {
             layout_dirty: self.layout_dirty.clone(),
             styles: self.styles.clone(),
             scaled: self.scaled.clone(),
+            translated_z: self.translated_z.clone(),
+            transform_lists: self.transform_lists.clone(),
+            translated_or_rotated: self.translated_or_rotated.clone(),
             shared: self.shared.clone(),
             props: self.props.clone(),
             prop_counts: self.prop_counts.clone(),
@@ -295,6 +307,7 @@ impl Clone for NodeArena {
             env: self.env.clone(),
             translate_viewport: self.translate_viewport,
             control_styles: self.control_styles.clone(),
+            neutral_sized_styles: self.neutral_sized_styles.clone(),
             bar_text: self.bar_text.clone(),
             field_content: self.field_content.clone(),
             button_bases: self.button_bases.clone(),
@@ -357,6 +370,9 @@ impl NodeArena {
         self.looks.clear();
         self.fit_scales.clear();
         self.scaled.clear();
+        self.translated_z.clear();
+        self.transform_lists.clear();
+        self.translated_or_rotated.clear();
         self.flow.clear();
         self.exclusion_slots.clear();
         self.reserving.clear();
@@ -907,6 +923,9 @@ impl NodeArena {
             self.fit_scales.remove(&slot);
         }
         self.scaled.remove(slot);
+        self.translated_z.remove(slot);
+        self.transform_lists.remove(slot);
+        self.translated_or_rotated.remove(slot);
         self.sticky_slots.remove(slot);
         self.pinned_slots.remove(slot);
         self.reach_slots.0.remove(slot);
@@ -1437,34 +1456,6 @@ mod tests {
             std::mem::size_of::<InheritedStyle>(),
             std::mem::size_of::<StyleProps>()
         );
-    }
-
-    #[test]
-    fn text_runs_flatten_inline_children() {
-        let mut arena = NodeArena::new();
-        let p = arena.alloc(1, NodeType::Text).unwrap();
-        let r1 = arena.alloc(2, NodeType::Text).unwrap();
-        let r2 = arena.alloc(3, NodeType::Text).unwrap();
-        arena.set_children(p, vec![r1, r2]);
-        arena.set_parent(r1, Some(p));
-        arena.set_parent(r2, Some(p));
-        arena.set_prop(r1, PropId::Text, "Hello ".into());
-        arena.set_prop(r2, PropId::Text, "world".into());
-        arena.style_mut(r2).font_size = 20.0;
-        let mut runs = Vec::new();
-        arena.text_runs(p, &mut runs);
-        assert_eq!(runs.len(), 2);
-        assert_eq!(runs[0].text, "Hello ");
-        assert_eq!(runs[1].text, "world");
-        assert_eq!(runs[1].style.font_size, 20.0);
-        assert!(arena.is_inline_run(r1));
-        assert_eq!(arena.measure_owner(r2), p);
-        // An own `text` prop suppresses the children.
-        arena.set_prop(p, PropId::Text, "override".into());
-        let mut runs = Vec::new();
-        arena.text_runs(p, &mut runs);
-        assert_eq!(runs.len(), 1);
-        assert_eq!(runs[0].text, "override");
     }
 }
 

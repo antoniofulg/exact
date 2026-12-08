@@ -13,8 +13,13 @@
 
 use crate::runner::DataError;
 
+mod facts;
+mod observations;
 mod presence;
 mod socket;
+mod worker;
+pub use facts::CallFacts;
+pub use observations::StoreReadSet;
 pub use socket::{Socket, SocketCall};
 
 /// Durable client state as the runner holds it (LLP 1018 D1): the host's
@@ -27,6 +32,8 @@ pub use socket::{Socket, SocketCall};
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Store {
     granted: Vec<String>,
+    /// Stable dense ID (`0..granted_index.len()`) per root-granted secret name.
+    granted_index: exact_kernel::SortedMap<String, usize>,
     read_only: Vec<String>,
     scope_reader: ScopeReader,
     /// Why nothing is granted: the grants did not parse.
@@ -52,17 +59,24 @@ pub struct Store {
     writes: Vec<StoreWrite>,
     /// Monotonic within a transaction; restored with a refused transaction.
     revision: u64,
-    /// Last revision at which each granted secret changed, bounded by `granted.len()`.
-    changed_at: exact_kernel::SortedMap<String, u64>,
-    /// Previous `changed_at` entries changed since the open checkpoint.
-    undo_changed: Vec<(String, Option<u64>)>,
+    /// Last revision at which each root-granted secret ID changed (`0` = never),
+    /// indexed by `granted_index` (`len == granted_index.len()`).
+    changed_at: Vec<u64>,
+    /// Latest `(revision, secret_id)` for each secret with `changed_at[id] > 0`,
+    /// ordered by revision so `changed_ids_since(rev)` reads only changes after `rev`.
+    changed_by_rev: std::collections::BTreeSet<(u64, usize)>,
+    /// Previous `(secret_id, prev_revision)` entries changed since the open checkpoint.
+    undo_changed: Vec<(usize, u64)>,
     /// Device-state observations: secrets and external storage both make
     /// resources device-dependent at bake (LLP 1018 D4 / LLP 1027 D4).
     reads: std::cell::Cell<usize>,
     /// Granted secret names read since the last `take_secret_reads()`.
     secret_reads: std::cell::RefCell<StoreReadSet>,
+    worker_changes: Vec<String>,
     /// Of those, draws of secure randomness (LLP 1069.005 D2).
     entropy: std::cell::Cell<usize>,
+    /// Device-fact reads (`exactHost()`, `exactProcess()`, `native.available`, `authCallback()`).
+    facts: std::cell::Cell<usize>,
     /// Ambient wall/monotonic clock reads (LLP 1195.000 D2.2): tracked
     /// separately from `reads` and `entropy` so a clock read never makes a
     /// resource a store-contents reader.
@@ -70,9 +84,25 @@ pub struct Store {
     /// Calls of native code from data code (`native.call`), which may answer
     /// from a store the platform protects (LLP 1069.008.000 D7).
     native_calls: std::cell::Cell<usize>,
+    /// Secret keys read through `read`, `try_has`, or `locked` since the last
+    /// [`Store::take_read_keys`] (used by web-bake per-key taint propagation).
+    read_keys: std::cell::RefCell<Vec<String>>,
+    /// Set when a secret read occurred without exact per-key attribution (for
+    /// example, when per-call tracked keys overflowed the bound).
+    unkeyed_secret_read: std::cell::Cell<bool>,
+    /// Secret keys written or forgotten through granted `set`/`forget` calls
+    /// since the last [`Store::take_written_keys`], including equal-value writes.
+    written_keys: Vec<String>,
+    /// Set when per-call tracked written keys overflowed the bound.
+    unkeyed_secret_write: bool,
+    /// Declaring plan resource index for the targeted resource call in flight,
+    /// mapping dynamic `each` members and child-owned instances to their site.
+    resource_site: std::cell::Cell<Option<usize>>,
     /// Device topics the answer being made watches (`native.watch`, LLP
     /// 1016.002): taken by the runner after each answer.
     topics: std::cell::RefCell<Vec<String>>,
+    /// The delivery's `web_callback`, for `authCallback()` (`auth::carrier_callback`).
+    web_callback: Option<String>,
     /// Topics the app's durable writes announced (`sqlite:<path>`,
     /// `app:/<path>`, LLP 1030.004 D2): the host takes them and tells the
     /// app's other sessions, never this one.
@@ -113,7 +143,7 @@ pub struct Store {
     call: std::cell::Cell<Option<u64>>,
     /// Each entry's value before its first write since the open checkpoint:
     /// what a refused transaction puts back. A checkpoint costs what the
-    /// transaction writes, not the store's size. Checkpoints do not nest.
+    /// transaction writes, not the store's size.
     undo: Vec<(String, Option<Vec<u8>>)>,
     /// Bytes copied into `undo` since the store was made.
     copied: usize,
@@ -229,63 +259,8 @@ pub(crate) struct StoreCheckpoint {
     pub(crate) revision: u64,
     /// How many writes stood at the checkpoint: the ones after it are new.
     pub(crate) writes: usize,
-}
-
-/// Which granted secret names an ask (or resource) observed.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub enum StoreReadSet {
-    /// No secret name read (pure, or only entropy/file/db/native/topic/device-fact reads).
-    #[default]
-    None,
-    /// Specific granted secret names, sorted and deduplicated, bounded by `granted.len()`.
-    Names(Vec<String>),
-    /// Wildcard: unknown reader before this run's first ask, or a nameless seam (`logic/abi`).
-    All,
-}
-
-impl StoreReadSet {
-    pub(crate) fn record(&mut self, name: &str) {
-        match self {
-            Self::All => {}
-            Self::None => *self = Self::Names(vec![name.to_owned()]),
-            Self::Names(names) => {
-                if let Err(at) = names.binary_search_by(|n| n.as_str().cmp(name)) {
-                    names.insert(at, name.to_owned());
-                }
-                debug_assert!(names.windows(2).all(|w| w[0] < w[1]));
-            }
-        }
-    }
-
-    pub(crate) fn merge(&mut self, other: &Self) {
-        match other {
-            Self::None => {}
-            Self::All => *self = Self::All,
-            Self::Names(src) => src.iter().for_each(|name| self.record(name)),
-        }
-    }
-
-    pub(crate) fn intersects(&self, names: &[String]) -> bool {
-        match self {
-            Self::None => false,
-            Self::All => !names.is_empty(),
-            Self::Names(read) => names.iter().any(|n| read.binary_search(n).is_ok()),
-        }
-    }
-
-    pub(crate) fn retain_granted(self, granted: &[String]) -> Self {
-        let Self::Names(mut names) = self else {
-            return self;
-        };
-        names.retain(|n| granted.iter().any(|g| g == n));
-        names.sort();
-        names.dedup();
-        if names.is_empty() {
-            Self::None
-        } else {
-            Self::Names(names)
-        }
-    }
+    undo: usize,
+    undo_changed: usize,
 }
 
 /// What a host's store snapshot changed (LLP 1126.001 WP12): anything at all,
@@ -298,6 +273,10 @@ pub struct StoreChange {
     pub read: bool,
 }
 impl Store {
+    /// Maximum per-call secret read or write keys carried across the ABI or
+    /// tracked in-process before spilling to an unkeyed observation flag.
+    pub const MAX_OBSERVED_KEYS: usize = 4096;
+
     /// Names whose durable owner is another host. Reads remain granted.
     pub fn read_only(&mut self, names: Vec<String>) {
         self.writes.retain(|w| !names.contains(&w.name));
@@ -404,9 +383,18 @@ impl Store {
         let opened_unavailable = values.keys().any(|n| n.starts_with(Store::UNAVAILABLE));
         let opened_with_secrets =
             opened_locked || opened_unavailable || values.keys().any(|n| !Store::is_kept(n));
+        let mut granted_index = exact_kernel::SortedMap::new();
+        for name in &granted {
+            if !granted_index.contains_key(name) {
+                let id = granted_index.len();
+                granted_index.insert(name.clone(), id);
+            }
+        }
+        let changed_at = vec![0; granted_index.len()];
         Store {
             read_only: Vec::new(),
             granted,
+            granted_index,
             scope_reader,
             unparsed,
             restricted: false,
@@ -417,14 +405,23 @@ impl Store {
             failed_read: Default::default(),
             writes: Vec::new(),
             revision: 0,
-            changed_at: exact_kernel::SortedMap::new(),
+            changed_at,
+            changed_by_rev: std::collections::BTreeSet::new(),
             undo_changed: Vec::new(),
             reads: std::cell::Cell::new(0),
             secret_reads: Default::default(),
+            worker_changes: Vec::new(),
             entropy: std::cell::Cell::new(0),
+            facts: std::cell::Cell::new(0),
             clock_reads: std::cell::Cell::new(0),
             native_calls: std::cell::Cell::new(0),
+            read_keys: Default::default(),
+            unkeyed_secret_read: std::cell::Cell::new(false),
+            written_keys: Vec::new(),
+            unkeyed_secret_write: false,
+            resource_site: std::cell::Cell::new(None),
             topics: Default::default(),
+            web_callback: None,
             announced: Default::default(),
             sockets: Vec::new(),
             answer_sockets: Vec::new(),
@@ -468,12 +465,18 @@ impl Store {
             granted: Vec<String>,
             presence: Vec<(String, exact_grants::Presence)>,
             restricted: bool,
+            unkeyed_read: bool,
+            unkeyed_write: bool,
         }
         impl Drop for Scope<'_> {
             fn drop(&mut self) {
                 self.store.granted = std::mem::take(&mut self.granted);
                 self.store.presence = std::mem::take(&mut self.presence);
                 self.store.restricted = self.restricted;
+                if self.unkeyed_read {
+                    self.store.unkeyed_secret_read.set(true);
+                }
+                self.store.unkeyed_secret_write |= self.unkeyed_write;
             }
         }
         let admitted = self.scope_reader.read(grants);
@@ -490,17 +493,36 @@ impl Store {
             .collect();
         let presence = std::mem::replace(&mut self.presence, narrowed_presence);
         let restricted = std::mem::replace(&mut self.restricted, true);
+        let unkeyed_read = self.unkeyed_secret_read.replace(false);
+        let unkeyed_write = std::mem::take(&mut self.unkeyed_secret_write);
         let scope = Scope {
             store: self,
             granted,
             presence,
             restricted,
+            unkeyed_read,
+            unkeyed_write,
         };
         call(scope.store)
     }
 
     fn is_granted(&self, name: &str) -> bool {
-        !Self::is_kept(name) && self.granted.iter().any(|g| g == name)
+        !Self::is_kept(name)
+            && if self.restricted {
+                self.granted.iter().any(|g| g == name)
+            } else {
+                self.granted_index.contains_key(name)
+            }
+    }
+
+    /// Number of distinct root-granted secret names indexed by [`Self::secret_id`].
+    pub(crate) fn secret_id_len(&self) -> usize {
+        self.granted_index.len()
+    }
+
+    /// Stable dense ID (`0..self.secret_id_len()`) for a root-granted secret name.
+    pub(crate) fn secret_id(&self, name: &str) -> Option<usize> {
+        self.granted_index.get(name).copied()
     }
 
     /// The runner's own names (LLP 1027 D4): a kept answer for a
@@ -656,6 +678,7 @@ impl Store {
         if !self.is_granted(name) {
             return Ok(None);
         }
+        self.record_read_key(name);
         self.record_secret_read(name);
         if self.occupancy(name).is_some_and(|o| o.locked()) {
             return Err(StoreError::Locked(name.to_owned()));
@@ -688,6 +711,7 @@ impl Store {
         if self.writes_locked(name) {
             return self.set_locked(name, value);
         }
+        self.record_written_key(name);
         let unavailable = format!("{}{name}", Store::UNAVAILABLE);
         if !self.values.contains_key(&unavailable)
             && self.values.get(name).map(Vec::as_slice) == Some(value.as_bytes())
@@ -721,6 +745,7 @@ impl Store {
         if !self.is_granted(name) {
             return Err(self.refused(name));
         }
+        self.record_written_key(name);
         let unavailable = format!("{}{name}", Store::UNAVAILABLE);
         let was_unavailable = self.values.contains_key(&unavailable);
         if self.values.contains_key(name)
@@ -906,66 +931,22 @@ impl Store {
         visible
     }
 
+    /// The app's configured web callback page, which no native carrier takes.
+    pub fn web_callback(&self) -> Option<&str> {
+        self.web_callback.as_deref()
+    }
+
+    /// Take the delivery's `web_callback` (at boot, when the host sets
+    /// delivery, and in a logic module's mirror).
+    pub fn set_web_callback(&mut self, page: Option<String>) {
+        self.web_callback = page;
+    }
+
     /// Observe app filesystem or database access without reading a secret.
     /// Marks the resource device-dependent at bake/SSR without adding any secret
     /// name to its invalidation set.
     pub fn observe_external_read(&self) {
         self.reads.set(self.reads.get() + 1);
-    }
-
-    /// Record a secret read by name (for example from a worker turn envelope).
-    pub fn observe_secret_read(&self, name: &str) {
-        if Store::is_kept(name) {
-            return;
-        }
-        self.reads.set(self.reads.get() + 1);
-        if self.is_granted(name) {
-            self.record_secret_read(name);
-        }
-    }
-
-    /// Record a read through a nameless seam (`logic/abi`) as reading every granted secret.
-    pub fn observe_any_secret_read(&self) {
-        self.reads.set(self.reads.get() + 1);
-        *self.secret_reads.borrow_mut() = StoreReadSet::All;
-    }
-
-    /// Granted secret names read since the last take.
-    pub fn take_secret_reads(&self) -> StoreReadSet {
-        std::mem::take(&mut *self.secret_reads.borrow_mut())
-    }
-
-    pub(super) fn record_secret_read(&self, name: &str) {
-        debug_assert!(self.is_granted(name));
-        self.secret_reads.borrow_mut().record(name);
-    }
-
-    fn secret_name(name: &str) -> Option<&str> {
-        name.strip_prefix(Store::PRESENCE)
-            .or_else(|| name.strip_prefix(Store::UNAVAILABLE))
-            .filter(|s| !s.is_empty() && !Self::runner_owned(s))
-            .or_else(|| (!Self::runner_owned(name)).then_some(name))
-    }
-
-    pub(super) fn mark_changed(&mut self, name: &str, rev: u64) {
-        debug_assert!(!Self::runner_owned(name));
-        let prev = self.changed_at.insert(name.to_owned(), rev);
-        self.undo_changed.push((name.to_owned(), prev));
-    }
-
-    /// Whether any secret name in `reads` changed after `since_rev`.
-    pub(crate) fn stale(&self, reads: &StoreReadSet, since_rev: u64) -> bool {
-        debug_assert!(since_rev <= self.revision);
-        if self.revision <= since_rev {
-            return false;
-        }
-        match reads {
-            StoreReadSet::None => false,
-            StoreReadSet::All => true,
-            StoreReadSet::Names(names) => names
-                .iter()
-                .any(|name| self.changed_at.get(name).copied().unwrap_or(0) > since_rev),
-        }
     }
 
     /// The answer being made drew secure randomness (LLP 1069.005 D2): a
@@ -988,6 +969,22 @@ impl Store {
     /// How many draws of secure randomness so far.
     pub fn entropy_draws(&self) -> usize {
         self.entropy.get()
+    }
+
+    /// Record a device-fact read (LLP 1069.005 D2): counted in `reads`, not `secret_reads`.
+    pub fn observe_fact(&self) {
+        self.observe_fact_reads(1);
+    }
+
+    /// Record `count` device-fact reads at once (for example from a worker turn envelope).
+    pub fn observe_fact_reads(&self, count: usize) {
+        self.reads.set(self.reads.get().saturating_add(count));
+        self.facts.set(self.facts.get().saturating_add(count));
+    }
+
+    /// How many reads of a device fact so far.
+    pub fn fact_reads(&self) -> usize {
+        self.facts.get()
     }
 
     /// Record an ambient clock read (LLP 1195.000 D2.2). Distinct from
@@ -1176,35 +1173,6 @@ impl Store {
         self.revision
     }
 
-    /// Open a checkpoint (the last one's undo entries are no longer needed).
-    pub(crate) fn checkpoint(&mut self) -> StoreCheckpoint {
-        self.undo.clear();
-        self.undo_changed.clear();
-        StoreCheckpoint {
-            revision: self.revision,
-            writes: self.writes.len(),
-        }
-    }
-
-    /// Put back every entry written since `c`, newest first.
-    pub(crate) fn restore(&mut self, c: StoreCheckpoint) {
-        while let Some((name, old)) = self.undo.pop() {
-            match old {
-                Some(value) => self.values.insert(name, value),
-                None => self.values.remove(&name),
-            };
-        }
-        while let Some((name, old)) = self.undo_changed.pop() {
-            match old {
-                Some(rev) => self.changed_at.insert(name, rev),
-                None => self.changed_at.remove(&name),
-            };
-        }
-        self.revision = c.revision;
-        self.writes.truncate(c.writes);
-        debug_assert!(self.changed_at.values().all(|&rev| rev <= c.revision));
-    }
-
     /// Record `name`'s value before a write, for `restore`.
     fn remember(&mut self, name: &str) {
         let old = self.values.get(name).cloned();
@@ -1227,247 +1195,20 @@ impl Store {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn phone_owned_names_keep_reads_but_refuse_every_write_path() {
-        let state = format!("{}liked", Store::STATE);
-        let mut store = Store::new(
-            "secret.keep seed\nsecret.keep local",
-            [("seed".into(), b"old".to_vec())],
-        );
-        store.keep(&state, b"false".to_vec());
-        store.read_only(vec!["seed".into(), state.clone()]);
-        assert!(store.take_writes().is_empty());
-        assert_eq!(store.get("seed"), Some("old"));
-        assert!(store.set("seed", "new").is_err());
-        assert!(store.forget("seed").is_err());
-        assert!(store.check_exclusive("seed").is_err());
-        store.keep(&state, b"true".to_vec());
-        assert!(store.take_writes().is_empty());
-        assert!(store.set("local", "yes").is_ok());
-    }
-
-    #[test]
-    fn forgetting_changes_readers_only_when_a_value_or_presence_was_kept() {
-        for durable in [false, true] {
-            for (policy, snapshot) in [
-                ("", vec![]),
-                ("", vec![("token".into(), b"".to_vec())]),
-                ("", vec![("token".into(), b"kept".to_vec())]),
-                (" user-presence", vec![]),
-                (" user-presence optional", vec![]),
-                (
-                    " user-presence optional",
-                    vec![("token".into(), b"kept".to_vec())],
-                ),
-                (
-                    " user-presence",
-                    vec![(format!("{}token", Store::PRESENCE), b"locked".to_vec())],
-                ),
-                (
-                    " user-presence",
-                    vec![(format!("{}token", Store::PRESENCE), b"pending".to_vec())],
-                ),
-            ] {
-                let mut store = Store::new(&format!("secret.keep token{policy}"), snapshot);
-                let before = store.snapshot();
-                let occupied = store.has("token");
-                let revision = store.revision();
-                let checkpoint = store.checkpoint();
-                for _ in 0..2 {
-                    if durable {
-                        store.forget_durable("token").unwrap();
-                    } else {
-                        store.forget("token").unwrap();
-                    }
-                    assert_eq!(store.read("token"), Ok(None));
-                    assert!(!store.has("token") && !store.locked("token"));
-                    assert_eq!(store.revision(), revision + u64::from(occupied));
-                }
-                assert_eq!(
-                    store.writes(),
-                    vec![
-                        StoreWrite {
-                            name: "token".into(),
-                            value: None,
-                            durable
-                        };
-                        2
-                    ]
-                );
-                if !occupied {
-                    assert_eq!(store.copied_bytes(), 0);
-                }
-                store.restore(checkpoint);
-                assert_eq!(store.snapshot(), before);
-                assert_eq!(store.revision(), revision);
-                assert!(store.writes().is_empty());
-            }
-        }
-    }
-
-    #[test]
-    fn module_mirror_has_only_its_host_endowed_secret_scope() {
-        let mut mirror = Store::module_mirror(
-            "secret.keep token\nnet.fetch https://example.test",
-            vec![
-                ("token".into(), "value".into()),
-                ("other".into(), "hidden".into()),
-            ],
-        );
-        assert_eq!(mirror.get("token"), Some("value"));
-        assert_eq!(mirror.get("other"), None);
-        mirror.with_grants("secret.keep other", |s| {
-            assert!(s.set("token", "no").is_err())
-        });
-        assert!(mirror.set("token", "yes").is_ok());
-        let mut mirror = Store::module_mirror(
-            "secret.keep exact.kept.token",
-            vec![("exact.kept.token".into(), "hidden".into())],
-        );
-        assert_eq!(mirror.get("exact.kept.token"), None);
-        assert!(mirror.set("exact.kept.token", "no").is_err());
-    }
-
-    #[test]
-    fn a_checkpoint_copies_what_the_transaction_writes_not_the_store() {
-        let kept = format!("{}answer", Store::KEPT);
-        let big = "x".repeat(1 << 20);
-        let mut store = Store::new(
-            "secret.keep token\n",
-            [
-                (kept.clone(), big.clone().into_bytes()),
-                ("token".into(), "old".into()),
-            ],
-        );
-        let c = store.checkpoint();
-        store.set("token", "new").unwrap();
-        assert!(store.copied_bytes() < 64, "{}", store.copied_bytes());
-        store.restore(c);
-        assert_eq!(store.get("token"), Some("old"));
-        assert_eq!(store.kept(&kept), Some(big.as_bytes()));
-        assert!(store.take_writes().is_empty());
-    }
-
-    #[test]
-    fn grants_that_do_not_parse_name_no_secret_and_every_refusal_says_why() {
-        // Crew's set (the port report of 2026-09-24, F1): one camelCase name
-        // among good lines. A native host holds nothing; neither does this.
-        let kept = format!("{}answer", Store::KEPT);
-        let mut store = Store::new(
-            "net.fetch https://crew.test\nsecret.keep crewHost\nsecret.keep token\n",
-            [
-                ("token".into(), "old".into()),
-                ("crewHost".into(), "h".into()),
-                (kept.clone(), "seed".into()),
-            ],
-        );
-        assert!(store.granted().is_empty());
-        assert_eq!(store.get("token"), None);
-        assert_eq!(store.get("crewHost"), None);
-        assert_eq!(store.names(), [kept.as_str()], "the runner's own stay");
-        let why = "the app's grants did not parse: line 2: `crewHost` is not a secret name ([a-z0-9._-]{1,64})";
-        assert_eq!(store.unparsed(), Some(why));
-        for refused in [store.set("token", "new"), store.forget("token")] {
-            assert_eq!(
-                DataError::from(refused.unwrap_err()),
-                DataError::Unavailable(format!("secret token is not granted: {why}"))
-            );
-        }
-        assert!(store.take_writes().is_empty());
-        // A child's scope reads the same parse.
-        let mut parent = Store::new("secret.keep a\nsecret.keep b", []);
-        parent.with_grants("secret.keep a\nsecret.keep B", |scope| {
-            assert!(scope.set("a", "1").is_err());
-        });
-        assert_eq!(parent.unparsed(), None);
-        assert!(parent.set("a", "1").is_ok());
-    }
-
-    #[test]
-    fn keeping_what_is_kept_is_no_change() {
-        let mut store = Store::new("secret.keep token\n", [("token".into(), "same".into())]);
-        let before = store.revision();
-        store.set("token", "same").unwrap();
-        assert_eq!(store.revision(), before);
-        assert!(store.take_writes().is_empty());
-        store.set("token", "new").unwrap();
-        assert_eq!(store.revision(), before + 1);
-        assert_eq!(store.take_writes().len(), 1);
-        let revision = store.revision();
-        assert_eq!(
-            store.refresh_snapshot(store.snapshot(), false),
-            StoreChange::default()
-        );
-        assert_eq!(store.revision(), revision);
-        let kept = format!("{}token", Store::KEPT);
-        let mut peer = store.snapshot();
-        peer.push((kept.clone(), b"answer".to_vec()));
-        let change = store.refresh_snapshot(peer, false);
-        assert!(
-            change.any && !change.read,
-            "a kept answer is no reader's input"
-        );
-        assert_eq!(store.revision(), revision);
-        assert!(
-            store
-                .refresh_snapshot(vec![("token".into(), b"peer".to_vec())], false)
-                .read
-        );
-        assert_eq!(store.revision(), revision + 1);
-    }
-
-    #[test]
-    fn unreadable_secret_fails_closed_until_unlocked_or_written() {
-        let unavailable = format!("{}token", Store::UNAVAILABLE);
-        let mut store = Store::new(
-            "secret.keep token\n",
-            [(unavailable.clone(), b"1".to_vec())],
-        );
-        assert!(store.has_unavailable());
-        assert!(store.opened_with_secrets());
-        assert_eq!(
-            store.read("token"),
-            Err(StoreError::Unavailable("token".into()))
-        );
-        assert_eq!(
-            store.try_has("token"),
-            Err(StoreError::Unavailable("token".into()))
-        );
-        assert_eq!(store.get("token"), None);
-        assert_eq!(
-            store.take_failed_read(),
-            Some(StoreError::Unavailable("token".into()))
-        );
-        assert!(!store.has("token"));
-        assert_eq!(
-            store.take_failed_read(),
-            Some(StoreError::Unavailable("token".into()))
-        );
-        let call_snap = store.call_snapshot(&["token".into()]);
-        assert_eq!(call_snap, vec![(unavailable.clone(), b"1".to_vec())]);
-        // Transitioning from unavailable to confirmed absent must still bump revision
-        // so store-reading resources re-ask after unlock.
-        let before = store.revision();
-        let change = store.refresh_snapshot(Vec::new(), false);
-        assert!(change.any && change.read);
-        assert_eq!(store.revision(), before + 1);
-        assert!(!store.has_unavailable());
-        assert_eq!(store.read("token"), Ok(None));
-        assert_eq!(store.try_has("token"), Ok(false));
-        // Writing over an unavailable secret clears the marker (and restores on rollback).
-        let mut store = Store::new("secret.keep token\n", [(unavailable, b"1".to_vec())]);
-        let cp = store.checkpoint();
-        store.set("token", "fresh").unwrap();
-        assert!(!store.has_unavailable());
-        assert_eq!(store.read("token"), Ok(Some("fresh")));
-        store.restore(cp);
-        assert!(store.has_unavailable());
-        assert_eq!(
-            store.read("token"),
-            Err(StoreError::Unavailable("token".into()))
-        );
-    }
+thread_local! {
+    static CHANGED_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+pub(crate) fn take_changed_scan_steps() -> usize {
+    CHANGED_SCAN_STEPS.with(|c| c.replace(0))
+}
+
+#[cfg(test)]
+#[inline]
+fn count_changed_scan_step() {
+    CHANGED_SCAN_STEPS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+mod tests;

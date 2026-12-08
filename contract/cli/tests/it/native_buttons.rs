@@ -836,6 +836,38 @@ fn every_refused_face_row_names_the_custom_button() {
     let e = contract::compile(&src).unwrap_err();
     assert_eq!(e.id, "lower-button-style-attr", "{e}");
     assert!(e.message.contains("custom `button`"), "{e}");
+
+    // Issue #2780: `aria-controls=""` is omitted at runtime, so a `role="tab"`
+    // outside a bar is not a panel tab and refuses a badge box just like omitting
+    // `aria-controls` does.
+    for controls in ["", " aria-controls=\"\"", " aria-controls=``"] {
+        let body = format!(
+            "row role=\"tablist\"\n  button appearance=\"auto\" role=\"tab\"{controls}\n    text \"Home\"\n    row background-color=\"-exact-system-red\"\n      text \"3\""
+        );
+        let (id, message) = refused(&body);
+        assert_eq!(id, "lower-button-style-attr", "{controls}: {message}");
+    }
+    let forwarded = r#"component App
+  state open = false
+  view
+    column
+      row role="tablist"
+        Tab(controls="", open=open)
+
+component Tab
+  props
+    controls: string
+    open: bool
+  view
+    button appearance="auto" role="tab" aria-controls=(open ? controls : "")
+      text "Home"
+      row background-color="-exact-system-red"
+        text "3"
+"#;
+    let err = contract::compile(forwarded).unwrap_err();
+    assert_eq!(err.id, "lower-button-style-attr", "{err}");
+    let real_tab = "row role=\"tablist\"\n  button appearance=\"auto\" role=\"tab\" aria-controls=\"panel-home\"\n    text \"Home\"\n    row background-color=\"-exact-system-red\"\n      text \"3\"";
+    contract::compile(&app(real_tab)).unwrap_or_else(|e| panic!("{e}"));
 }
 
 #[test]
@@ -844,7 +876,10 @@ fn platform_rows_belong_only_to_native_buttons_and_roundtrip_through_classes() {
         "box width=20 height=20",
         "text \"Go\"",
         "button appearance=\"none\"",
-        "input",
+        "textarea",
+        "textarea appearance=\"auto\"",
+        "input appearance=\"none\"",
+        "select appearance=\"none\"\n  option \"A\"",
     ] {
         for row in [
             "-exact-control-size=\"large\"",
@@ -852,6 +887,8 @@ fn platform_rows_belong_only_to_native_buttons_and_roundtrip_through_classes() {
         ] {
             let body = if tag.starts_with("button") {
                 format!("{tag} {row}\n  text \"Go\"")
+            } else if let Some((head, tail)) = tag.split_once('\n') {
+                format!("{head} {row}\n{tail}")
             } else {
                 format!("{tag} {row}")
             };
@@ -859,6 +896,15 @@ fn platform_rows_belong_only_to_native_buttons_and_roundtrip_through_classes() {
             assert_eq!(id, "lower-button-style-attr", "{body}: {message}");
             assert!(message.contains("native button"), "{body}: {message}");
         }
+    }
+    // Native `select` and `input` still refuse `-exact-corner-style` (button-only).
+    for body in [
+        "input -exact-corner-style=\"capsule\"",
+        "select -exact-corner-style=\"capsule\"\n  option \"A\"",
+    ] {
+        let (id, message) = refused(body);
+        assert_eq!(id, "lower-button-style-attr", "{body}: {message}");
+        assert!(message.contains("native button"), "{body}: {message}");
     }
     // A segmented control takes a size, not a corner style (LLP 1069.011.001 D8)
     for role in ["tablist", "radiogroup"] {

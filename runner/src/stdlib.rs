@@ -8,7 +8,8 @@
 //! call names, by design: a deterministic string is what the corpus and the
 //! agent compare, and the web's `Intl` is its oracle.
 
-use exact_plan::{Plan, Stdlib, Value};
+use crate::vm::Env;
+use exact_plan::{Stdlib, Value};
 
 /// Why a standard function could not produce its value.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,15 +27,7 @@ pub type Router<'a> = (
 );
 
 /// Call `f` with `args` (already arity-checked).
-pub fn call(
-    f: Stdlib,
-    args: &[Value],
-    now_ms: f64,
-    plan: &Plan,
-    router: Option<Router<'_>>,
-    format: crate::runner::FormatLink,
-    geometry: Option<&crate::geometry::GeometryEnv<'_>>,
-) -> Result<Value, CallError> {
+pub fn call(f: Stdlib, args: &[Value], env: &Env<'_>) -> Result<Value, CallError> {
     if f == Stdlib::T {
         // The compiler proved the key and placeholder names. Check the
         // expanded byte length before allocating the translated string.
@@ -42,7 +35,7 @@ pub fn call(
             .first()
             .and_then(Value::as_str)
             .zip(args.get(1).and_then(Value::as_str))
-            .and_then(|(locale, key)| plan.localized(locale, key))
+            .and_then(|(locale, key)| env.plan.localized(locale, key))
             .ok_or(CallError::TypeMismatch)?;
         let Some(Value::List(pairs)) = args.get(2) else {
             return Err(CallError::TypeMismatch);
@@ -62,11 +55,10 @@ pub fn call(
         .map(|s| Value::str(&s))
         .ok_or(CallError::StringTooLong);
     }
-    if let Some(v) = text(f, args)? {
+    if let Some(v) = text(f, args, env)? {
         return Ok(v);
     }
-    let v = call_value(f, args, now_ms, plan, router, format, geometry)
-        .ok_or(CallError::TypeMismatch)?;
+    let v = call_value(f, args, env).ok_or(CallError::TypeMismatch)?;
     // An encoding is a string the expression builds, bounded like the rest
     // (LLP 1090 D6), checked after the route segment's empty and dot refusal.
     if matches!(
@@ -82,7 +74,7 @@ pub fn call(
 /// The string functions that build a string (LLP 1088 D2), each bounded by
 /// `MAX_STRING` alone, as one call counted as its whole output; `None` for
 /// every other entry.
-fn text(f: Stdlib, args: &[Value]) -> Result<Option<Value>, CallError> {
+fn text(f: Stdlib, args: &[Value], env: &Env<'_>) -> Result<Option<Value>, CallError> {
     use crate::{strings, vm::MAX_STRING};
     let s = |i: usize| {
         args.get(i)
@@ -94,12 +86,22 @@ fn text(f: Stdlib, args: &[Value]) -> Result<Option<Value>, CallError> {
             .and_then(Value::as_number)
             .ok_or(CallError::TypeMismatch)
     };
+    #[cfg(target_arch = "wasm32")]
+    let _ = env;
     Ok(Some(match f {
         Stdlib::Slice => Value::str(&strings::slice_text(s(0)?, n(1)?, n(2)?)),
         Stdlib::ReplaceAll => Value::str(
             &strings::replace_all(s(0)?, s(1)?, s(2)?, MAX_STRING)
                 .map_err(|_| CallError::StringTooLong)?,
         ),
+        #[cfg(not(target_arch = "wasm32"))]
+        Stdlib::FoldAccents => {
+            let fold = env.fold_accents.ok_or(CallError::TypeMismatch)?;
+            match fold(s(0)?, MAX_STRING).ok_or(CallError::StringTooLong)? {
+                std::borrow::Cow::Borrowed(_) => args[0].clone(),
+                std::borrow::Cow::Owned(out) => Value::str(&out),
+            }
+        }
         // The case tables through `text-transform`'s link, which a web
         // artifact holds only when its plan uses them (LLP 1047 D6 refuses
         // one that does not at boot); unlinked, a trap.
@@ -120,15 +122,9 @@ fn text(f: Stdlib, args: &[Value]) -> Result<Option<Value>, CallError> {
     }))
 }
 
-fn call_value(
-    f: Stdlib,
-    args: &[Value],
-    now_ms: f64,
-    plan: &Plan,
-    router: Option<Router<'_>>,
-    format: crate::runner::FormatLink,
-    geometry: Option<&crate::geometry::GeometryEnv<'_>>,
-) -> Option<Value> {
+fn call_value(f: Stdlib, args: &[Value], env: &Env<'_>) -> Option<Value> {
+    let (plan, now_ms, format, geometry) = (env.plan, env.now_ms, env.format, env.geometry);
+    let router = env.router.map(|router| (router, env.traversal));
     let num = |i: usize| args.get(i).and_then(Value::as_number);
     Some(match f {
         // @ref LLP 1051.000 D1/D2 — an action's reads, through the linked
@@ -263,7 +259,8 @@ fn call_value(
         | Stdlib::Sum
         | Stdlib::SortBy
         | Stdlib::Range
-        | Stdlib::Flat => return None,
+        | Stdlib::Flat
+        | Stdlib::FoldAccents => return None,
         Stdlib::Floor => Value::Number(num(0)?.floor()),
         // `Math.sin`, `Math.cos`, `Math.cbrt` and `Math.atan2` through the
         // pinned `libm`, so every native target computes the same bits (LLP 1003 §7).
@@ -823,6 +820,51 @@ mod tests {
         assert_eq!(native_props(&[Value::str("x"), Value::list(vec![])]), None);
     }
 
+    fn eval_in(f: Stdlib, args: &[Value], plan: &exact_plan::Plan) -> Result<Value, CallError> {
+        eval_with(
+            f,
+            args,
+            plan,
+            #[cfg(not(target_arch = "wasm32"))]
+            None,
+        )
+    }
+
+    fn eval_with(
+        f: Stdlib,
+        args: &[Value],
+        plan: &exact_plan::Plan,
+        #[cfg(not(target_arch = "wasm32"))] fold_accents: Option<crate::AccentFold>,
+    ) -> Result<Value, CallError> {
+        let strings = crate::vm::Strings::new(plan);
+        let env = Env {
+            plan,
+            strings: &strings,
+            router: None,
+            traversal: None,
+            lists: None,
+            format: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            fold_accents,
+            geometry: None,
+            slots: &[],
+            derives: &[],
+            resources: (&[][..]).into(),
+            params: &[],
+            frames: &[],
+            now_ms: 0.0,
+            pending_resources: (&[][..]).into(),
+            current_resources: (&[][..]).into(),
+            failed_resources: (&[][..]).into(),
+            failed_why: (&[][..]).into(),
+            pending_mutations: &[],
+            failed_mutations: &[],
+            store_dependent_derives: &[],
+            store_dependent_resources: (&[][..]).into(),
+        };
+        call(f, args, &env)
+    }
+
     #[test]
     fn to_string_uses_javascript_decimal_and_exponent_boundaries() {
         let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
@@ -842,15 +884,7 @@ mod tests {
             (f64::MIN_POSITIVE, "2.2250738585072014e-308"),
         ] {
             assert_eq!(
-                call(
-                    Stdlib::ToString,
-                    &[Value::Number(value)],
-                    0.0,
-                    &plan,
-                    None,
-                    None,
-                    None
-                ),
+                eval_in(Stdlib::ToString, &[Value::Number(value)], &plan),
                 Ok(Value::str(expected)),
                 "{value}"
             );
@@ -921,15 +955,7 @@ mod tests {
             ("a👍🏽", 5.0),
         ] {
             assert_eq!(
-                call(
-                    Stdlib::Length,
-                    &[Value::str(text)],
-                    0.0,
-                    &plan,
-                    None,
-                    None,
-                    None
-                ),
+                eval_in(Stdlib::Length, &[Value::str(text)], &plan),
                 Ok(Value::Number(expected)),
                 "{text}"
             );
@@ -942,7 +968,7 @@ mod tests {
         let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
             .finish()
             .unwrap();
-        let encode = |f, text: &str| call(f, &[Value::str(text)], 0.0, &plan, None, None, None);
+        let encode = |f, text: &str| eval_in(f, &[Value::str(text)], &plan);
         let max = crate::vm::MAX_STRING;
         for f in [Stdlib::EncodeURIComponent, Stdlib::EncodeRouteSegment] {
             // A space encodes to `%20`: three bytes.
@@ -963,17 +989,7 @@ mod tests {
             .finish()
             .unwrap();
         let xs = Value::list(vec![Value::str("a"), Value::str("b"), Value::str("c")]);
-        let at = |i: f64| {
-            call(
-                Stdlib::At,
-                &[xs.clone(), Value::Number(i)],
-                0.0,
-                &plan,
-                None,
-                None,
-                None,
-            )
-        };
+        let at = |i: f64| eval_in(Stdlib::At, &[xs.clone(), Value::Number(i)], &plan);
         // `["a","b","c"].at(i)` in Bun, undefined as `none`.
         for (i, expected) in [
             (0.0, Some("a")),
@@ -994,15 +1010,7 @@ mod tests {
         }
         let empty = Value::list(vec![]);
         assert_eq!(
-            call(
-                Stdlib::At,
-                &[empty, Value::Number(0.0)],
-                0.0,
-                &plan,
-                None,
-                None,
-                None
-            ),
+            eval_in(Stdlib::At, &[empty, Value::Number(0.0)], &plan),
             Ok(Value::Option(None))
         );
     }
@@ -1011,7 +1019,7 @@ mod tests {
         let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
             .finish()
             .unwrap();
-        let search = |f: Stdlib, args: &[Value]| call(f, args, 0.0, &plan, None, None, None);
+        let search = |f: Stdlib, args: &[Value]| eval_in(f, args, &plan);
         let strs = |a: &str, b: &str| [Value::str(a), Value::str(b)];
         // (haystack, needle, includes, startsWith, endsWith), from Bun.
         for (s, t, inc, start, end) in [
@@ -1074,17 +1082,7 @@ mod tests {
         let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
             .finish()
             .unwrap();
-        let trim = |text: &str| {
-            call(
-                Stdlib::Trim,
-                &[Value::str(text)],
-                0.0,
-                &plan,
-                None,
-                None,
-                None,
-            )
-        };
+        let trim = |text: &str| eval_in(Stdlib::Trim, &[Value::str(text)], &plan);
         // Every code point `(c + "x").trim() === "x"` holds for, from Bun.
         let js = "\u{9}\u{a}\u{b}\u{c}\u{d}\u{20}\u{a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}\u{feff}";
         assert_eq!(js.chars().count(), 25);
@@ -1108,15 +1106,7 @@ mod tests {
         }
         // Nothing to strip: the same string, not a copy.
         let s = Value::str("kept text longer than fourteen bytes");
-        let Ok(out) = call(
-            Stdlib::Trim,
-            std::slice::from_ref(&s),
-            0.0,
-            &plan,
-            None,
-            None,
-            None,
-        ) else {
+        let Ok(out) = eval_in(Stdlib::Trim, std::slice::from_ref(&s), &plan) else {
             panic!("trim answers a string");
         };
         assert!(Value::same_str(&s, &out));
@@ -1237,7 +1227,7 @@ mod tests {
             .unwrap();
         let eval = |f: Stdlib, args: &[f64]| -> f64 {
             let vals: Vec<Value> = args.iter().copied().map(Value::Number).collect();
-            match call(f, &vals, 0.0, &plan, None, None, None).unwrap() {
+            match eval_in(f, &vals, &plan).unwrap() {
                 Value::Number(n) => n,
                 other => panic!("expected number, got {other:?}"),
             }
@@ -1302,5 +1292,80 @@ mod tests {
                 "atan2({y}, {x})"
             );
         }
+    }
+
+    /// LLP 1017.003 §Refused (expo/exact#2786): `foldAccents`, the table
+    /// `host/web-js/fold-accents.test.mjs` asserts on the JS target.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn fold_accents_matches_the_table_and_enforces_max_string() {
+        let plan = exact_plan::builder::PlanBuilder::new(exact_kernel::SCHEMA_DIGEST, 1)
+            .finish()
+            .unwrap();
+        let linked = Some(crate::fold_accents_bounded as crate::AccentFold);
+        let run = |f: Stdlib, args: &[Value], fold| eval_with(f, args, &plan, fold);
+        let fold = |v: &Value| run(Stdlib::FoldAccents, std::slice::from_ref(v), linked);
+        // Unlinked, a trap: a host refuses the plan at boot before it runs.
+        assert_eq!(
+            run(Stdlib::FoldAccents, &[Value::str("\u{e9}")], None),
+            Err(CallError::TypeMismatch)
+        );
+        for (input, want) in [
+            ("\u{e9}", "e"),
+            ("e\u{301}", "e"),
+            ("Vi\u{1ec7}t", "Viet"),
+            ("\u{3ac}", "\u{3b1}"),
+            ("\u{451}", "\u{435}"),
+            (
+                "\u{df}\u{f8}\u{142}\u{e6}\u{131}\u{fb01}",
+                "\u{df}\u{f8}\u{142}\u{e6}\u{131}\u{fb01}",
+            ),
+            ("\u{d55c}", "\u{d55c}"),
+            (
+                "\u{645}\u{64e}\u{631}\u{652}\u{62d}\u{64e}\u{628}\u{64b}\u{627}",
+                "\u{645}\u{631}\u{62d}\u{628}\u{627}",
+            ),
+            ("", ""),
+            ("a\u{1734}a\u{1171e}", "a\u{1734}a\u{1171e}"),
+        ] {
+            assert_eq!(
+                fold(&Value::str(input)).unwrap().as_str(),
+                Some(want),
+                "{input:?}"
+            );
+        }
+        // Text the fold leaves alone, ASCII or not, is the argument itself.
+        for v in [
+            Value::str("Calendar 2026, in plain ASCII"),
+            Value::str("Stra\u{df}e \u{d55c}"),
+        ] {
+            let out = fold(&v).unwrap();
+            assert!(Value::same_str(&v, &out), "{v:?}");
+        }
+        // Step 1: `foldAccents("CALÉ".toLowerCase())` finds "calendar".
+        let lower = run(Stdlib::ToLowerCase, &[Value::str("CAL\u{c9}")], None).unwrap();
+        let key = fold(&lower).unwrap();
+        assert_eq!(key.as_str(), Some("cale"));
+        assert!("calendar".contains(key.as_str().unwrap()));
+        // `slice` through an astral scalar leaves U+FFFD, which the fold keeps.
+        let emoji = [
+            Value::str("\u{1f600}"),
+            Value::Number(0.0),
+            Value::Number(1.0),
+        ];
+        let cut = run(Stdlib::Slice, &emoji, None).unwrap();
+        assert_eq!(fold(&cut).unwrap().as_str(), Some("\u{fffd}"));
+        // A result of exactly `MAX_STRING` bytes, and one a byte past: U+09CB
+        // (3 bytes) decomposes to U+09C7 U+09BE (6 bytes), neither Mn.
+        let max = crate::vm::MAX_STRING;
+        let expanding = "\u{9cb}".repeat(max / 6);
+        let at_max = fold(&Value::str(&format!("{expanding}aaaa"))).unwrap();
+        assert_eq!(at_max.as_str().map(str::len), Some(max));
+        let past = Value::str(&format!("{expanding}aaaaa"));
+        assert_eq!(fold(&past), Err(CallError::StringTooLong));
+        assert_eq!(
+            fold(&Value::str(&"a".repeat(max + 1))),
+            Err(CallError::StringTooLong)
+        );
     }
 }

@@ -13,7 +13,7 @@ import UIKit
 
 extension UIView {
     /// The direct parent `NodeView` in the native view hierarchy, if any.
-    var parentNode: NodeView? { superview as? NodeView }
+    package var parentNode: NodeView? { superview as? NodeView }
 }
 
 extension NodeView {
@@ -68,17 +68,12 @@ extension NodeView {
     /// A box that does not scroll drawn past its laid-out frame by `reach` (`setReach`).
     func reachBox(_ reach: UIEdgeInsets) {
         guard reach != self.reach || !reachGiven else { return }
-        let hadReach = self.reach != .zero
         more.reachGiven = true
         more.reach = reach
-        guard let place = grid else { return }
+        guard grid != nil else { return }
         if presenter?.applying == true {
-            moveOrPlace {
-                let r = reached(place)
-                guard r != nil || hadReach || laidOutOrigin != .zero else { return }
-                applyReachFrame(r, at: place)
-            }
-            if let parent = parentNode { presenter?.owners.noteCoverDirty(parent.id) }
+            // Defer frame settlement until `OwnersIOS.writeScrollers()` settles reaches and covers together
+            presenter?.owners.noteCoverDirty(id)
         } else {
             let chain = collectCoverChain(from: self)
             applyCoverChainTopDown(chain)
@@ -93,6 +88,7 @@ extension NodeView {
                          excludingChildren: Set<UInt32> = []) -> Bool {
         let wasCoveredPastOwn = hasCoverPastOwn
         let oldOwn = wasCoveredPastOwn ? ownBox : .zero
+        let shift = parentLaidOutOrigin
         let framed = r?.frame ?? unreachedFrameInParent(at: place)
         let origin = r?.origin ?? .zero
         let savedTransform = layer.transform
@@ -103,6 +99,7 @@ extension NodeView {
         if frameChanged { frame = framed }
         if bounds.origin != .zero { bounds.origin = .zero }
         if originChanged, origin != .zero || extras != nil { more.laidOutOrigin = origin }
+        if shift != appliedParentOrigin, shift != .zero || extras != nil { more.appliedParentOrigin = shift }
         if hadTransform { layer.transform = savedTransform }
         if hadTransform || frameChanged || originChanged { applyTransform() }
         if frameChanged || originChanged {
@@ -218,8 +215,9 @@ extension NodeView {
 
     /// Keeps cover in sync when a node's 2D/3D transform transitions between identity and non-identity.
     func coverTransformChanged() {
+        // Only a view with its own reach or cover contributes to ancestor cover (`requiredCover`)
+        guard hasFrameOutset else { return }
         let parent = parentNode
-        guard hasFrameOutset || cover != .zero || parent?.cover != .zero else { return }
         if presenter?.applying == true {
             presenter?.owners.noteCoverDirty(id)
             if let parent { presenter?.owners.noteCoverDirty(parent.id) }
@@ -332,14 +330,13 @@ extension NodeView {
 
     /// Keeps the arriving parent's cover and this child's shifted frame in sync after it joins a superview.
     func coverDidMoveToSuperview() {
-        if let place = grid {
-            let expected = reached(place)?.frame ?? unreachedFrameInParent(at: place)
-            if frame != expected {
-                if presenter?.applying == true {
-                    presenter?.owners.noteCoverDirty(id)
-                } else {
-                    applyCoverFrame()
-                }
+        // Only reconcile when the enclosing cover shift actually changed; otherwise
+        // leave externally positioned or transformed views untouched.
+        if grid != nil, parentLaidOutOrigin != appliedParentOrigin {
+            if presenter?.applying == true {
+                presenter?.owners.noteCoverDirty(id)
+            } else {
+                applyCoverFrame()
             }
         }
         guard hasFrameOutset, let parent = parentNode else { return }
@@ -368,7 +365,7 @@ extension NodeView {
     /// Syncs an iframe's obscured insets against its enclosing owner controller's view (LLP 1123 D15).
     package func syncWebObscured() {
         guard web != nil, let controller = ViewPresentation.controller(for: self, layout: true),
-              let owner = controller.viewIfLoaded else { return }
+              let owner = (controller as? any RouteSurface)?.surface ?? controller.viewIfLoaded else { return }
         writeObscured(in: owner, configuration: OwnerUpdateIOS.configuration(of: controller, view: owner, tabs: controller.tabBarController))
     }
 
@@ -381,7 +378,8 @@ extension NodeView {
     /// out of `owner`, nothing is written. Called as its reach and the band move.
     package func writeObscured(in owner: UIView, configuration: UInt64?) {
         guard let web, web.window != nil, web.isDescendant(of: owner), let presenter else { return }
-        let b = ScrollInsetsIOS.band(of: web, in: owner)
+        let b = owner.ordinaryBand.map { ScrollInsetsIOS.band(of: web, in: owner, insets: $0) }
+            ?? ScrollInsetsIOS.band(of: web, in: owner)
         presenter.session?.webviews.obscure(self, top: b[0], left: b[3], bottom: b[2], right: b[1], configuration: configuration)
     }
 

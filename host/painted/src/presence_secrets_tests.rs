@@ -422,6 +422,7 @@ fn uncommitted_candidates_and_validation_do_not_mutate_presence_vault() {
         200.,
         None,
         None,
+        None,
     )
     .unwrap();
     assert!(err.is_none(), "{err:?}");

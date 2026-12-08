@@ -844,5 +844,40 @@ final class NativeListScrollIOSTests: GroupedListFixture {
         XCTAssertLessThan(try XCTUnwrap(scrolled.firstIndex(of: 30)), try XCTUnwrap(scrolled.firstIndex(of: 1)))
     }
 
+    func testVerticalFrameAndEmptyBatchesSkipGroupedModelRebuild() throws {
+        var reads = 0
+        let p = presenter(height: 180) {
+            reads += 1
+            return self.model()
+        }
+        let baseline = reads
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 24.0, "w": 402.0, "h": 220.0]]))
+        XCTAssertEqual(reads, baseline, "vertical-only frame update does not re-read the grouped list model")
+        p.apply(wireBatch([]))
+        XCTAssertEqual(reads, baseline, "empty batch does not re-read the grouped list model")
+        // Percentage section margins depend on content width
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 24.0, "w": 320.0, "h": 220.0]]))
+        XCTAssertGreaterThan(reads, baseline, "width change still updates the grouped list model")
+        let afterWidth = reads
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["testId": "renamed-list"]]]))
+        XCTAssertGreaterThan(reads, afterWidth, "prop change still updates the grouped list model")
+    }
+
+    func testGroupedListRestorePreservesLiveScrollAnimationWithoutRowShift() throws {
+        guard #available(iOS 17.4, *) else { throw XCTSkip("isScrollAnimating requires iOS 17.4") }
+        let p = presenter(height: 180) { self.model() }
+        let l = try list(p)
+        p.apply(wireBatch([["op": "props", "id": 1, "set": ["scrollTop": "40"]]]))
+        l.collection.layoutIfNeeded()
+        XCTAssertFalse(host(p).scrollAnchors(for: 1).isEmpty, "list has visible reading anchors")
+
+        // Calling `setContentOffset(_:animated:false)` during the batch would cancel this live animation immediately
+        l.collection.setContentOffset(CGPoint(x: 0, y: 140), animated: true)
+        XCTAssertTrue(l.collection.isScrollAnimating, "UIKit scroll animation started")
+
+        p.apply(wireBatch([["op": "frame", "id": 1, "x": 0.0, "y": 24.0, "w": 402.0, "h": 220.0]]))
+        XCTAssertTrue(l.collection.isScrollAnimating, "vertical frame batch with no row shift must not cancel UIKit scroll momentum/animation")
+    }
+
 }
 #endif

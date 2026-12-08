@@ -90,6 +90,17 @@ impl BudgetAccount {
         self.budget()
             .saturating_sub(s.resident_bytes + s.reserved_bytes)
     }
+    /// Atomic snapshot of `(budget, resident + reserved, cold_bytes)` under one
+    /// usage lock, so decode admission never combines an older shortfall with a
+    /// newer cold-byte count after a concurrent eviction drops.
+    pub fn admission_snapshot(&self) -> (u64, u64, u64) {
+        let s = self.usage.lock().unwrap();
+        (
+            self.budget(),
+            s.resident_bytes + s.reserved_bytes,
+            s.cold_bytes,
+        )
+    }
     pub fn budget(&self) -> u64 {
         self.budget.load(Ordering::Relaxed)
     }
@@ -175,8 +186,9 @@ impl Allocation {
         state.subtract(&mut usage);
         f(&mut state);
         state.add(&mut usage);
-        let capacity =
-            state.bytes < before.bytes || (before.pins > 0 && state.pins == 0 && state.cached);
+        let capacity = state.bytes < before.bytes
+            || (before.pins > 0 && state.pins == 0 && state.cached)
+            || (before.cached && !state.cached && state.pins == 0);
         drop(usage);
         drop(state);
         if capacity {
@@ -214,6 +226,16 @@ impl AllocationCharge {
     }
     pub(crate) fn cached(&self, cached: bool) {
         self.0.change(|s| s.cached = cached);
+    }
+    /// Retires this backing from the cold cache once its cache `Image` has been
+    /// dropped. If no external owner survives, drops it straight from
+    /// `cold_bytes` without a transient `retiring_bytes` spike; otherwise
+    /// reclassifies the surviving charge as `retiring_bytes` and notifies workers.
+    pub(crate) fn retire(self) {
+        match Arc::try_unwrap(self.0) {
+            Ok(allocation) => drop(allocation),
+            Err(arc) => AllocationCharge(arc).cached(false),
+        }
     }
     pub(crate) fn pin(&self) {
         self.0.change(|s| s.pins += 1);

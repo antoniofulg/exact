@@ -21,7 +21,7 @@ component Helpful
     place: string
   view
     column gap=8 align-items="flex-start" testId=`helpful${place}`
-      text "Is this helpful" class=Label
+      text "Is this helpful?" class=Label
       if voted == ""
         row gap=4 padding="4px 0"
           button press=vote("yes") appearance="none" aria-label="Yes" class=Round testId=`helpful-yes${place}`
@@ -113,9 +113,10 @@ component Rail
       column gap=24
         Helpful(href=page.feedbackUrl, voted=voted, vote=vote, place="")
         if page.toc.length > 0
-          column gap=8 border-left="1px solid var(--color-border-secondary)" padding-left=12
+          column gap=8
             text "On this page" class=Label
-            for i in page.toc key=i.id
-              link href=`${page.path}${i.href}` margin-left=-13 padding-left=12 border-left=(i.href == `#${active}` ? "1px solid var(--color-text-default)" : "1px solid transparent") testId=(i.href == `#${active}` ? "toc-active" : `toc-${i.id}`)
-                row
-                  text i.title font-size="var(--text-sm)" color=(i.href == `#${active}` ? "var(--color-text-default)" : "var(--color-text-secondary)")
+            column gap=8 border-left="1px solid var(--color-border-secondary)" padding-left=12
+              for i in page.toc key=i.id
+                link href=i.href margin-left=-13 padding-left=12 border-left=(i.href == `#${active}` ? "1px solid var(--color-text-default)" : "1px solid transparent") testId=(i.href == `#${active}` ? "toc-active" : `toc-${i.id}`)
+                  row
+                    text i.title font-size="var(--text-sm)" color=(i.href == `#${active}` ? "var(--color-text-default)" : "var(--color-text-secondary)")

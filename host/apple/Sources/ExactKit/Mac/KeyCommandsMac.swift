@@ -78,8 +78,7 @@ extension Presenter {
         guard let scroller = keyScroller(around: view, vertical: vertical) else { return false }
         personScrolls += 1
         (scroller as? ChainingScrollView)?.collectionWillScroll?()
-        let clip = scroller.contentView, document = scroller.documentView?.frame.size ?? .zero
-        let limit = NSPoint(x: max(0, document.width - clip.bounds.width), y: max(0, document.height - clip.bounds.height))
+        let clip = scroller.contentView, r = scroller.scrollRange
         var to = clip.bounds.origin
         switch step {
         case .page(let way):
@@ -87,11 +86,11 @@ extension Presenter {
                 if way > 0 { scroller.pageDown(nil) } else { scroller.pageUp(nil) }
                 return true
             }
-            to.y += way * max(0, clip.bounds.height - scroller.verticalPageScroll)
+            to.y += way * max(0, scroller.visibleScrollport.height - scroller.verticalPageScroll)
         case .line(let dx, let dy): to.x += dx * scroller.horizontalLineScroll; to.y += dy * scroller.verticalLineScroll
-        case .end(let way): to.y = way > 0 ? limit.y : 0
+        case .end(let way): to.y = way > 0 ? r.maxY : r.minY
         }
-        clip.scroll(to: NSPoint(x: min(max(0, to.x), limit.x), y: min(max(0, to.y), limit.y)))
+        clip.scroll(to: NSPoint(x: min(max(r.minX, to.x), r.maxX), y: min(max(r.minY, to.y), r.maxY)))
         scroller.reflectScrolledClipView(clip)
         return true
     }
@@ -99,8 +98,8 @@ extension Presenter {
     private func keyScroller(around view: NSView, vertical: Bool) -> NSScrollView? {
         var next = view.enclosingScrollView
         while let scroller = next {
-            let document = scroller.documentView?.frame.size ?? .zero, clip = scroller.contentView.bounds.size
-            let room = vertical ? document.height - clip.height > 0.5 : document.width - clip.width > 0.5
+            let r = scroller.scrollRange
+            let room = vertical ? r.maxY - r.minY > 0.5 : r.maxX - r.minX > 0.5
             let scrolls = (scroller as? ChainingScrollView).map { vertical ? $0.scrollsY : $0.scrollsX } ?? true
             if room && scrolls { return scroller }
             next = scroller.enclosingScrollView

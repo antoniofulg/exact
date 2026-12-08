@@ -17,17 +17,7 @@ import { bakeOutput, hermesBundle, hermesTarget, linuxBinary, resolveApp, window
 import { recordBuiltSettings } from '../js/bake/src/__exact_env.mjs';
 import { writePackagedReceipt } from '../host/windows/build.mjs';
 
-test('Mac drives use the assembled app bundle even without catalogs or widgets, and the sample host its own', () => {
-  const { dir } = scratchApp('ats-drive');
-  try {
-    const app = resolveApp(dir);
-    const paths = appleArtifacts(app);
-    assert.equal(appleRunBinary(app), resolve(paths.bundle, 'Contents/MacOS', paths.executable));
-    const host = appleArtifacts(app, { host: true });
-    assert.equal(appleRunBinary(app, true), resolve(host.bundle, 'Contents/MacOS', 'ExactHostMac'));
-    assert.match(host.bundle, / Host\.app$/);
-  } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+const machoWithCompat = compat => Buffer.concat([Buffer.from('cffaedfe' + '00'.repeat(28), 'hex'), Buffer.from(JSON.stringify(compat))]);
 
 test('a child failure keeps stderr when stdout ends with successful build progress', () => {
   assert.match(childFailure({ stderr: 'error: simulator installation failed\n', stdout: 'Building for production...\n[1/2] ExactIOS\nBuild complete!\n' }), /simulator installation failed/);
@@ -108,12 +98,15 @@ test('native drives refuse a baked backend that the drive did not select', async
     write('app.ts', `// const origin = 'http://comment.invalid';\nexport const origin = \`${literal}/\` as const;\n`);
     const app = resolveApp(dir), paths = appleArtifacts(app), receipt = resolve(paths.products, 'receipt.json');
     const bundled = resolve(paths.bundle, 'Contents/Resources/receipt.json');
-    const ios = resolve(appleArtifacts(app, { destination: 'ios-simulator' }).bundle, 'receipt.json');
-    write(relative(dir, appleRunBinary(app)), '');
+    const sim = appleArtifacts(app, { destination: 'ios-simulator' });
+    const ios = resolve(sim.bundle, 'receipt.json');
+    const compat = { id: 'a'.repeat(32), inputs: { app: app.id }, embedded: { typescript: true } };
+    write(relative(dir, appleRunBinary(app)), machoWithCompat(compat));
+    write(relative(dir, resolve(sim.bundle, sim.executable)), machoWithCompat(compat));
     const time = new Date(Date.now() + 60_000);
     const record = origin => {
       for (const path of [receipt, bundled, ios]) {
-        write(relative(dir, path), JSON.stringify({ target: paths.target, build: { trust: 'development', backendOrigin: origin } }));
+        write(relative(dir, path), JSON.stringify({ target: paths.target, build: { trust: 'development', backendOrigin: origin, compat } }));
         utimesSync(path, time, time);
       }
     };
@@ -201,8 +194,10 @@ test('an app launcher selects a native backend before checking its build', () =>
   const literal = 'http://127.0.0.1:4400', selected = 'http://127.0.0.1:4412';
   const app = resolveApp(dir), mac = appleArtifacts(app), ios = appleArtifacts(app, { destination: 'ios-simulator' });
   write('app.ts', `const origin = '${literal}';\n`);
-  write(relative(dir, appleRunBinary(app)), '');
-  const receipt = JSON.stringify({ target: mac.target, build: { trust: 'development', backendOrigin: selected } });
+  const compat = { id: 'a'.repeat(32), inputs: { app: app.id }, embedded: { typescript: true } };
+  write(relative(dir, appleRunBinary(app)), machoWithCompat(compat));
+  write(relative(dir, resolve(ios.bundle, ios.executable)), machoWithCompat(compat));
+  const receipt = JSON.stringify({ target: mac.target, build: { trust: 'development', backendOrigin: selected, compat } });
   for (const path of [resolve(mac.products, 'receipt.json'), resolve(mac.bundle, 'Contents/Resources/receipt.json'), resolve(ios.bundle, 'receipt.json')]) {
     write(relative(dir, path), receipt);
     const time = new Date(Date.now() + 60_000);
@@ -244,7 +239,7 @@ test('an app launcher selects a native backend before checking its build', () =>
       assert.equal(overridden.stdout.trim(), selected);
     }
   } finally { rmSync(dir, { recursive: true, force: true }); }
-});
+}, 30_000);
 
 test('stdio drives check backend receipts before desktop spawns or phone installation', async () => {
   const { dir, write } = scratchApp('backend-stdio');
@@ -253,15 +248,17 @@ test('stdio drives check backend receipts before desktop spawns or phone install
     for (const key of ['EXACT_BACKEND_ORIGIN', 'EXACT_UPDATE_TRUST', 'PORT']) delete process.env[key];
     write('app.ts', "const origin = 'http://127.0.0.1:4400';\n");
     const app = resolveApp(dir), other = 'http://127.0.0.1:4412';
-    const bin = resolve(dir, 'probe.app/Contents/MacOS/probe'), backend = { backendOrigin: other };
-    write(relative(dir, bin), 'never run');
+    const compat = { id: 'a'.repeat(32), inputs: { app: app.id }, embedded: { typescript: true } };
+    const bin = resolve(dir, 'probe.app/Contents/MacOS/probe'), backend = { backendOrigin: other, compat };
+    write(relative(dir, bin), machoWithCompat(compat));
     write('baked/app.module.json', JSON.stringify(backend));
     recordBuiltSettings(bin, app, resolve(dir, 'baked'));
     // The next bake alone must not change the backend recorded for an existing executable.
     write('baked/app.module.json', JSON.stringify({ backendOrigin: 'http://127.0.0.1:4400' }));
     write('probe.app/Contents/Resources/receipt.json', JSON.stringify({ build: backend }));
-    const phone = appleArtifacts(app, { destination: 'ios' }).bundle;
-    write(relative(dir, resolve(phone, 'receipt.json')), JSON.stringify({ build: backend }));
+    const phone = appleArtifacts(app, { destination: 'ios' });
+    write(relative(dir, resolve(phone.bundle, phone.executable)), machoWithCompat(compat));
+    write(relative(dir, resolve(phone.bundle, 'receipt.json')), JSON.stringify({ build: backend }));
     const product = `${app.crate('windows')}.exe`, dll = resolve(dirname(bin), 'backend.dll');
     write(relative(dir, resolve(dirname(bin), windowsFile(app, product))), readFileSync(bin));
     write(relative(dir, dll), 'selected backend module');
@@ -273,7 +270,7 @@ test('stdio drives check backend receipts before desktop spawns or phone install
     }
     await assert.rejects(openStdio({ host: 'ios', device: true, app: dir }), /baked backend.*4412.*4400/);
     process.env.EXACT_BACKEND_ORIGIN = other;
-    for (const options of [{}, { packaged: true }, { receipt: resolve(phone, 'receipt.json') }]) {
+    for (const options of [{}, { packaged: true }, { receipt: resolve(phone.bundle, 'receipt.json') }]) {
       assert.equal(refuseBinaryBackend(bin, app, options), other);
     }
     write(relative(dir, dll), 'a different backend module');

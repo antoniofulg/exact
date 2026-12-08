@@ -19,7 +19,7 @@ import { basename, dirname, relative, resolve, sep } from 'node:path';
 import { acceptsHTML, appDocumentPath, webRequestURL } from '../../scripts/origin.mjs';
 import { compilerError, compilerWarnings, developmentStoreName, INPUT_TREE, OUTPUT, listenOn, oneScheme } from '../../scripts/agent-launch.mjs';
 import { builtSettings } from '../../js/bake/src/__exact_env.mjs';
-import { alsoOnIPv6Loopback, appManifestDigest, appSources, buildFileCards, listenDelay, replaceBuild, saveTrace, sendStaticBody, watchLauncher, webContentType } from '../web/serve.mjs';
+import { alsoOnIPv6Loopback, appManifestDigest, appSources, buildFileCards, listenDelay, replaceBuild, saveTrace, sendStaticBody, watchLauncher, webContentType, authCallbackHeaders } from '../web/serve.mjs';
 import { sendDevBody } from '../web/compression.mjs';
 import { generationFile, generationOf, generationPath, servedFile } from '../web/generations.mjs';
 import { besidePattern } from '../web/beside.mjs';
@@ -1314,7 +1314,7 @@ for(;;){
       }
       body += client(seq, logicRevision, { numbered: !!found.id && found.id === publishedGeneration && !/^\/(assets|deck)\//.test(found.route) });
     }
-    sendDevBody(req, res, found.route, body, { 'content-type': webContentType(found.route) }, sendStaticBody, found.status);
+    sendDevBody(req, res, found.route, body, { 'content-type': webContentType(found.route, found.callback), ...(found.callback ? authCallbackHeaders : {}) }, sendStaticBody, found.status);
   });
   // The attach channel's driver (dev-attach.mjs); an upgrade to anything else is closed, as with no listener.
   server.on('upgrade', (req, socket, head) => { if (!attach.upgrade(req, socket, head)) socket.destroy(); });

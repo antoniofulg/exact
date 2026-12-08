@@ -137,8 +137,14 @@ impl LayoutTree {
                 let family = platform
                     .filter(|f| f.family_id == text.font_family)
                     .map_or_else(String::new, |f| f.family.clone());
+                let control_size = if kind == FieldKind::Textarea {
+                    crate::ControlSize::Medium
+                } else {
+                    arena.style(slot).control_size
+                };
                 let request = FieldChromeRequest {
                     kind,
+                    control_size,
                     font: ControlFont {
                         family,
                         family_id: text.font_family,
@@ -306,8 +312,25 @@ pub(super) fn text(
     request: &TextMeasureRequest<'_>,
 ) -> TextMetrics {
     if arena.node_type(slot) == NodeType::TextInput {
-        let kind = FieldKind::from_props(arena.props(slot));
-        if let Some(metrics) = measurer.field_text(kind, request) {
+        let props = arena.props(slot);
+        let kind = FieldKind::from_props(props);
+        // A content-sized field with no value measures its placeholder
+        // (`text_runs`), which every host draws as plain text: a Markdown
+        // field's is not Markdown source, and a placeholder is not the node's
+        // paragraph for a region reader.
+        if arena.markup(slot) == crate::text::Markup::Markdown
+            && arena.style(slot).field_sizing == crate::FieldSizing::Content
+            && crate::control::bound_field_value(props).is_empty()
+        {
+            let mut plain = request.clone();
+            plain.paragraph.markup = crate::text::Markup::None;
+            plain.atoms = crate::text::MarkupAtoms::default();
+            return measurer
+                .field_text(kind, None, &plain)
+                .or_else(|| measurer.measure_reservation(&plain))
+                .unwrap_or_else(|| measurer.measure(&plain));
+        }
+        if let Some(metrics) = measurer.field_text(kind, stamp, request) {
             return metrics;
         }
     }

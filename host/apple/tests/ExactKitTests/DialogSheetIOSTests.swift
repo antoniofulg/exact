@@ -1362,7 +1362,7 @@ final class DialogSheetIOSTests: XCTestCase {
     func testTheFixturesLaidOutDialogOpensAsASheetAndItsCloseButtonClosesIt() throws {
         let session = try boot()
         let p = session.presenter
-        let dialog = try XCTUnwrap(p.views.values.first { $0.props["id"] == "native-dialog" })
+        let dialog = try node(session, "native-dialog")
         XCTAssertTrue(dialog.isHidden)
         let opener = try node(session, "open-native-dialog")
         if p.menus.activate(opener) == nil { p.press(opener.id) }

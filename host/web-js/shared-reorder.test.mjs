@@ -36,14 +36,14 @@ for (const grouped of [false, true]) test(`a deferred drop keeps its own result 
     const rows = rt.sig(Array.from({length:30}, (_, i) => String(i))), sent = rt.sig(false);
     const reply = Promise.withResolvers();
     let response;
-    port.$reorderdrop = rt.act((item, before) => {
+    rt.onDrop(port, rt.act((item, before) => {
       rt.W(sent, true);
       response = reply.promise.then(() => rt.commit(() => {
         const next = rows().filter(k => k !== item);
         next.splice(next.indexOf(before), 0, item);
         rt.W(rows, next);
       }, 'move reply'));
-    }, ['s', '?s']);
+    }, ['s', '?s']));
     const label = text => parent => {
       const el = document.createElement('span'); el.textContent = text;
       el.dataset.sharedElement = 'status'; el.style.setProperty('--exact-layout-transition', '20 0 linear');
@@ -114,7 +114,7 @@ for (const [scenario, delay] of [
     const rows = rt.sig(Array.from({length:30}, (_, i) => String(i)));
     const reply = Promise.withResolvers();
     let response;
-    port.$reorderdrop = rt.act((item, before) => {
+    rt.onDrop(port, rt.act((item, before) => {
       if (item === '11') {
         if (scenario.endsWith('refused')) throw new rt.Refusal('second drop refused');
         if (scenario.endsWith('completed')) {
@@ -130,7 +130,7 @@ for (const [scenario, delay] of [
         rt.W(rows, next);
       }, 'move reply'));
       if (scenario === 'refused') throw new rt.Refusal('drop refused');
-    }, ['s', '?s']);
+    }, ['s', '?s']));
     const own = rt.scope(() => list.vl(port, rows, i => i(), (w, i) => {
       const row = document.createElement('div'); row.textContent = i(); row.style.height = '20px';
       row.dataset.reorderfor = 'arrange'; row.dataset.view = rt.viewId(row); w.append(row);
@@ -232,7 +232,7 @@ test('delayed drops landing in one update anchor a row neither moved', async () 
     port.style.cssText = 'height:100px;width:320px;overflow:auto';
     document.getElementById('exact-root').append(port);
     const rows = rt.sig(Array.from({length:30}, (_, i) => String(i))), drops = [];
-    port.$reorderdrop = rt.act((item, before) => { drops.push([item, before]); }, ['s', '?s']);
+    rt.onDrop(port, rt.act((item, before) => { drops.push([item, before]); }, ['s', '?s']));
     const own = rt.scope(() => list.vl(port, rows, i => i(), (w, i) => {
       const row = document.createElement('div'); row.textContent = i(); row.style.height = '20px';
       row.dataset.reorderfor = 'arrange'; row.dataset.view = rt.viewId(row); w.append(row);

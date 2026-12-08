@@ -418,6 +418,28 @@ fn android_delivers_fragment_callbacks_and_rejects_conflicting_states() {
     }
 }
 
+// The app's host.web.authCallback, which a deployed web app grants: Android opened it as a native callback.
+#[test]
+fn android_refuses_the_apps_configured_web_popup_callback() {
+    let mut r = boot();
+    r.set_delivery(exact_runner::Delivery {
+        web_callback: Some("https://app.test/cb".into()),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(r.store().web_callback(), Some("https://app.test/cb"));
+    let mut out = press(&mut r, "go");
+    out.request.body = String::from_utf8(out.request.body)
+        .unwrap()
+        .replace("app.test:/cb", "https://app.test/cb")
+        .into_bytes();
+    assert!(matches!(
+        auth::arm(&mut r, &out, false, Browser::Android, None),
+        Arm::Settled
+    ));
+    assert_eq!(settled(&mut r), (out.ticket, 501));
+}
+
 #[test]
 fn android_refuses_the_reserved_web_popup_callback() {
     let mut r = boot();

@@ -9,6 +9,7 @@
     "id": "com.exact.material-specimens",
     "name": "Material Specimens"
   },
+  "link": ["fold_accents"],
   "host": { "android": { "minimumOS": "10" } },
   "modules": ["text-reference"],
   "rust": { "data": { "crate": "hello-data", "type": "hello_data::Hello", "source": "hello_data::Hello" } }

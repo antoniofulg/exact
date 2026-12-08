@@ -20,7 +20,6 @@
 
 const APPLE = 'https://appleid.apple.com';
 const GOOGLE = 'https://accounts.google.com/gsi/fedcm.json';
-const CALLBACK = '/.exact/auth/callback';
 // How long a window the button opened waits for its request (D5 item 3).
 const UNCLAIMED_MS = 2000;
 
@@ -107,7 +106,7 @@ export function implementation(context = {}) {
       if (!session) return { error: 'NotSupportedError', message: "the host's auth session is not loaded" };
       log(`sign-in: ${provider.configURL === APPLE ? 'apple' : 'google'} opened`);
       try {
-        const back = await session.open({ url, callback: location.origin + CALLBACK, state, request: told.request, cancelled: c => open.set(told.request, c) });
+        const back = await session.open({ url, callback: session.callback, state, request: told.request, cancelled: c => open.set(told.request, c) });
         return answered(provider, back);
       } catch (e) {
         return failure(e);

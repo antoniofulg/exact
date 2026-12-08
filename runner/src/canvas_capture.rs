@@ -342,7 +342,8 @@ impl Request {
 /// A TypeScript source's `fetch(CANVAS_URL, …)` as the surface work it
 /// stands for; any other request is left as it is. A body that is not
 /// `{"surface", "path"}` strings names an empty surface, which is refused;
-/// its `type` and `quality` are optional.
+/// its `type` and `quality` are optional. Its deadlines and keepalive stay,
+/// so the rules every host applies refuse the surface work as they would the fetch.
 pub(crate) fn from_fetch(request: &mut Request) {
     if request.url != CANVAS_URL
         || request.surface.is_some()
@@ -365,6 +366,9 @@ pub(crate) fn from_fetch(request: &mut Request) {
         due_ms: request.due_ms,
         wake_ms: request.wake_ms,
         call: request.call,
+        timeout_ms: request.timeout_ms,
+        idle_timeout_ms: request.idle_timeout_ms,
+        keepalive: request.keepalive,
         ..converted
     };
 }
@@ -557,6 +561,34 @@ mod tests {
         assert_eq!(request.fetch, Some(42));
         assert_eq!(request.due_ms, Some(100));
         assert_eq!(request.wake_ms, Some(200));
+    }
+
+    #[test]
+    fn conversion_keeps_what_the_rules_every_host_applies_read() {
+        let fetched = || {
+            Request::post_json(
+                CANVAS_URL,
+                r#"{"surface":"sketch","path":"app:/tmp/a.png"}"#,
+            )
+        };
+        for (mut request, why) in [
+            (
+                fetched().keepalive(),
+                "keepalive: only HTTP takes keepalive",
+            ),
+            (fetched().timeout(5_000), "only HTTP takes a timeout"),
+            (
+                fetched().idle_timeout(5_000),
+                "only a WebSocket, event or byte stream takes an idle timeout",
+            ),
+        ] {
+            from_fetch(&mut request);
+            assert!(request.surface.is_some(), "{why}");
+            assert_eq!(
+                request.timeout_refusal().or(request.keepalive_refusal()),
+                Some(why)
+            );
+        }
     }
 
     #[test]

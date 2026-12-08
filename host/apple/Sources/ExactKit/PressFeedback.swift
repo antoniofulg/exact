@@ -196,12 +196,12 @@ extension NodeView {
         #endif
     }
 
-    /// The used `translate`: its lengths, and its percentages of the border
+    /// The used `translate`: its lengths, and its percentages of the reference
     /// box resolved against the box as it stands now, as CSS resolves them,
     /// so a box that changes size stays where `-50% -50%` puts it.
     package var translate: CGPoint {
-        let size = laidOutBox.size
-        return CGPoint(x: translatePx.x + translatePercent.x / 100 * size.width, y: translatePx.y + translatePercent.y / 100 * size.height)
+        let box = transformReferenceBox
+        return CGPoint(x: translatePx.x + translatePercent.x / 100 * box.width, y: translatePx.y + translatePercent.y / 100 * box.height)
     }
 
     #if os(iOS) || os(tvOS)
@@ -260,7 +260,7 @@ extension NodeView {
     /// before the model's translate and rotate, as the press's own factor.
     private func pressScale(_ k: CGFloat) -> CGAffineTransform {
         let o = transformOriginPoint, d = CGPoint(x: o.x - bounds.midX, y: o.y - bounds.midY)
-        return CGAffineTransform(translationX: d.x, y: d.y).scaledBy(x: k, y: k).translatedBy(x: -d.x, y: -d.y)
+        return Self.pressScale(k, about: d, through: transformMatrix)
     }
     /// A held release goes once the press has eased all the way in.
     private func releaseWhenSeen() {
@@ -284,10 +284,40 @@ extension NodeView {
     }
     #endif
 
+    /// Whether `transform-origin` and a percentage `translate` resolve
+    /// against the content box (`transform-box: content-box` or `fill-box`,
+    /// CSS Transforms 1 §5). Only a box with a `transform` list reads
+    /// `transform-box` here; any other resolves them against its border box,
+    /// where `frame()` and the web take the content box (`QUEUE.md`).
+    var usesContentTransformBox: Bool {
+        guard style["transform"] != nil else { return false }
+        let box = style["transform_box"]?.string
+        return box == "content-box" || box == "fill-box"
+    }
+
+    /// The reference box `transform-origin` and percentage `translate` resolve
+    /// against: the kernel's resolved content box for `content-box`/`fill-box`
+    /// (including native fields, whose `contentBox()` reads numeric padding
+    /// rows), else the laid-out border box (`laidOutBox`).
+    var transformReferenceBox: CGRect {
+        guard usesContentTransformBox else { return laidOutBox }
+        let layout = layoutBounds
+        var box = kernelContentBox.map { $0.offsetBy(dx: layout.minX, dy: layout.minY) } ?? contentBox()
+        #if os(macOS)
+        // A legacy scrollbar's gutter lies between the border and the padding
+        // (CSS Overflow 3 §3.2); layout took the one this scroller reported.
+        if let gutter = scroll?.reported, gutter != (0, 0) {
+            if userInterfaceLayoutDirection == .rightToLeft { box.origin.x += gutter.right }
+            box.size = CGSize(width: max(0, box.width - gutter.right), height: max(0, box.height - gutter.bottom))
+        }
+        #endif
+        return box
+    }
+
     /// `transform-origin` in the box's own coordinates (LLP 1061 D6): each
-    /// axis points or `{"pct": n}` of the border box; the centre when unset.
+    /// axis points or `{"pct": n}` of the reference box; its centre when unset.
     var transformOriginPoint: CGPoint {
-        Self.resolveTransformOrigin(style, in: laidOutBox)
+        Self.resolveTransformOrigin(style, in: transformReferenceBox)
     }
 
     package static func resolveTransformOrigin(_ style: NodeStyle, in bounds: CGRect) -> CGPoint {
@@ -301,12 +331,75 @@ extension NodeView {
         return CGPoint(x: bounds.minX + axis(0, bounds.width), y: bounds.minY + axis(1, bounds.height))
     }
 
+    /// The box's `transform` list as one matrix (LLP 1055.000 D5), nil
+    /// without one. A singular list arrives as the zero matrix: the box
+    /// draws nothing and takes no press (CSS Transforms 1 §6).
+    var listMatrix: CGAffineTransform? {
+        guard let m = style["transform"]?.numbers, m.count == 6 else { return nil }
+        return CGAffineTransform(a: m[0], b: m[1], c: m[2], d: m[3], tx: m[4], ty: m[5])
+    }
+
+    /// Whether this box's own transform collapses it to zero area (CSS Transforms 1 §6).
+    var hasSingularTransform: Bool {
+        if scale.x == 0 || scale.y == 0 { return true }
+        guard let m = listMatrix else { return false }
+        let det = m.a * m.d - m.b * m.c
+        return det == 0 || !det.isFinite
+    }
+
+    /// What of the list the layer composes after `scale`, about
+    /// `transform-origin`: all of it, identity without one.
+    var transformMatrix: CGAffineTransform {
+        guard let m = listMatrix else { return .identity }
+        #if os(macOS)
+        // An iframe's web view and a grouped glass are placed by view
+        // geometry, which cannot shear (the `hosts` entry in `schema.json`):
+        // when geometry carries the upright list the layer leaves it out;
+        // otherwise the layer takes the upright list without shear.
+        if glassGeometry != nil || frameGeometryTransform != nil { return .identity }
+        if web != nil { return Self.upright(m) }
+        if materialView != nil, #available(macOS 26.0, *), materialView is NSGlassEffectView,
+           glassIsolation == nil, nearestGlassGroup() != nil {
+            return Self.upright(m)
+        }
+        #endif
+        return m
+    }
+
+    /// `m` without its shear: its translation, rotation and axis scales.
+    /// A pure x- or y-shear (`b == 0` or `c == 0`) keeps its axis scales
+    /// without introducing a rotation; a general matrix decomposes as
+    /// `translate · rotate · skewX · scale`.
+    static func upright(_ m: CGAffineTransform) -> CGAffineTransform {
+        let det = m.a * m.d - m.b * m.c
+        guard det != 0, det.isFinite else {
+            return CGAffineTransform(a: 0, b: 0, c: 0, d: 0, tx: 0, ty: 0)
+        }
+        if m.b == 0 || m.c == 0 {
+            return CGAffineTransform(a: m.a, b: 0, c: 0, d: m.d, tx: m.tx, ty: m.ty)
+        }
+        let sx = hypot(m.a, m.b)
+        let sy = det / sx
+        return CGAffineTransform(a: m.a, b: m.b, c: -m.b * sy / sx, d: m.a * sy / sx, tx: m.tx, ty: m.ty)
+    }
+
+    /// A scale by `k` about `o`, as a press folds into `scale`: before the
+    /// list's matrix `m`, so taken through it (`m⁻¹ · S(k) · m` about `o`).
+    static func pressScale(_ k: CGFloat, about o: CGPoint, through m: CGAffineTransform) -> CGAffineTransform {
+        guard !m.isIdentity, m.a * m.d - m.b * m.c != 0 else {
+            return CGAffineTransform(translationX: o.x, y: o.y).scaledBy(x: k, y: k).translatedBy(x: -o.x, y: -o.y)
+        }
+        return CGAffineTransform(translationX: -o.x, y: -o.y).concatenating(m)
+            .concatenating(CGAffineTransform(scaleX: k, y: k)).concatenating(m.inverted())
+            .concatenating(CGAffineTransform(translationX: o.x, y: o.y))
+    }
+
     #if os(iOS) || os(tvOS)
     package func applyTransform() {
         if flightLook == nil, translatePx == .zero, translatePercent == .zero, rotate == 0,
            scale == CGPoint(x: 1, y: 1), pressModelFactor == 1, press.easedAbout == nil,
            layoutOffset == .zero, stickyOffset == .zero, keyboardLift == 0,
-           contextTransform.isIdentity, zoomFactor == 1, zoomShift == .zero,
+           contextTransform.isIdentity, zoomFactor == 1, zoomShift == .zero, style["transform"] == nil,
            !standsInSpace, !isNativeButton, pressPaint.ease.from == 0, pressPaint.ease.to == 0,
            presenter?.boxAnimations.tracks(id) != true,
            presenter?.oneAxisClips.isEmpty != false,
@@ -338,12 +431,14 @@ extension NodeView {
             return
         }
         // CSS's individual transforms: translate, then rotate, then scale,
-        // about `transform-origin` — offset from the centre, UIKit's anchor;
-        // a press folds into the scale.
+        // then the `transform` list (CSS Transforms 2 §6.1), about
+        // `transform-origin` — offset from the centre, UIKit's anchor; a
+        // press folds into the scale.
         // Outermost, a layout transition's offset; its size is the surface's
         // alone (`Surface.swift`, LLP 1063).
         let s = CGPoint(x: scale.x * pressModelFactor, y: scale.y * pressModelFactor)
-        let hasOwnAffine = translate != .zero || rotate != 0 || s.x != 1 || s.y != 1
+        let m = transformMatrix
+        let hasOwnAffine = translate != .zero || rotate != 0 || s.x != 1 || s.y != 1 || !m.isIdentity
         let inSpace = standsInSpace
         let d: CGPoint
         if hasOwnAffine || inSpace || press.easedAbout != nil {
@@ -354,7 +449,7 @@ extension NodeView {
         }
         followPressEase(about: d)
         let outer = hostPlacement
-        if inSpace, let space = spaceTransform(origin: d, scale: s) {
+        if inSpace, let space = spaceTransform(origin: d, scale: s, list: m) {
             // A 3D rotation or a z translation (LLP 1077 D8): the layer's own
             // transform, the view's affine one left at identity.
             if transform != .identity { transform = .identity }
@@ -364,7 +459,9 @@ extension NodeView {
         }
         let next: CGAffineTransform
         if hasOwnAffine {
-            let own = CGAffineTransform(translationX: translate.x + d.x, y: translate.y + d.y).rotated(by: rotate * .pi / 180).scaledBy(x: s.x, y: s.y).translatedBy(x: -d.x, y: -d.y)
+            var own = CGAffineTransform(translationX: translate.x + d.x, y: translate.y + d.y).rotated(by: rotate * .pi / 180).scaledBy(x: s.x, y: s.y)
+            if !m.isIdentity { own = m.concatenating(own) }
+            own = own.translatedBy(x: -d.x, y: -d.y)
             next = outer.isIdentity ? own : own.concatenating(outer)
         } else {
             next = outer
@@ -404,11 +501,29 @@ extension NodeView {
     /// between the two edges, which re-grows the box under it, which presses
     /// again: a flicker. The unpressed point is the pressed one scaled back
     /// out about the origin.
+    /// Whether this node's own transform cannot invert onto its plane
+    /// (zero scale, singular `transform` list, or non-invertible 3D projection).
+    var isSingularTransformLayer: Bool {
+        if hasSingularTransform { return true }
+        let matrix = layer.transform
+        if CATransform3DIsAffine(matrix) {
+            return matrix.m11 * matrix.m22 - matrix.m12 * matrix.m21 == 0
+        }
+        return plane.map { NodeView.invert($0) == nil } == true
+    }
+
     func pressInside(_ touch: UITouch) -> Bool { pressInside(at: touch.location(in: nil)) }
     /// The same for a point in the window (the agent's recognized finger).
     func pressInside(at windowPoint: CGPoint) -> Bool {
-        let p = local(windowPoint), f = pressModelFactor, o = transformOriginPoint
-        return hitBounds.contains(CGPoint(x: o.x + (p.x - o.x) * f, y: o.y + (p.y - o.y) * f))
+        if isSingularTransformLayer { return false }
+        if window != nil {
+            let p0 = convert(CGPoint.zero, to: nil), px = convert(CGPoint(x: 1, y: 0), to: nil), py = convert(CGPoint(x: 0, y: 1), to: nil)
+            let ux = px.x - p0.x, uy = px.y - p0.y, vx = py.x - p0.x, vy = py.y - p0.y
+            let det = ux * vy - uy * vx
+            let scale = ux * ux + uy * uy + vx * vx + vy * vy
+            guard det.isFinite, scale.isFinite, abs(det) > 0, abs(det) > 1e-12 * scale else { return false }
+        }
+        return hitBounds.contains(local(windowPoint).applying(Self.pressScale(pressModelFactor, about: transformOriginPoint, through: transformMatrix)))
     }
     #else
     /// The one place the layer's anchor moves. Core Animation's transform
@@ -444,7 +559,27 @@ extension NodeView {
         defer { refreshPressTranslation() }
         defer { overflowClipGeometryChanged() }
         let before = layer?.transform ?? CATransform3DIdentity
-        defer { if !CATransform3DEqualToTransform(before, layer?.transform ?? CATransform3DIdentity) { ImageLink.pixelated?.refresh(under: self) } }
+        defer {
+            let after = layer?.transform ?? CATransform3DIdentity
+            if !CATransform3DEqualToTransform(before, after) {
+                if backdropStand != nil { followBackdropStand() }
+                if let layer, let picture = boxFilter?.picture, picture.superlayer != nil, picture.superlayer !== layer {
+                    CATransaction.begin(); CATransaction.setDisableActions(true)
+                    if picture.anchorPoint != layer.anchorPoint { picture.anchorPoint = layer.anchorPoint }
+                    if picture.position != layer.position { picture.position = layer.position }
+                    if !CATransform3DEqualToTransform(picture.transform, after) { picture.transform = after }
+                    CATransaction.commit()
+                }
+                ImageLink.pixelated?.refresh(under: self)
+                if CATransform3DIsIdentity(before) != CATransform3DIsIdentity(after) { coverTransformChanged() }
+                presenter?.ownerTerms.transformChanged(self)
+                if let groups = presenter?.glassGroups, groups.groups.count > 0 {
+                    for node in groups.glass.allObjects where node !== self && node.isDescendant(of: self) {
+                        node.applyTransform()
+                    }
+                }
+            }
+        }
         // A backdrop mirrors its box as the transform moves and scales it.
         defer { if !backdropOperations.isEmpty { applyBackdrop() } }
         // A frame's web view takes its scale by geometry (`FrameScaleMac.swift`).
@@ -473,20 +608,28 @@ extension NodeView {
         // there, turn, move it back. A press folds into the scale.
         let anchor = layer?.anchorPoint ?? .zero
         let origin = transformOriginPoint
-        let o = CGPoint(x: origin.x - bounds.width * anchor.x, y: origin.y - bounds.height * anchor.y)
+        let o = CGPoint(x: origin.x - (bounds.minX + bounds.width * anchor.x), y: origin.y - (bounds.minY + bounds.height * anchor.y))
         if glassGeometry != nil {
             applyGlassPress()
             return
         }
-        let geometry = frameGeometryScale
-        let s = CGPoint(x: scale.x / geometry.x * pressFactor, y: scale.y / geometry.y * pressFactor)
-        if let space = spaceTransform(origin: o, scale: s, shift: lift) {
+        glassCancelsAncestor = false
+        let geometry = frameGeometryTransform != nil
+        let s = geometry ? CGPoint(x: pressFactor, y: pressFactor) : CGPoint(x: scale.x * pressFactor, y: scale.y * pressFactor)
+        // With a list, the holder's geometry also carries `translate` and `rotate`.
+        let carried = geometry && listMatrix != nil
+        let r = carried ? 0 : rotate
+        let m = transformMatrix
+        if let space = spaceTransform(origin: o, scale: s, list: m, shift: lift) {
             // A 3D rotation or a z translation (LLP 1077 D8).
             layer?.transform = CATransform3DConcat(space, CATransform3DMakeTranslation(layoutOffset.x, layoutOffset.y, 0))
             return
         }
-        var t = CGAffineTransform(translationX: translate.x - lift.x, y: translate.y - lift.y)
-        t = t.translatedBy(x: o.x, y: o.y).rotated(by: rotate * .pi / 180).scaledBy(x: s.x, y: s.y).translatedBy(x: -o.x, y: -o.y)
+        let moved = carried ? .zero : CGPoint(x: translate.x - lift.x, y: translate.y - lift.y)
+        var t = CGAffineTransform(translationX: moved.x, y: moved.y)
+        t = t.translatedBy(x: o.x, y: o.y).rotated(by: r * .pi / 180).scaledBy(x: s.x, y: s.y)
+        if !m.isIdentity { t = m.concatenating(t) } // the `transform` list, after `scale`
+        t = t.translatedBy(x: -o.x, y: -o.y)
         // Outermost, a layout transition's offset; its size is the surface's
         // alone (`Surface.swift`, LLP 1063).
         // Written when it differs: this runs at every display of the view, and at every rebinding of a list's row.
@@ -498,8 +641,12 @@ extension NodeView {
     /// included (`descend`), so the point is scaled back out as iOS's is —
     /// once. An untransformed box has no press in it to undo.
     func pressInside(_ windowPoint: NSPoint) -> Bool {
-        let p = local(windowPoint), f = plane == nil ? 1 : pressFactor, o = transformOriginPoint
-        return (rowBezelHitRect ?? hitBounds).contains(CGPoint(x: o.x + (p.x - o.x) * f, y: o.y + (p.y - o.y) * f))
+        if hasSingularTransform { return false }
+        let f = plane == nil ? 1 : pressFactor
+        var unpress = Self.pressScale(f, about: transformOriginPoint, through: transformMatrix)
+        // A frame's press is on the layer, around the holder's geometry `g` (`FrameScaleMac.swift`).
+        if let g = frameGeometryTransform, !g.isIdentity { unpress = g.concatenating(unpress).concatenating(g.inverted()) }
+        return (rowBezelHitRect ?? hitBounds).contains(local(windowPoint).applying(unpress))
     }
     #endif
 }

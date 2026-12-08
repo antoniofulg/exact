@@ -302,6 +302,17 @@ test('a broadcast callback ends only the sign-in whose state it carries, in eith
   expect(a.done).toEqual([{ op: 'done', ticket: 1, url: `${CALLBACK}?code=a&state=a` }]);
 });
 
+test("a popup returning to the app's configured callback path is heard there, and a return to another path is not", async () => {
+  const configured = 'https://app.example/oauth/callback';
+  const a = await tab('configured-path', 50, 'p', false, configured);
+  post(`${CALLBACK}?code=c&state=p`);
+  await scheduler.drain({ kind: 'channel' });
+  expect(a.done).toEqual([]);
+  post(`${configured}?code=c&state=p`);
+  await scheduler.drain({ kind: 'channel' });
+  expect(a.done).toEqual([{ op: 'done', ticket: 50, url: `${configured}?code=c&state=p` }]);
+});
+
 test('a severed state-less return completes no logout and uses no cross-tab coordination', async () => {
   const a = await tab('severed-a', 3, 'a', true), b = await tab('severed-b', 4, 'b', true);
   post(CALLBACK);

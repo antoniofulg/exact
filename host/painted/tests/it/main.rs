@@ -17,6 +17,7 @@ mod grouped_rows;
 mod height;
 mod height_binding;
 mod hit_slop;
+mod hit_slop_targets;
 mod holds;
 mod image;
 mod kept_rows;

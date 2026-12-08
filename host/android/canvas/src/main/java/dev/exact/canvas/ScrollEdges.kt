@@ -22,7 +22,7 @@ internal class ScrollEdges(
     private val edger = Choreographer.FrameCallback {
         edging = false
         var more = false
-        for (s in scrollers.values) if (s.holder != null) more = record(s) || more
+        for (s in scrollers.values) if (s.holder != null) more = record(s, drop = true) || more
         view.tick()
         if (more) stretching()
     }
@@ -70,11 +70,21 @@ internal class ScrollEdges(
     fun stop() {
         frames.removeFrameCallback(edger)
         edging = false
-        for (s in scrollers.values) for (edge in s.edges) edge?.finish()
+        var released = false
+        for (s in scrollers.values) {
+            for (edge in s.edges) edge?.finish()
+            if (s.holder != null) { s.holder = null; released = true }
+        }
+        if (released) view.again()
     }
 
-    /** What the view draws for scroller [id]'s rows in place of their node, once an edge of it has stretched. */
-    fun holder(id: Int): RenderNode? = scrollers[id]?.holder?.also { if (!it.hasDisplayList()) scrollers[id]?.let(::record) }
+    /** What the view draws for scroller [id]'s rows in place of their node, while an edge of it is stretched. */
+    fun holder(id: Int): RenderNode? {
+        val s = scrollers[id] ?: return null
+        val h = s.holder ?: return null
+        if (!h.hasDisplayList()) record(s)
+        return s.holder
+    }
 
     private fun toward(sideways: Boolean, end: Boolean) =
         if (sideways) (if (end) Scrolling.RIGHT else Scrolling.LEFT) else (if (end) Scrolling.BOTTOM else Scrolling.TOP)
@@ -93,7 +103,7 @@ internal class ScrollEdges(
 
     /** An edge moves: each frame until it rests, the scrollers that have one are recorded again. */
     private fun stretching() {
-        for (s in scrollers.values) if (s.holder == null && s.node && s.edges.any { it != null }) {
+        for (s in scrollers.values) if (s.holder == null && s.node && s.edges.any { it != null && !it.isFinished }) {
             // The view's drawing names the scroller's rows directly until now: it is recorded once more, naming the
             // holder ([holder]).
             s.holder = RenderNode("exact scroller").apply { setClipToBounds(false) }
@@ -110,13 +120,20 @@ internal class ScrollEdges(
      * node it is recorded into, as it does a ScrollView's. It adds to the stretch that node has, and only the view
      * system can clear one, so each frame of a stretch records a new node. Whether an edge was still moving.
      */
-    private fun record(s: Scrolling.Scroller): Boolean {
+    private fun record(s: Scrolling.Scroller, drop: Boolean = false): Boolean {
         val holder = s.holder ?: return false
         val g = view.group(s.id) ?: return false
         val live = s.edges.any { it != null && !it.isFinished }
         holder.setPosition(0, 0, view.width, view.height)
         val c = holder.beginRecording()
-        if (!live) c.drawRenderNode(g) else {
+        if (!live) {
+            c.drawRenderNode(g)
+            holder.endRecording()
+            // Drop the temporary stretch holder once every edge settles so future frames draw `g` directly
+            s.holder = null
+            if (drop) view.again()
+            return false
+        } else {
             val l = (s.port.left - view.groupParentOffsetX(s.id)).roundToInt()
             val t = (s.port.top - view.groupParentOffsetY(s.id)).roundToInt()
             val w = max(1, s.port.width().roundToInt()); val h = max(1, s.port.height().roundToInt())

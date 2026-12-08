@@ -165,6 +165,59 @@ component App
     assert!(runner.set_delivery(delivery).unwrap().is_none());
 }
 
+// The page was set after the commit, so a resource it re-asked read the previous delivery's page.
+#[test]
+fn a_delivery_commit_reads_its_own_web_callback_and_a_refused_one_keeps_the_previous() {
+    struct Page;
+    impl DataSource for Page {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            unreachable!()
+        }
+        fn answer(
+            &mut self,
+            store: &mut exact_runner::Store,
+            _: &str,
+            _: &[Value],
+        ) -> Result<exact_runner::Answer, DataError> {
+            let page = store.web_callback().unwrap_or("none");
+            Ok(exact_runner::Answer::Now(Value::str(page)))
+        }
+    }
+    let plan = contract::compile(
+        r#"shape Delivery
+  seq: number
+component App
+  resource delivery = exactDelivery() as shape Delivery
+  resource page = page() with delivery.seq as shape string
+  derive spare = 1 / (5 - delivery.seq)
+  view
+    text `${page} ${spare}`
+"#,
+    )
+    .unwrap();
+    let mut runner = Runner::boot(
+        plan,
+        Page,
+        Kernel::with_monospace(),
+        Viewport::default(),
+        "/",
+    )
+    .unwrap();
+    let mut next = runner.delivery().clone();
+    (next.seq, next.web_callback) = (1, Some("https://app.example/one".into()));
+    runner.set_delivery(next.clone()).unwrap();
+    assert_eq!(
+        runner.resource("page"),
+        Some(&Value::str("https://app.example/one"))
+    );
+    (next.seq, next.web_callback) = (5, Some("https://app.example/refused".into()));
+    assert!(runner.set_delivery(next).is_err());
+    assert_eq!(
+        runner.store().web_callback(),
+        Some("https://app.example/one")
+    );
+}
+
 #[test]
 fn corrupt_unicode_kept_answers_do_not_prevent_boot() {
     for stored in ["€x|00", "é|00", "💬|00", "0500000000|€x", "0500000000|€"] {
@@ -957,4 +1010,159 @@ fn any_pointer_and_any_hover_commit_once_and_equal_answers_commit_nothing() {
         .unwrap()
         .is_some());
     assert_eq!(text(&hover_reader), "hover");
+}
+
+#[test]
+fn single_field_viewport_filter_covers_unrelated_mixed_gated_and_gone_readers() {
+    let text = |r: &Runner<Deferred>| {
+        let k = r.kernel();
+        k.node_by_key(k.find_by_test_id("out")[0])
+            .unwrap()
+            .props
+            .str(exact_kernel::PropId::Text)
+            .unwrap()
+            .to_owned()
+    };
+
+    // 1. Unrelated record reader: keyboardHeight-only changes keep the updated
+    // fact without committing, while changing viewport size still commits once.
+    let unrelated = contract::compile(concat!(
+        "shape V\n  width: number\n  height: number\n  prefersReducedMotion: bool\n",
+        "component App\n  resource v = exactViewport() as shape V\n  view\n",
+        "    text `${v.width}x${v.height}` testId=\"out\"\n",
+    ))
+    .unwrap();
+    let mut runner = Runner::boot(
+        unrelated,
+        Deferred::default(),
+        Kernel::with_monospace(),
+        Viewport::default(),
+        "/",
+    )
+    .unwrap();
+    let log_count = runner.journal().count();
+    assert!(runner.set_keyboard_height(300.0).unwrap().is_none());
+    assert_eq!(runner.journal().count(), log_count);
+    assert_eq!(runner.viewport().keyboard_height, 300.0);
+    assert!(runner
+        .set_view(None, Some(0.0), None, None, None)
+        .unwrap()
+        .is_none());
+    assert_eq!(runner.journal().count(), log_count);
+    assert_eq!(runner.viewport().keyboard_height, 0.0);
+    assert!(runner
+        .set_view(Some((400.0, 844.0)), Some(250.0), None, None, None)
+        .unwrap()
+        .is_some());
+    assert_eq!(runner.viewport().keyboard_height, 250.0);
+    assert_eq!(text(&runner), "400x844");
+
+    // 2. Mixed plan: only the reader declaring `keyboardHeight` is asked again.
+    let mixed = contract::compile(concat!(
+        "shape Size\n  width: number\n",
+        "shape Kb\n  keyboardHeight: number\n",
+        "component App\n",
+        "  resource size = exactViewport() as shape Size\n",
+        "  resource kb = exactViewport() as shape Kb\n",
+        "  view\n",
+        "    text `${size.width}:${kb.keyboardHeight}` testId=\"out\"\n",
+    ))
+    .unwrap();
+    let mut runner = Runner::boot(
+        mixed,
+        Deferred::default(),
+        Kernel::with_monospace(),
+        Viewport::default(),
+        "/",
+    )
+    .unwrap();
+    let before = runner.journal().count();
+    assert!(runner.set_keyboard_height(280.0).unwrap().is_some());
+    assert_eq!(text(&runner), "390:280");
+    let added: Vec<&str> = runner.journal().skip(before).collect();
+    assert!(
+        added.iter().any(|l| l.contains("viewport (1 asked again)")),
+        "only the keyboardHeight reader should be asked again: {added:?}"
+    );
+    assert!(runner.set_keyboard_height(280.0).unwrap().is_none());
+
+    // 3. Gated (`when`) reader: closed gate skips commits for keyboardHeight,
+    // fullscreen, and extra_input; opening the gate wakes with the updated facts.
+    let gated = contract::compile(concat!(
+        "shape Live\n  keyboardHeight: number\n  fullscreen: bool\n  anyPointer: string[]\n",
+        "component App\n",
+        "  state open = false\n",
+        "  resource vp = exactViewport() when open as shape Live else empty(keyboardHeight=0, fullscreen=false, anyPointer=[])\n",
+        "  action openGate\n    open = true\n",
+        "  view\n",
+        "    text `${vp.keyboardHeight}:${vp.fullscreen ? \"f\" : \"w\"}:${vp.anyPointer.includes(\"coarse\") ? \"c\" : \"n\"}` testId=\"out\"\n",
+    ))
+    .unwrap();
+    let mut runner = Runner::boot(
+        gated,
+        Deferred::default(),
+        Kernel::with_monospace(),
+        Viewport::default(),
+        "/",
+    )
+    .unwrap();
+    let before = runner.journal().count();
+    assert!(runner.set_keyboard_height(260.0).unwrap().is_none());
+    let prefs = exact_runner::Preferences {
+        fullscreen: true,
+        extra_input: exact_runner::Preferences::EXTRA_COARSE,
+        ..runner.viewport().preferences
+    };
+    assert!(runner.set_preferences(prefs).unwrap().is_none());
+    assert_eq!(runner.journal().count(), before);
+    assert_eq!(runner.viewport().keyboard_height, 260.0);
+    assert!(runner.viewport().preferences.fullscreen);
+    runner.act("openGate", vec![]).unwrap();
+    assert_eq!(text(&runner), "260:f:c");
+    assert!(runner.set_keyboard_height(120.0).unwrap().is_some());
+    assert_eq!(text(&runner), "120:f:c");
+
+    // 4. Gone (unmounted `if` branch) instance-owned reader: unmounting marks the
+    // instance row gone and skips commits for all filtered fields, and remounting
+    // observes the latest stored viewport facts.
+    let unmounted = contract::compile(concat!(
+        "shape Live\n  keyboardHeight: number\n  fullscreen: bool\n  anyPointer: string[]\n",
+        "component App\n",
+        "  state shown = true\n",
+        "  action hide\n    shown = false\n",
+        "  action show\n    shown = true\n",
+        "  view\n",
+        "    column\n",
+        "      if shown\n        Reader()\n      else\n        text \"off\" testId=\"out\"\n",
+        "component Reader\n",
+        "  resource vp = exactViewport() when true as shape Live else empty(keyboardHeight=0, fullscreen=false, anyPointer=[])\n",
+        "  view\n",
+        "    text `${vp.keyboardHeight}:${vp.fullscreen ? \"f\" : \"w\"}:${vp.anyPointer.includes(\"coarse\") ? \"c\" : \"n\"}` testId=\"out\"\n",
+    ))
+    .unwrap();
+    let mut runner = Runner::boot(
+        unmounted,
+        Deferred::default(),
+        Kernel::with_monospace(),
+        Viewport::default(),
+        "/",
+    )
+    .unwrap();
+    assert!(runner.set_keyboard_height(200.0).unwrap().is_some());
+    assert_eq!(text(&runner), "200:w:n");
+    runner.act("hide", vec![]).unwrap();
+    assert_eq!(text(&runner), "off");
+    let before = runner.journal().count();
+    assert!(runner.set_keyboard_height(320.0).unwrap().is_none());
+    let prefs = exact_runner::Preferences {
+        fullscreen: true,
+        extra_input: exact_runner::Preferences::EXTRA_COARSE,
+        ..runner.viewport().preferences
+    };
+    assert!(runner.set_preferences(prefs).unwrap().is_none());
+    assert_eq!(runner.journal().count(), before);
+    runner.act("show", vec![]).unwrap();
+    assert_eq!(text(&runner), "320:f:c");
+    assert!(runner.set_keyboard_height(0.0).unwrap().is_some());
+    assert_eq!(text(&runner), "0:f:c");
 }

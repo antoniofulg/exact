@@ -663,6 +663,16 @@
           "name": "key",
           "codec": "code",
           "_comment": "@ref LLP 1092 D9: the key, a string, number or bool; the constant `true` when not keyed."
+        },
+        {
+          "name": "computed_delay",
+          "codec": "bool",
+          "_comment": "@ref LLP 1092 D8, D9: `after(expr, action)` under a gate or key: the delay is evaluated from `delay` on arming rows, and `interval_ms` is 0."
+        },
+        {
+          "name": "delay",
+          "codec": "code",
+          "_comment": "@ref LLP 1092 D8, D9: a computed `after` delay, a whole number of milliseconds from 1 to 4294967295; the constant `true` when `computed_delay` is false."
         }
       ]
     },
@@ -950,6 +960,7 @@
     },
     {
       "name": "handlers",
+      "_comment": "@ref LLP 1094.001 D1, LLP 1069.010 (expo/exact#2790): `DragEvent.files` and `ClipboardEvent.files` deliver `list<Picked>` instead of `list<string>`.",
       "fields": [
         {
           "name": "event",
@@ -2174,6 +2185,12 @@
       "params": ["number", "number"],
       "returns": "number",
       "_comment": "@ref LLP 1017.003 §Refused (2026-12-05, expo/exact#2786): JavaScript's `Math.atan2(y, x)` and CSS's `atan2(y, x)`, computed as `sin` and `cbrt` are. Signed zeros on both axes, infinities and NaN follow ECMA-262."
+    },
+    {
+      "name": "foldAccents",
+      "params": ["string"],
+      "returns": "string",
+      "_comment": "@ref LLP 1017.003 §Refused (2026-12-05, expo/exact#2786): Exact's own fixed accent fold for matching, with no locale and no case change: Unicode canonical decomposition (NFD, UAX #15) with every nonspacing mark (General_Category Mn) removed and Hangul syllables (U+AC00..=U+D7A3) left as written. Bounded by `MAX_STRING` on the result. Runs on native hosts and the web JS target; wasm artifacts do not link it yet and refuse plans calling it at boot naming `fold_accents` (LLP 1047 D6). Native runners fold with the pinned `icu_normalizer` and `icu_properties` data and the JS target with the engine's `normalize(\"NFD\")` and `\\p{Mn}`, less the two marks Unicode 14 and 16 made Mc; they can differ only for a code point one does not know yet, as LLP 1088 D2 declares for `toLowerCase`."
     }
   ],
   "_sources": "LLP 1027 D2: the data seam's signatures. One row per data-source name the app's `resource` and `send` declarations use, with the parameter types and the result type every use agrees on (the compiler refuses a disagreement by name). An executor that marshals by shape \u2014 the TypeScript module's \u2014 reads this table at bind; a Rust crate ignores it. formatVersion 3.",

@@ -521,6 +521,67 @@ export const answer = (_source: string, [mode]: string[]): any => fetch('${api.u
   } finally { api.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 120000);
 
+// A render's realm has no Blob or FormData of its own (render.mjs), yet its host's Response makes them: a Request goes
+// with such a body itself, never its name. Bun's Request keeps no `keepalive`; the render's does, so a keepalive
+// Request's body is held to 64 KiB there as on the page, and a body whose size the realm cannot read is refused. So is
+// a buffer that can resize, which Bun's Fetch, unlike a browser's, sends at the size it has when it reads it.
+test('a render sends a response\'s Blob as its bytes and holds a keepalive Request to 64 KiB', async () => {
+  const dir = scratch();
+  const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    if (new URL(request.url).pathname === '/blob') return new Response('hello');
+    const bytes = new Uint8Array(await request.arrayBuffer());
+    return new Response(`${bytes.length} ${new TextDecoder().decode(bytes)}`);
+  } });
+  try {
+    writeFileSync(resolve(dir, 'app.contract'), `routes nav
+  home "/" render=request
+
+component App
+  resource echoed = echoed() as shape string else empty()
+  resource kept = kept() as shape string else empty()
+  view
+    main
+      text echoed testId="echoed"
+      text kept testId="kept"
+`);
+    writeFileSync(resolve(dir, 'app.ts'), `export const grants = 'net.fetch ${api.url.origin}';
+const API = '${api.url.origin}';
+const said = (sent: Promise<Response>) => sent.then(r => r.text(), (e: Error) => e.name + ': ' + e.message);
+const blob = async () => (await fetch(API + '/blob')).blob();
+// A one-byte body that its init's \`headers\`, read after its body, grows past 64 KiB.
+const grown = (init: any) => {
+  const body = new (ArrayBuffer as any)(1, { maxByteLength: 65537 });
+  return { ...init, body: new Uint8Array(body), get headers() { body.resize(65537); return {}; } };
+};
+export const answer = async (name: string): Promise<any> => {
+  if (name === 'echoed') return said(fetch(new Request(API + '/echo', { method: 'POST', body: await blob() })));
+  const big = 'a'.repeat(65537), request = (body: string) => new Request(API + '/echo', { method: 'POST', body, keepalive: true });
+  return [
+    await said(fetch(request(big))),
+    await said(fetch(request(big).clone())),
+    // A clone is its receiver's, whichever Request's \`clone\` it was.
+    await said(fetch(request('x').clone.call(request(big)))),
+    await said(fetch(API + '/echo', { method: 'POST', body: await blob(), keepalive: true })),
+    await said(fetch(API + '/echo', grown({ method: 'POST', keepalive: true }))),
+    await said(fetch(new Request(API + '/echo', grown({ method: 'POST', keepalive: true })))),
+  ].join(' | ');
+};
+`);
+    const dist = await build(dir);
+    const { renderer } = await import('./render.mjs');
+    const render = renderer(dist); render.ahead = false;
+    const reply = await render('/');
+    const text = id => new RegExp(`data-testid="${id}"[^>]*>([^<]*)<`).exec(reply.html)[1].replace(/&#39;|&#x27;|&apos;/g, "'");
+    const over = 'TypeError: keepalive: request body exceeds 64 KiB';
+    const unknown = "TypeError: keepalive: this body's size is not known before it is sent; send a string, a Blob, FormData, URLSearchParams or bytes of a fixed length";
+    expect([reply.status, text('echoed'), text('kept')]).toEqual([200, '5 hello',
+      `${over} | ${over} | ${over} | ${unknown} | ${unknown} | ${unknown}`]);
+  } finally {
+    api.stop(true);
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 120000);
+
 test('waitForSettle wakes on settle notifications, respects deadlines, and cleans up timers on completion or error', async () => {
   const { createInflight, notifySettle, waitForSettle } = await import('./held.js');
   const hadRender = Object.hasOwn(globalThis, '__exactRender'), prevRender = globalThis.__exactRender;

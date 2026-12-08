@@ -10,7 +10,9 @@ use exact_plan::{BindingKind, EventKind, Opcode, Plan, Stdlib};
 /// The handlers the capture script replays once the runtime has adopted
 /// the page (`host/web-js/capture.js`): a press, a change, typing, and a
 /// link, which navigates natively. A page with any other handler runs its
-/// runtime at once.
+/// runtime at once. That includes `focus`: the script replays the focus's
+/// last arrival, but a field the reader focuses and leaves untouched wakes
+/// no runtime, so its handler would wait for the reader's next act.
 pub const REPLAYED: [EventKind; 4] = [
     EventKind::Press,
     EventKind::Change,

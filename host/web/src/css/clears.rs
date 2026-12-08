@@ -15,10 +15,10 @@ pub(super) fn push(out: &mut String, style: &StyleProps, id: StyleId, press: boo
         ObjectFit => out.push_str("object-fit:unset;--exact-tint-size:100% 100%;"),
         TintColor | ExitAnimation | DragTimeline | AnimationTimeline | AnimationRange
         | TimelineScope | SafeAreaProperties | LayoutTransition | PressScale | PressHaptic
-        | ControlSize | ControlCornerStyle | Fit | LineClamp | RotateAxis | TranslateZ
-        | TranslatePercent | SymbolRendering | TintAdjustment | SymbolPalette | SymbolValue
-        | SymbolEffect | ContentTransition | HoverEffect | SmartInvert | AnimationTrigger
-        | AnchorTop | AnchorBottom => return false,
+        | ControlCornerStyle | Fit | LineClamp | RotateAxis | TranslateZ | TranslatePercent
+        | SymbolRendering | TintAdjustment | SymbolPalette | SymbolValue | SymbolEffect
+        | ContentTransition | HoverEffect | SmartInvert | AnimationTrigger | AnchorTop
+        | AnchorBottom => return false,
         // The name and the drag code's copy of it (css.rs).
         ScrollTimelineName => {
             out.push_str("scroll-timeline-name:unset;--exact-scroll-timeline:unset;")
@@ -36,6 +36,10 @@ pub(super) fn push(out: &mut String, style: &StyleProps, id: StyleId, press: boo
         PlaceholderColor => out.push_str("--exact-placeholder-color:initial;"),
         // And the platform's dim beneath a dialog.
         BackdropColor => out.push_str("--exact-backdrop-color:initial;"),
+        // Cleared control size returns to unsaid inheritance/UA font and platform touch floor.
+        ControlSize => {
+            out.push_str("--exact-control-font-size:initial;--exact-touch-floor:initial;")
+        }
         // No pressed paint is no declaration: the glue and the shell's
         // dim read one's presence (LLP 1061 D7).
         PressOpacity

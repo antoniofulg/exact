@@ -251,6 +251,7 @@ impl<D: DataSource> Presenter<D> {
         self.overlay_pointer_cancel();
         self.boxes();
         self.menu = Some(id);
+        self.top.menu_serial = self.next_surface_serial();
         self.menu_row = None;
         self.menu_scroll = 0.0;
         if let Some(at) = self.menu_now().and_then(|m| m.chosen) {
@@ -263,6 +264,7 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn close_painted_menu(&mut self) -> bool {
         self.menu_row = None;
         self.menu_scroll = 0.0;
+        self.top.menu_serial = 0;
         let open = self.menu.take().is_some();
         if open {
             self.clear_painted_menu_pointer();
@@ -272,9 +274,19 @@ impl<D: DataSource> Presenter<D> {
         open
     }
 
-    /// Close the open menu; false when none was open.
+    pub(super) fn dismiss_select_or_hint(&mut self, now: f64) {
+        if self.alert_above_surface() {
+            self.alert_close_request(now);
+        } else {
+            self.close_menu();
+        }
+    }
+
+    /// Close the open menu; false when none was open. A select shown in
+    /// the `manual` state is no menu: only `hidePopover`, a change of its
+    /// state or a choice in its own list closes it.
     pub(super) fn close_menu(&mut self) -> bool {
-        if self.select_surface().is_some() {
+        if self.select_surface().is_some() && !self.manual_surface() {
             self.close_surface(self.host.now());
             return true;
         }
@@ -347,6 +359,9 @@ impl<D: DataSource> Presenter<D> {
         let Some(id) = self.live_painted_menu() else {
             return false;
         };
+        if self.focus_in_hint_above(self.top.menu_serial) {
+            return false;
+        }
         let menu = self.menu_now();
         let chord = self.modifiers().ctrl || self.modifiers().meta;
         let choices = self.host.kernel().select_choices(id);
@@ -377,7 +392,7 @@ impl<D: DataSource> Presenter<D> {
         };
         let to = match name {
             "Escape" => {
-                self.close_menu();
+                self.dismiss_select_or_hint(self.host.now());
                 return true;
             }
             "Tab" => {

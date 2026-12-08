@@ -12,8 +12,7 @@ import AppKit
 import CExact
 import Foundation
 import QuartzCore
-/// What a session tells its host: a capability an action called (LLP 1005
-/// §3), after the batch that carried it was applied; and its state.
+/// What a session tells its host: a capability an action called (LLP 1005 §3), after the batch was applied; and its state.
 public protocol ExactSessionDelegate: AnyObject {
     func exactSession(_ session: ExactSession, command name: String, args: [Any])
     func exactSession(_ session: ExactSession, didChange state: ExactSession.State)
@@ -148,7 +147,6 @@ public final class ExactApp {
         let s = ExactSession(app: self, label: named)
         s.delegate = delegate; ModuleSeamLink.listenPush?(); ModuleSeamLink.listenHostEvents?() // before its packages can register or drain
         observeSharedStoreOnce()
-        replacements.attach(s)
         sessionRefs.append(WeakSession(s))
         sessionRefs.removeAll { $0.session == nil }
         return s
@@ -822,7 +820,7 @@ public final class ExactSession {
         presenter.onScrollDrag = { [unowned self] id, end in noteScrollForReveal(active: end == nil); admit(id) { applyUnlessEmpty(end.map { runtime.scrolldragend(id, velocity: $0.velocity, target: $0.target, now: now()) } ?? runtime.scrolldragstart(id, now: now())) } }
         presenter.onScrolled = { [unowned self] id, left, top in rasters?.cancelReveal(reason: "scroll"); admit(id) {
             #if os(iOS) || os(tvOS)
-            runtime.scrolled(id, left: left, top: top, observing: presenter.intersectHandlerCount > 0)
+            runtime.scrolled(id, left: left, top: top, observing: presenter.intersectionsMove(in: id))
             #else
             runtime.scrolled(id, left: left, top: top)
             #endif
@@ -839,8 +837,9 @@ public final class ExactSession {
         presenter.onMessage = { [unowned self] id, value in admit(id) { apply(runtime.message(id, value, now: now())) } }
         presenter.onClipboard = { [unowned self] id, kind, text in admit(id) {
             if kind == 50 { apply(runtime.clipboard(id, kind, text, now: now())) }
-            else if kind == 38 { withRevealSource(.drop) { applyInput(runtime.clipboard(id, kind, text, now: now())) } } else { applyInput(runtime.clipboard(id, kind, text, now: now())) }
+            else { applyInput(runtime.clipboard(id, kind, text, now: now())) }
         } } // 50: a popover's `toggle`, which an app's command fires too
+        presenter.onDrop = { [unowned self] id, line in deliverDrop(id, line) }
         presenter.onSelectionChange = { [unowned self] id, text, start, end, rects in admit(id) {
             apply(runtime.selectionChange(id, text, start: start, end: end, rects: rects, now: now()))
         } }
@@ -882,6 +881,7 @@ public final class ExactSession {
             size = fallbackSize?() ?? size
         }
         let cp = text.checkpoint()
+        if booted { text.clearAllEditorReveals() }
         runtime.setProfileResolver(app.resolver)
         let batch = runtime.boot(width: size.width, height: size.height)
         if batch.error != nil { text.restore(cp) }
@@ -898,6 +898,7 @@ public final class ExactSession {
         primePreferences()
         primeTime()
         let cp = text.checkpoint()
+        if booted { text.clearAllEditorReveals() }
         runtime.setProfileResolver(app.resolver)
         let batch = runtime.bootPlan(bytes, width: size.width, height: size.height)
         if batch.error == nil { updateToken = 0; app.invalidateDevGeneration() }
@@ -1037,6 +1038,7 @@ public final class ExactSession {
         let wasBootInFlight = bootInFlight
         bootInFlight = false
         state = .ready
+        syncRetainedEditors()
         finishReplacementActivation(restart: restart, replacesTree: batch.replacesTree)
         if wasBootInFlight { app.sessionBootSettled() }
         if restart { fputs("reloaded \(label)\n", stderr) } // a launch generation's first boot is no reload
@@ -1471,14 +1473,9 @@ public final class ExactSession {
         agentPasteboard.map(AgentPasteboard.remove)
         let waiting = afterFill; afterFill.removeAll(); outside.removeAll()
         waiting.forEach { $0.cancelled?() }
-        cancelAuthSessions()
-        taskTimers.cancel(); clockTimer?.invalidate(); timerAdmissions.takeover()
-        clockTimer = nil
+        cancelAuthSessions(); taskTimers.cancel(); clockTimer?.invalidate(); timerAdmissions.takeover(); clockTimer = nil
         // A live hatch frame ticket would keep the link on through `run(false)`.
-        natives.resetHatchClock()
-        frames.run(false)
-        sampler?.stop(); releaseSampler()
-        frameHealth.destroy()
+        natives.resetHatchClock(); frames.run(false); sampler?.stop(); releaseSampler(); frameHealth.destroy()
         finishHold.moved(false) // its work ends with the runtime
         DisplayPreferences.forget(preferenceObservers)
         PageFacts.forget(pageObservers); for (center, token) in placeObservers { center.removeObserver(token) }
@@ -1492,8 +1489,7 @@ public final class ExactSession {
         #endif
         endModuleEvents()
         cancelStage(); runtime.held = true; presenter.reset(); runtime.held = false; _ = runtime.takeHeldCalls(); viewsEpoch += 1; presenter.showDevStatus(nil); app.refreshDevPills()
-        ExactSession.live.removeValue(forKey: runtime.rt); forgetDocuments()
-        rasters?.shutdown(); sound.shutdown(); midi.shutdown(); webviews.endSession()
+        ExactSession.live.removeValue(forKey: runtime.rt); forgetDocuments(); rasters?.shutdown(); sound.shutdown(); midi.shutdown(); webviews.endSession()
         textPressure?.cancel(); textPressure = nil; endAgent(); windowStateDidChange = nil; openPanel = nil; openWindow = nil; storeRefresh.activated = nil; runtime.destroy(); natives.destroyModule(); app.forget(self)
         if settleStore { app.sessionBootSettled() }
     }

@@ -444,3 +444,414 @@ fn align_content_end_underflow_slack_resizes_and_transitions_cleanly_to_overflow
     // (which corresponds to physical scrollTop = 150).
     assert_eq!(offset, 140.0, "scrollFollowEnd lands at exact bottom");
 }
+
+#[test]
+fn measure_laid_out_rows_syncs_underflow_slack_spacer() {
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(name.into()))
+        }
+    }
+    const APP: &str = r#"component App
+  state count = 1
+  state compact = false
+  action append
+    count = count + 1
+  action shrink
+    compact = true
+  view
+    column width=300 height=400 display="flex" flex-direction="column"
+      list id="transcript" testId="transcript" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 flex=1 min-height=0
+        for i in range(count) key=i
+          box height=(compact ? 40 : 100) testId=`row-${i}`
+"#;
+    let plan = contract::compile(APP).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let root = r.roots()[0];
+    let feed = r.collections()[0].view;
+    let feed_key = r.kernel().node(feed).unwrap().key;
+    let lay_out = |r: &mut Runner<NoData>| {
+        r.kernel_mut()
+            .compute_layout(root, Offer::definite(300.0, 400.0))
+            .unwrap();
+    };
+    let slack_view = |r: &Runner<NoData>| -> Option<exact_kernel::ViewId> {
+        r.kernel()
+            .node(feed)
+            .unwrap()
+            .children()
+            .into_iter()
+            .find(|&v| r.kernel().is_collection_slack(v))
+    };
+    let slack_height = |r: &Runner<NoData>| -> Option<f32> {
+        slack_view(r).map(|v| r.kernel().node(v).unwrap().frame.height)
+    };
+    let frame_of = |r: &Runner<NoData>, id: &str| {
+        let k = r.kernel();
+        k.node_by_key(k.find_by_test_id(id)[0]).unwrap().frame
+    };
+
+    // Initial layout + port geometry report: 1 row of 100 pt in 400 pt port -> 300 pt slack.
+    lay_out(&mut r);
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    let snap = r.collections().pop().unwrap();
+    r.collection_feedback(CollectionFeedback {
+        view: feed,
+        revision: snap.revision,
+        scroll_sequence: 1,
+        offset: 0.0,
+        port_main: 400.0,
+        port_cross: 300.0,
+        cross: 300.0,
+        padding: [0.0, 0.0],
+        measurements: vec![],
+        focus_view: None,
+        interaction_view: None,
+    })
+    .unwrap();
+    lay_out(&mut r);
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    assert_eq!(slack_height(&r), Some(300.0));
+
+    // 1. Underflow shrink: append a 100 pt row (estimated 32 pt).
+    // Slack shrinks from 268 pt to 200 pt via SetStyle alone (no create/destroy/SetChildren).
+    r.act("append", vec![]).unwrap();
+    lay_out(&mut r);
+    let existing_slack = slack_view(&r).expect("leading slack spacer");
+    let existing_slack_key = r.kernel().node(existing_slack).unwrap().key;
+    let rev_before = r.collections()[0].revision;
+    assert_eq!(slack_height(&r), Some(268.0));
+    let receipt = r
+        .measure_laid_out_rows()
+        .unwrap()
+        .expect("underflow shrink emits a slack spacer receipt");
+    assert!(receipt.created.is_empty());
+    assert!(receipt.destroyed.is_empty());
+    assert_eq!(receipt.touched, vec![existing_slack_key]);
+    assert!(r.collections()[0].revision > rev_before);
+    lay_out(&mut r);
+    assert_eq!(slack_height(&r), Some(200.0));
+    assert_eq!(
+        frame_of(&r, "row-1").y + frame_of(&r, "row-1").height,
+        400.0
+    );
+
+    // 2. Idempotence: a second pass after re-layout emits nothing and leaves revision unchanged.
+    let rev_settled = r.collections()[0].revision;
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    assert_eq!(r.collections()[0].revision, rev_settled);
+
+    // 3. Underflow -> overflow transition: append rows until measured total (500) > port (400).
+    let mut saw_destroy = false;
+    for _ in 0..3 {
+        r.act("append", vec![]).unwrap();
+        lay_out(&mut r);
+        if let Some(receipt) = r.measure_laid_out_rows().unwrap() {
+            lay_out(&mut r);
+            if !receipt.destroyed.is_empty() {
+                assert_eq!(receipt.destroyed, vec![existing_slack_key]);
+                assert!(receipt.touched.contains(&feed_key));
+                assert!(slack_view(&r).is_none());
+                saw_destroy = true;
+            }
+        }
+    }
+    assert!(saw_destroy, "overflow transition must destroy slack spacer");
+    assert_eq!(r.collections()[0].total_extent, 500.0);
+    assert!(slack_view(&r).is_none());
+    assert_eq!(frame_of(&r, "row-0").y, 0.0);
+    let rev_overflow = r.collections()[0].revision;
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    assert_eq!(r.collections()[0].revision, rev_overflow);
+
+    // 4. Overflow -> underflow transition: shrink rows in place from 100 pt to 40 pt (total 200 < 400).
+    r.act("shrink", vec![]).unwrap();
+    lay_out(&mut r);
+    assert!(slack_view(&r).is_none());
+    let rev_before_create = r.collections()[0].revision;
+    let receipt = r
+        .measure_laid_out_rows()
+        .unwrap()
+        .expect("overflow -> underflow creates a slack spacer");
+    let created_slack = slack_view(&r).expect("slack spacer created");
+    let created_key = r.kernel().node(created_slack).unwrap().key;
+    assert_eq!(receipt.created, vec![created_key]);
+    assert!(receipt.destroyed.is_empty());
+    assert!(receipt.touched.contains(&feed_key));
+    assert_eq!(
+        r.kernel().node(feed).unwrap().children().first().copied(),
+        Some(created_slack),
+        "created slack spacer must be first child"
+    );
+    assert!(r.collections()[0].revision > rev_before_create);
+    lay_out(&mut r);
+    assert_eq!(slack_height(&r), Some(200.0));
+    assert_eq!(
+        frame_of(&r, "row-4").y + frame_of(&r, "row-4").height,
+        400.0
+    );
+    let rev_after_create = r.collections()[0].revision;
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    assert_eq!(r.collections()[0].revision, rev_after_create);
+
+    // 5. Non-align-content="end" list: measuring a tall appended row returns Ok(None) (zero ops).
+    let plain_plan = contract::compile(&APP.replace(r#" align-content="end""#, "")).unwrap();
+    let mut plain = Runner::boot(
+        plain_plan,
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let plain_root = plain.roots()[0];
+    let plain_feed = plain.collections()[0].view;
+    plain
+        .kernel_mut()
+        .compute_layout(plain_root, Offer::definite(300.0, 400.0))
+        .unwrap();
+    assert!(plain.measure_laid_out_rows().unwrap().is_none());
+    let snap = plain.collections().pop().unwrap();
+    plain
+        .collection_feedback(CollectionFeedback {
+            view: plain_feed,
+            revision: snap.revision,
+            scroll_sequence: 1,
+            offset: 0.0,
+            port_main: 400.0,
+            port_cross: 300.0,
+            cross: 300.0,
+            padding: [0.0, 0.0],
+            measurements: vec![],
+            focus_view: None,
+            interaction_view: None,
+        })
+        .unwrap();
+    plain.act("append", vec![]).unwrap();
+    plain
+        .kernel_mut()
+        .compute_layout(plain_root, Offer::definite(300.0, 400.0))
+        .unwrap();
+    assert!(plain.measure_laid_out_rows().unwrap().is_none());
+    let rev = plain.collections()[0].revision;
+    assert!(plain.measure_laid_out_rows().unwrap().is_none());
+    assert_eq!(plain.collections()[0].revision, rev);
+}
+
+#[test]
+fn measure_laid_out_rows_defers_outer_list_until_nested_slack_settles() {
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(name.into()))
+        }
+    }
+    const APP: &str = r#"component App
+  state innerCount = 1
+  action append
+    innerCount = innerCount + 1
+  view
+    column width=300 height=400 display="flex" flex-direction="column"
+      list id="outer" testId="outer" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 flex=1 min-height=0
+        for g in range(1) key=g
+          column testId=`outer-row-${g}`
+            list id="inner" testId="inner" appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 min-height=200 max-height=300
+              for i in range(innerCount) key=i
+                box height=100 testId=`inner-row-${i}`
+"#;
+    let plan = contract::compile(APP).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        NoData,
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let root = r.roots()[0];
+    let id_of = |r: &Runner<NoData>, name: &str| {
+        let k = r.kernel();
+        k.node_by_key(k.find_by_test_id(name)[0]).unwrap().id
+    };
+    let lay_out = |r: &mut Runner<NoData>| {
+        r.kernel_mut()
+            .compute_layout(root, Offer::definite(300.0, 400.0))
+            .unwrap();
+    };
+    let send_port = |r: &mut Runner<NoData>, view: exact_kernel::ViewId, port_main: f64| {
+        let rev = r
+            .collections()
+            .into_iter()
+            .find(|c| c.view == view)
+            .unwrap()
+            .revision;
+        r.collection_feedback(CollectionFeedback {
+            view,
+            revision: rev,
+            scroll_sequence: 1,
+            offset: 0.0,
+            port_main,
+            port_cross: 300.0,
+            cross: 300.0,
+            padding: [0.0, 0.0],
+            measurements: vec![],
+            focus_view: None,
+            interaction_view: None,
+        })
+        .unwrap();
+    };
+    let outer = id_of(&r, "outer");
+    let inner = id_of(&r, "inner");
+    lay_out(&mut r);
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    send_port(&mut r, inner, 200.0);
+    send_port(&mut r, outer, 400.0);
+    lay_out(&mut r);
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+
+    // Appending a 100 pt inner row (32 pt estimate) gives a temporary 268 pt inner height.
+    // Pass 1 must settle only the inner slack spacer without recording 268 pt on the outer list.
+    r.act("append", vec![]).unwrap();
+    lay_out(&mut r);
+    let inner_receipt = r
+        .measure_laid_out_rows()
+        .unwrap()
+        .expect("inner slack destruction emits a receipt");
+    assert!(!inner_receipt.destroyed.is_empty());
+    let outer_snap = r
+        .collections()
+        .into_iter()
+        .find(|c| c.view == outer)
+        .unwrap();
+    assert_eq!(
+        outer_snap.rows[0].size, 200.0,
+        "outer list must not measure the transient 268 pt enclosing row"
+    );
+
+    // After re-layout, inner is settled at 200 pt and outer settles at 200 pt with no further ops.
+    lay_out(&mut r);
+    assert!(r.measure_laid_out_rows().unwrap().is_none());
+    let outer_snap = r
+        .collections()
+        .into_iter()
+        .find(|c| c.view == outer)
+        .unwrap();
+    assert_eq!(outer_snap.rows[0].size, 200.0);
+    let outer_row = r.kernel().node(outer_snap.rows[0].view).unwrap().frame;
+    assert_eq!((outer_row.y, outer_row.height), (200.0, 200.0));
+}
+
+/// Measuring syncs the slack to the last report's port, or to the smaller port the
+/// list's box has since shrunk to (its rows, its `min-height` or a flex sibling
+/// moved it): a box its rows alone size holds no slack, and slack never holds a box
+/// open past its `min-height`. A box a flex sibling grew is filled once the host
+/// reports its port.
+#[test]
+fn measure_laid_out_rows_fills_the_smaller_of_the_reported_and_laid_out_ports() {
+    struct NoData;
+    impl DataSource for NoData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(name.into()))
+        }
+    }
+    const AUTO: &str = "min-height=minHeight max-height=300";
+    const FLEX: &str = "flex=1 min-height=0";
+    /// Rows, the list's sizing, row height, min-height and footer before and after
+    /// the commit, and the list's box and slack, 0 for none, before it, once measured
+    /// and once the host has reported its port.
+    type Case = (u32, &'static str, [[u32; 2]; 3], [(f32, f32); 3]);
+    #[rustfmt::skip]
+    const CASES: &[Case] = &[
+        (2, AUTO, [[100, 40], [0, 0], [0, 0]], [(200., 0.), (80., 0.), (80., 0.)]),
+        (2, AUTO, [[100, 40], [150, 150], [0, 0]], [(200., 0.), (150., 70.), (150., 70.)]),
+        (1, AUTO, [[100, 40], [200, 150], [0, 0]], [(200., 100.), (150., 110.), (150., 110.)]),
+        (2, AUTO, [[40, 55], [150, 150], [0, 0]], [(150., 70.), (150., 40.), (150., 40.)]),
+        (1, FLEX, [[100, 40], [0, 0], [40, 80]], [(360., 260.), (320., 280.), (320., 280.)]),
+        (1, FLEX, [[100, 40], [0, 0], [100, 40]], [(300., 200.), (360., 260.), (360., 320.)]),
+    ];
+    for &(rows, sizing, [[row0, row1], [min0, min1], [foot0, foot1]], shown) in CASES {
+        let [before, measured, reported] = shown;
+        let app = format!(
+            r#"component App
+  state rowHeight = {row0}
+  state minHeight = {min0}
+  state footer = {foot0}
+  action change
+    rowHeight = {row1}
+    minHeight = {min1}
+    footer = {foot1}
+  view
+    column width=300 height=400 display="flex" flex-direction="column"
+      list appearance="none" virtualized=true align-content="end" scroll-start="end" scrollFollowEnd=true estimated-item-height=32 {sizing}
+        for i in range({rows}) key=i
+          box height=rowHeight
+      box height=footer flex-shrink=0
+"#
+        );
+        let mut r = Runner::boot(
+            contract::compile(&app).unwrap(),
+            NoData,
+            Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .unwrap();
+        let root = r.roots()[0];
+        let list = r.collections()[0].view;
+        let lay_out = |r: &mut Runner<NoData>| {
+            r.kernel_mut()
+                .compute_layout(root, Offer::definite(300.0, 400.0))
+                .unwrap();
+            let k = r.kernel();
+            let slack = (k.node(list).unwrap().children().into_iter())
+                .find(|&v| k.is_collection_slack(v))
+                .map_or(0.0, |v| k.node(v).unwrap().frame.height);
+            (k.node(list).unwrap().frame.height, slack)
+        };
+        // The host's report of the port it laid out, as the list's box
+        let report = |r: &mut Runner<NoData>, scroll_sequence: u64| {
+            let revision = r.collections()[0].revision;
+            let port_main = f64::from(r.kernel().node(list).unwrap().frame.height);
+            r.collection_feedback(CollectionFeedback {
+                view: list,
+                revision,
+                scroll_sequence,
+                offset: 0.0,
+                port_main,
+                port_cross: 300.0,
+                cross: 300.0,
+                padding: [0.0, 0.0],
+                measurements: vec![],
+                focus_view: None,
+                interaction_view: None,
+            })
+            .unwrap();
+        };
+        let case =
+            format!("{rows} x {row0}->{row1}, {sizing} {min0}->{min1}, footer {foot0}->{foot1}");
+        assert_eq!(lay_out(&mut r), (before.0, 0.0), "{case}");
+        assert!(r.measure_laid_out_rows().unwrap().is_none(), "{case}");
+        report(&mut r, 1);
+        assert_eq!(lay_out(&mut r), before, "{case}");
+        assert!(r.measure_laid_out_rows().unwrap().is_none(), "{case}");
+
+        r.act("change", vec![]).unwrap();
+        lay_out(&mut r);
+        let receipt = r.measure_laid_out_rows().unwrap();
+        assert_eq!(receipt.is_some(), measured.1 != before.1, "{case}");
+        assert_eq!(lay_out(&mut r), measured, "{case}");
+        assert!(r.measure_laid_out_rows().unwrap().is_none(), "{case}");
+
+        report(&mut r, 2);
+        assert_eq!(lay_out(&mut r), reported, "{case}");
+        assert!(r.measure_laid_out_rows().unwrap().is_none(), "{case}");
+    }
+}

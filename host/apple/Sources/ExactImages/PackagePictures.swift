@@ -132,6 +132,9 @@ struct PackageWait {
     var announced = false
     var sizeReported = false
     var shown = false
+    /// Its view let its picture go off screen (`park`): admitted, it asks
+    /// for it again only on screen.
+    var parked = false
 }
 
 /// A package picture refused admission, retried after subsequent commits (LLP 1133.019 D2).
@@ -143,6 +146,9 @@ struct RefusedPicture {
     let counted: Bool
     let announced: Bool
     let sizeReported: Bool
+    /// Its view let its picture go off screen (`park`): readmitted, it asks
+    /// for it again only on screen.
+    var parked = false
 }
 
 extension RasterLoader {
@@ -165,13 +171,13 @@ extension RasterLoader {
     /// withdraw any previous backing, queue retry after later commits, and emit
     /// `error` at most once for this assignment.
     func refusePackage(_ view: NodeView, generation: Int, source: String, resolver: AssetResolver?,
-                       reason: String, counted: Bool, announced: Bool) {
+                       reason: String, counted: Bool, announced: Bool, parked: Bool = false) {
         view.presenter?.session?.log("image refused: \(sourceWithoutQuery(source)): \(reason) (LLP 1133.019 D2)")
         withdraw(view)
         if let resolver {
             refusedPictures[view.id] = RefusedPicture(view: { [weak view] in view }, generation: generation,
                                                       source: source, resolver: resolver, counted: counted,
-                                                      announced: true, sizeReported: false)
+                                                      announced: true, sizeReported: false, parked: parked)
         }
         if !announced, refused[view.id] != source {
             refused[view.id] = source
@@ -187,7 +193,7 @@ extension RasterLoader {
             guard pictures.admit(refusal.source, session: session, count: false) == nil else { continue }
             refused[id] = nil
             load(view, source: refusal.source, resolver: refusal.resolver, countPicture: !refusal.counted,
-                 announced: refusal.announced, sizeReported: refusal.sizeReported)
+                 announced: refusal.announced, sizeReported: refusal.sizeReported, parked: refusal.parked)
         }
     }
     /// Ask the implementation for package picture `name` (source `sourceID`) at
@@ -210,7 +216,7 @@ extension RasterLoader {
             if let refusal = pictures.admit(name, session: session, count: false) {
                 for (_, item, live) in matching {
                     refusePackage(live, generation: item.generation, source: name, resolver: item.source.resolver,
-                                  reason: refusal, counted: true, announced: item.announced)
+                                  reason: refusal, counted: true, announced: item.announced, parked: item.parked)
                 }
                 return false
             }
@@ -225,7 +231,7 @@ extension RasterLoader {
             drop(viewID)
             pictureWaits[viewID] = PackageWait(view: { [weak view] in view }, generation: item.generation, source: name,
                                                resolver: item.source.resolver!, announced: item.announced,
-                                               sizeReported: item.sizeReported, shown: item.shown)
+                                               sizeReported: item.sizeReported, shown: item.shown, parked: item.parked)
         }
         return false
     }
@@ -309,16 +315,17 @@ extension RasterLoader {
     }
     /// The implementation says package picture `source` changed: each view
     /// showing it loads fresh pixels and natural size while preserving its
-    /// first-event accounting (LLP 1145 D5).
+    /// first-event accounting (LLP 1145 D5). A view that let its picture go
+    /// off screen (`park`) asks for the fresh one only on screen.
     func pictureChanged(_ source: String) {
         backend.invalidate(source)
         for (id, interest) in interests where interest.source.name == source {
             guard let view = interest.view, view.loadGeneration == interest.generation,
                   view.presenter?.views[id] === view, let resolver = interest.source.resolver else { continue }
-            let announced = interest.announced, shown = interest.shown
+            let announced = interest.announced, shown = interest.shown, parked = interest.parked
             cancel(id)
             load(view, source: source, resolver: resolver, countPicture: false,
-                 announced: announced, sizeReported: false, shown: shown)
+                 announced: announced, sizeReported: false, shown: shown, parked: parked)
         }
     }
 }

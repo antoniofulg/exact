@@ -14,7 +14,7 @@ import { rt as Link } from './rt-link.js';
 import { revealRow } from './served-keys.js';
 export { resolveShortcuts, formatShortcut as x_formatShortcut } from "./navigation.js";
 export { liveTime } from './live-time.js';
-import { liveById, installFits, installSymbolEffects, installClipPrecedence } from './navigation.js';
+import { liveById, installClipPrecedence } from './navigation.js';
 // synced animations (LLP 1055.002, emit.rs `clocks`)
 export { animationClocks, launchVisits } from './navigation.js';
 import { launchLocation as browserLocation } from './navigation.js';
@@ -70,10 +70,10 @@ export function useLinks(l) {
   Links = l;
 }
 // The runtime's other parts, each its own file, which import what they share from here.
-import { clock, time, armedAt, agentMode, every, advance, drive, unpark, fire, pauseTimers } from './clock.js';
-import { Resources, Mutations } from './resources.js';
-import { Hooks, Views, viewId } from './tree.js';
-import { KeyEvent, Propagating, withoutContextmenu } from './events.js';
+import { clock, time, agentMode, every, advance, drive, unpark, fire, pauseTimers, Mut, mutationDue, runCommands, Origin, Invocation } from './clock.js';
+import { Resources, Mutations, renderHttp } from './resources.js';
+import { Hooks, Views } from './tree.js';
+import { KeyEvent, Propagating, setEvents, withEvent, bindEvent, deliverEvents, drainPublishedFocus } from './events.js';
 import { Pres, Present, Sh, Input, pressFeedback } from './pieces.js';
 import { Booting, start, checkpoint, PrepareTasks, Portals } from './mount.js';
 export * from './clock.js';
@@ -98,11 +98,12 @@ export let Listener = null,
   Queue = [],
   FocusQueue = [],
   Flushing = false,
+  Publishing = 0,
   Rev = 0;
 const CLEAN = 0,
   CHECK = 1,
   DIRTY = 2;
-function node(fn, v, effect) {
+export function node(fn, v, effect) {
   const n = { fn, v, effect, s: fn ? DIRTY : CLEAN, src: [], obs: new Set(), kids: null, gone: 0 };
   if (Owner) {
     (Owner.kids ??= []).push(n);
@@ -256,7 +257,6 @@ const mountQueue = {
         // Poisoned before the rest are dropped, so no later hook commits or sends commands against a failed tree update.
         poison(err);
         this.reset();
-        FocusQueue.length = 0;
         throw err;
       } finally {
         Owner = o;
@@ -296,11 +296,6 @@ function flush() {
     Flushing = false;
   }
   PendingMounts?.drain();
-  if (Poisoned) {
-    FocusQueue.length = 0;
-    return;
-  }
-  while (FocusQueue.length) FocusQueue.shift()();
 }
 /** Whether the flush will run an effect. An effect queued because a derive it reads might change runs only if that
  * derive did, and settlement marks the readers of each derive that changed: an effect not marked is due only while a
@@ -330,42 +325,24 @@ export function fact() {
     },
   };
 }
-/** A slot: a getter, `.n` its node; `t` its declared type (writes conform); `name` a string slot's, which a write past
- * MAX_STRING names. An initial value outside `t`: the runner refuses the boot, or the row's creation poisons
- * (SlotType). */
-export function sig(v, t, name) {
-  if (t && !conforms(v, t)) throw new Error(`a slot's initial value does not conform to its type: ${v}`);
-  const n = node(null, v);
-  n.t = t;
-  n.name = name;
-  const g = () => read(n);
-  g.n = n;
-  return g;
-}
-// Each late slot's node and initializer, in the order the app's body made them
-const Late = [];
-/** A child's state used outside every region (LLP 1017 P4c): its signal now, for what is declared after it, and its
- * value from `init` when the boot's commit starts (`startLate`). */
-export function late(init, t, name) {
-  const n = node(null, undefined);
-  n.t = t;
-  n.name = name;
-  const g = () => read(n);
-  g.n = n;
-  Late.push([n, init]);
-  return g;
-}
-/** Each late slot's first value, in order, as the boot's commit starts (mount). The runner starts them after the boot's
- * settlement (`init_late_slots`); here the root's derives and resources settle as an initializer reads them, so it
- * reads what that settlement gives, and what it asks lands with the commit's asks. A boot that builds afresh in a
- * second commit starts them again, and a reader the first commit made sees the new value. */
-export function startLate() {
-  for (const [n, init] of Late) {
-    const v = init();
-    if (n.t && !conforms(v, n.t)) throw new Error(`a slot's initial value does not conform to its type: ${v}`);
-    write(n, v);
+/** Sample a state initializer's inputs without subscribing the state to later changes. */
+export function sampleInitializer(init) {
+  const listener = Listener, sample = { src: [], obs: [], s: DIRTY };
+  Listener = sample;
+  try {
+    return [init(), sample.src];
+  } finally {
+    Listener = listener;
+    for (const n of sample.src) {
+      n.obs.delete(sample);
+      if (listener && !n.obs.has(listener)) {
+        n.obs.add(listener);
+        listener.src.push(n);
+      }
+    }
   }
 }
+export { sig, state, late, startLate } from './resources.js';
 /** A string past MAX_STRING's UTF-8 bytes (runner `too_long`): one test, TextEncoder's U+FFFD for a lone surrogate
  * (LLP 1090 D6). */
 const long = s =>
@@ -551,9 +528,7 @@ const why = (step, m, c = [...m]) =>
   WHY_MAX = 300;
 /** Queued sends and gated tasks (schedule.js, LLP 1092), installed by a plan that declares them; the last commit's
  * refusal. */
-export const useSchedule = s => {
-    Sched = s;
-  },
+export const useSchedule = s => { Sched = s; },
   refused = () => Refused;
 // The runner's ring (JOURNAL_RING): `start` is the oldest line's index.
 export const journal = Object.assign([], {
@@ -664,6 +639,7 @@ function refuseTrap(what, actions, e, quiet) {
 export function poison(e) {
   if (Poisoned) return;
   Poisoned = true;
+  FocusQueue.length = 0;
   Why = why('updating the tree', String(e));
   // An unwrapped trap has the runner's InstanceError form (LLP 1090 D6).
   const names = globalThis.__exactCommitTraps !== false && e instanceof EvaluationTrap ? actionNames(UpdateActions) : '';
@@ -674,6 +650,7 @@ export function poison(e) {
     if (!(e instanceof Refusal)) console.error(e);
   }
   Sched?.forget();
+  Sh?.forgetInputs?.();
 }
 /** A write inside an action: collected, applied at commit. */
 export function W(s, v) {
@@ -684,171 +661,9 @@ export function W(s, v) {
 export const Assigned = { n: null, v: undefined };
 /** A host command inside an action: run after the commit. */
 export function C(name, args) {
-  Commands.push([name, args, Origin.cause()]);
+  Commands.push([name, args, Origin.cause(), bindEvent(name)]);
   Rev++;
 }
-// Provenance on the JS target (LLP 1133.002 D12, LLP 1133.023 D7a, LLP 1133.035 D16; runner/src/runner/provenance.rs):
-// a single immutable cause value carrying folded origin, invocation/owner, full cause bitset, D4a call flag,
-// background-action flag, data-code flag and user-input flag, restored by one helper (`Origin.as`).
-const ORIGIN_RANK = { device: 0, wake: 1, tool: 2, action: 3, app: 4 };
-const ORIGIN_BIT = { device: 1, wake: 2, tool: 4, action: 8, app: 16 };
-const mkCause = (origin, id = 0, call = false, extra = null) =>
-  Object.freeze({
-    origin,
-    id,
-    owner: id,
-    causes: ORIGIN_BIT[origin] ?? 1,
-    call,
-    backgroundAction: false,
-    data: false,
-    input: false,
-    none: false,
-    ...extra,
-  });
-const PERSON = mkCause('app', 0, false);
-const PERSON_INPUT = mkCause('app', 0, false, { input: true });
-const DEVICE = mkCause('device', 0, false);
-const NO_CAUSE = mkCause('device', 0, false, { none: true });
-const MODEL_TOOL = mkCause('tool', 0, false);
-const defaultNow = () => (Origin.current ?? PERSON).origin;
-const isLive = id => !!id && (!!Origin.callLive?.(id) || !!Origin.wakeLive?.(id));
-export const Origin = {
-  least: (a, b) => ((ORIGIN_RANK[b] ?? 0) < (ORIGIN_RANK[a] ?? 0) ? b : a),
-  current: null,
-  input: false,
-  toolCauses: new Set(),
-  now: defaultNow,
-  person: (input = false) => (input ? PERSON_INPUT : PERSON),
-  boot: () => PERSON,
-  device: () => DEVICE,
-  none: () => NO_CAUSE,
-  wakeCause: id => mkCause('wake', id, false),
-  backgroundAction: id => mkCause('action', id, false, { backgroundAction: true }),
-  callCause: (id, press = false, foreground = true) =>
-    mkCause(press ? 'action' : 'tool', id, true, press && !foreground ? { backgroundAction: true } : null),
-  modelTool: () => MODEL_TOOL,
-  ofOrigin(origin, id = 0, input = false) {
-    if (origin === 'app') return id ? mkCause('app', id, false, { input }) : input ? PERSON_INPUT : PERSON;
-    if (origin === 'action') return mkCause('action', id, false, { backgroundAction: true });
-    if (origin === 'tool') return mkCause('tool', id, true);
-    if (origin === 'wake') return mkCause('wake', id, false);
-    return mkCause('device', id, false);
-  },
-  from: x => (x && typeof x === 'object' && 'causes' in x ? x : Origin.ofOrigin(x ?? 'device')),
-  has: (c, word) => ((c?.causes ?? 0) & (ORIGIN_BIT[word] ?? 0)) !== 0,
-  only: (c, word) => c?.causes === (ORIGIN_BIT[word] ?? 0),
-  unowned: c => (c.owner ? Object.freeze({ ...c, owner: 0 }) : c),
-  ownedBy: (c, owner) => (c.owner === owner ? c : Object.freeze({ ...c, owner })),
-  withoutInvocation: c => (c.id || c.owner ? Object.freeze({ ...c, id: 0, owner: 0 }) : c),
-  noInput: c => (c.input ? Object.freeze({ ...c, input: false }) : c),
-  withInput: (c, on) =>
-    on && Origin.only(c, 'app') ? (c.input ? c : Object.freeze({ ...c, input: true })) : Origin.noInput(c),
-  inputStarted: c => !!c?.input && Origin.only(c, 'app'),
-  persons: c => c.origin === 'app' || (c.origin === 'action' && isLive(c.id)),
-  join(a, b) {
-    if (!a) return b;
-    if (!b) return a;
-    if (a === b) return a;
-    const grants = c => c.origin === 'app' || c.origin === 'action';
-    const ra = ORIGIN_RANK[a.origin] ?? 0, rb = ORIGIN_RANK[b.origin] ?? 0;
-    const pa = !grants(a) || Origin.persons(a), pb = !grants(b) || Origin.persons(b);
-    const least = rb < ra || (rb === ra && !pb && pa) ? b : a;
-    return Object.freeze({
-      origin: least.origin,
-      id: least.id,
-      owner: a.owner === b.owner ? a.owner : 0,
-      causes: a.causes | b.causes,
-      call: a.call || b.call,
-      backgroundAction: a.backgroundAction || b.backgroundAction,
-      data: a.data || b.data,
-      input: a.input && b.input,
-      none: false,
-    });
-  },
-  pageShown: () =>
-    (clock.agent
-      ? (globalThis.exact?.page?.read?.()['visibility-state'] ?? globalThis.document?.visibilityState)
-      : globalThis.document?.visibilityState) !== 'hidden',
-  cause() {
-    if (Origin.now !== defaultNow) return Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input);
-    if (Origin.current) return Origin.current;
-    return Origin.input ? PERSON_INPUT : PERSON;
-  },
-  as(cause, f) {
-    const c = cause ? Origin.from(cause) : null;
-    const prev = Origin.current, prevId = Invocation.id, prevInput = Origin.input;
-    Origin.current = c;
-    Invocation.id = c?.owner ?? 0;
-    Origin.input = !!c?.input;
-    try {
-      return f();
-    } finally {
-      Origin.current = prev;
-      Invocation.id = prevId;
-      Origin.input = prevInput;
-    }
-  },
-  asShown: (shown, f) => Origin.as(shown ? PERSON : (Origin.current ?? NO_CAUSE), f),
-  asNone: f => Origin.as(NO_CAUSE, f),
-  run(origin, f, input = false) {
-    const base = Origin.from(origin);
-    return Origin.as(input ? Origin.withInput(base, true) : base, f);
-  },
-  // Data code's cause (runner `data_cause`): folds the running commit (if any), every still-held pending ticket
-  // (including open streams and parallel mutations), and every awaiting module tool handler; none -> device.
-  dataCause(extra = null) {
-    let folded = null;
-    const fold = c => {
-      if (c) folded = folded ? Origin.join(folded, c) : c;
-    };
-    if (Origin.now !== defaultNow) fold(Origin.ofOrigin(Origin.now(), Invocation.id, Origin.input));
-    else if (Origin.current && !Origin.current.none) fold(Origin.current);
-    if (extra) fold(Origin.from(extra));
-    for (const r of Resources) {
-      const t = !r.gone && r.ticket;
-      if (t?.cause && (!t.held || t.held())) fold(t.cause);
-    }
-    for (const m of Mutations) {
-      if (m.gone) continue;
-      const list = m.parallel ? m.tickets : m.ticket ? [m.ticket] : [];
-      for (const t of list) if (t?.cause && (!t.held || t.held())) fold(t.cause);
-    }
-    for (const entry of Origin.toolCauses) if (entry.cause) fold(entry.cause);
-    const base = folded ?? NO_CAUSE;
-    return Object.freeze({ ...base, owner: 0, data: true, none: false });
-  },
-  refused(name, from, args) {
-    const c = Origin.from(from);
-    if (c.call && Origin.callRefuses?.(name, c)) return true;
-    if ((Origin.has(c, 'wake') || Origin.has(c, 'action')) && Origin.wakeRefuses?.(name, c, args)) return true;
-    return false;
-  },
-};
-/** A call's id follows its requests, replies, queued sends and `then`s (LLP 1133.023 D7); a person's commit has 0.
- * `letGo` is calls.js's once the app has tools: until then every commit is a person's. `pending` is what a
- * call waits for besides its requests, each with the call's `id`: a supersession a replacing commit has not published,
- * and a tree update of its own that a view transition defers (shared.js). */
-export const Invocation = {
-  id: 0,
-  pending: new Set(),
-  run(id, f) {
-    const prev = Origin.current, prevId = Invocation.id, nextId = id ?? 0;
-    Invocation.id = nextId;
-    if (Origin.current && Origin.current.owner !== nextId) {
-      Origin.current =
-        nextId && Origin.current.id === 0 && Origin.current.origin === 'tool'
-          ? Origin.callCause(nextId)
-          : Origin.ownedBy(Origin.current, nextId);
-    }
-    try {
-      return f();
-    } finally {
-      Origin.current = prev;
-      Invocation.id = prevId;
-    }
-  },
-  letGo() {},
-};
 /** `refresh r`: forced at this commit's settlement (merged, LLP 1054.000.000 D2). */
 export function R(r, reasking = false) {
   Refresh.push([r.r ?? r, reasking]);
@@ -871,7 +686,7 @@ export function deferForReplacement(f) {
 export function commit(f, what = 'commit', finished, presenceSnap = false) {
   if (Writes) {
     if (finished) Finishes.push(finished);
-    return f();
+    return withEvent(null, null, f);
   }
   const quiet = !globalThis.__exactProduction && DEVELOPMENT_STORE ? Quiet : 0;
   if (!globalThis.__exactProduction && DEVELOPMENT_STORE && Quiet) Quiet = 0;
@@ -908,8 +723,7 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
     wasFrozen = Sounds.frozen === true,
     undo = [],
     saved = Resources.map(r => r.save()),
-    // by mutation: an instance's come and go with it (each.js `ownMut`)
-    held = Mutations.map(m => [m, m.ticket, m.tickets, m.unsent, m.concluded, m.sends]),
+    held = Mut?.save(),
     store = Store.save(),
     queued = Sched?.save(),
     writes = Ov.save();
@@ -917,18 +731,24 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
   let sound, ok = true,
     // where a refusal stops it (`Why`)
     step = Booting ? 'building the view' : `running the ${what}`;
+  return withEvent(KeyEvent, Propagating, () => {
   Origin.as(cause, () => {
     try {
       if (globalThis.__exactCommitTraps !== false) Touched = touched;
       const beforeLocale = LocaleCommit?.();
-      untracked(f);
+      try {
+        untracked(f);
+      } finally {
+        setEvents(null, null);
+      }
       step = 'landing its writes and sends';
       tick();
       for (const [n, v] of Writes) {
         if (n.t && !conforms(v, n.t))
           throw new Refusal(`a write does not conform to its slot's type: ${JSON.stringify(v)}`);
         if (n.name && long(v)) throw tooLong(n.name);
-        undo.push([n, n.v]);
+        undo.push([n, n.v, n.initializer]);
+        if (n.initializer) n.initializer = undefined;
         write(n, v);
         if (n.m && !n.landing) n.m.forget(undo);
       }
@@ -960,7 +780,10 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
     } catch (e) {
       if (globalThis.__exactCommitTraps !== false) Touched = null;
       ok = false;
-      for (const [n, v] of undo.reverse()) write(n, v);
+      for (const [n, v, initializer] of undo.reverse()) {
+        if (initializer) n.initializer = initializer;
+        write(n, v);
+      }
       // nor its time: the clock's readers read as they did
       if (Now.v !== was) {
         Now.v = was;
@@ -968,7 +791,7 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
       }
       // new list members end through their refusal callbacks (each.js)
       Resources.forEach((r, k) => k < saved.length && r.restore(saved[k]));
-      for (const [m, ...h] of held) [m.ticket, m.tickets, m.unsent, m.concluded, m.sends] = h;
+      if (held) Mut.restore(held);
       Sched?.restore(queued);
       Ov.restore(writes);
       Store.restore(store);
@@ -981,7 +804,7 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
       if (!globalThis.__exactProduction && DEVELOPMENT_STORE) refused = e;
       if (globalThis.__exactCommitTraps !== false && e instanceof EvaluationTrap) {
         refusalAlerted = refuseTrap(what, attempt.actions, e, quiet);
-      } else say(`refused ${what}: ${e.message}`);
+      } else if (!e?.deferBoot) say(`refused ${what}: ${e.message}`);
       // `String`: a TypeError's name too
       Why = why(step, e instanceof Refusal ? e.message : String(e));
       if (!(e instanceof Refusal)) console.error(e);
@@ -999,14 +822,10 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
   const writesList = PersistCommit ? Writes : null,
     [out, cmds, landed, finishes] = [Out, Commands, Landed, Finishes],
     changed = Sched?.changed(queued);
+  if (ok) Mut?.holdLanded(landed);
   Output?.made(cmds, cause);
-  // A key handler's preventDefault/stopPropagation act on its event before the dispatch ends, a tree update a view
-  // transition defers too (review C3).
-  if (KeyEvent || Propagating)
-    for (const c of cmds.filter(c => c[0] === 'preventDefault' || c[0] === 'stopPropagation')) {
-      cmds.splice(cmds.indexOf(c), 1);
-      command(...c);
-    }
+  // Each action's preventDefault/stopPropagation acts on the event that issued it before the dispatch ends (review C3).
+  deliverEvents(cmds, command);
   Writes = Finishes = null;
   unpark();
   // Freeze releases streams and stops sequences even when the tree waits for a view transition.
@@ -1019,13 +838,14 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
   }
   // What the commit would have sent and did not is refused, whatever stopped its tree update (a hook that threw, a
   // poisoned tree, a tail a view transition never ran): an answer's batches that wait for it too (ts-stream.js).
-  let sent = 0, finishesDone = false;
+  // Publication can release input while a queued mutation still owns its command batch.
+  let sent = 0, finishesDone = false, commandsSuspended = false, afterCommands;
   const finish = applied => {
     if (finishesDone) return;
     finishesDone = true;
     let firstErr, threw = false;
     for (const f of finishes) {
-      try { f(applied); }
+      try { f(applied, done => (afterCommands ??= []).push(done)); }
       catch (err) { if (!threw) { firstErr = err; threw = true; } else console.error(err); }
     }
     if (threw) throw firstErr;
@@ -1034,6 +854,9 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
     let firstErr, threw = false;
     const safe = g => { try { g(); } catch (err) { if (!threw) { firstErr = err; threw = true; } else console.error(err); } };
     safe(() => finish(false));
+    for (const done of afterCommands ?? []) safe(() => done(false));
+    afterCommands = null;
+    safe(() => Mut?.settleLanded(landed, false));
     safe(() => Output?.done(cmds));
     for (const go of out.splice(sent)) safe(() => go.refused?.(why));
     for (const follow of out.followUps ?? []) safe(() => follow.refused());
@@ -1041,9 +864,10 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
     if (threw) throw firstErr;
   };
   const link = Nav?.holdLink();
-  // A running `contextmenu`'s commands ran above; nothing its tree update runs, now or after a view transition, reaches it.
+  // Event commands ran above; the tree update is no event's, though one a view transition held may run inside another
+  // event's dispatch.
   const tail = Object.assign(
-    () => withoutContextmenu(() => {
+    () => withEvent(null, null, () => {
       Output?.done(cmds);
       const wasPoisoned = !globalThis.__exactProduction && DEVELOPMENT_STORE && Poisoned;
       try {
@@ -1052,11 +876,11 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
           CommitAlerted = refused ? refusalAlerted : !wasPoisoned && Poisoned && quiet !== 2;
         return result;
       } finally {
-        unrun('its tree update failed');
+        if (!commandsSuspended) unrun('its tree update failed');
         if (globalThis.__exactRender) notifySettle();
       }
     }),
-    { unrun: () => unrun('its tree update never ran') },
+    { unrun: () => withEvent(null, null, () => unrun('its tree update never ran')) },
   );
   // the tree update; inside a view transition when it may hand on a shared element's name (LLP 1013.000 D7)
   const update = () => {
@@ -1075,48 +899,67 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
     const prevActions = globalThis.__exactCommitTraps !== false ? UpdateActions : null;
     if (globalThis.__exactCommitTraps !== false) UpdateActions = attempt.actions ?? null;
     if (!globalThis.__exactProduction && DEVELOPMENT_STORE && quiet === 2) SilentPoison++;
+    Publishing++;
     try {
-      flush();
-      if (!Poisoned) Tabs.open?.();
-      if (!Poisoned) Sched?.made();
-    } catch (e) {
-      poison(e);
-      finish(false);
-      return false;
-    } finally {
-      if (globalThis.__exactCommitTraps !== false) UpdateActions = prevActions;
-      if (!globalThis.__exactProduction && DEVELOPMENT_STORE && quiet === 2) SilentPoison--;
-    }
-    // A nested commit inside a mount hook or tab open may have poisoned the runner
-    // and caught its own error; abort before finishing or running outer commands.
-    if (Poisoned) {
-      finish(false);
-      return false;
-    }
-    finish(ok);
-    if (Poisoned) {
-      settled(false);
-      return false;
-    }
-    settled(true);
-    if (Poisoned) return false;
-    if (!ok) {
-      for (const f of LetGo) f();
-      return (Sched?.scan(false), false);
-    }
-    clock.epoch++;
-    Store.persist();
-    for (const r of Resources) retainedAnswer(r, say);
-    while (sent < out.length) out[sent++]();
-    if (Open.size) closeLetGo(inflight, say);
-    for (const f of LetGo) f();
-    UpdateActions = attempt.actions ?? null;
-    try {
-      for (const c of cmds) {
-        command(...c);
-        if (Poisoned) return false;
+      try {
+        flush();
+        if (!Poisoned) Tabs.open?.();
+        if (!Poisoned) Sched?.made();
+      } catch (e) {
+        poison(e);
+        finish(false);
+        return false;
+      } finally {
+        if (globalThis.__exactCommitTraps !== false) UpdateActions = prevActions;
+        if (!globalThis.__exactProduction && DEVELOPMENT_STORE && quiet === 2) SilentPoison--;
       }
-    } finally { UpdateActions = prevActions; }
+      // A nested commit inside a mount hook or tab open may have poisoned the runner
+      // and caught its own error; abort before finishing or running outer commands.
+      if (Poisoned) {
+        finish(false);
+        return false;
+      }
+      finish(ok);
+      if (Poisoned) {
+        settled(false);
+        return false;
+      }
+      settled(true);
+      globalThis.__exactHttpChanged?.();
+      if (Poisoned) return false;
+      if (!ok) {
+        for (const f of LetGo) f();
+        Sched?.scan(false);
+      } else {
+        clock.epoch++;
+        Store.persist();
+        for (const r of Resources) retainedAnswer(r, say);
+        while (sent < out.length) out[sent++]();
+        if (Open.size) closeLetGo(inflight, say);
+        for (const f of LetGo) f();
+        Mut?.settleLanded(landed, true, cause);
+      }
+    } finally {
+      Publishing--;
+    }
+    if (!drainPublishedFocus() || !ok) return false;
+    const complete = afterCommands;
+    afterCommands = null;
+    const result = runCommands(cmds, (...args) => {
+      const actions = UpdateActions;
+      UpdateActions = attempt.actions ?? null;
+      try { command(...args); } finally { UpdateActions = actions; }
+    }, applied => Origin.as(cause, () => {
+      try { return applied && afterHostCommands(); }
+      finally {
+        try { for (const done of complete ?? []) done(applied && !Poisoned); }
+        finally { if (commandsSuspended) unrun('its tree update failed'); }
+      }
+    }));
+    commandsSuspended = result === null;
+    return commandsSuspended || result;
+  };
+  const afterHostCommands = () => {
     if (!Output?.settled(cmds)) {
       Sounds.apply?.(cmds);
       Sounds.midiApply?.(cmds);
@@ -1128,14 +971,6 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
       autofocus();
       Input?.arrive();
     }
-    // An answer's `then` is armed, due now, once however many land: the next advance runs it as its own commit
-    // (LLP 1016.001 D3), under its answer's cause (LLP 1133.002 D12, LLP 1133.023 D7a).
-    for (const m of landed)
-      if (m.then) {
-        m.due = armedAt();
-        m.thenCause = cause;
-        if (!clock.agent) drive();
-      }
     Sched?.scan(true, Sched?.changed(queued) ?? changed); // a free queue's waiting send is due (LLP 1092 D3)
     // The next answer can be synchronous. Dispatch this answer's storage
     // requests first so SQLite receives its writes in answer order.
@@ -1159,6 +994,7 @@ export function commit(f, what = 'commit', finished, presenceSnap = false) {
         cmds.filter(c => c[0] === 'scrollIntoView').map(c => (c[1]?.[5] != null ? '*' : c[1]?.[0])),
       )
     : tail();
+  });
 }
 /** A commit made again after a write ended or the source became ready (the runner's `commit_again`). Refused while
  * reads are owed (a reconciling ask), they fail, keeping what they show, before a commit publishes it; a refusal of
@@ -1176,17 +1012,42 @@ export function recommit(f, what, reader) {
 }
 /** What runs after each commit's tree update (a loaded piece's publication), before it (the text flow piece puts
  * flowed paragraphs back), and as the clock moves: before each timer or `then` fires, and where an advance lands. */
-/** Whether an element's resize report is being delivered (`observers.js`), which a geometry fact's chain reads
- * (`facts.js`). */
-export const Reporting = { now: null, watched: new Set(), own: new Set() };
+/** Whether an element's geometry/scroll/visibility report is being delivered (`observers.js`, `events.js`), which a
+ * geometry fact's chain reads (`facts.js`). `own` holds elements whose box/scroll moved during a geometry correction;
+ * `ownScroll` holds scroll event targets whose offset or range a geometry correction moved. */
+const reportWatches = new WeakMap();
+export const Reporting = {
+  now: null,
+  watched: new Set(),
+  own: new Set(),
+  ownScroll: new Set(),
+  trackingScroll: false,
+  watch(e) {
+    if (!e) return;
+    const n = (reportWatches.get(e) ?? 0) + 1;
+    reportWatches.set(e, n);
+    if (n === 1) this.watched.add(e);
+  },
+  unwatch(e) {
+    if (!e) return;
+    const n = (reportWatches.get(e) ?? 0) - 1;
+    if (n <= 0) { reportWatches.delete(e); this.watched.delete(e); }
+    else reportWatches.set(e, n);
+  },
+};
+function markOwnScroll(e) {
+  if (!Reporting.trackingScroll || !e) return;
+  Reporting.ownScroll.add(e);
+  if (Reporting.watched.has(e)) Reporting.own.add(e);
+  if (e === globalThis.document?.scrollingElement) {
+    Reporting.ownScroll.add(globalThis);
+    Reporting.ownScroll.add(globalThis.document);
+  }
+}
 export const After = [],
   Before = [],
   Clocked = [],
   LetGo = [];
-/** `-exact-fit` (LLP 1116.001 D1.4): fitted texts are scaled after each tree update (navigation.js `fitText`). */
-export const fitTexts = () => installFits(After);
-/** SF Symbol effects' stand-ins (LLP 1077 D12) play after each tree update (navigation.js `playSymbolEffects`). */
-export const symbolEffects = () => installSymbolEffects(After);
 export const clipPrecedence = () => installClipPrecedence(Before, After);
 /** Authored scroll offsets (`scrollTop`, `scrollLeft`), set once the commit's tree is in place, as the web host's
  * `pendingScrolls` (a virtualized list builds the rows there first: `$jump`, list.js); and a select's committed
@@ -1230,6 +1091,7 @@ function drain() {
         if (clock.agent && e.style.scrollBehavior === 'smooth')
           e.scrollTo({ [name === 'scrollTop' ? 'top' : 'left']: at, behavior: 'instant' });
         else e[name] = at;
+        markOwnScroll(e);
       }
     }
   // Options compare as nodes and values: a branch that replaces them with equal values still resets the pick.
@@ -1252,7 +1114,7 @@ function drain() {
 let Given = null;
 export let Answering = null;
 export const Delivered = new WeakMap();
-export function withTraversal(t, f) { Given = t; try { return f(); } finally { Given = null; } }
+export function withTraversal(t, f) { const prev = Given; Given = t; try { return f(); } finally { Given = prev; } }
 /** An action: each call is one commit. Its arguments conform to its parameters' types (`types`, after `skip` leading
  * arguments: a row action's row), each then within MAX_STRING when `names` names it a string's, or it is refused before
  * its body runs, as the runner's ArgumentType and StringTooLong. `.t(f)` is a handler whose arguments `f` makes inside
@@ -1308,14 +1170,26 @@ export const Hosts = {
   scrollIntoView: (id, block, inline, behavior, ...row) => {
     if (row.length === 3) return revealRow(Link.revealRows, poison, id, block, inline, behavior, ...row);
     const e = liveById(id);
-    if (e) e.scrollIntoView({ block: block ?? 'start', inline: inline ?? 'nearest', behavior: behavior ?? 'auto' });
+    if (e) {
+      if (Reporting.trackingScroll) {
+        for (let p = e; p; p = p.parentElement) markOwnScroll(p);
+        markOwnScroll(globalThis.document?.scrollingElement);
+      }
+      e.scrollIntoView({ block: block ?? 'start', inline: inline ?? 'nearest', behavior: behavior ?? 'auto' });
+    }
     else say(`scrollIntoView "${id}" refused: no live node with that id`);
   },
   // LLP 1101.004 R3, LLP 1010: document viewport (x, y) or named scroll container (id, x, y).
   scrollBy: (id, x, y) => {
-    if (y === undefined) return globalThis.scrollBy?.(id, x);
+    if (y === undefined) {
+      if (Reporting.trackingScroll) markOwnScroll(globalThis.document?.scrollingElement ?? globalThis);
+      return globalThis.scrollBy?.(id, x);
+    }
     const e = liveById(id);
-    if (e) e.scrollBy(x, y);
+    if (e) {
+      markOwnScroll(e);
+      e.scrollBy(x, y);
+    }
     else say(`scrollBy "${id}" refused: no live node with that id`);
   },
 };
@@ -1344,8 +1218,8 @@ function command(name, args, from) {
   say(`command ${name}`);
   if (Sounds.own.has(name)) return;
   if (Origin.refused?.(name, cause, args)) return;
-  if (f) Origin.as(cause, () => (f.cause ? f(cause, ...args) : f.origin ? f(cause.origin, ...args) : f(...args)));
-  else say(`refused: ${name} is not a command this runtime carries`);
+  if (!f) { say(`refused: ${name} is not a command this runtime carries`); return; }
+  Origin.as(cause, () => (f.cause ? f(cause, ...args) : f.origin ? f(cause.origin, ...args) : f(...args)));
 }
 // `performanceNow()` is elapsed time: the driver's clock under the agent and in a render, else the
 // page's since it started; a timer commits at its due time. A reader of `performanceNow()` is
@@ -1360,6 +1234,7 @@ export function tick() {
 }
 // The runtime's objects for lazy chunks (rt-link.js).
 Object.assign(Link, {
+  renderHttp,
   clock,
   every,
   commit,
@@ -1367,7 +1242,7 @@ Object.assign(Link, {
   advance,
   drive,
   wall: () => performance.now() - start,
-  nextMutation: () => Mutations.reduce((due, m) => Math.min(due, m.due ?? Infinity, m.next ?? Infinity), Infinity),
+  nextMutation: () => mutationDue()[1],
   fireTimer: t => fire(t.cause ? () => Origin.as(t.cause, t.action) : t.action),
   busy: () => !!Writes,
   poisoned: () => Poisoned,
@@ -1377,8 +1252,6 @@ Object.assign(Link, {
   writeItem,
   waitingShared: (next, leaving) => Tabs.waitingShared?.(next, leaving) ?? null,
   pauseTimers,
-  Origin,
-  Invocation,
   LetGo,
 });
 /** The app's data sources (LLP 1016). `answer(source, args, store)` gives `{v}` now, `{req}` (an HTTP request the host
@@ -1469,9 +1342,6 @@ export const inflight = globalThis.__exactRender ? createInflight() : { n: 0 };
 // A development build's only: the dev page's hold asks for it so, as a bundled page serves no rt.js; not on `exact`,
 // which says the runtime is up.
 if (DEVELOPMENT_STORE) globalThis.__exactPressFeedback = pressFeedback;
-// The launch and agent ledger names busy elements by test ID or the view ID that `tree` uses.
-export const busy = () =>
-  [...document.querySelectorAll('[aria-busy="true"]')].map(el => el.getAttribute('data-testid') ?? String(viewId(el)));
 export { gridValue } from './grid.js';
 export { Pc } from './lower.js';
 export { svgTransform, svgGeometry } from './svg-transform.js';

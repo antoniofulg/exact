@@ -36,6 +36,7 @@ pub mod size_cache;
 mod table;
 pub(crate) mod text_item;
 mod titles;
+pub use hoist::LayoutAnchor;
 pub use publication::compute;
 pub(crate) use publication::overflow_extent;
 
@@ -362,6 +363,11 @@ impl LayoutTree {
     /// Where a grid last placed `node`'s box from, in the grid's coordinates (patch 69).
     pub(crate) fn grid_origin(&self, node: NodeId) -> Option<taffy::geometry::Point<f32>> {
         self.taffy.grid_origin(node)
+    }
+
+    /// A scroll container's padded in-flow bounds in its padding box's frame (patch 101).
+    pub(crate) fn inflow_bounds(&self, node: NodeId) -> Option<taffy::geometry::Rect<f32>> {
+        self.taffy.inflow_bounds(node)
     }
 
     /// An empty tree. It lays out a grid once [`link_grid_layout`] has run.
@@ -1171,8 +1177,7 @@ impl LayoutTree {
                             let shared = || crate::control::shared_size(arena, slot);
                             arena.intrinsic(slot).or_else(shared).unwrap_or_else(|| {
                                 kind.map_or((0.0, 0.0), |kind| {
-                                    let font = crate::generated::StyleId::FontSize;
-                                    kind.default_size(arena.computed_source(slot, font).font_size)
+                                    crate::control::default_size(arena, slot, kind)
                                 })
                             })
                         };

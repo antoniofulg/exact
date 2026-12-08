@@ -3,7 +3,7 @@
 //! parser makes, one whose own text (§10.13) parses back to it, so the wire,
 //! the text and the parser hold one form of every value.
 
-use super::super::env::{Edge, SegmentVar, Side, TitleBarVar};
+use super::super::env::{Edge, KeyboardInsetVar, SegmentVar, Side, TitleBarVar};
 use super::super::targets::{self, Kind, Relation, Target};
 use super::super::ViewportUnit;
 use super::{Comparison, Entry, EnvTerm, Node, Unit};
@@ -25,7 +25,7 @@ pub(super) const MAX_LEVELS: usize = 2 * super::MAX_DEPTH + 2;
 /// number, 1 a percentage, 2 px, 3–12 a viewport unit, 13–18 a container
 /// unit, 128 rem); an `env()`'s tag
 /// (0–3 an inset's edge, 8–13 a segment's variable, then its two indices,
-/// 36–39 a title-bar area variable);
+/// 36–39 a title-bar area variable, 40–45 a keyboard inset variable);
 /// a list's `u8` count; clamp's three presence bytes, each before its
 /// argument; 10 an author's custom property (LLP 1123 D5), its name as the
 /// codec's string, then its fallback's presence byte and the fallback; 11
@@ -76,6 +76,7 @@ fn node_out(n: &Node, w: &mut Writer) {
                     w.u8(*y);
                 }
                 EnvTerm::TitleBar(var) => w.u8(36 + *var as u8),
+                EnvTerm::KeyboardInset(var) => w.u8(40 + *var as u8),
             }
         }
         Node::Sum(c) | Node::Product(c) | Node::Min(c) | Node::Max(c) => {
@@ -228,6 +229,7 @@ fn node(r: &mut Reader<'_>, level: usize, nodes: &mut usize) -> Option<Node> {
                     EnvTerm::Segment(var, r.u8().ok()?, r.u8().ok()?)
                 }
                 tag @ 36..=39 => EnvTerm::TitleBar(TitleBarVar::from_index(tag - 36)?),
+                tag @ 40..=45 => EnvTerm::KeyboardInset(KeyboardInsetVar::from_index(tag - 40)?),
                 _ => return None,
             };
             Node::Env(term)

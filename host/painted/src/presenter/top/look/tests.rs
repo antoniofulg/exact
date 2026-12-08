@@ -155,7 +155,12 @@ fn rtl_surfaces_keep_each_projected_labels_direction() {
         let plan = if name == "select" {
             p.select_plan(id)
         } else {
-            p.surface_plan(id, name == "alert")
+            let mode = if name == "alert" {
+                super::super::SurfaceOpen::Modal
+            } else {
+                super::super::SurfaceOpen::Popover
+            };
+            p.surface_plan(id, mode)
         }
         .unwrap();
         let layout = Layout::of(&mut engine, &plan, id, &inputs);

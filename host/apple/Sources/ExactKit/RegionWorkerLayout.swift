@@ -23,7 +23,8 @@ package final class RegionPreparedSource {
     package lazy var breakPlan: LineBreakPlan = {
         var plan = LineBreakPlan()
         plan.boundaries = lineBreakBoundaries
-        plan.prepare(attributed.string as NSString, length: attributed.length, emergency: emergencyBreaks)
+        plan.prepare(attributed.string as NSString, length: attributed.length, emergency: emergencyBreaks,
+                     keepsZeroWidth: TextEngine.keepsZeroWidth(source: attributed, insets: source.insets))
         return plan
     }()
 
@@ -138,13 +139,16 @@ package final class RegionWorkerLayout {
         var lineCount = 0
         let limit = width.isFinite ? Double(width) : Double.greatestFiniteMagnitude
         var plan = width.isFinite ? preparation.breakPlan : LineBreakPlan()
+        let insets = source.insets
         let text = attributed.string as NSString
         func next(_ plan: inout LineBreakPlan, _ start: Int, _ room: Double) -> Int {
             plan.next(typesetter, source: attributed, text: text, start: start, room: room, offerWidth: width,
-                      breakWord: source.overflowWrap != 0, length: length, insets: source.insets)
+                      breakWord: source.overflowWrap != 0, length: length, insets: insets)
         }
+        let keepsZeroWidth = TextEngine.keepsZeroWidth(source: attributed, insets: source.insets)
         func removed(_ line: CTLine, _ room: CGFloat) -> CGFloat {
-            TextEngine.uncountedTrailingWidth(line, whiteSpace: source.whiteSpace, source: attributed, room: room)
+            TextEngine.uncountedTrailingWidth(line, whiteSpace: source.whiteSpace, source: attributed, room: room,
+                                              keepsZeroWidth: keepsZeroWidth)
         }
         // The line `TextEngine.layout` measures and `line(at:)` draws, its rooms placed.
         func made(_ range: CFRange) -> CTLine {
@@ -152,13 +156,13 @@ package final class RegionWorkerLayout {
         }
         let balanced = source.balance && spec.lineClamp == 0 && width.isFinite && width > 0
             ? plan.balance(limit, length: length, fontSize: source.strut.map { CTFontGetSize($0.value) } ?? 0, justified: spec.align == 3,
-                           insets: source.insets, line: made, removed: removed,
+                           insets: insets, line: made, removed: removed,
                            next: next, typesetter: typesetter, source: attributed) : nil
         while start < length {
             if lineCount % 128 == 0 { try beforeMetadata() }
             if spec.lineClamp > 0 && lineCount == spec.lineClamp { break }
             var count: Int
-            let inset = source.insets.at(start)
+            let inset = insets.at(start)
             if source.whiteSpace == 2 {
                 count = length - start
             } else if source.whiteSpace == 4 {
@@ -338,7 +342,8 @@ package final class RegionWorkerLayout {
         var words: [Piece: CGFloat] = [:]
         var bytes = 0
         var indent = source.textIndent
-        for piece in TextEngine.pieceRanges(text, boundaries: boundaries) {
+        for piece in TextEngine.pieceRanges(text, boundaries: boundaries,
+                                            keepsZeroWidth: TextEngine.keepsZeroWidth(source: attributed, insets: cloneInsets)) {
             let key = Piece(text: attributed.attributedSubstring(from: piece.range), hyphenated: piece.hyphenated)
             let value: CGFloat
             if let cached = words[key] { value = cached }

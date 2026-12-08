@@ -69,6 +69,7 @@ final class CanvasesHost {
         var id: UInt32 = 0
         var presentable = true
         var wants = false
+        var blurring = false
         /// The box (points and scale) its last render drew at.
         var drawnBox: SIMD3<Float>?
         var offscreenBox: SIMD3<Float>?

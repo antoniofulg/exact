@@ -480,3 +480,242 @@ fn scripted_focus_reveals_an_offscreen_button() {
         assert_eq!(p.scroll_of(port).1, 206., "listed at launch: {initial}");
     }
 }
+
+/// One frame, through the display path where this OS has one.
+fn present(p: &mut Presenter<()>) {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android"))]
+    {
+        let frame = p.display_frame().unwrap();
+        assert!(p.display_complete(&frame));
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "android")))]
+    p.frame();
+}
+
+/// `selectText` takes no focus option: a second argument leaves its reveal
+/// as `selectText(id)` has it (expo/exact#2782).
+#[test]
+fn select_text_reveals_an_offscreen_field_whatever_follows_its_id() {
+    super::pin_font();
+    let revealed = |call: &str| {
+        let plan = contract::compile(&format!(
+            r#"component App
+  action pick
+    {call}
+  view
+    column width=360 height=250
+      button "Select last" testId="pick" press=pick
+      column testId="port" width=260 height=110 overflow-y="auto"
+        box height=280 flex-shrink=0
+        input id="last" testId="last" value="word" height=36 flex-shrink=0
+"#
+        ))
+        .unwrap();
+        let (mut p, error) = Presenter::boot_with(
+            &plan.encode(),
+            (),
+            (360., 250.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none());
+        let id = |p: &Presenter<()>, name| {
+            let kernel = p.host().kernel();
+            kernel
+                .node_by_key(kernel.find_by_test_id(name)[0])
+                .unwrap()
+                .id
+        };
+        present(&mut p);
+        let (pick, port, last) = (id(&p, "pick"), id(&p, "port"), id(&p, "last"));
+        p.tap(pick).unwrap();
+        p.run_commands(<()>::default);
+        assert_eq!(p.focus(), Some(last), "{call}");
+        present(&mut p);
+        p.scroll_of(port)
+    };
+    let plain = revealed(r#"selectText("last")"#);
+    assert!(plain.1 > 0., "{plain:?}");
+    assert_eq!(revealed(r#"selectText("last", true)"#), plain);
+}
+
+#[test]
+fn focus_prevent_scroll_skips_ancestor_and_page_reveal_while_keeping_caret_and_keyboard_inset() {
+    super::pin_font();
+    let source = r#"component App
+  state quiet = true
+  state text = "01234567890123456789012345678901234567890123456789"
+  action stay
+    focus("field", preventScroll=quiet)
+  action stayButton
+    focus("farBtn", preventScroll=true)
+  action stayLower
+    focus("lower", preventScroll=true)
+  action allowLower
+    focus("lower", preventScroll=false)
+  action allow
+    focus("field", preventScroll=false)
+  action plain
+    focus("field")
+  action unfocus
+    blur()
+  view
+    column width=360
+      row height=30
+        button "Stay" testId="stay" press=stay height=30 width=50
+        button "StayBtn" testId="stayBtn" press=stayButton height=30 width=50
+        button "StayLow" testId="stayLower" press=stayLower height=30 width=50
+        button "AllowLow" testId="allowLower" press=allowLower height=30 width=50
+        button "Allow" testId="allow" press=allow height=30 width=50
+        button "Plain" testId="plain" press=plain height=30 width=50
+        button "Blur" testId="unfocus" press=unfocus height=30 width=50
+      box height=150 flex-shrink=0
+      input id="lower" testId="lower" value="" width=120 height=36 flex-shrink=0
+      box height=1200 flex-shrink=0
+      column testId="port" width=260 height=110 overflow-y="auto"
+        box height=1200 flex-shrink=0
+        input id="field" testId="field" value=text width=120 height=36 flex-shrink=0
+        button "Far" id="farBtn" testId="farBtn" height=36 flex-shrink=0
+"#;
+    let plan = contract::compile(source).unwrap();
+    let (mut p, error) = Presenter::boot_with(
+        &plan.encode(),
+        (),
+        (360., 250.),
+        1.,
+        Default::default(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none());
+    let window = |keyboard: f32| exact_painted::presenter::Window {
+        size: (360., 250.),
+        keyboard: [0., 0., keyboard, 0.],
+        ..Default::default()
+    };
+    assert!(p.set_window(window(0.)).is_none());
+    let id = |p: &Presenter<()>, name| {
+        let kernel = p.host().kernel();
+        kernel
+            .node_by_key(kernel.find_by_test_id(name)[0])
+            .unwrap()
+            .id
+    };
+    present(&mut p);
+    let (
+        stay,
+        stay_btn,
+        stay_lower,
+        allow_lower,
+        allow,
+        plain,
+        unfocus,
+        port,
+        field,
+        far_btn,
+        lower,
+    ) = (
+        id(&p, "stay"),
+        id(&p, "stayBtn"),
+        id(&p, "stayLower"),
+        id(&p, "allowLower"),
+        id(&p, "allow"),
+        id(&p, "plain"),
+        id(&p, "unfocus"),
+        id(&p, "port"),
+        id(&p, "field"),
+        id(&p, "farBtn"),
+        id(&p, "lower"),
+    );
+
+    // Focusing an offscreen button or input with preventScroll=true keeps both offsets at 0 across frames.
+    for (trigger, target) in [(stay_btn, far_btn), (stay, field)] {
+        p.tap(trigger).unwrap();
+        p.run_commands(<()>::default);
+        assert_eq!(p.focus(), Some(target));
+        assert_eq!(p.scroll_of(port), (0., 0.), "immediately after command");
+        assert_eq!(p.page(), (0., 0.), "immediately after command");
+        for frame in 0..3 {
+            present(&mut p);
+            assert_eq!(p.scroll_of(port), (0., 0.), "frame {frame} scroller");
+            assert_eq!(p.page(), (0., 0.), "frame {frame} page");
+        }
+    }
+    // The field's own horizontal caret scroll still runs.
+    assert!(
+        p.scroll_of(field).0 > 0.,
+        "field scrolled its own caret: {:?}",
+        p.scroll_of(field)
+    );
+
+    // Software keyboard avoidance still raises a field covered when the keyboard opens.
+    p.tap(stay_lower).unwrap();
+    p.run_commands(<()>::default);
+    assert_eq!(p.focus(), Some(lower));
+    assert_eq!(p.page(), (0., 0.));
+    assert!(p.set_window(window(120.)).is_none());
+    present(&mut p);
+    assert!(
+        p.page().1 > 0.,
+        "visible field rises above keyboard inset: {:?}",
+        p.page()
+    );
+
+    // With the keyboard already open, `preventScroll=true` skips focus reveal even for a
+    // field sitting behind the keyboard (matching iOS and web), while `false` reveals it.
+    p.scroll_to(0, (0., 0.));
+    p.tap(unfocus).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    p.tap(stay_lower).unwrap();
+    p.run_commands(<()>::default);
+    assert_eq!(p.focus(), Some(lower));
+    for frame in 0..3 {
+        present(&mut p);
+        assert_eq!(p.page(), (0., 0.), "open-keyboard frame {frame} page");
+    }
+    p.tap(unfocus).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    p.tap(allow_lower).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    assert_eq!(p.focus(), Some(lower));
+    assert!(
+        p.page().1 > 0.,
+        "preventScroll=false reveals field under open keyboard: {:?}",
+        p.page()
+    );
+
+    assert!(p.set_window(window(0.)).is_none());
+    p.scroll_to(0, (0., 0.));
+    present(&mut p);
+
+    // preventScroll=false and omitted preventScroll reveal both ancestor scroller and page identically.
+    p.tap(unfocus).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    p.tap(allow).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    assert_eq!(p.focus(), Some(field));
+    let revealed_port = p.scroll_of(port);
+    let revealed_page = p.page();
+    assert!(revealed_port.1 > 1000., "port={revealed_port:?}");
+    assert!(revealed_page.1 > 1000., "page={revealed_page:?}");
+
+    p.scroll_to(port, (0., 0.));
+    p.scroll_to(0, (0., 0.));
+    present(&mut p);
+    p.tap(unfocus).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    p.tap(plain).unwrap();
+    p.run_commands(<()>::default);
+    present(&mut p);
+    assert_eq!(p.focus(), Some(field));
+    assert_eq!(p.scroll_of(port), revealed_port);
+    assert_eq!(p.page(), revealed_page);
+}

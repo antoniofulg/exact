@@ -111,6 +111,11 @@ class HostedInsetsTest {
         layer.dispatchApplyWindowInsets(window)
         assertEquals(listOf(Insets.of(0, 120, 0, 0) to Insets.NONE), received)
 
+        // Equal WindowInsets delivered again does not clear cached state or re-dispatch
+        val sameWindow = WindowInsets.Builder(window).build()
+        layer.dispatchApplyWindowInsets(sameWindow)
+        assertEquals(1, received.size)
+
         // Idle pre-draw with unchanged frame does not re-dispatch.
         layer.placeFrames()
         assertEquals(1, received.size)

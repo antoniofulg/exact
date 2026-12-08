@@ -3,7 +3,7 @@
 //! families `on` takes (`binder`), each imported only where a plan binds it.
 
 use exact_kernel::PropId;
-use exact_plan::{BindingKind, EventKind, HandlersRow, NodesRow, Plan};
+use exact_plan::{ActionsId, BindingKind, EventKind, HandlersRow, NodesRow, Opcode, Plan, StrId};
 
 /// Whether `row` carries a dynamic (non-literal) `tabindex` binding emitted
 /// through `P` rather than static attributes.
@@ -63,6 +63,7 @@ pub(crate) fn binder(event: EventKind) -> Option<&'static str> {
         EventKind::Beforeinput => Some("onBeforeInput"),
         EventKind::Compositionstart | EventKind::Compositionend => Some("onComposition"),
         EventKind::Beforeunload => Some("onUnload"),
+        EventKind::Cancel => Some("onCancel"),
         EventKind::Midimessage => Some("onMIDI"),
         EventKind::Submit => Some("onSubmit"),
         EventKind::Message => Some("onMessage"),
@@ -101,6 +102,23 @@ pub(crate) fn binder(event: EventKind) -> Option<&'static str> {
     }
 }
 
+/// Whether an action's bytecode (with called actions already inlined) issues `preventDefault`.
+pub(crate) fn prevents_default(plan: &Plan, action: ActionsId) -> bool {
+    exact_runner::vm::instructions(plan.read_code(plan.code(plan.action(action).body)).0)
+        .flatten()
+        .any(|i| i.op == Opcode::Command && plan.str(StrId(i.args[0] as u32)) == "preventDefault")
+}
+
+/// The binder `on` takes for `h`: omits `onCancel` when the action cannot call
+/// `preventDefault()`, keeping non-vetoing `cancel` listeners and `requestDialogExit`
+/// registration order identical to plain listeners.
+pub(crate) fn binder_for(plan: &Plan, h: &HandlersRow) -> Option<&'static str> {
+    if h.event == EventKind::Cancel && !prevents_default(plan, h.action) {
+        return None;
+    }
+    binder(h.event)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +137,7 @@ mod tests {
             Keycapture,
             Keyup,
             Beforeunload,
+            Cancel,
             Submit,
             Message,
             Scroll,
@@ -160,13 +179,55 @@ mod tests {
         ] {
             assert!(binder(k).is_some(), "{k:?}");
         }
-        for k in [Cancel, Play, Pause, Timeupdate] {
+        for k in [Play, Pause, Timeupdate] {
             assert!(binder(k).is_none(), "{k:?}");
         }
+        assert_eq!(binder(Cancel), Some("onCancel"));
         // LLP 1094.000 D16: drag-out.js tells a draggable node its drag's start and end
         assert_eq!(binder(Dragstart), Some("onDragSource"));
         assert_eq!(binder(Dragend), Some("onDragSource"));
         // LLP 1094.000 D18: the hover tells a node where a drag is, as it tells its enter and leave
         assert_eq!(binder(Dragover), Some("onFileDrag"));
+    }
+
+    #[test]
+    fn cancel_binder_is_emitted_only_when_action_can_prevent_default() {
+        let plan = contract::compile(
+            "component App
+  state n = 0
+  action countOnly
+    n = n + 1
+  action directVeto
+    preventDefault()
+  action helper
+    preventDefault()
+  action indirectVeto
+    n = n + 1
+    helper()
+  view
+    column
+      dialog id=\"a\" cancel=countOnly
+        text \"a\"
+      dialog id=\"b\" cancel=directVeto
+        text \"b\"
+      dialog id=\"c\" cancel=indirectVeto
+        text \"c\"
+",
+        )
+        .unwrap();
+        let cancel_binders: Vec<_> = plan
+            .handlers
+            .iter()
+            .filter(|h| h.event == EventKind::Cancel)
+            .map(|h| (plan.str(plan.action(h.action).name), binder_for(&plan, h)))
+            .collect();
+        assert_eq!(
+            cancel_binders,
+            vec![
+                ("countOnly", None),
+                ("directVeto", Some("onCancel")),
+                ("indirectVeto", Some("onCancel")),
+            ]
+        );
     }
 }

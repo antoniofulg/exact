@@ -748,8 +748,8 @@ export function withAppLinks(fragment, filters = []) {
 
 /** HTTPS auth callbacks have their own exact-path App Link for browsers without Auth Tab. Custom schemes share
  * their protocol handler's filter. The runner checks the full endpoint and state; HTTP loopback is not registered. */
-export function withAuthCallbacks(fragment, callbacks = []) {
-  const endpoints = androidAuthCallbacks(callbacks);
+export function withAuthCallbacks(fragment, callbacks = [], manifest = null) {
+  const endpoints = androidAuthCallbacks(callbacks, manifest);
   const schemes = [...new Set(endpoints.filter(callback => new URL(callback).protocol !== 'https:').map(callback => new URL(callback).protocol.slice(0, -1)))];
   if (!endpoints.length) return fragment;
   // A scheme a protocol handler already filters is not filtered twice.

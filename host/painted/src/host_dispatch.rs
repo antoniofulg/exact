@@ -266,9 +266,11 @@ fn discrete_reveal_cause(event: &Event) -> Option<crate::image::reveal::RevealCa
         | Event::Submit
         | Event::Cancel => Some(RevealCause::Press),
         Event::Key(_) | Event::Keycapture(_) | Event::Keyup(_) => Some(RevealCause::Key),
-        Event::Input(_) | Event::Change(_) | Event::BeforeInput(_, _, _) => {
-            Some(RevealCause::TextInput)
-        }
+        Event::Input(_)
+        | Event::Change(_)
+        | Event::BeforeInput(_, _, _)
+        | Event::Compositionstart(_)
+        | Event::Compositionend(_) => Some(RevealCause::TextInput),
         Event::Focus | Event::Blur | Event::Focusin { .. } | Event::Focusout { .. } => {
             Some(RevealCause::Focus)
         }

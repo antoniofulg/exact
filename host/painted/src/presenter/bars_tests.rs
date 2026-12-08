@@ -229,7 +229,7 @@ fn touch(p: &mut Presenter<Nothing>, which: i32, name: Option<&str>) {
         .expect("a target for the node");
     let (x, y, w, h) = target.rect;
     for action in [0, 1] {
-        p.bar_event(which, action, x + w / 2.0, y + h / 2.0, 0.0);
+        p.bar_tool(which, action, (x + w / 2.0, y + h / 2.0), 1, 0.0);
     }
     p.run_commands(|| Nothing);
 }
@@ -561,12 +561,12 @@ fn a_touch_lights_its_target_and_the_shell_is_told_each_change_once() {
     assert_eq!(target.what, What::Tab(other));
     let (x, y, w, h) = target.rect;
     let before = pictures.borrow().len();
-    p.bar_event(BOTTOM, 0, x + w / 2.0, y + h / 2.0, 0.0);
+    p.bar_tool(BOTTOM, 0, (x + w / 2.0, y + h / 2.0), 1, 0.0);
     assert!(p.reader_bars(2.0).is_some(), "lit");
     assert_eq!(pictures.borrow().len(), before + 2);
     // A finger that leaves its target lets go of it, and chooses nothing.
-    p.bar_event(BOTTOM, 2, 10.0, 10.0, 0.0);
-    p.bar_event(BOTTOM, 1, 10.0, 10.0, 0.0);
+    p.bar_tool(BOTTOM, 2, (10.0, 10.0), 1, 0.0);
+    p.bar_tool(BOTTOM, 1, (10.0, 10.0), 1, 0.0);
     p.run_commands(|| Nothing);
     assert_eq!(top(&mut p).title, "Home");
     assert!(p.reader_bars(2.0).is_some(), "unlit");
@@ -1234,7 +1234,7 @@ fn a_bars_target_ripples_and_is_told_at_each_instant() {
         .unwrap();
     let (x, y, w, h) = target.rect;
     p.clock(1000.);
-    p.bar_event(BOTTOM, 0, x + w / 2.0, y + h / 2.0, 1000.);
+    p.bar_tool(BOTTOM, 0, (x + w / 2.0, y + h / 2.0), 1, 1000.);
     p.reader_bars(1.0).expect("pressed");
     assert_eq!(
         last(&pictures).data(),
@@ -1248,8 +1248,8 @@ fn a_bars_target_ripples_and_is_told_at_each_instant() {
     assert_ne!(last(&pictures).data(), rest.data(), "the wave at rest");
     assert!(!p.needs_animation_frame(), "held at rest, nothing moves");
     // Lifted outside the target: it chooses nothing, and the wave leaves.
-    p.bar_event(BOTTOM, 2, 1.0, 1.0, 1500.);
-    p.bar_event(BOTTOM, 1, 1.0, 1.0, 1500.);
+    p.bar_tool(BOTTOM, 2, (1.0, 1.0), 1, 1500.);
+    p.bar_tool(BOTTOM, 1, (1.0, 1.0), 1, 1500.);
     assert!(p.needs_animation_frame());
     p.clock(1700.);
     p.reader_bars(1.0).expect("leaving");
@@ -1274,7 +1274,7 @@ fn a_bar_measured_again_while_held_lets_its_ripple_go() {
         .unwrap();
     let (x, y, w, h) = target.rect;
     p.clock(1000.);
-    p.bar_event(BOTTOM, 0, x + w / 2.0, y + h / 2.0, 1000.);
+    p.bar_tool(BOTTOM, 0, (x + w / 2.0, y + h / 2.0), 1, 1000.);
     p.reader_bars(1.0).expect("pressed");
     assert!(p.bars.ripple.is_some());
     let turned = Window {
@@ -1284,7 +1284,7 @@ fn a_bar_measured_again_while_held_lets_its_ripple_go() {
     assert_eq!(p.set_window(turned), None);
     p.reader_bars(1.0).expect("measured again");
     assert!(p.bars.ripple.is_none(), "the held target's ripple is gone");
-    p.bar_event(BOTTOM, 1, x + w / 2.0, y + h / 2.0, 1100.);
+    p.bar_tool(BOTTOM, 1, (x + w / 2.0, y + h / 2.0), 1, 1100.);
     p.clock(3000.);
     p.reader_bars(1.0);
     assert!(p.bars.ripple.is_none() && p.bars.pressed.is_none());
@@ -1438,10 +1438,7 @@ fn modal_sheet_header_projects_inside_sheet_and_leaves_page_bar_untouched() {
     let ax = p.reader_access(1.0, true).unwrap();
     assert!(!ax.is_empty());
     // Pointer touch inside the sheet bar's Cancel button closes the sheet without hitting the page bar.
-    let (px, py) = (
-        cancel_box.0 + cancel_box.2 / 2.0 - page[0],
-        cancel_box.1 + cancel_box.3 / 2.0 - page[1],
-    );
+    let (px, py) = centre(cancel_box, page);
     let t = p.host().now();
     assert!(p.pointer_down(px, py, t).unwrap());
     assert!(p.pointer_up(px, py, t + 20.).unwrap());
@@ -1449,5 +1446,46 @@ fn modal_sheet_header_projects_inside_sheet_and_leaves_page_bar_untouched() {
     assert!(
         p.top_sheet().is_none(),
         "sheet header Cancel closed the sheet"
+    );
+}
+
+/// The centre of `rect`, a box in the window, in the page's points.
+fn centre(rect: (f32, f32, f32, f32), page: [f32; 4]) -> (f32, f32) {
+    (
+        rect.0 + rect.2 / 2.0 - page[0],
+        rect.1 + rect.3 / 2.0 - page[1],
+    )
+}
+
+/// A mouse hovering off the sheet header's Cancel while a finger holds it
+/// (Android hears both at once) leaves the finger's press, which the header
+/// took before routing: its lift still closes the sheet. The mouse leaving
+/// meanwhile is remembered, so nothing hovers where it was once the finger
+/// lifts.
+#[test]
+fn a_mouse_hovering_while_a_finger_holds_a_sheet_header_button_leaves_its_press() {
+    let (mut p, _) = barred(SHELF);
+    tap(&mut p, "add-book").unwrap();
+    let open = p.host().now() + 1000.;
+    p.tick(open);
+    let _ = p.frame();
+    let cancel = p
+        .bar_box(id(&p, "add-cancel"))
+        .expect("sheet bar button box");
+    let (x, y) = centre(cancel, p.chrome().frame);
+    let t = p.host().now();
+    p.pointer_hover(PointerKind::Mouse, Some((x, y + 100.)), t)
+        .unwrap();
+    p.set_pointer_kind(PointerKind::Touch);
+    assert!(p.pointer_down(x, y, t + 5.).unwrap());
+    p.pointer_hover(PointerKind::Mouse, Some((x, y + 200.)), t + 10.)
+        .unwrap();
+    p.pointer_hover(PointerKind::Mouse, None, t + 15.).unwrap();
+    assert_eq!(p.hover_point(), None, "the mouse left");
+    assert!(p.pointer_up(x, y, t + 20.).unwrap());
+    p.run_commands(|| Nothing);
+    assert!(
+        p.top_sheet().is_none(),
+        "the finger's Cancel closed the sheet"
     );
 }

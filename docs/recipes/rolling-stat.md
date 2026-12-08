@@ -1,4 +1,4 @@
-# A rolling stat that pauses for accessibility
+# Recipe: a rolling stat that pauses for accessibility
 
 Gate the timer itself so the stat stays still while a screen reader may be on,
 at large text sizes, under reduced motion, or under the person's gentler-motion

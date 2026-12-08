@@ -46,9 +46,10 @@
   }
   // Native fetches copy the extracted body into the request while
   // admitting its metadata. The web's string door carries base64.
-  function sendRequest(host, ticket, wire, bytes) {
+  // `blob`: a page Blob body, which the page reads (js/src/fetch.js `pageBlob`).
+  function sendRequest(host, ticket, wire, bytes, blob) {
     if (door && bytes) door(11, ticket + " " + wire, slot(viewSlots[0], bytes));
-    else return host(1, String(ticket), wire);
+    else return host(1, String(ticket), wire, blob);
   }
   // A string's UTF-8 bytes as TextEncoder makes them: a pair is 4, a lone
   // surrogate its replacement character's 3.

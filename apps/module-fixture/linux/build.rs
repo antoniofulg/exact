@@ -44,20 +44,20 @@ fn main() {
     // included here with the typed key of the words the build's platform
     // handles (an Android build of this crate, LLP 1107, takes `android`'s).
     // The entry names only their type; the host makes the value.
-    let (hatches, run) = contract::native::rust_hatch_entry(&app_dir, &manifest, &target)
-        .unwrap_or_else(|e| panic!("hatches: {e}"));
+    let (hatches, run) =
+        contract::native::rust_hatch_entry(&app_dir, &manifest, &target, host, &compat.inputs)
+            .unwrap_or_else(|e| panic!("hatches: {e}"));
     std::fs::write(
         out_dir.join("entry.rs"),
-        format!(
-            "{}\n{hatches}fn main() {{ std::process::exit({host}::{run}); }}\n",
-            contract::rust_entry(
-                "module_fixture_data::Fixture",
-                "module_fixture_data::Fixture",
-                compat.inputs["rustMode"].as_str().unwrap(),
-                &compat.inputs,
-            )
-            .unwrap()
-        ),
+        contract::linux_entry(
+            "module_fixture_data::Fixture",
+            "module_fixture_data::Fixture",
+            &compat.inputs,
+            host,
+            &hatches,
+            &run,
+        )
+        .unwrap_or_else(|e| panic!("entry: {e}")),
     )
     .unwrap();
 }

@@ -213,7 +213,7 @@ final class ListRowsIOSTests: XCTestCase {
         ]))
         let syncs = p.navigationHost.syncCalls, builds = p.listRowDependencyBuilds
         // Supply the projection's resolved name without a UIKit scene.
-        p.listRowDependencies = ListRowDependencies(p, scrolls: ["content-3"])
+        p.listRowDependencies = ListRowDependencies(p, routeTargets: ["content-3"])
         var rows: [[String: Any]] = [["view": 10, "root": 10, "epoch": 1, "index": 0, "size": 40, "measured": true]]
         var wrappers = [10], previousRoot = 10
         // The benchmark's first fill: ten creates, five child lists, four

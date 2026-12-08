@@ -32,7 +32,16 @@ fn render_one(
         props,
         configuration,
     };
-    let json = render(entry, || (), Path::new("/nonexistent"), &[size], NOW, 1.0).unwrap();
+    let json = render(
+        entry,
+        || (),
+        Path::new("/nonexistent"),
+        &[size],
+        NOW,
+        1.0,
+        None,
+    )
+    .unwrap();
     let mut all: Value = serde_json::from_str(&json).unwrap();
     assert_eq!(all["sizes"][0]["width"], size.0 as f64);
     all["sizes"][0]["root"].take()
@@ -238,6 +247,7 @@ fn caltrain_refresh_returns_a_timeline_within_its_budget() {
         None,
         NOW,
         Instant::now() + Duration::from_secs(5),
+        None,
     )
     .unwrap();
     let timeline: Value = serde_json::from_str(&json).unwrap();
@@ -261,6 +271,14 @@ fn an_expired_deadline_refuses_before_booting() {
         props: None,
         configuration: None,
     };
-    let err = timeline(entry, caltrain_data::Caltrain, None, 0.0, Instant::now()).unwrap_err();
+    let err = timeline(
+        entry,
+        caltrain_data::Caltrain,
+        None,
+        0.0,
+        Instant::now(),
+        None,
+    )
+    .unwrap_err();
     assert!(err.contains("timed out"), "{err}");
 }

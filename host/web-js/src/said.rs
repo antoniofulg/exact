@@ -11,15 +11,19 @@ use std::fmt::Write as _;
 
 pub(crate) fn deferred_prop_refusal(error: &BridgeError) -> bool {
     crate::svg_lengths::refused(error)
-        || matches!(error, BridgeError::PropKind { prop, .. } if prop.aria_set_number().is_some())
+        || matches!(error, BridgeError::PropKind { prop, .. } if prop.aria_number().is_some())
 }
 
-pub(super) fn plan_set_positions(plan: &Plan) -> Vec<(PropId, Option<String>)> {
-    let bs = &plan.bindings;
-    [PropId::AccessibilityPosInSet, PropId::AccessibilitySetSize]
+/// The ARIA positions and counts a plan binds anywhere, by name.
+pub(super) fn plan_aria_numbers(plan: &Plan) -> Vec<(PropId, Option<String>)> {
+    let bound = plan.bindings.iter().filter(|b| b.kind == Prop);
+    let props: std::collections::BTreeSet<_> = bound
+        .filter_map(|b| PropId::from_wire(b.id))
+        .filter(|p| p.aria_number().is_some())
+        .collect();
+    props
         .into_iter()
-        .filter(|&p| bs.iter().any(|b| b.kind == Prop && b.id == p as u16))
-        .filter_map(|p| Some((p, Some(p.aria_set_number()?.0.into()))))
+        .map(|p| (p, p.aria_number().map(|(name, _)| name.into())))
         .collect()
 }
 
@@ -44,7 +48,7 @@ impl Em<'_> {
 
     pub(super) fn set_number_guard(&mut self, b: &BindingsRow, f: String) -> String {
         let prop = (b.kind == Prop).then_some(b.id).and_then(PropId::from_wire);
-        let Some((name, min)) = prop.and_then(PropId::aria_set_number) else {
+        let Some((name, min)) = prop.and_then(PropId::aria_number) else {
             return f;
         };
         let (say, max) = (self.uses.rt("say"), i32::MAX);

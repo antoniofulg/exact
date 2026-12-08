@@ -211,9 +211,10 @@ impl Collection {
         self.align_end = next;
         true
     }
-    /// Leading safe-end underflow slack, kept outside [`SizeIndex`] so scroll
-    /// extent, anchoring, end-follow and edge detection stay loop-free.
-    pub(super) fn underflow_slack(&self) -> f64 {
+    /// Leading safe-end underflow slack in the last report's port changed by
+    /// `moved`, kept outside [`SizeIndex`] so scroll extent, anchoring,
+    /// end-follow and edge detection stay loop-free.
+    pub(super) fn underflow_slack(&self, moved: f64) -> f64 {
         if !self.align_end
             || self.axis != ListAxis::Vertical
             || (self.index.len() == 0 && self.fixed.is_none())
@@ -223,7 +224,7 @@ impl Collection {
         let Some(g) = &self.geometry else {
             return 0.0;
         };
-        let inner = g.port_main - g.padding[0] - g.padding[1];
+        let inner = g.port_main + moved - g.padding[0] - g.padding[1];
         let slack = (inner - self.index.total_height()).max(0.0);
         if slack > 0.01 {
             slack
@@ -231,27 +232,56 @@ impl Collection {
             0.0
         }
     }
+    /// Reconcile `self.slack_spacer` with [`Self::underflow_slack`]`(moved)`,
+    /// and, with `emit_parent`, the list's children with a spacer that came or
+    /// went. Whether anything changed.
+    pub(super) fn sync_slack_spacer(
+        &mut self,
+        u: &mut Update<'_>,
+        moved: f64,
+        emit_parent: bool,
+    ) -> Result<bool, InstanceError> {
+        let slack = spacer_extent(self.underflow_slack(moved))?;
+        match self.slack_spacer {
+            None if slack == 0.0 => return Ok(false),
+            Some((_, old)) if slack > 0.0 && (old - slack).abs() <= 0.01 => return Ok(false),
+            Some((view, _)) if slack > 0.0 => {
+                style(u, view, &[(main_size(self.axis), Value::Number(slack))])?;
+                self.slack_spacer = Some((view, slack));
+                return Ok(true);
+            }
+            Some((view, _)) => {
+                u.ops.push(Op::DestroyView { id: view });
+                self.slack_spacer = None;
+                if emit_parent {
+                    debug_assert_eq!(self.children.first(), Some(&view), "the spacer leads");
+                    self.children.remove(0);
+                }
+            }
+            None => {
+                let view =
+                    spacer_with(u, self.axis, slack, exact_kernel::rows::LIST_SLACK_DATASET)?;
+                self.slack_spacer = Some((view, slack));
+                if emit_parent {
+                    self.children.insert(0, view);
+                }
+            }
+        }
+        if emit_parent {
+            u.ops.push(Op::SetChildren {
+                id: self.view,
+                children: self.children.clone(),
+            });
+        }
+        Ok(true)
+    }
+
     pub(super) fn emit_children(&mut self, u: &mut Update<'_>) -> Result<(), InstanceError> {
         self.sync_undisplayed(u)?;
         self.fixed_accessibility(u);
         let mut children = Vec::with_capacity(self.mounted.len() + 5);
-        let slack = spacer_extent(self.underflow_slack())?;
-        if slack > 0.0 {
-            if let Some((view, old)) = &mut self.slack_spacer {
-                if (*old - slack).abs() > 0.01 {
-                    style(u, *view, &[(main_size(self.axis), Value::Number(slack))])?;
-                    *old = slack;
-                }
-                children.push(*view);
-            } else {
-                let view =
-                    spacer_with(u, self.axis, slack, exact_kernel::rows::LIST_SLACK_DATASET)?;
-                self.slack_spacer = Some((view, slack));
-                children.push(view);
-            }
-        } else if let Some((view, _)) = self.slack_spacer.take() {
-            u.ops.push(Op::DestroyView { id: view });
-        }
+        self.sync_slack_spacer(u, 0.0, false)?;
+        children.extend(self.slack_spacer.map(|(v, _)| v));
         if let Some(fixed) = &self.fixed {
             children.extend_from_slice(&fixed.roots[0]);
         }

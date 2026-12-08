@@ -487,3 +487,41 @@ ${Array.from({ length: 256 }, (_, i) => `      text t("key${i}")`).join('\n')}
     } finally { holdEntry?.resolve(); await context.close(); }
   } finally { site.stop(true); rmSync(fixture, { recursive: true, force: true }); }
 }, 180000);
+
+// A launch `answer source` is decoded by the source types agent-names.js brings (faults.js `takeSourceAnswer`). A
+// page with language files raced that import against its language deadline, so where the import came late the first
+// render took the record undecoded, and the resource refused it as outside its shape.
+engineTest.chromium('under the agent a page past its language deadline waits for the source types to take a launch answer', async () => {
+  const padding = createHash('shake256', {outputLength: 6000}).update('padding').digest('hex');
+  const files = {
+    ...Object.fromEntries(['en', 'de'].map(tag => [`strings/${tag}.json`, JSON.stringify({hello: tag, padding})])),
+    'app.ts': "export const appId = 'test.language';\nexport const grants = '';\nexport async function answer() { return { name: 'source', count: 0 }; }\n",
+  };
+  // A client route, so no build-time answer stands in for the fixture.
+  const source = SOURCE.replace('render=build', 'render=client').replace('component App\n', 'shape Profile\n  name: string\n  count: number\n\ncomponent App\n  resource profile = profile() as shape Profile else empty()\n') +
+    '      text t("padding")\n      text `${profile.name} ${profile.count}` testId="profile"\n';
+  await renderedPages(source, files, {}, async dist => {
+    const asked = Promise.withResolvers(), release = Promise.withResolvers();
+    const server = Bun.serve({hostname: '127.0.0.1', port: 0, async fetch(request) {
+      const file = new URL(request.url).pathname.slice(1) || 'index.html';
+      if (file.startsWith('agent-names')) { asked.resolve(); await release.promise; }
+      return new Response(Bun.file(resolve(dist, file)));
+    }});
+    const browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage();
+      const spec = ['profile', '-', '-', 0, 1, JSON.stringify({source: true, answer: {name: 'Ada', count: 2}}), 0].join('\t');
+      await page.addInitScript(spec => {
+        globalThis.__exactLaunchFaults = spec;
+        globalThis.exact = {get languageDeadline() { return 0; }, set languageDeadline(at) {}};
+      }, spec);
+      await page.goto(server.url.href + '?agent=1&failFetch=1', {waitUntil: 'commit'});
+      await asked.promise;
+      const early = await page.waitForFunction(() => globalThis.exact?.views, null, {timeout: 1000}).then(() => true, () => false);
+      release.resolve();
+      await page.waitForFunction(() => globalThis.exact?.views);
+      await page.waitForFunction(() => document.querySelector('[data-testid=profile]')?.textContent === 'Ada 2', null, {timeout: 5000}).catch(() => {});
+      expect({early, shown: await page.getByTestId('profile').textContent()}).toEqual({early: false, shown: 'Ada 2'});
+    } finally { release.resolve(); await browser.close(); server.stop(true); }
+  });
+}, 60000);

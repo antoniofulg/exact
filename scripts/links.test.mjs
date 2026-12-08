@@ -6,7 +6,8 @@ import assert from 'node:assert/strict';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { androidLinkFilters, androidLinkNotes, appleLinkDomains, claimedOrigin, defaultScope, linkClaims, processedId } from './links.mjs';
+import { androidLinkFilters, androidLinkNotes, appleLinkDomains, claimedOrigin, defaultScope, linkClaims, processedId, webAuthCallback } from './links.mjs';
+const webAuthCallbackOf = (url, manifest) => webAuthCallback(new URL(url), manifest);
 import { appleAssociation, androidStatements, elsewhereFiles, writeLinkFiles } from '../host/web/association.mjs';
 
 const CERT = Array(32).fill('AB').join(':');
@@ -14,6 +15,55 @@ const CERT = Array(32).fill('AB').join(':');
 const notes = { name: 'Notes', app: { id: 'com.example.notes', name: 'Notes', origin: 'https://notes.example' }, start_url: '/notes/', scope: '/notes/',
   handle_links: 'preferred', scope_extensions: [{ type: 'origin', origin: 'https://share.example' }], host: { ios: { team: 'TEAM' }, android: { certificates: [CERT] } } };
 const appOf = (manifest) => ({ manifest, id: manifest.app.id, origin: manifest.app.origin ?? null });
+
+// The app's host.web.authCallback is the web popup's return: association files for it let an installed app claim it.
+test("the app's configured web callback publishes no association, as Exact's own does not", () => {
+  const app = appOf({ ...notes, handle_links: 'auto', scope_extensions: [], host: { ...notes.host, web: { authCallback: '/oauth/callback' } } });
+  const options = { callbacks: ['https://notes.example/oauth/callback'] };
+  assert.equal(appleAssociation(app, options), null);
+  assert.deepEqual(androidStatements(app, options), []);
+  assert.deepEqual(elsewhereFiles(app, options), []);
+  const old = { ...app.manifest, host: { ...app.manifest.host, android: { minimumOS: '11' } } };
+  assert.deepEqual(androidLinkNotes(old, [{ host: 'other.example', exclude: [], claimed: [] }], options), []);
+  const root = mkdtempSync(resolve(tmpdir(), 'exact-auth-links-'));
+  try {
+    assert.deepEqual(writeLinkFiles(root, app, options), []);
+    assert.equal(existsSync(resolve(root, '.well-known')), false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// A raw applinks: entry claims the whole origin: its AASA claimed the moved callback page for the installed app.
+test("a raw applinks domain leaves the app's configured web callback to the browser", () => {
+  const app = appOf({ ...notes, handle_links: 'auto', scope_extensions: [], host: { ...notes.host, ios: { team: 'TEAM', associatedDomains: ['applinks:notes.example'] }, web: { authCallback: '/oauth/callback' } } });
+  const components = appleAssociation(app).applinks.details[0].components;
+  assert.deepEqual(components.filter((c) => c.exclude).map((c) => c['/']), ['/.exact/*', '/oauth/callback', '/oauth/callback.js']);
+  assert.equal(webAuthCallbackOf('https://notes.example/%E0%A4%A', app.manifest), false, 'a malformed escape is no page and throws nothing');
+});
+
+// Derived sign-in (auth.google, auth.apple) grants no auth.callback: the AASA and the App Links claimed the moved page.
+test("handle_links and raw App Links leave the app's configured web callback to the browser without a grant", () => {
+  const web = { ...notes.host, web: { authCallback: '/oauth/callback' } }, own = ['/.exact/', '/oauth/callback', '/oauth/callback.js'];
+  const claimed = appOf({ ...notes, scope: '/', start_url: '/', scope_extensions: [], host: web });
+  assert.deepEqual(appleAssociation(claimed).applinks.details[0].components.filter((c) => c.exclude).map((c) => c['/']), ['/.exact/*', '/oauth/callback', '/oauth/callback.js']);
+  assert.deepEqual(androidLinkFilters({ ...claimed.manifest, host: { ...web, android: { minimumOS: '15' } } }).map((f) => f.exclude), [own]);
+  const raw = { ...notes, handle_links: 'auto', scope_extensions: [], host: { ...web, android: { minimumOS: '15', appLinks: [{ host: 'notes.example', pathPrefixes: ['/'] }] } } };
+  assert.deepEqual(androidLinkFilters(raw).map((f) => f.exclude), [own]);
+});
+
+// A grant spelt with :443 is the origin's: matched by its text, it was left out of the claim's exclusions.
+test('a callback grant written with the default port is excluded from its origin\'s claim', () => {
+  const claims = linkClaims({ ...notes, scope: '/', start_url: '/' }, ['https://share.example:443/cb', 'https://notes.example:443/cb']);
+  assert.deepEqual(claims.map((c) => c.exclude), [['/.exact/', '/cb'], ['/cb']]);
+});
+
+// links.mjs refused a schema-valid app.origin with a port, where bake/src/compat.rs keeps it, and the two disagreed.
+test("the web popup's return is matched on the parsed origin and path, a port and dot segments included", () => {
+  const moved = (origin) => ({ app: { origin }, host: { web: { authCallback: '/oauth/callback' } } });
+  assert.equal(webAuthCallbackOf('https://app.example:443/oauth/callback', moved('https://app.example')), true);
+  assert.equal(webAuthCallbackOf('https://app.example/x/../oauth/callback', moved('https://app.example')), true);
+  assert.equal(webAuthCallbackOf('https://app.example:8443/oauth/callback', moved('https://app.example:8443')), true);
+  assert.equal(webAuthCallbackOf('https://app.example/oauth/callback', moved('https://app.example:8443')), false);
+});
 
 test('https auth callbacks publish credentials and verified returns without claiming navigation', () => {
   const app = appOf({ ...notes, handle_links: 'auto', scope_extensions: [] });

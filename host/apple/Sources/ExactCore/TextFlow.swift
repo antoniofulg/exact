@@ -181,7 +181,7 @@ extension TextEngine {
     /// Explicit CSS line boxes permit fallback ink to overflow without growing.
     package func lineBox(_ spec: Spec, line: CTLine) -> TextLineBox {
         let strut = spec.strut ?? spec.runs.first
-        func extents(_ run: Run) -> TextLineBox { TextLineBox(font(run) as CTFont, height: run.lineHeight, scale: lineScale) }
+        func extents(_ run: Run) -> TextLineBox { TextLineBox(font(run) as CTFont, height: run.lineHeight, scale: lineScale, baselineOffset: run.baselineOffset) }
         return TextLineBox.paragraph(line, strut: strut.map(extents) ?? TextLineBox(), scale: lineScale) { range in
             var offset = 0
             return spec.runs.compactMap { run in

@@ -1,4 +1,44 @@
+use super::{gpu_card, production};
+use serde_json::Value;
 use std::path::PathBuf;
+
+pub(super) fn verify_module(
+    path: &std::path::Path,
+    compat: &Value,
+    artifact: &str,
+) -> Result<(), String> {
+    let card = gpu_card(compat, artifact);
+    let refuse = |reason: &str| format!("GPU module {}: {reason}", path.display());
+    if !card.is_object() {
+        return Err(refuse("missing baked identity"));
+    }
+    for (key, expected) in [("app", &compat["inputs"]["app"]), ("cohort", &compat["id"])] {
+        if !expected.is_string() || &card[key] != expected {
+            return Err(refuse(&format!("{key} identity mismatch")));
+        }
+    }
+    let receipt;
+    let development =
+        card["receipt"] == true && card["trust"] == "development" && !production(compat);
+    let identity = if development {
+        let bytes = std::fs::read(format!("{}.proof.json", path.display()))
+            .map_err(|e| refuse(&format!("completed GPU receipt: {e}")))?;
+        receipt = serde_json::from_slice::<Value>(&bytes).map_err(|e| refuse(&e.to_string()))?;
+        if !receipt["inputs"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(refuse("invalid GPU receipt inputs"));
+        }
+        &receipt["artifact"]
+    } else {
+        &card["sha256"]
+    };
+    if identity.as_str() != Some(file(path, !development).map_err(|e| refuse(&e))?.as_str()) {
+        return Err(refuse("digest mismatch"));
+    }
+    Ok(())
+}
 
 /// The raw or signature-normalized digest of `path`, cached separately while the
 /// file stays the same one (inode, length, modification time): the host
@@ -205,11 +245,11 @@ mod tests {
             "embedded":{"gpu":{"app":"app", "cohort":"cohort",
             "trust":"production", "sha256":bytes_digest(&expected, false)}}});
         std::fs::write(&path, &original).unwrap();
-        super::super::verify_module(&path, &compat, "").unwrap();
+        super::verify_module(&path, &compat, "").unwrap();
         std::fs::write(&path, signed(b"longer recipient signature", 1)).unwrap();
-        super::super::verify_module(&path, &compat, "").unwrap();
+        super::verify_module(&path, &compat, "").unwrap();
         std::fs::write(&path, signed(b"ad-hoc", 2)).unwrap();
-        assert!(super::super::verify_module(&path, &compat, "")
+        assert!(super::verify_module(&path, &compat, "")
             .unwrap_err()
             .contains("digest mismatch"));
 
@@ -221,9 +261,9 @@ mod tests {
             json!({"inputs":"0".repeat(64), "artifact":bytes_digest(&original, false)}).to_string(),
         )
         .unwrap();
-        super::super::verify_module(&path, &compat, "").unwrap();
+        super::verify_module(&path, &compat, "").unwrap();
         std::fs::write(&path, signed(b"longer recipient signature", 1)).unwrap();
-        assert!(super::super::verify_module(&path, &compat, "")
+        assert!(super::verify_module(&path, &compat, "")
             .unwrap_err()
             .contains("digest mismatch"));
         std::fs::remove_dir_all(dir).unwrap();

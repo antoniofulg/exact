@@ -41,6 +41,9 @@ impl<D: DataSource> Host<D> {
             }
             self.svg.renewed(id);
             self.end_flight_of(id);
+            if let Some(renewed) = &self.renewed_measures {
+                renewed.borrow_mut().insert(id);
+            }
             if !self.mirror.contains_key(&id) {
                 continue;
             }
@@ -58,6 +61,14 @@ impl<D: DataSource> Host<D> {
     pub(super) fn repaint_renewed(&mut self, views: &[ViewId], batch: &mut Batch) {
         for view in views {
             self.present_colors(*view, batch, true);
+        }
+    }
+
+    /// Drop any unconsumed renewal marks once this commit's layout ends so a
+    /// later in-place edit on the same view is never mistaken for a rebind.
+    pub(super) fn clear_renewed_measures(&self) {
+        if let Some(renewed) = &self.renewed_measures {
+            renewed.borrow_mut().clear();
         }
     }
 }

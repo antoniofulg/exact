@@ -67,6 +67,10 @@ function restore(style, [name, value, priority]) {
 const composing = new WeakSet();
 addEventListener('compositionstart', e => composing.add(e.target), true);
 addEventListener('compositionend', e => composing.delete(e.target), true);
+// A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+// (Chromium), which hears its composing edits and no start: the field it left composes no more.
+addEventListener('input', e => { if (e.isComposing) composing.add(e.target); }, true);
+addEventListener('blur', e => composing.delete(e.target), true);
 
 function createGeometry(root) {
   for (const a of root.querySelectorAll('*')) if (a.scrollTop || a.scrollLeft) scrolled.add(a);

@@ -29,8 +29,9 @@ impl Source {
             .unwrap_or_else(|error| panic!("{error}"))
     }
 
-    pub fn entry(self, inputs: &serde_json::Value) -> Result<String, String> {
-        let (source, constructor) = match self {
+    #[allow(dead_code)]
+    pub fn type_and_constructor(self) -> (&'static str, &'static str) {
+        match self {
             Self::Reuse => (
                 "messages_stress_data::ReusableMessagesStress",
                 "messages_stress_data::ReusableMessagesStress::default()",
@@ -39,7 +40,12 @@ impl Source {
                 "messages_stress_data::MessagesStress",
                 "messages_stress_data::MessagesStress",
             ),
-        };
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn entry(self, inputs: &serde_json::Value) -> Result<String, String> {
+        let (source, constructor) = self.type_and_constructor();
         contract::rust_entry(
             source,
             constructor,

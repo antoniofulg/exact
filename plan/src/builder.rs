@@ -1055,6 +1055,15 @@ impl PlanBuilder {
         id
     }
 
+    /// A gated or keyed one-shot timer whose delay is evaluated at arming time (LLP 1092 D8).
+    pub fn computed_after(&mut self, action: ActionsId, delay: Code) -> TimersId {
+        let id = self.timer_row(0, action, true, false);
+        let row = &mut self.plan.timers[id.0 as usize];
+        row.computed_delay = true;
+        row.delay = delay;
+        id
+    }
+
     fn timer_row(
         &mut self,
         interval_ms: u32,
@@ -1080,6 +1089,8 @@ impl PlanBuilder {
             gate: always,
             keyed: false,
             key: always,
+            computed_delay: false,
+            delay: always,
         });
         TimersId(self.plan.timers.len() as u32 - 1)
     }

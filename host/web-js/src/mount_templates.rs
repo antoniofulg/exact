@@ -4,6 +4,24 @@ use crate::code::{self, Scope};
 use std::fmt::Write as _;
 
 impl Em<'_> {
+    pub(super) fn control_site(&mut self, scope: &Scope, i: u32, elem: &str) {
+        if scope.frames.iter().any(|f| f.item.is_some())
+            && exact_runner::rows::replay_control(
+                self.plan,
+                &self.plan.node(exact_plan::NodesId(i)),
+            )
+            && self
+                .plan
+                .routes
+                .iter()
+                .any(|r| r.notfound || r.render != exact_plan::RenderPolicy::Client)
+        {
+            let record = self.uses.rt("controlSite");
+            let site = self.site_number(scope, i);
+            let _ = write!(self.out, "{record}({elem},{site});");
+        }
+    }
+
     pub(super) fn mount_node(
         &mut self,
         node: u32,

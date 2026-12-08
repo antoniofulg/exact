@@ -290,7 +290,7 @@ mod tests {
     /// (`semantics/Apps/Proofs/ComputedDelay.lean`).
     #[test]
     fn a_child_action_shadows_a_fn_of_its_name_unless_a_binder_does() {
-        let src = |derive: &str| {
+        let src = |delay: &str| {
             format!(
                 "\
 fn hit(x: number): number = x * 2
@@ -303,9 +303,10 @@ component Child
   state n = 0
   action hit
     n = n + 1
-  derive d = {derive}
+  task t when n >= 0
+    after({delay}, hit)
   view
-    text `${{d}}`
+    text `${{n}}`
 "
             )
         };
@@ -315,7 +316,7 @@ component Child
             lean_components(&free, "free"),
         ] {
             let err = refused.expect_err("`hit(ms)` calls the child's action");
-            assert_eq!(err.id, "type-arity", "{err:?}");
+            assert_eq!(err.id, "type-task-delay", "{err:?}");
         }
         let bound = src("match some(1) { case some(hit) => hit(ms), case none => 0 }");
         let flat = crate::lean::lean(&bound, "bound").expect("flat");
@@ -323,11 +324,23 @@ component Child
             flat.contains(r#"(.call "hit" [(.num 0x4039000000000000)])"#),
             "{flat}"
         );
+        assert!(flat.contains("computedDelay := true"), "{flat}");
         let components = lean_components(&bound, "bound").expect("components");
         assert!(
             components.contains(r#"(.call "hit" [(.var "ms")])"#),
             "{components}"
         );
+        assert!(components.contains("computedDelay := true"), "{components}");
+        let plan = crate::compile(&bound).expect("compile");
+        let runner = exact_runner::Runner::boot(
+            plan,
+            (),
+            exact_kernel::Kernel::with_monospace(),
+            Default::default(),
+            "/",
+        )
+        .expect("boot");
+        assert_eq!(runner.timer_due_ms(), Some(50.0));
     }
 
     /// Strings tables in `en` and `de`, each holding `rows`.

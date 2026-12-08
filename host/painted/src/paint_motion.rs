@@ -358,6 +358,11 @@ impl<D: DataSource> Host<D> {
         self.restated_motion = false;
         // Holds and commits both reconcile reader tracks before publishing.
         let epoch = self.lowered_epoch;
+        // A transition that kept held nodes from a reader layer has ended:
+        // before the frame, so that it presents the nodes that move.
+        if (self.awaited.iter()).any(|&(node, p)| !self.engine.is_active(node, p)) {
+            self.relower(std::iter::empty());
+        }
         self.play_transitions();
         let mut presented_changed = false;
         for p in self.engine.frame() {
@@ -405,11 +410,6 @@ impl<D: DataSource> Host<D> {
                 }
                 Property::Scale => {
                     entry.scale = (p.value.x as f32, p.value.y as f32);
-                    if entry.scale == (1., 1.) {
-                        self.scaled_presented.remove(&view);
-                    } else {
-                        self.scaled_presented.insert(view);
-                    }
                 }
                 Property::Rotate => {
                     entry.rotate = p.value.x as f32;
@@ -419,6 +419,20 @@ impl<D: DataSource> Host<D> {
                 }
                 Property::Opacity => entry.opacity = p.value.x as f32,
                 _ => unreachable!("height is projected through layout; paint and SVG are above"),
+            }
+            if matches!(
+                p.property,
+                Property::Translate | Property::Scale | Property::Rotate
+            ) {
+                if entry.scale == (1., 1.)
+                    && entry.translate == (0., 0.)
+                    && entry.translate_percent == (0., 0.)
+                    && entry.rotate == 0.
+                {
+                    self.transformed_presented.remove(&view);
+                } else {
+                    self.transformed_presented.insert(view);
+                }
             }
         }
         let landed = self.land_flights();

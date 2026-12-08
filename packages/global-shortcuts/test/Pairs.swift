@@ -18,14 +18,15 @@ private extension HotKeys {
                     let registry = HotKeys()
                     var received: [String] = []
                     let context = ExactPackageContext(agent: false, session: "pairs", changed: { _ in }, log: { _ in }, now: { 0 },
-                        emit: { name, args, _ in
+                        emit: { name, args, registration in
                             let detail = args.last as? [String: String] ?? [:]
-                            received.append("\(name) \(args.first as? String ?? "") \(detail["id"] ?? "") \(detail["keys"] ?? "")")
+                            let number = registration.map { "\($0)" } ?? "none"
+                            received.append("\(name) \(args.first as? String ?? "") \(detail["id"] ?? "") \(detail["keys"] ?? "") #\(number)")
                         })
                     let module = GlobalShortcutsModule(context: context)
                     let chord = Chord(number: 1)
                     registry.chords[keys] = chord
-                    registry.add(chord, id: "palette", by: module)
+                    registry.add(chord, id: "palette", registration: 7, by: module)
                     var expected: [String] = []
                     var previousPresses = 0
                     var held = false
@@ -38,10 +39,10 @@ private extension HotKeys {
                         registry.flags(event)
                         let bothDown = flags.contains(both)
                         if !bothDown || code == left || code == right {
-                            if held { expected.append("globalshortcutup palette palette \(keys)") }
+                            if held { expected.append("globalshortcutup palette palette \(keys) #7") }
                             held = bothDown
                         }
-                        if presses > previousPresses { expected.append("globalshortcut palette palette \(keys)") }
+                        if presses > previousPresses { expected.append("globalshortcut palette palette \(keys) #7") }
                         previousPresses = presses
                         if received != expected {
                             failures.append("\(keys), first=\(first), \(name), event \(index): expected \(expected), got \(received)")
@@ -80,11 +81,11 @@ private extension HotKeys {
             let registry = HotKeys(), chord = Chord(number: 1)
             var events: [String] = []
             let reader = GlobalShortcutsModule(context: ExactPackageContext(agent: false, session: "side",
-                changed: { _ in }, log: { _ in }, now: { 0 }, emit: { name, args, _ in
-                    events.append("\(name) \(args[0])")
+                changed: { _ in }, log: { _ in }, now: { 0 }, emit: { name, args, registration in
+                    events.append("\(name) \(args[0]) #\(registration.map { "\($0)" } ?? "none")")
                 }))
             registry.chords[side] = chord
-            registry.add(chord, id: "fade", by: reader)
+            registry.add(chord, id: "fade", registration: 11, by: reader)
             func flags(_ code: UInt16, _ mask: UInt, _ time: Double) {
                 let event = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: .init(rawValue: mask),
                     timestamp: time, windowNumber: 0, context: nil, characters: "", charactersIgnoringModifiers: "",
@@ -98,7 +99,7 @@ private extension HotKeys {
             flags(left, leftMask | rightMask, 3)
             flags(left, rightMask, 4)
             flags(right, 0, 5)
-            if events != ["globalshortcut fade", "globalshortcutup fade"] {
+            if events != ["globalshortcut fade #11", "globalshortcutup fade #11"] {
                 failures.append("\(side) edges: \(events)")
             }
             flags(right, rightMask, 6)
@@ -106,7 +107,8 @@ private extension HotKeys {
             flags(right, rightMask, 7)
             registry.release(side, id: "fade", by: reader)
             flags(right, 0, 8)
-            if events != Array(repeating: ["globalshortcut fade", "globalshortcutup fade"], count: 3).flatMap({ $0 }) {
+            // The withdrawal's release names the press's registration too.
+            if events != Array(repeating: ["globalshortcut fade #11", "globalshortcutup fade #11"], count: 3).flatMap({ $0 }) {
                 failures.append("\(side) withdrawal: \(events)")
             }
         }
@@ -114,22 +116,26 @@ private extension HotKeys {
         var events: [String] = []
         func reader(_ session: String) -> GlobalShortcutsModule {
             GlobalShortcutsModule(context: ExactPackageContext(agent: false, session: session, changed: { _ in },
-                log: { _ in }, now: { 0 }, emit: { name, args, _ in events.append("\(session) \(name) \(args[0])") }))
+                log: { _ in }, now: { 0 }, emit: { name, args, registration in
+                    events.append("\(session) \(name) \(args[0]) #\(registration.map { "\($0)" } ?? "none")")
+                }))
         }
         let a = reader("a"), b = reader("b")
         let chord = Chord(number: 1), keys = "Meta+Meta"
         registry.chords[keys] = chord
-        registry.add(chord, id: "fade", by: a)
-        registry.add(chord, id: "show", by: b)
+        registry.add(chord, id: "fade", registration: 3, by: a)
+        registry.add(chord, id: "show", registration: 4, by: b)
         registry.press(keys, chord)
         chord.readers.reverse()
         registry.lift(keys, chord)
         registry.press(keys, chord)
         registry.release(keys, id: "show", by: b)
-        registry.add(chord, id: "show", by: b)
+        registry.add(chord, id: "show", registration: 5, by: b)
         registry.lift(keys, chord)
-        if events != ["a globalshortcut fade", "a globalshortcutup fade", "b globalshortcut show", "b globalshortcutup show"] {
-            failures.append("a lift follows its original reader: \(events)")
+        let expected = ["a globalshortcut fade #3", "a globalshortcutup fade #3", "b globalshortcut show #4",
+                        "b globalshortcutup show #4"]
+        if events != expected {
+            failures.append("edges follow their reader and its registration: \(events)")
         }
         return failures
     }

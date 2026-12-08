@@ -18,7 +18,7 @@ use std::collections::{BTreeSet, HashMap};
 pub const BOUND: u32 = 8;
 
 /// What the runner keeps of the geometry facts.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct Facts {
     /// The `generation` each geometry resource was last answered at, by its index: what an
     /// answer now is compared at, so a later layout that changed nothing it reads is no change
@@ -32,10 +32,12 @@ pub(super) struct Facts {
     /// The commits the current chain made.
     chain: u32,
     /// Whether the last delivery committed, so the layout the next one reads is that commit's
-    /// and continues the chain. A delivery that commits nothing ends the chain, and so does one
-    /// that finds no layout since the last, as after a commit the host did not lay out because
-    /// it moved no node.
+    /// and continues the chain. A delivery that commits nothing ends the chain, and so does an
+    /// independent external commit or a layout-less refresh after a delivery.
     committed: bool,
+    /// Normalized answers delivered in the current chain or budget window, used to name repeating
+    /// cycles in `geometry-feedback` (LLP 1123 D6).
+    history: Vec<Vec<(usize, Value)>>,
     /// Whether this chain's `geometry-feedback` was said.
     said: bool,
     /// The layouts a page that lays out has reported ([`Runner::refresh_geometry`]), which the
@@ -85,15 +87,92 @@ pub(super) struct Facts {
     /// The freshness when the commit being made began: what it owed, to compare its own
     /// with, and what a refusal puts back.
     before: Option<Before>,
+    /// What a host holds while it puts its facts back, which the next commit settles from
+    /// (`Runner::hold_measured`).
+    pub(super) hold: Option<super::measured::Hold>,
+}
+
+/// One row's record in the delivery, which a host putting its facts back restores with the row
+/// (`Runner::measured`).
+#[derive(Clone)]
+pub(super) struct RowFacts {
+    fresh: Option<Fresh>,
+    answered: Option<u64>,
 }
 
 impl Facts {
     pub(super) fn is_delivering(&self) -> bool {
         self.delivering.is_some()
     }
+
+    pub(super) fn list_latched(&self, i: usize) -> bool {
+        self.marked && self.latched_lists.contains(&i)
+    }
+
+    /// Row `i`'s record.
+    pub(super) fn row(&self, i: usize) -> RowFacts {
+        RowFacts {
+            fresh: self.fresh.get(&i).cloned(),
+            answered: self.answered.get(&i).copied(),
+        }
+    }
+
+    /// The geometry lists latched, non-current until a delivery restores them.
+    pub(super) fn latched(&self) -> &BTreeSet<usize> {
+        &self.latched_lists
+    }
+
+    /// Install row `i`'s freshness from `row` for the commit being made to read in `current`,
+    /// after the freshness it began with is kept, which a refusal puts back.
+    pub(super) fn hold_row(&mut self, i: usize, row: &RowFacts) {
+        match &row.fresh {
+            Some(f) => self.fresh.insert(i, f.clone()),
+            None => self.fresh.remove(&i),
+        };
+    }
+
+    /// [`Self::hold_row`] for the lists.
+    pub(super) fn hold_lists(&mut self, latched: BTreeSet<usize>) {
+        self.latched_lists = latched;
+    }
+
+    /// Put back `saved`, taken between commits, but each row's record: `rows` gives the record
+    /// taken with each row that shows the state taken with it, by its index now, which may not
+    /// be its index then; any other row keeps the record it has. The layout counts, the
+    /// incarnations given and the host's mode stay as they are: they only move forward.
+    pub(super) fn put_back(&mut self, saved: Facts, rows: Vec<(usize, RowFacts)>) {
+        debug_assert!(
+            self.before.is_none() && self.delivering.is_none() && self.installing.is_empty()
+        );
+        debug_assert!(self.hold.is_none() && saved.hold.is_none() && saved.before.is_none());
+        let (mut fresh, mut answered) = (
+            std::mem::take(&mut self.fresh),
+            std::mem::take(&mut self.answered),
+        );
+        for (i, row) in rows {
+            match row.fresh {
+                Some(f) => fresh.insert(i, f),
+                None => fresh.remove(&i),
+            };
+            match row.answered {
+                Some(at) => answered.insert(i, at),
+                None => answered.remove(&i),
+            };
+        }
+        *self = Facts {
+            marked: self.marked,
+            in_act: self.in_act,
+            page_layouts: self.page_layouts,
+            incarnations: self.incarnations,
+            fresh,
+            answered,
+            ..saved
+        };
+    }
 }
 
 /// [`Facts::before`].
+#[derive(Clone)]
 struct Before {
     owed: BTreeSet<Owed>,
     fresh: HashMap<usize, Fresh>,
@@ -101,6 +180,7 @@ struct Before {
 }
 
 /// [`Facts::delivering`].
+#[derive(Clone)]
 enum Delivering {
     /// Its commit is being made, and whether it served an answer it selected.
     Running {
@@ -156,6 +236,7 @@ struct Published {
 type Roster = Vec<(usize, Option<u64>)>;
 
 /// An answer a delivery selected, for the row's incarnation and the arguments it asked then.
+#[derive(Clone)]
 struct Candidate {
     row: usize,
     incarnation: u64,
@@ -255,6 +336,7 @@ impl<D: DataSource> Runner<D> {
         g.fresh.clear();
         g.latched_lists.clear();
         if !on {
+            self.sync_geometry_current_flags();
             return;
         }
         self.geometry.published_at = self.facts_layouts();
@@ -291,6 +373,74 @@ impl<D: DataSource> Runner<D> {
             }
         }
         self.geometry.owed = !self.owed_deliveries().is_empty();
+        self.sync_geometry_current_flags();
+    }
+
+    /// Recompute `current` for geometry rows and geometry families from the
+    /// last settled arguments after `self.geometry.marked` toggles. Leaves
+    /// `self.settled` untouched so derives still observe the change on the
+    /// next settlement.
+    fn sync_geometry_current_flags(&mut self) {
+        let declared = self.plan.resources.len();
+        for i in 0..self.resources.len() {
+            if !self.is_family(i) && facts::is_geometry(self.plan.str(self.resource_row(i).source))
+            {
+                let current = {
+                    let args = self
+                        .settled
+                        .as_ref()
+                        .and_then(|s| s.resource_args(i))
+                        .unwrap_or(&[]);
+                    self.is_current(i, self.resources[i].state.as_ref(), args)
+                };
+                self.resources[i].current = current;
+            }
+        }
+        for i in 0..declared {
+            if self.is_family(i) && facts::is_geometry(self.plan.str(self.resource_row(i).source)) {
+                let members = self.listed(i);
+                let all = members.iter().all(|&m| self.resources[m].current);
+                self.resources[i].current = self.list_current(i, &members, all);
+            }
+        }
+    }
+
+    /// An external viewport or fold change starts a new unmarked geometry chain at the next layout
+    /// even when no resource reads `exactViewport` to open a commit of its own.
+    pub(super) fn clear_unmarked_committed(&mut self) {
+        if !self.geometry.marked {
+            self.geometry.committed = false;
+        }
+    }
+
+    /// Adjust the unmarked geometry chain before a page-layout refresh (Wasm web host, LLP 1123 D17):
+    /// `1` continues the current chain across a correction's own resize report, `2` resets the chain
+    /// for a fresh external cause, and `3` resets unless the chain is already held at [`BOUND`].
+    pub fn continue_geometry(&mut self, mode: u32) {
+        let g = &mut self.geometry;
+        if g.marked {
+            return;
+        }
+        match mode {
+            1 => g.committed = true,
+            2 => {
+                g.committed = false;
+                g.chain = 0;
+                g.said = false;
+                g.history.clear();
+            }
+            3 => {
+                if g.chain >= BOUND {
+                    g.committed = true;
+                } else {
+                    g.committed = false;
+                    g.chain = 0;
+                    g.said = false;
+                    g.history.clear();
+                }
+            }
+            _ => {}
+        }
     }
 
     /// An identified independent input: a person's act ended, or a named action ran. The
@@ -300,7 +450,13 @@ impl<D: DataSource> Runner<D> {
         let g = &mut self.geometry;
         if g.marked {
             (g.left, g.said) = (BOUND, false);
+            g.history.clear();
             g.owed |= std::mem::take(&mut g.refused);
+        } else {
+            g.committed = false;
+            g.chain = 0;
+            g.said = false;
+            g.history.clear();
         }
     }
 
@@ -329,6 +485,9 @@ impl<D: DataSource> Runner<D> {
     /// A commit begins: nothing applied outside it counts as its own, and the freshness now is
     /// what its own is compared with and what a refusal restores.
     pub(super) fn begin_geometry(&mut self) {
+        if !self.geometry.marked && self.cause().independent() {
+            self.geometry.committed = false;
+        }
         self.geometry.applied = None;
         self.geometry.asked_now.clear();
         self.geometry.before = self.geometry.marked.then(|| Before {
@@ -359,6 +518,7 @@ impl<D: DataSource> Runner<D> {
     /// budget when its own commit invalidated layout or owes such a delivery; the act's own
     /// dispatch does not. A delivery's own commit records how it concluded.
     pub(super) fn conclude_geometry(&mut self, stood: bool) {
+        self.end_taken_hold();
         let applied = self.geometry.applied.take();
         let before = self.geometry.before.take();
         let served = match self.geometry.delivering {
@@ -540,11 +700,16 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// Whether the runner answers `source` however ready the data source is: a source it owns,
-    /// or under the budget a geometry fact, whose every answer after the boot reaches logic
-    /// through the counted delivery and never from the bake.
+    /// under the budget a geometry fact (whose every answer after the boot reaches logic through
+    /// the counted delivery and never from the bake), or on a boot-roster host a module source
+    /// routed to its substitute (whose answer needs no app data source and paints frame 1 without
+    /// waiting for activation).
     pub(super) fn answers_unready(&self, source: &str) -> bool {
         exact_plan::runner_owned_source(source)
             || self.geometry.marked && facts::is_geometry(source)
+            || (self.has_boot_roster()
+                && self.plan.module_named(source).is_some()
+                && !self.declines_compiled(source))
     }
 
     /// The answer row `i` shows as `state`, with the arguments it answers, which a checkpoint
@@ -670,9 +835,10 @@ impl<D: DataSource> Runner<D> {
             return self.deliver_budgeted();
         }
         let (layouts, revision) = (self.facts_layouts(), self.facts_revision());
-        if self.facts_await_layout()
-            || (layouts, revision) == (self.geometry.read_at, self.geometry.read_revision)
-        {
+        if self.facts_await_layout() {
+            return Ok(None);
+        }
+        if (layouts, revision) == (self.geometry.read_at, self.geometry.read_revision) {
             self.geometry.committed = false;
             return Ok(None);
         }
@@ -681,17 +847,21 @@ impl<D: DataSource> Runner<D> {
         if !std::mem::take(&mut self.geometry.committed) {
             self.geometry.chain = 0;
             self.geometry.said = false;
+            self.geometry.history.clear();
         }
         let changed = self.changed_geometry(layouts);
         if changed.is_empty() {
             return Ok(None);
         }
+        let snapshot = self.snapshot_answers(&changed);
         if self.geometry.chain >= BOUND {
+            self.geometry.committed = true;
             if self.live.admitted && !std::mem::replace(&mut self.geometry.said, true) {
-                self.alert(self.geometry_feedback(&changed));
+                self.alert(self.geometry_feedback(&changed, &snapshot));
             }
             return Ok(None);
         }
+        self.geometry.history.push(snapshot);
         self.geometry.chain += 1;
         let result = self.recommit(changed, "geometry");
         self.geometry.committed = matches!(result, Ok(Some(_)));
@@ -720,13 +890,16 @@ impl<D: DataSource> Runner<D> {
         }
         let rows = candidates.iter().map(|c| c.row);
         let which: Vec<usize> = rows.chain(lists.iter().map(|l| l.0)).collect();
-        if g.left == 0 {
-            g.owed = true;
+        let snapshot = self.snapshot_answers(&which);
+        if self.geometry.left == 0 {
+            self.geometry.owed = true;
             if self.live.admitted && !std::mem::replace(&mut self.geometry.said, true) {
-                self.alert(self.geometry_feedback(&which));
+                self.alert(self.geometry_feedback(&which, &snapshot));
             }
             return Ok(None);
         }
+        self.geometry.history.push(snapshot);
+        let g = &mut self.geometry;
         // Only the delivery's own commit publishes, and only what it installs. A refused one is
         // said by its refusal and compared again at the next layout or renewal. One that stands
         // is charged when an answer it selected reached logic, whatever its commit then did with
@@ -856,19 +1029,42 @@ impl<D: DataSource> Runner<D> {
         self.links.geometry.and_then(|g| g.page_box)
     }
 
-    /// `geometry-feedback`: what moved after each answer, and what to do about it.
-    fn geometry_feedback(&self, changed: &[usize]) -> String {
+    /// Normalized (generation-0) current answers for `rows`, used to detect repeating cycles.
+    fn snapshot_answers(&self, rows: &[usize]) -> Vec<(usize, Value)> {
+        rows.iter()
+            .filter_map(|&i| {
+                let state = self.resources[i].state.as_ref()?;
+                let value = self.geometry_answer_at(i, &state.args, 0).ok()?;
+                Some((i, value))
+            })
+            .collect()
+    }
+
+    /// `geometry-feedback`: what moved after each answer, whether the answers repeated in a cycle
+    /// or drifted, and what to do about it.
+    fn geometry_feedback(&self, changed: &[usize], latest: &[(usize, Value)]) -> String {
         let names: Vec<String> = changed
             .iter()
             .map(|&i| format!("`{}`", self.plan.str(self.resource_row(i).name)))
             .collect();
         let names = names.join(", ");
+        let pattern = match self.geometry.history.iter().rposition(|h| h == latest) {
+            Some(prev) => {
+                let period = self.geometry.history.len() - prev;
+                if period == 2 {
+                    " (repeating an alternating 2-step cycle)".to_string()
+                } else {
+                    format!(" (repeating a {period}-step cycle)")
+                }
+            }
+            None => " (drifting across consecutive layouts)".to_string(),
+        };
         match self.geometry.marked {
             true => format!(
-                "geometry-feedback: the session's {BOUND} geometry corrections are spent, so {names} hold their last answers until the next identified independent input. A branch on a geometry fact that moves the box it reads spends them (LLP 1123 D6)"
+                "geometry-feedback: the session's {BOUND} geometry corrections are spent{pattern}, so {names} hold their last answers until the next identified independent input. A branch on a geometry fact that moves the box it reads spends them (LLP 1123 D6)"
             ),
             false => format!(
-                "geometry-feedback: {names} changed after each of {BOUND} commits that answered them again, so what they read moves with their answers; they hold their last answers until a layout with another cause. Keep a branch on a geometry fact from moving the box it reads (LLP 1123 D6)"
+                "geometry-feedback: {names} changed after each of {BOUND} commits that answered them again{pattern}, so what they read moves with their answers; they hold their last answers until a layout with another cause. Keep a branch on a geometry fact from moving the box it reads (LLP 1123 D6)"
             ),
         }
     }

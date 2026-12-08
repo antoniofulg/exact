@@ -1,4 +1,4 @@
-import { host, loadAfterPaint, localAssetURL, agentMode, launchURL, now, collections, followOffset, readOut, root, log, pageNative, loadPageNative, pieces, mutate, REPLACE_SETTLE_MS, waiting, encoder, writeIn, loadStage, focus, ask, presence, arrange, motion, views, retiredViews, followedScrolls, followScroll, pendingScrolls, lists, messageFrames, messageViews, controllers, forgettable, inflight, heldAsks, pageFacts, loadGpuIfNeeded, moduleCall, rustImports, dataImports, t0, agentKeepsStore, pendingStore, decoder, assetNamespace, documentsGlue, AGENT_ADMITTED, httpHelpers, track } from "../glue.js";
+import { host, loadAfterPaint, localAssetURL, agentMode, launchURL, now, collections, followOffset, readOut, root, log, pageNative, loadPageNative, pieces, mutate, REPLACE_SETTLE_MS, replacementWaiting, encoder, writeIn, loadStage, focus, ask, presence, arrange, motion, views, retiredViews, followedScrolls, followScroll, pendingScrolls, lists, messageFrames, messageViews, controllers, forgettable, inflight, heldAsks, pageFacts, pageGeometry, loadGpuIfNeeded, moduleCall, rustImports, dataImports, t0, agentKeepsStore, pendingStore, decoder, assetNamespace, documentsGlue, AGENT_ADMITTED, httpHelpers, track } from "../glue.js";
 import { send, applyBatch, settleGeometry } from "./commit.js";
 import { navigation, shortcutKeyboard, launchLocation, launchVisits, reportTime, reportPlace, preferences, updateCode, orientationCode, anyInputCode, foldBits, appRootFontSize, releaseAssets, afterPaint, grantOrigins, modalLayers, inertAncestor, editMenu } from "../navigation.js";
 import { setInputReady } from "./input.js";
@@ -286,7 +286,7 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   // asks again for what it has not settled (LLP 1029.000.002 D9, LLP 1007 §6).
   let left = [], timed = false, letGo = false;
   const requests = module && (() => {
-    if (letGo || !waiting().length && !host.wasm.exact_requests_pending()) return null;
+    if (letGo || !replacementWaiting().length && !host.wasm.exact_requests_pending()) return null;
     if (module.letGo && !timed) {
       timed = true;
       setTimeout(() => { letGo = true; replacements.changed(); }, REPLACE_SETTLE_MS);
@@ -335,7 +335,7 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
     ptr = host.wasm.exact_in(payload.length);
     new Uint8Array(host.memory.buffer, ptr, payload.length).set(payload);
     if (module.letGo) {
-      left = waiting();
+      left = replacementWaiting();
     }
     // what this swap lets go, read at the swap: the stage load above yields
     len = host.wasm.exact_boot_module(plan.length, module.receipt.length, id.length, module.letGo ? 1 : 0);
@@ -455,6 +455,7 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
     el.exactResize?.();
     el.exactIntersect?.();
     el.exactPanRetire?.();
+    el.exactComposeClear?.();
   }
   if (HAS_PACKAGE_VIEWS) {
     host.packageViews?.dispose();
@@ -516,10 +517,15 @@ async function bootNow(bytes, assets = host.devAssets, current = () => true, mod
   }
   appRootFontSize("medium");
   if (host.wasm.exact_set_root_font_size) {
-    applyBatch(JSON.parse(readOut(host.wasm.exact_set_root_font_size(pageFacts.rootFontSize()))));
+    host.toldRoot = pageFacts.rootFontSize();
+    applyBatch(JSON.parse(readOut(host.wasm.exact_set_root_font_size(host.toldRoot))));
   }
   if (host.wasm.exact_set_display_scale) {
     applyBatch(JSON.parse(readOut(host.wasm.exact_set_display_scale(pageFacts.displayScale()))));
+  }
+  // Deliver document insets, segments, and active keyboard overlap to the newly booted runner (LLP 1039 D9)
+  if (host.wasm.exact_set_viewport_geometry && document.body) {
+    applyBatch(JSON.parse(readOut(host.wasm.exact_set_viewport_geometry(writeIn(pageGeometry())))));
   }
   // a new runner holds no app size (LLP 1069.000 D3), and is told the display's scale, which a hairline is one device pixel of (LLP 1115.000 D10.3)
   globalThis.exact?.gpu?.finishRestart();

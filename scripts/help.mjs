@@ -328,7 +328,7 @@ Ports    none. Runs to completion.`,
     ],
     body: `Captures the app and Exact source, builds and classifies what each installed binary can take.
 A native stream needs its production build receipt and the manifest's signing key.
-Generate a key with bun <exact2>/scripts/deploy.mjs keygen <id>.
+Generate a key with bun <exact2>/scripts/deploy.mjs keygen <id> [--algorithm MLDSA65-Ed25519-SHA512|ed25519] (composite by default; pass --algorithm ed25519 for "appdrop").
 To publish a working-tree edit to installed release binaries, use bun exact.mjs push.
 Ports    none. Runs to completion.`,
     example: 'bun exact.mjs deploy --origin ./origin',

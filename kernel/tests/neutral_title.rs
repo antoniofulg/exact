@@ -301,6 +301,7 @@ fn a_route_title_keeps_the_large_title_line() {
             }
         }
     }
+    neutral_control_size_em_and_host_font_guard();
     for column in [Column::Ios, Column::Mac, Column::Material] {
         metrics::set_column(column);
         let mut k = route("Inbox", false);
@@ -604,4 +605,148 @@ fn dense_neutral_heading_index_and_churn() {
     run(&mut k, &mut log, churn_del);
     assert_matches_fresh(&mut k, &log, "post churn + slot reuse");
     near(frame(&mut k, late_title).y, 9.6);
+}
+
+/// On the neutral look, `-exact-control-size` on native `select` and
+/// single-line `input` sets a `rem` starting rule like Web CSS: authored
+/// `font-size: 1em` resolves against the parent (24 px), non-font `em` rows
+/// read the control's computed font (24 px with authored `1em`, 14 px without),
+/// and Neutral ignores `env.field_fonts` for non-button controls.
+fn neutral_control_size_em_and_host_font_guard() {
+    use exact_kernel::{ButtonFonts, ControlFont, ControlTextStyles, Dimension, Env, FontStyle};
+    metrics::set_column(Column::Neutral);
+    let mut k = Kernel::with_monospace();
+    k.apply(
+        0,
+        0,
+        &[
+            Op::CreateView {
+                id: 1,
+                node_type: NodeType::View,
+            },
+            style(1, &[(StyleId::FontSize, "24")]),
+            Op::CreateView {
+                id: 2,
+                node_type: NodeType::Control,
+            },
+            prop(2, PropId::Type, "select"),
+            style(
+                2,
+                &[
+                    (StyleId::ControlSize, "small"),
+                    (StyleId::FontSize, "1em"),
+                    (StyleId::PaddingLeft, "1em"),
+                ],
+            ),
+            Op::CreateView {
+                id: 3,
+                node_type: NodeType::TextInput,
+            },
+            style(
+                3,
+                &[
+                    (StyleId::ControlSize, "small"),
+                    (StyleId::FontSize, "1em"),
+                    (StyleId::PaddingLeft, "1em"),
+                ],
+            ),
+            Op::CreateView {
+                id: 4,
+                node_type: NodeType::Control,
+            },
+            prop(4, PropId::Type, "select"),
+            style(
+                4,
+                &[
+                    (StyleId::ControlSize, "small"),
+                    (StyleId::PaddingLeft, "1em"),
+                ],
+            ),
+            Op::CreateView {
+                id: 5,
+                node_type: NodeType::TextInput,
+            },
+            style(
+                5,
+                &[
+                    (StyleId::ControlSize, "small"),
+                    (StyleId::PaddingLeft, "1em"),
+                ],
+            ),
+            Op::SetChildren {
+                id: 1,
+                children: vec![2, 3, 4, 5],
+            },
+            Op::AttachRoot { id: 1 },
+        ],
+    )
+    .unwrap();
+    let _ = frame(&mut k, 1);
+
+    for id in [2, 3] {
+        let node = k.node(id).unwrap();
+        assert_eq!(
+            node.computed_row(StyleId::FontSize, |s| s.font_size),
+            24.0,
+            "node {id}: authored 1em resolves against 24px parent on Neutral"
+        );
+        assert_eq!(
+            node.style.padding_left,
+            Dimension::Points(24.0),
+            "node {id}: 1em padding reads resolved authored font"
+        );
+    }
+    for id in [4, 5] {
+        let node = k.node(id).unwrap();
+        assert_eq!(
+            node.computed_row(StyleId::FontSize, |s| s.font_size),
+            14.0,
+            "node {id}: unsized font-size takes Neutral small rem (14px)"
+        );
+        assert_eq!(
+            node.style.padding_left,
+            Dimension::Points(14.0),
+            "node {id}: 1em padding reads Neutral small control font (14px)"
+        );
+    }
+
+    // Updating parent font-size updates authored 1em controls and their em padding.
+    change(&mut k, &[style(1, &[(StyleId::FontSize, "30")])]);
+    for id in [2, 3] {
+        let node = k.node(id).unwrap();
+        assert_eq!(node.computed_row(StyleId::FontSize, |s| s.font_size), 30.0);
+        assert_eq!(node.style.padding_left, Dimension::Points(30.0));
+    }
+
+    // Even if env.field_fonts is populated, Neutral excludes non-button controls
+    // from host field_fonts sizing (`uses_host_control_size_font`).
+    let f = |px| ControlFont {
+        family: "System".into(),
+        family_id: 1,
+        size: px,
+        weight: 400,
+        style: FontStyle::Normal,
+    };
+    k.set_env(Env {
+        control_text_styles: Some(ControlTextStyles {
+            field: f(16.0),
+            textarea: f(16.0),
+            button: f(16.0),
+        }),
+        field_fonts: Some(ButtonFonts {
+            mini: Some(f(12.0)),
+            small: Some(f(14.0)),
+            medium: Some(f(16.0)),
+            large: Some(f(18.0)),
+        }),
+        ..Env::default()
+    })
+    .unwrap();
+    assert_eq!(
+        k.node(4)
+            .unwrap()
+            .computed_row(StyleId::FontSize, |s| s.font_size),
+        30.0,
+        "Column::Neutral excludes non-button controls from host field_fonts"
+    );
 }

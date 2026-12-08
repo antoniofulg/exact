@@ -114,26 +114,12 @@ extension Presenter {
         }.map(\.0)
     }
 
-    /// Whether `view` and everything above it shows, in a window: none hidden,
-    /// and some of it inside every view above that clips it.
-    private func tipShows(_ view: TipView) -> Bool {
-        guard let window = view.window else { return false }
-        var seen = view.convert(view.bounds, to: nil).intersection(window.contentBounds)
-        var at: TipView? = view
-        while let v = at {
-            if v.isHidden || v.alphaValue <= 0 { return false }
-            if v !== view, v.clipsItsContent { seen = seen.intersection(v.convert(v.bounds, to: nil)) }
-            at = v.superview
-        }
-        return !seen.isNull && seen.width > 0 && seen.height > 0
-    }
-
     #if canImport(UIKit)
     private func tipParent(_ view: UIView) -> UIView? { authoredParent(of: view) }
 
     private func tipAnchor(_ node: NodeView) -> TipAnchor? {
         if let (item, controller) = navigation.tipItem(node) { return .item(item, from: controller) }
-        guard tipShows(node) else { return nil }
+        guard node.showsInWindow else { return nil }
         var responder: UIResponder? = node
         while let r = responder, !(r is UIViewController) { responder = r.next }
         // A route a push has covered is still in the window while the push moves.
@@ -148,9 +134,37 @@ extension Presenter {
         // A sheet over the window covers the page and its toolbar.
         guard node.window?.attachedSheet == nil else { return nil }
         if let item = toolbar.tipItem(node) { return .item(item) }
-        return tipShows(node) ? .view(node) : nil
+        return node.showsInWindow ? .view(node) : nil
     }
     #endif
+}
+
+#if canImport(UIKit)
+extension UIView {
+    package var showsInWindow: Bool { visiblePart(self) != nil }
+    package var visibleInWindow: CGRect? { visiblePart(self) }
+}
+#else
+extension NSView {
+    package var showsInWindow: Bool { visiblePart(self) != nil }
+    package var visibleInWindow: CGRect? { visiblePart(self) }
+}
+#endif
+
+/// `visibleInWindow`: the part of `view` that shows in its window, in the
+/// window's coordinates, when it and everything above it shows: none hidden
+/// or at zero opacity, and some of it inside the window and every view above
+/// that clips it. `showsInWindow` is whether there is one.
+private func visiblePart(_ view: TipView) -> CGRect? {
+    guard let window = view.window else { return nil }
+    var seen = view.convert(view.bounds, to: nil).intersection(window.contentBounds)
+    var at: TipView? = view
+    while let v = at {
+        if v.isHidden || v.alphaValue <= 0 { return nil }
+        if v !== view, v.clipsItsContent { seen = seen.intersection(v.convert(v.bounds, to: nil)) }
+        at = v.superview
+    }
+    return !seen.isNull && seen.width > 0 && seen.height > 0 ? seen : nil
 }
 
 #if canImport(UIKit)
@@ -165,9 +179,26 @@ extension UIViewController {
     /// Whether nothing is presented over this controller's screen: it is in
     /// the topmost presentation (a tip's own popover covers nothing).
     package var isTopForTips: Bool {
-        guard var top = viewIfLoaded?.window?.rootViewController else { return false }
-        while let next = top.presentedViewController, !(next is TipPresentation), !next.isBeingDismissed { top = next }
+        guard let top = viewIfLoaded?.window?.topPresentation else { return false }
         return sequence(first: self, next: { $0.parent }).contains { $0 === top }
+    }
+}
+
+extension UIWindow {
+    /// The controller whose screen is on top: the root's, or the last one
+    /// presented over it, apart from a tip's own popover, which covers
+    /// nothing, and one being dismissed. Nil with no root.
+    package var topPresentation: UIViewController? {
+        guard var top = rootViewController else { return nil }
+        // A controller presents at most one other, so the chain ends; no app presents this many deep.
+        for _ in 0..<64 {
+            guard let next = top.presentedViewController, !(next is TipPresentation), !next.isBeingDismissed else {
+                return top
+            }
+            top = next
+        }
+        assertionFailure("a presentation chain 64 deep")
+        return top
     }
 }
 

@@ -75,6 +75,8 @@ use journal::{passing, refusal_text, RefusalJournal};
 pub(crate) mod order;
 #[path = "image/package.rs"]
 mod package;
+#[path = "image/parts.rs"]
+mod parts;
 #[cfg(test)]
 #[path = "image/priority_tests.rs"]
 mod priority_tests;
@@ -193,6 +195,8 @@ struct View {
     /// This assignment failed for good and its picture and natural size were
     /// taken down (LLP 1145 D5).
     cleared: bool,
+    /// What of its box shows and the part of its picture decoded for it.
+    sharp: parts::Sharp,
 }
 impl View {
     fn priority(&self) -> Priority {
@@ -351,6 +355,10 @@ pub struct Images {
     /// Per-assignment refusal journal (write-only from refusal points; never
     /// read by decode, cache, reveal, wait, or draw logic).
     journal: RefusalJournal,
+    /// The painter's texture side: the longest a part of a picture is.
+    max_part_side: u32,
+    /// The view-key generation parts are asked under, beside their views'.
+    part_generation: u64,
 }
 
 /// Accepted pixels and natural size, or explicit empty-source removal.
@@ -373,6 +381,7 @@ impl Images {
             publisher: Publisher::new(&backend, generation),
             generation,
             canvas_generation: backend.generation(),
+            part_generation: backend.generation(),
             canvas_reads: Default::default(),
             canvas_answers: Vec::new(),
             assets: Arc::new(assets),
@@ -401,6 +410,7 @@ impl Images {
             poll_order: Vec::new(),
             reveal: Default::default(),
             journal: RefusalJournal::default(),
+            max_part_side: crate::raster::MAX_FRAME_SIDE,
         }
     }
     pub(crate) fn generation(&self) -> u64 {
@@ -506,7 +516,7 @@ impl Images {
         visible: &dyn Fn(ViewId) -> bool,
         on_screen: &dyn Fn(ViewId) -> bool,
     ) -> Vec<Report> {
-        self.sync_placed(kernel, live, scale, &|id| {
+        self.sync_placed(kernel, live, scale, &|id, _| {
             order::Placement::from_visibility(visible(id), on_screen(id))
         })
     }
@@ -518,7 +528,7 @@ impl Images {
         kernel: &Kernel,
         live: &[ViewId],
         scale: f32,
-        placed: &dyn Fn(ViewId) -> order::Placement,
+        placed: &dyn Fn(ViewId, bool) -> order::Placement,
     ) -> Vec<Report> {
         let mut reports = Vec::new();
         let mut seen = std::collections::HashSet::with_capacity(live.len().min(SUBSCRIPTIONS));
@@ -552,6 +562,7 @@ impl Images {
                 self.remove(*id);
             }
             let fit = crate::paint::object_fit_of(&node);
+            let was_visible = self.views.get(id).is_some_and(|view| view.visible);
             let view = self.views.entry(*id).or_insert_with(|| View {
                 key,
                 source: String::new(),
@@ -591,6 +602,7 @@ impl Images {
                 displayed: true,
                 no_destination: false,
                 cleared: false,
+                sharp: Default::default(),
             });
             let (left, top, right, bottom) = kernel.resolved_padding(node.key).unwrap_or_default();
             let border = node.style.border_widths();
@@ -603,12 +615,7 @@ impl Images {
                     view.box_pixels = (size * scale, size * scale);
                 }
             }
-            // A shared-element destination can borrow pixels outside the source's visible crop.
-            let shared = node
-                .props
-                .str(PropId::SharedElement)
-                .is_some_and(|name| !name.is_empty());
-            view.fit = (!shared && plain_box(node.style)).then_some(fit);
+            view.fit = sizing::clipping_fit(&node);
             view.object_fit = fit;
             view.rendering =
                 node.computed_row(exact_kernel::StyleId::ImageRendering, |s| s.image_rendering);
@@ -621,7 +628,7 @@ impl Images {
                 view.box_pixels = (*side as f32, *side as f32);
                 // Keep whole-image decoding when object-position shifts the crop
                 // off center so painting can sample the requested edge.
-                view.fit = (!shared
+                view.fit = (!sizing::shared_element(&node)
                     && node.style.object_position == exact_kernel::object::Position::default())
                 .then_some(*fit);
                 view.object_fit = *fit;
@@ -664,7 +671,7 @@ impl Images {
             }
             // Only a picture loads by whether it shows: a symbol's never asked.
             self.pictures = true;
-            let placement = placed(*id);
+            let placement = placed(*id, was_visible);
             let projected = self.status_sizes.get(id).is_some_and(|&s| s > 0)
                 || self.bar_sizes.get(id).is_some_and(|&(s, _)| s > 0);
             view.displayed = projected || displayed(kernel, *id);
@@ -676,6 +683,7 @@ impl Images {
             view.visible = placement.visible;
             view.on_screen = placement.visible && placement.on_screen && view.displayed;
             view.rank = placement.rank;
+            view.sharp.shown = parts::shown(kernel, &node, &self.backend, view, placement.shown);
             if !view.on_screen {
                 (view.retries, view.retry_at) = (0, None);
             }
@@ -691,6 +699,10 @@ impl Images {
                     self.backend.cancel(request);
                 }
                 view.requested_demand = None;
+                // What it showed stays drawn until its new picture: whole, not a part.
+                if let Some(shown) = view.lease.as_ref().and_then(|l| l.payload::<Arc<Bitmap>>()) {
+                    self.bitmaps.insert(*id, shown.clone());
+                }
                 (view.source_id, view.lease, view.refusal) = (None, None, None);
                 (view.retries, view.retry_at) = (0, None);
                 view.rejected = None;
@@ -880,6 +892,7 @@ impl Images {
     }
 
     fn remove(&mut self, id: ViewId) {
+        self.let_go_part(id);
         if let Some(view) = self.views.remove(&id) {
             if let Some((request, _)) = view.request {
                 self.reveal.forget_staged(request);
@@ -946,11 +959,11 @@ impl Images {
         }
         self.poll_order.sort_unstable();
         let mut reports = Vec::new();
-        let mut waiting = Vec::new();
+        let (mut waiting, mut parts_let_go, mut parts_reclaimed) = (Vec::new(), false, false);
         let device_scale = self.scale;
         for idx in 0..self.poll_order.len() {
             let (ord, id) = self.poll_order[idx];
-            let Some(view) = self.views.get_mut(&id) else {
+            let Some(mut view) = self.views.get_mut(&id) else {
                 continue;
             };
             let scale = view.scale;
@@ -1014,7 +1027,10 @@ impl Images {
                     rank: view.effective_rank(urgent),
                     ..published
                 };
-                if let Ok(request) = self.backend.session.request_cached(demand) {
+                let (asked, let_go) = self.request_cached_before_parts(demand);
+                parts_let_go |= let_go;
+                view = self.views.get_mut(&id).expect("its view");
+                if let Ok(request) = asked {
                     view.request = Some((request, published.key.pixels));
                     view.requested_demand = Some(demand);
                     view.requested_for = view.desired;
@@ -1026,19 +1042,9 @@ impl Images {
                     view.part = false;
                     view.refusal = None;
                     if let Some(lease) = self.backend.session.take_ready(request) {
-                        if let Some(bitmap) = lease.payload::<Arc<Bitmap>>() {
-                            self.bitmaps.insert(id, bitmap.clone());
-                            let natural = bitmap.natural();
-                            if !std::mem::replace(&mut view.size_reported, true) {
-                                view.kernel_sized = true;
-                                reports.push((id, Some((natural.0 as f32, natural.1 as f32))));
-                            }
-                            view.lease = Some(lease);
-                            view.accepted = Some(request);
-                            view.displayed_source = view.source.clone();
-                            self.load_events.extend(view.settle(id, None));
-                        }
+                        self.accept_lease(id, request, lease, &mut reports);
                     }
+                    view = self.views.get_mut(&id).expect("its view");
                 }
             }
             if view.source_id.is_none() {
@@ -1253,8 +1259,17 @@ impl Images {
                 }
             }
             if let Some((request, _)) = view.request.filter(|_| wait_budget) {
+                // Parts' bytes are a picture's before it asks smaller; those of
+                // a part that was drawn return with the next frame (`parts`).
+                if !parts_reclaimed {
+                    parts_reclaimed = true;
+                    parts_let_go |= self.let_go_parts(true);
+                    view = self.views.get_mut(&id).expect("its view");
+                }
+                parts_let_go |= self.reveal.parts_returning;
                 let peak = view.requested_demand.unwrap().cost.peak().unwrap();
                 match sizing::parked(&self.backend.session, peak, |l| view_fits(header, view, l)) {
+                    _ if self.reveal.parts_returning => {}
                     Parked::Wait(_) if allow_release => waiting.push((id, header, peak)),
                     Parked::Hold | Parked::Wait(None) => {}
                     Parked::Replace(l) | Parked::Wait(Some(l)) => {
@@ -1279,15 +1294,14 @@ impl Images {
                 // little larger serves this view too: no second decode, no
                 // second charge. An SVG is drawn for its box: one a little
                 // larger is another picture (under `fill`, another ratio).
-                let wanted = u64::from(decode.pixels.width) * u64::from(decode.pixels.height);
                 let held = (!header.is_svg())
                     .then(|| {
-                        (self.backend.session).covering(
+                        sizing::covering(
+                            &self.backend.session,
                             source,
                             self.generation,
                             decode.storage(),
                             decode.pixels,
-                            wanted * 5 / 2,
                         )
                     })
                     .flatten();
@@ -1321,7 +1335,10 @@ impl Images {
                     priority: view.priority(),
                     rank: view.effective_rank(urgent),
                 };
-                match self.backend.request(demand, false) {
+                let (asked, let_go) = self.request_before_parts(demand, false);
+                parts_let_go |= let_go;
+                view = self.views.get_mut(&id).expect("its view");
+                match asked {
                     Ok(request) => {
                         #[cfg(target_os = "macos")]
                         exact_ink::device::apple::trace_mark(c"image request", || source as f64);
@@ -1391,7 +1408,10 @@ impl Images {
                 view.size_reported = false;
             }
         }
-        if allow_release && !waiting.is_empty() && self.release_parked(&waiting) {
+        // A part let go for a waiting picture returns its bytes at the next
+        // paint: no picture is released for them before that.
+        parts_let_go |= self.step_parts();
+        if allow_release && !waiting.is_empty() && !parts_let_go && self.release_parked(&waiting) {
             reports.extend(self.poll_pass(false));
         }
         self.loaded = self

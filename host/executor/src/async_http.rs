@@ -89,7 +89,7 @@ impl Machine {
         if abort.signal().aborted() {
             return refuse(failed(FailureKind::Aborted, "native request aborted"));
         }
-        if let Some(why) = request.timeout_refusal().or(request.long_poll_refusal()) {
+        if let Some(why) = super::super::outcome::http_option_refusal(&request) {
             return refuse(failed(FailureKind::Refused, why));
         }
         let transport_lane = find(&mut self.shared.state.lock().unwrap().running, run)
@@ -103,7 +103,7 @@ impl Machine {
             Some(scope) => fetch.with_grants(scope),
             None => fetch,
         };
-        let fetch = super::super::reach::gate_fetch(fetch, request.reach);
+        let fetch = super::super::reach::gate_fetch(fetch, &request, Some((&self.shared, run.0)));
         let limit = super::super::body_to::limit(&request);
         if request.body_from.is_some() || request.body_to.is_some() {
             let file = FileJob {

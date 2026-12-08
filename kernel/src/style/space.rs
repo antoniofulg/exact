@@ -3,7 +3,9 @@
 //! and axis rows together; the motion seam joins them into one rotation.
 
 use super::{
-    parse_pixel_length, Dimension, StyleId, StyleProps, StyleValue, StyleValueError, Vec2,
+    parse_pixel_length,
+    relative::{LengthSpec, TranslateLength},
+    Dimension, StyleId, StyleProps, StyleValue, StyleValueError, Vec2,
 };
 
 impl StyleValue<'_> {
@@ -164,9 +166,9 @@ fn split_three(text: &str) -> Option<([&str; 3], usize)> {
     (n > 0).then_some((parts, n))
 }
 
-const TRANSLATE_EXPECTED: &str = "one or two lengths, each px (unitless zero allowed), a percentage of the box, or a calc() of px and a percentage such as calc(50% - 12px), then an optional z length in px";
-const PRESS_TRANSLATE_EXPECTED: &str = "one or two lengths (x and optional y), each px (unitless zero allowed) or a percentage of the box";
-const TRANSLATE_Z_EXPECTED: &str = "a z length in px, or a calc() of px, after x and y";
+const TRANSLATE_EXPECTED: &str = "one or two lengths, each px (unitless zero allowed), rem, a percentage of the box, or a calc() of them such as calc(50% - 12px) or calc(1rem - 4px), then an optional z length in px or rem";
+const PRESS_TRANSLATE_EXPECTED: &str = "one or two lengths (x and optional y), each px (unitless zero allowed), rem, a percentage of the box, or a calc() of them";
+const TRANSLATE_Z_EXPECTED: &str = "a z length in px or rem, or a calc() of them, after x and y";
 const PRESS_2D_EXPECTED: &str =
     "x and optional y only: a press is a 2D offset; use transitions for 3D motion";
 
@@ -174,12 +176,12 @@ const PRESS_2D_EXPECTED: &str =
 /// `:active translate` value (CSS Transforms 2 §5.1; LLP 1077 D8; LLP 1061 D7).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Translation {
-    /// x and y pixel offsets.
-    pub px: Vec2,
+    /// x and y lengths (fixed px or root-font-relative `rem` + `px`).
+    pub axes: [TranslateLength; 2],
     /// x and y percentages of the border box.
     pub percent: Vec2,
-    /// Depth offset in pixels; always 0 for `:active` press offsets.
-    pub z: f32,
+    /// Depth length; always `Points(0.0)` for `:active` press offsets.
+    pub z: TranslateLength,
 }
 
 /// Parse a `translate` declaration (one to three values: x, y, z) or an
@@ -187,9 +189,6 @@ pub struct Translation {
 /// into its projections. `none` is deliberately refused here: CSS gives `none`
 /// and `0` different containing-block and stacking semantics.
 pub fn translation(text: &str, press: bool) -> Result<Translation, &'static str> {
-    if press && text.split_ascii_whitespace().take(3).count() > 2 {
-        return Err(PRESS_2D_EXPECTED);
-    }
     let expected = if press {
         PRESS_TRANSLATE_EXPECTED
     } else {
@@ -201,6 +200,9 @@ pub fn translation(text: &str, press: bool) -> Result<Translation, &'static str>
         math = super::sides::values(text);
         &math[..]
     } else {
+        if press && text.split_ascii_whitespace().take(3).count() > 2 {
+            return Err(PRESS_2D_EXPECTED);
+        }
         simple = split_three(text).ok_or(expected)?;
         &simple.0[..simple.1]
     };
@@ -214,15 +216,18 @@ pub fn translation(text: &str, press: bool) -> Result<Translation, &'static str>
     let (x, px) = translate_axis(x_text).ok_or(expected)?;
     let (y, py) = match y_text {
         Some(t) => translate_axis(t).ok_or(expected)?,
-        None => (0.0, 0.0),
+        None => (TranslateLength::Points(0.0), 0.0),
     };
     let z = match z_text {
         Some(t) => translate_length(t).ok_or(TRANSLATE_Z_EXPECTED)?,
-        None => 0.0,
+        None => TranslateLength::Points(0.0),
     };
-    debug_assert!(!press || z == 0.0, "press translate is strictly 2D");
+    debug_assert!(
+        !press || matches!(z, TranslateLength::Points(0.0)),
+        "press translate is strictly 2D"
+    );
     Ok(Translation {
-        px: Vec2 { x, y },
+        axes: [x, y],
         percent: Vec2 { x: px, y: py },
         z,
     })
@@ -245,15 +250,20 @@ pub(crate) fn set_translation(
     if !(length || percent || id == StyleId::TranslateZ) {
         return Ok(false);
     }
+    let mut retained = None;
     if id == StyleId::TranslateZ {
         style.translate_z = match value {
             StyleValue::Text(t) => {
-                translation(t, false)
+                let z = translation(t, false)
                     .map_err(|expected| StyleValueError::WrongKind {
                         style: id,
                         expected,
                     })?
-                    .z
+                    .z;
+                if z.is_relative() {
+                    retained = Some(LengthSpec::TranslateZ(z));
+                }
+                z.px(&crate::Env::default())
             }
             // `translate: -50%` has no z.
             StyleValue::Percent(p) if p.is_finite() => 0.0,
@@ -268,7 +278,14 @@ pub(crate) fn set_translation(
                         expected,
                     })?;
                 if length {
-                    parsed.px
+                    if parsed.axes.iter().any(|a| a.is_relative()) {
+                        retained = Some(LengthSpec::Translate(parsed.axes));
+                    }
+                    let env = crate::Env::default();
+                    Vec2 {
+                        x: parsed.axes[0].px(&env),
+                        y: parsed.axes[1].px(&env),
+                    }
                 } else {
                     parsed.percent
                 }
@@ -289,7 +306,7 @@ pub(crate) fn set_translation(
             _ => unreachable!("guarded by the translate row check above"),
         }
     }
-    style.relative.put(id, None);
+    style.relative.put(id, retained);
     style.mask.set(id);
     Ok(true)
 }
@@ -358,33 +375,64 @@ fn parse_px_fast(token: &str) -> Option<f32> {
     Some((if neg { -v } else { v }) as f32)
 }
 
-/// One axis of `translate` as its px and its percentage.
-fn translate_axis(token: &str) -> Option<(f32, f32)> {
+fn parse_rem_token(token: &str) -> Option<TranslateLength> {
+    let cut = token.len().checked_sub(3)?;
+    if cut == 0
+        || !token
+            .get(cut..)
+            .is_some_and(|s| s.eq_ignore_ascii_case("rem"))
+    {
+        return None;
+    }
+    let n = super::parse_css_number(&token[..cut])?;
+    TranslateLength::rem(0.0, n)
+}
+
+/// One axis of `translate` as its length (px or `rem` + px) and its percentage.
+fn translate_axis(token: &str) -> Option<(TranslateLength, f32)> {
     if let Some(l) = parse_px_fast(token) {
-        return Some((l, 0.0));
+        return Some((TranslateLength::Points(l), 0.0));
     }
     if let Some(n) = token.strip_suffix('%') {
         let p = super::parse_css_number(n).filter(|v| v.abs() <= f32::MAX as f64)?;
-        return Some((0.0, p as f32));
+        return Some((TranslateLength::Points(0.0), p as f32));
     }
-    match parse_pixel_length(token) {
-        Some(l) => Some((l, 0.0)),
-        None => match Dimension::parse_calc(token)? {
-            Dimension::Points(l) => Some((l, 0.0)),
-            Dimension::Percent(p) => Some((0.0, p)),
-            Dimension::Calc(p, l) => Some((l, p)),
-            _ => None,
-        },
+    if let Some(l) = parse_pixel_length(token) {
+        return Some((TranslateLength::Points(l), 0.0));
+    }
+    if let Some(r) = parse_rem_token(token) {
+        return Some((r, 0.0));
+    }
+    match Dimension::parse_calc(token)? {
+        Dimension::Points(l) => Some((TranslateLength::Points(l), 0.0)),
+        Dimension::Percent(p) => Some((TranslateLength::Points(0.0), p)),
+        Dimension::Calc(p, l) => Some((TranslateLength::Points(l), p)),
+        Dimension::Compare(c) => {
+            let (px, rem, pct) = c.linear_px_rem_percent()?;
+            Some((TranslateLength::rem(px, rem)?, pct))
+        }
+        _ => None,
     }
 }
 
-/// `translate`'s z: a length in px, or a math function of px alone (CSS
-/// takes no percentage there).
-fn translate_length(token: &str) -> Option<f32> {
-    parse_pixel_length(token).or_else(|| match Dimension::parse_calc(token)? {
-        Dimension::Points(l) => Some(l),
+/// `translate`'s z: a length in px or `rem`, or a `calc()` of them (CSS takes
+/// no percentage there).
+fn translate_length(token: &str) -> Option<TranslateLength> {
+    if let Some(l) = parse_pixel_length(token) {
+        return Some(TranslateLength::Points(l));
+    }
+    if let Some(r) = parse_rem_token(token) {
+        return Some(r);
+    }
+    match Dimension::parse_calc(token)? {
+        Dimension::Points(l) => Some(TranslateLength::Points(l)),
+        Dimension::Compare(c) if !c.has_percent() => {
+            let (px, rem, pct) = c.linear_px_rem_percent()?;
+            debug_assert_eq!(pct, 0.0);
+            TranslateLength::rem(px, rem)
+        }
         _ => None,
-    })
+    }
 }
 
 /// `perspective`: `none` (0) or a nonnegative length in px.
@@ -560,18 +608,23 @@ mod tests {
         assert_eq!(s.rotate, 30.0);
         assert_eq!(
             translation("10px 20px 30px", false).ok().map(|t| t.z),
-            Some(30.0)
+            Some(TranslateLength::Points(30.0))
         );
-        assert_eq!(translation("10px", false).ok().map(|t| t.z), Some(0.0));
+        assert_eq!(
+            translation("10px", false).ok().map(|t| t.z),
+            Some(TranslateLength::Points(0.0))
+        );
         assert_eq!(perspective("none"), Some(0.0));
         assert_eq!(perspective("800px"), Some(800.0));
         assert_eq!(perspective("-1px"), None);
     }
 
     #[test]
-    fn translate_takes_math_functions_of_px_and_a_percentage() {
+    fn translate_takes_math_functions_of_px_rem_and_a_percentage() {
+        let env16 = crate::Env::default();
         let v = |x, y| Vec2 { x, y };
-        let t = |text| translation(text, false).ok().map(|t| (t.px, t.percent));
+        let px_of = |t: Translation| v(t.axes[0].px(&env16), t.axes[1].px(&env16));
+        let t = |text| translation(text, false).ok().map(|t| (px_of(t), t.percent));
         assert_eq!(
             t("calc(50% - 12px) calc(-100% + 4px)"),
             Some((v(-12.0, 4.0), v(50.0, -100.0)))
@@ -590,19 +643,70 @@ mod tests {
             translation("calc(50%) 0 calc(2px + 3px)", false)
                 .ok()
                 .map(|t| t.z),
-            Some(5.0)
+            Some(TranslateLength::Points(5.0))
         );
-        // What two rows of px and a percentage cannot hold, and z's percentage.
+        // rem alone and in calc() with px and percentage, plus z in rem.
+        let rem = |px, rem| TranslateLength::Rem { px, rem };
+        let parsed = translation("calc(1rem - 4px) 0px", false).unwrap();
+        assert_eq!(parsed.axes, [rem(-4.0, 1.0), TranslateLength::Points(0.0)]);
+        assert_eq!(parsed.percent, v(0.0, 0.0));
+        let parsed = translation("calc(50% + 1rem - 4px) -1.5rem calc(2rem - 6px)", false).unwrap();
+        assert_eq!(parsed.axes, [rem(-4.0, 1.0), rem(0.0, -1.5)]);
+        assert_eq!(parsed.percent, v(50.0, 0.0));
+        assert_eq!(parsed.z, rem(-6.0, 2.0));
+        let parsed = translation("calc(1rem + 50%)", false).unwrap();
+        assert_eq!(parsed.axes, [rem(0.0, 1.0), TranslateLength::Points(0.0)]);
+        assert_eq!(parsed.percent, v(50.0, 0.0));
+        let parsed = translation("calc(2 * (1rem - 4px)) 0rem", false).unwrap();
+        assert_eq!(parsed.axes, [rem(-8.0, 2.0), TranslateLength::Points(0.0)]);
+        let parsed = translation("calc(1rem - 1rem) calc(1rem + 4px - 1rem)", false).unwrap();
+        assert_eq!(
+            parsed.axes,
+            [TranslateLength::Points(0.0), TranslateLength::Points(4.0)]
+        );
+        // f64 coefficients preserve exact cancellation before narrowing once to f32.
+        let cancel = translation("calc(1048576rem - 16777217px) 0px", false).unwrap();
+        assert_eq!(
+            cancel.axes[0],
+            TranslateLength::Rem {
+                px: -16777217.0,
+                rem: 1048576.0,
+            }
+        );
+        assert_eq!(cancel.axes[0].px(&env16), -1.0);
+        let env24 = crate::Env {
+            root_font_size: 24.0,
+            ..env16.clone()
+        };
+        assert_eq!(cancel.axes[0].px(&env24), 8_388_607.0);
+        // :active translate accepts rem and calc() of rem, px and percentage, strictly 2D.
+        let pressed = translation("calc(1rem - 4px) calc(50% + 0.5rem)", true).unwrap();
+        assert_eq!(pressed.axes, [rem(-4.0, 1.0), rem(0.0, 0.5)]);
+        assert_eq!(pressed.percent, v(0.0, 50.0));
+        assert_eq!(pressed.z, TranslateLength::Points(0.0));
+        // What linear px + rem + percentage rows cannot hold, multi-byte UTF-8, and z's percentage.
         for refused in [
-            "calc(1rem + 50%)",
             "calc(10vw)",
+            "calc(1rem + 1vw)",
+            "min(1rem, 20px)",
+            "clamp(8px, 1rem, 24px)",
             "max(10px, 50%)",
             "env(safe-area-inset-top)",
             "calc(50% * 50%)",
+            "calc(1rem / 0)",
+            "1e38rem",
+            "1.rem",
+            "rem",
+            "1💡",
+            "éé",
+            "0 0 éé",
+            "1🎉",
             "0 0 calc(10% + 1px)",
+            "0 0 calc(0% + 1rem)",
             "0 0 0 0",
         ] {
             assert_eq!(t(refused), None, "{refused}");
+            assert!(translation(refused, true).is_err(), "press: {refused}");
         }
         let mut s = crate::StyleProps::default();
         s.set_dynamic(
@@ -655,12 +759,15 @@ mod tests {
         assert_eq!(
             translation("+5px 25%", false)
                 .ok()
-                .map(|t| (t.px, t.percent)),
-            Some((v(5.0, 0.0), v(0.0, 25.0)))
+                .map(|t| (t.axes, t.percent)),
+            Some((
+                [TranslateLength::Points(5.0), TranslateLength::Points(0.0)],
+                v(0.0, 25.0)
+            ))
         );
         assert_eq!(
             translation("10px 20px -4.5px", false).ok().map(|t| t.z),
-            Some(-4.5)
+            Some(TranslateLength::Points(-4.5))
         );
         assert!(translation("10px 20px 30px 40px", false).is_err());
         assert!(translation("10px\u{a0}20px", false).is_err());
@@ -691,8 +798,8 @@ mod tests {
             "50vw 0",
             "0 50vh",
             "calc(50vh)",
-            "1rem",
-            "1rem 0",
+            "1em",
+            "1em 0",
             "1ch",
             "1lh",
             "-exact-hairline",
@@ -772,7 +879,16 @@ mod tests {
                 }
             }
         }
-        for text in ["4px 4px", "min(50%)", "max(1px, 2px)", "-50%"] {
+        for text in [
+            "4px 4px",
+            "1rem",
+            "1rem 0px",
+            "calc(1rem - 4px) 0px",
+            "calc(50% + 1rem - 4px) 0.5rem",
+            "min(50%)",
+            "max(1px, 2px)",
+            "-50%",
+        ] {
             for id in press {
                 let mut s = crate::StyleProps::default();
                 assert!(
@@ -781,6 +897,30 @@ mod tests {
                 );
             }
         }
+        // Invariant I3 with rem: Translate retains axes, TranslatePercent retains none, TranslateZ retains z.
+        let mut s = crate::StyleProps::default();
+        let text = StyleValue::Text("calc(50% + 1rem - 4px) 0.5rem calc(2rem - 6px)".into());
+        for id in non_press {
+            s.set_dynamic(id, &text).unwrap();
+        }
+        assert_eq!(s.translate, Vec2 { x: 12.0, y: 8.0 });
+        assert_eq!(s.translate_percent, Vec2 { x: 50.0, y: 0.0 });
+        assert_eq!(s.translate_z, 26.0);
+        assert_eq!(
+            s.relative.get_spec(StyleId::Translate),
+            Some(&LengthSpec::Translate([
+                TranslateLength::Rem { px: -4.0, rem: 1.0 },
+                TranslateLength::Rem { px: 0.0, rem: 0.5 },
+            ]))
+        );
+        assert!(s.relative.get_spec(StyleId::TranslatePercent).is_none());
+        assert_eq!(
+            s.relative.get_spec(StyleId::TranslateZ),
+            Some(&LengthSpec::TranslateZ(TranslateLength::Rem {
+                px: -6.0,
+                rem: 2.0,
+            }))
+        );
 
         // Non-text forms project to each row identically.
         let mut s = crate::StyleProps::default();
@@ -822,6 +962,113 @@ mod tests {
             StyleId::TranslateZ,
         ] {
             assert!(s.relative.get_spec(id).is_none());
+        }
+    }
+
+    #[test]
+    fn kernel_and_motion_translate_parsers_agree() {
+        let envs = [
+            crate::Env::default(),
+            crate::Env {
+                root_font_size: 24.0,
+                ..crate::Env::default()
+            },
+        ];
+        for text in [
+            "0",
+            "10px 20px",
+            "1rem 0px",
+            "calc(1rem - 4px) 0px",
+            "calc(min(1rem, 2rem) - 4px) 0px",
+            "min(8px, 16px) max(1rem, 2rem)",
+            "clamp(none, 1rem, 2rem) clamp(4px, 12px, 8px)",
+            "calc(50% + 1rem - 4px) -0.5rem calc(2rem - 6px)",
+            "calc(1048576rem - 16777217px) 0px",
+            "calc(1rem - 1rem) calc(1rem + 4px - 1rem)",
+            "calc(2 * (1rem - 4px)) 0rem",
+            "calc(1ch + 4px) calc(1lh - 2px)",
+            "calc(/* c */ 1rem - 4px) 25%",
+            "/*a*/calc(1rem)/*b*/ 0",
+            "calc(1r\\65m - 4px) 0px",
+            "c\\61lc(1r\\65 m - 4p\\78)",
+            "calc(1\\6ch + 1rem)",
+            "calc(1rem - 4px",
+            "10px calc(1rem - 4px",
+            "min(1rem, 2rem",
+            "clamp(n\\6fne, 1rem, none",
+            "calc(1px / 0)",
+            "calc(-1px / 0)",
+            "calc(0px / 0)",
+            "calc(1e40px)",
+            "calc(1e400px)",
+            "0 0 calc(1px / 0)",
+            "min(50%)",
+            // Refused cases
+            "calc(1rem - 4px))",
+            "calc(1rem + 1px / 0)",
+            "calc(50% + 1px / 0)",
+            "calc(1% / 0)",
+            "calc(1px\\ - 1px)",
+            "calc(1px\\\n + 1px)",
+            "min(1rem,",
+            "10",
+            "1e-400",
+            "1.px",
+            "1.rem",
+            "1💡",
+            "éé",
+            "0 0 éé",
+            "2em",
+            "10vw",
+            "min(1rem, 20px)",
+            "clamp(8px, 1rem, 24px)",
+            "max(10px, 50%)",
+            "min(10%, 20%)",
+            "min(calc(1rem + 0px), 2rem)",
+            "clamp(none, 10%, none)",
+            "calc(1rem / 0)",
+            "1e38rem",
+            "0 0 calc(0% + 1px)",
+            "0 0 calc(0% + 1rem)",
+            "none",
+            "inherit",
+            "10px\u{a0}20px",
+        ] {
+            let k = translation(text, false).ok();
+            for env in &envs {
+                let m = exact_motion::length::translate_with_root_info(
+                    text,
+                    true,
+                    Some(f64::from(env.root_font_size)),
+                );
+                assert_eq!(
+                    k.is_some(),
+                    m.is_some(),
+                    "{text:?} @ {}",
+                    env.root_font_size
+                );
+                if let (Some(kt), Some((mv, reads_rem))) = (k, m) {
+                    assert_eq!(
+                        mv.x as f32,
+                        kt.axes[0].px(env),
+                        "x {text:?} @ {}",
+                        env.root_font_size
+                    );
+                    assert_eq!(
+                        mv.y as f32,
+                        kt.axes[1].px(env),
+                        "y {text:?} @ {}",
+                        env.root_font_size
+                    );
+                    assert_eq!(mv.z as f32, kt.percent.x, "px {text:?}");
+                    assert_eq!(mv.w as f32, kt.percent.y, "py {text:?}");
+                    assert_eq!(
+                        reads_rem,
+                        kt.axes.iter().any(|a| a.reads_rem()),
+                        "reads_rem {text:?}"
+                    );
+                }
+            }
         }
     }
 }

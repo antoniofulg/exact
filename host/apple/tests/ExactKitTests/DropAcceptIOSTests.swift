@@ -55,6 +55,8 @@ final class DropAcceptIOSTests: XCTestCase {
         }
         p.viewport.frame = frame ?? win.bounds
         win.addSubview(p.viewport)
+        // Stands in for the session: each drop is heard as kind 38, and the runner takes it
+        p.onDrop = { [unowned p] id, line in p.onClipboard?(id, 38, line); return true }
         p.apply(wireBatch(ops))
         return (p, win)
     }

@@ -37,13 +37,30 @@ internal class ModuleContact(private val transform: (View, Matrix) -> Boolean) {
         return receiver
     }
 
-    /** Whether the view is a frame's WebView that can scroll its page the way a finger moved by ([dx], [dy]) goes,
-     * along the longer. Other views ask by `requestDisallowInterceptTouchEvent`; a clipped `TextView` would answer
-     * that it can scroll and does not. */
-    fun scrolls(dx: Float, dy: Float): Boolean {
+    /** Split a move at interception without losing pointer identities, axes or times. */
+    fun moveSamples(e: MotionEvent, start: Int, end: Int): View? {
+        check(start in 0 until end && end <= e.historySize + 1)
+        val properties = Array(e.pointerCount) { i -> MotionEvent.PointerProperties().also { e.getPointerProperties(i, it) } }
+        val coords = Array(e.pointerCount) { MotionEvent.PointerCoords() }
+        fun read(h: Int): Long {
+            for (i in coords.indices) {
+                if (h == e.historySize) e.getPointerCoords(i, coords[i]) else e.getHistoricalPointerCoords(i, h, coords[i])
+            }
+            return if (h == e.historySize) e.eventTime else e.getHistoricalEventTime(h)
+        }
+        val move = MotionEvent.obtain(e.downTime, read(start), MotionEvent.ACTION_MOVE, e.pointerCount,
+            properties, coords, e.metaState, e.buttonState, e.xPrecision, e.yPrecision, e.deviceId, e.edgeFlags, e.source, e.flags)
+        return try {
+            for (h in start + 1 until end) move.addBatch(read(h), coords, e.metaState)
+            deliver(move)
+        } finally { move.recycle() }
+    }
+
+    /** Whether a frame's WebView can scroll in response to a signed finger delta along the crossing axis. */
+    fun scrolls(sideways: Boolean, delta: Float): Boolean {
         val v = (target as? android.webkit.WebView) ?: return false
-        return if (kotlin.math.abs(dx) > kotlin.math.abs(dy)) v.canScrollHorizontally(if (dx < 0) 1 else -1)
-        else v.canScrollVertically(if (dy < 0) 1 else -1)
+        val direction = if (delta < 0) 1 else -1
+        return if (sideways) v.canScrollHorizontally(direction) else v.canScrollVertically(direction)
     }
 
     /** Retirement consumes the remaining sequence, even if the same View is lent to another element. */

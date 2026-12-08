@@ -1,6 +1,6 @@
 import {cdpBrowser} from '../scripts/agent-launch.mjs';
 import { runFocusCommands } from '../host/web/navigation/focus.js';
-import { hostFixtureFile } from '../host/web/tests/glue-fixture.mjs';
+import { glueDeclarations, hostFixtureFile } from '../host/web/tests/glue-fixture.mjs';
 import { parseSync } from 'rolldown/utils';
 import {spawnSync} from 'node:child_process';
 import {checkSteadyResidency} from './render/tests/residency.mjs';
@@ -404,18 +404,19 @@ test('explicit focus in a commit precedes autofocus and its authored side effect
   const source=readFileSync(resolve(import.meta.dir,'../host/web/wasm/commit.js'),'utf8');
   const statements=parseSync('commit.js',source).program.body.find(node=>node.type==='FunctionDeclaration' && node.id.name==='apply').body.body;
   // `apply` reads the commands once before, for the scrolls they ask for; the cut starts where it runs them.
-  const start=statements.find(node=>node.type==='ForOfStatement' && node.right.name==='focusCommands' && source.slice(node.start,node.end).includes('runFocusCommands('))?.start;
+  const start=statements.find(node=>node.type==='IfStatement' && source.slice(node.start,node.end).includes('runQueuedCommands('))?.start;
   const end=statements.find(node=>node.type==='ExpressionStatement' && node.expression.callee?.name==='positionContexts')?.start;
   expect(start).toBeDefined(); expect(end).toBeGreaterThan(start);
-  const code=runFocusCommands.toString()+';\n'+source.slice(start,end);
+  const code=runFocusCommands.toString()+';\n'+glueDeclarations(source,['focusCommands','runCommand','runQueuedCommands'])+
+    '\nconst firstRelativeScroll=Infinity, dialogOffsets=null;\n'+source.slice(start,end);
   const calls=[], explicit={id:'chosen',isConnected:true,matches:()=>false,getClientRects:()=>[{}],focus:()=>{calls.push('explicit');document.activeElement=explicit;}};
   const document={activeElement:null};
   // `host.inputHandlers` (the tail's route-arrival call, optional there) has no
-  // part in the order under test, so it stands in as absent. `reveals` and `holding`
-  // are what `apply` finds in a batch with no `scrollIntoView` and no `hold`, as this one is.
+  // part in the order under test, so it stands in as absent. This batch has
+  // no reveals and no portal declarations.
   // `liveById` (routes.js) is the lookup `runFocusCommands` makes, with no element leaving.
-  new Function('focusAutofocus','focusCommands','host','root','inertAncestor','getComputedStyle','log','document','popoverCommand','reveals','holding','liveById',code)(
-    ()=>{calls.push(document.activeElement ? 'autofocus' : 'autofocus side effect');},[{name:'focus',args:['chosen']}],{inputReady:true},{querySelectorAll:()=>[explicit]},()=>false,()=>({visibility:'visible'}),()=>{},document,()=>{},[],false,
+  new Function('focusAutofocus','domCommands','host','root','inertAncestor','getComputedStyle','log','document','reveals','declarations','liveById',code)(
+    ()=>{calls.push(document.activeElement ? 'autofocus' : 'autofocus side effect');},[{name:'focus',args:['chosen']}],{inputReady:true},{querySelectorAll:()=>[explicit]},()=>false,()=>({visibility:'visible'}),()=>{},document,[],undefined,
     (id,root)=>root.querySelectorAll('[id]').find(node=>node.id===id) ?? null);
   expect(calls).toEqual(['explicit','autofocus']);
 });

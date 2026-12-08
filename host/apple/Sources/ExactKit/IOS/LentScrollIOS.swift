@@ -43,7 +43,9 @@ package final class LentScrollIOS {
     package func write(in owner: UIView, terms: ScrollInsetsIOS.Terms, rows: ScrollInsetsIOS.Rows) {
         guard view.window != nil, view.isDescendant(of: owner) else { return }
         if borrowed == nil { borrowed = Borrowed(view) }
-        let allowed = terms.container(band: ScrollInsetsIOS.band(of: view, in: owner))
+        let band = owner.ordinaryBand.map { ScrollInsetsIOS.band(of: view, in: owner, insets: $0) }
+            ?? ScrollInsetsIOS.band(of: view, in: owner)
+        let allowed = terms.container(band: band)
         let said = layout.map { ScrollInsetsIOS.edges($0(ScrollInsetsIOS.edgeInsets(allowed))) } ?? [0, 0, 0, 0]
         let consumed = (0..<4).map { e in said[e].isFinite ? min(max(0, said[e]), allowed[e]) : 0 }
         ScrollInsetsIOS.write(view, in: owner, terms: terms, rows: rows, consumed: consumed)
@@ -95,11 +97,19 @@ package final class LentScrollIOS {
         list([:])
         guard let b = borrowed else { return }
         borrowed = nil
-        view.contentInsetAdjustmentBehavior = b.adjustment
-        view.automaticallyAdjustsScrollIndicatorInsets = b.adjustsIndicators
-        view.contentInset = b.content
-        view.verticalScrollIndicatorInsets = b.vertical
-        view.horizontalScrollIndicatorInsets = b.horizontal
+        SafeAreaSteps.stepping {
+            let before = view.adjustedContentInset, beforeOffset = view.contentOffset
+            let top = beforeOffset.y + before.top, left = beforeOffset.x + before.left
+            let free = view.scrollsItself
+            view.contentInsetAdjustmentBehavior = b.adjustment
+            view.automaticallyAdjustsScrollIndicatorInsets = b.adjustsIndicators
+            view.contentInset = b.content
+            view.verticalScrollIndicatorInsets = b.vertical
+            view.horizontalScrollIndicatorInsets = b.horizontal
+            let now = view.adjustedContentInset
+            let target = free ? beforeOffset : PixelGrid.offset(CGPoint(x: left - now.left, y: top - now.top), in: view, clamped: true)
+            if !PixelGrid.same(view.contentOffset, target, in: view) { ScrollView.writingOffset { view.contentOffset = target } }
+        }
     }
 }
 

@@ -175,3 +175,27 @@ fn a_receipt_indented_as_the_publisher_writes_it_has_the_compact_answers() {
     let err = apply_release(&mut composite.trusted(), indented.as_bytes(), PLAN).unwrap_err();
     assert!(err.contains("requires canonical envelope bytes"), "{err}");
 }
+
+#[test]
+fn desktop_artifact_graph_requires_fold_accents_only_when_plan_calls_it() {
+    let plain = contract::compile("component A\n  view\n    text \"plain\"\n").unwrap();
+    let fold = contract::compile("component A\n  view\n    text foldAccents(\"é\")\n").unwrap();
+    for (platform, target) in [
+        ("linux", "x86_64-unknown-linux-gnu"),
+        ("windows", "x86_64-pc-windows-msvc"),
+    ] {
+        let inputs = json!({ "platform": platform });
+        let plain_graph = artifact_graph(&plain, &inputs, &[], false, target).unwrap();
+        assert_eq!(
+            plain_graph["artifacts"][0]["requires"].get("linkedUses"),
+            None,
+            "{platform}"
+        );
+        let fold_graph = artifact_graph(&fold, &inputs, &[], false, target).unwrap();
+        assert_eq!(
+            fold_graph["artifacts"][0]["requires"]["linkedUses"],
+            json!(["fold_accents"]),
+            "{platform}"
+        );
+    }
+}

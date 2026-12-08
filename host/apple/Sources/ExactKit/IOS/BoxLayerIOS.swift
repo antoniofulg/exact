@@ -113,7 +113,7 @@ final class NodeLayer: CALayer {
                     node.presenter?.requestTextPublication()
                 }
             }
-            if node.textRasterFailed { super.display(); displayGeneration &+= 1; return }
+            if node.textRasterFailed && node.textRasterKey != nil && node.textRasterNamespaceCurrent { super.display(); displayGeneration &+= 1; return }
         }
         node.repaintThrough()
         if node.presenter?.views[node.id] === node { node.firstDraw?.drawn() }

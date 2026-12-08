@@ -17,9 +17,10 @@ package protocol MarkdownCapability: AnyObject {
     /// piece's own weight (bold) takes the same step.
     func expand(_ source: String, base: Run, lineHeightRatio: Double?, color: [Double]?, boldText: Bool, atoms: MarkdownAtoms) -> [Run]
     /// A text area's `source` as its editor lays it out, over `base`, for
-    /// measuring: each atom's pill a box no wider than `width`, its runs'
+    /// measuring: `reveal` is the focused field's selection (nil when
+    /// unfocused), each atom's pill a box no wider than `width`, its runs'
     /// fonts by `font`.
-    func editorRuns(_ source: String, base: Run, atoms: MarkdownAtoms, width: CGFloat?, font: (Run) -> PlatformFont) -> [Run]
+    func editorRuns(_ source: String, base: Run, atoms: MarkdownAtoms, width: CGFloat?, reveal: NSRange?, font: (Run) -> PlatformFont) -> [Run]
     /// A Markdown text area's styler.
     func editor() -> MarkdownEditing
     /// `range` (UTF-16, the whole source when nil) of `source` without its
@@ -36,8 +37,9 @@ package protocol MarkdownCapability: AnyObject {
     func editLink(_ node: NodeView)
     /// Tell the app what the selection's Markdown is.
     func publishSelection(_ node: NodeView, force: Bool)
-    /// Restyle `node`'s editor for its text and selection.
-    func restyle(_ node: NodeView)
+    /// Restyle `node`'s editor for its text and selection; `selectionMoved`
+    /// when the call is for a moved selection.
+    func restyle(_ node: NodeView, selectionMoved: Bool)
     /// The `formatElement` command (LLP 1045 D6).
     func formatElement(_ presenter: Presenter, _ args: [Any])
     /// `runs` with each atom's icon split out as its own run, inside the
@@ -60,6 +62,16 @@ package protocol MarkdownEditing: AnyObject {
     var styling: Bool { get }
     /// The selection to restore when focus returns.
     var bookmark: NSRange? { get set }
+    /// A press is placing the selection: a caret it puts beside hidden
+    /// syntax lands after it, and the field keeps the layout the press
+    /// began on until it ends.
+    var pressing: Bool { get set }
+    /// The selection whose blocks are frozen on screen while `pressing` is true
+    /// (nil when the field was unfocused as the press began).
+    var frozenReveal: NSRange? { get }
+    /// Carry `frozenReveal` through `edit` while running `mutate`, suppressing
+    /// duplicate storage-notification carry during the mutation.
+    func carryingFrozenReveal(through edit: FieldTextEdit, filtered: Bool, _ mutate: () -> Void)
     /// The attributes plain typing takes.
     var plainAttributes: [NSAttributedString.Key: Any] { get }
     /// The `paragraphDirs` its last restyle drew (LLP 1045 D11).
@@ -73,19 +85,48 @@ package protocol MarkdownEditing: AnyObject {
     /// Remove every Markdown attribute.
     func detach(_ storage: NSTextStorage)
     /// Where a person's selection change from `old` to `new` lands beside a
-    /// hidden link destination (LLP 1045 D5).
-    func place(_ new: NSRange, from old: NSRange?, in storage: NSAttributedString) -> NSRange
+    /// hidden link destination (LLP 1045 D5); `press` when the selection came
+    /// from a pointer press rather than keys or a script.
+    func place(_ new: NSRange, from old: NSRange?, in storage: NSAttributedString, press: Bool) -> NSRange
     /// The caret a native move or deletion should start from: the other
     /// edge of a hidden run the caret sits at, on the side it moves to; nil
     /// when it starts where it is.
     func crossing(_ caret: Int, backward: Bool, in storage: NSAttributedString) -> Int?
     /// A native replacement of `range` by `text` as the editor's rules make
-    /// it: hidden source stays, and only the visible parts change. `caret`
-    /// is the collapsed selection a deletion starts from, else nil. Nil when
-    /// the native edit is already that.
-    func rewrite(_ range: NSRange, with text: String, caret: Int?, in storage: NSAttributedString) -> MarkupRewrite?
+    /// it: hidden source stays, and only the visible parts change. `selection`
+    /// is the live selection, so only genuine Select All owns hidden source
+    /// and a collapsed selection with a directional deletion `intent`
+    /// identifies deletions beside a link's `[`. Nil when the native edit is
+    /// already that.
+    func rewrite(_ range: NSRange, with text: String, selection: NSRange, intent: MarkupEditIntent, in storage: NSAttributedString) -> MarkupRewrite?
     /// The source a copy of `range` takes.
     func copyRange(_ range: NSRange, in storage: NSAttributedString) -> NSRange
+    /// The least width of the line that starts at `index` (`TextAreaContainer`):
+    /// its indent plus the width of the first cluster or box it shows after any
+    /// leading fillers, rounded up to a whole point, or zero when the line has
+    /// none. `line` is the container's width, which bounds an atom's pill.
+    func leastLineWidth(at index: Int, in storage: NSAttributedString, line: CGFloat) -> CGFloat
+    /// Whether `storage` needs `TextAreaContainer`'s non-rectangular layout
+    /// path at container width `line` and `available` (width minus
+    /// line-fragment padding): vertical tabs, indented tabs, or fillers beside
+    /// a cluster or box wider than `available`.
+    func needsLineWidening(in storage: NSAttributedString, line: CGFloat, available: CGFloat) -> Bool
+}
+
+extension MarkdownEditing {
+    package func rewrite(_ range: NSRange, with text: String, selection: NSRange, in storage: NSAttributedString) -> MarkupRewrite? {
+        rewrite(range, with: text, selection: selection, intent: .replace, in: storage)
+    }
+}
+
+/// Whether a native edit is a directional deletion command (Backspace or
+/// forward Delete), which may step past a protected link `[` to delete the
+/// adjacent visible grapheme, or an ordinary replacement/composition whose
+/// empty text must never reach outside its requested range.
+package enum MarkupEditIntent {
+    case replace
+    case deleteBackward
+    case deleteForward
 }
 
 /// An edit the Markdown editor makes in place of a native one: replacements
@@ -202,7 +243,10 @@ extension NSAttributedString.Key {
     /// Its value is the task's `MarkupTask`.
     package static let markupTask = NSAttributedString.Key("ExactMarkupTask")
     /// Source the Markdown editor keeps out of layout: a link's `](target)`
-    /// (LLP 1045 D5). TextKit draws it as nothing; the storage keeps it.
+    /// (LLP 1045 D5), whose value is its link's index, and the syntax of
+    /// each block the selection does not touch, whose value is
+    /// `MarkupEditor.hiddenSyntax`. TextKit draws it as nothing; the storage
+    /// keeps it.
     package static let markupHidden = NSAttributedString.Key("ExactMarkupHidden")
     /// The `[` of a link whose destination is hidden: an edit around the
     /// destination keeps it. Its value is the destination's.
@@ -269,6 +313,42 @@ package enum MarkdownLink {
     package static var installed: MarkdownCapability?
 }
 
+extension ExactSession {
+    /// Re-measure a `field-sizing: content` Markdown editor after its revealed
+    /// syntax changed (LLP 1045 D3, D5).
+    package func remeasureEditor(_ id: UInt32) {
+        guard booted, state != .destroyed else { return }
+        whenIdle(bound: true) { [weak self] in
+            guard let self, state != .destroyed, let stamp = text.editorStamp(for: id) else { return }
+            applyUnlessEmpty(runtime.textReady(index: stamp.index, generation: stamp.generation, revision: stamp.revision))
+        }
+    }
+
+    /// Reconcile surviving Markdown editors with the committed text engine
+    /// after a plan replacement so retained views claim their entries and
+    /// remeasure when their drawn reveal disagrees with the candidate measure.
+    func syncRetainedEditors() {
+        for node in presenter.views.values where node.props["markup"] == "markdown" {
+            guard let f = node.textArea as? TextArea, let editor = f.markup else { continue }
+            let reveal: NSRange?
+            if editor.pressing {
+                reveal = editor.frozenReveal
+            } else {
+                #if os(macOS)
+                let selection = f.selectedRange()
+                reveal = f.focused && selection.location != NSNotFound ? selection : nil
+                #else
+                let selection = f.selectedRange
+                reveal = f.isFirstResponder && selection.location != NSNotFound ? selection : nil
+                #endif
+            }
+            if node.updateEditorReveal(reveal, layoutChanged: false), node.style["field_sizing"]?.string == "content" {
+                remeasureEditor(node.id)
+            }
+        }
+    }
+}
+
 extension NodeView {
     /// Its inline atoms (LLP 1045.000), as its props hold them, for the
     /// appearance it draws in.
@@ -284,9 +364,28 @@ extension NodeView {
     }
     func editMarkupLink() { MarkdownLink.installed?.editLink(self) }
     func publishMarkupSelection(force: Bool = false) { MarkdownLink.installed?.publishSelection(self, force: force) }
-    package func restyleMarkup() {
-        MarkdownLink.installed?.restyle(self)
+    package func restyleMarkup(selectionMoved: Bool = false) {
+        MarkdownLink.installed?.restyle(self, selectionMoved: selectionMoved)
         restyleDecorations()
+    }
+    /// The reveal its measure reads (`PresentedText`), keyed by view id and
+    /// owned by its text view: a retiring view whose id a reloaded tree
+    /// reuses leaves the new field's entry alone.
+    package func claimEditorReveal() {
+        guard let f = textArea as? TextArea else { return }
+        text?.claimEditorReveal(id, owner: ObjectIdentifier(f))
+    }
+    package func setEditorReveal(_ reveal: NSRange?) {
+        guard let f = textArea as? TextArea else { return }
+        text?.setEditorReveal(id, owner: ObjectIdentifier(f), reveal)
+    }
+    package func updateEditorReveal(_ reveal: NSRange?, layoutChanged: Bool?) -> Bool {
+        guard let f = textArea as? TextArea, let t = text else { return false }
+        return t.updateEditorReveal(id, owner: ObjectIdentifier(f), reveal, layoutChanged: layoutChanged)
+    }
+    package func clearEditorReveal() {
+        guard let f = textArea as? TextArea else { return }
+        text?.clearEditorReveal(id, owner: ObjectIdentifier(f))
     }
     /// The field's own direction is right to left: its `direction`, else the
     /// document's. A Markdown editor's line without a word takes it (LLP 1045 D11).

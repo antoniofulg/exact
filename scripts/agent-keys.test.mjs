@@ -9,11 +9,17 @@ import { helpText } from './help.mjs';
 import { launchFacts } from './agent-launch.mjs';
 import { dragInWords } from './agent-drag.mjs';
 
-test('a hover wheel accepts its point and modifiers; a plain hover refuses them', () => {
+test('hover accepts a point (`at`) on both plain hover and hover wheel, and refuses modifiers on plain hover', () => {
+  expect(tapWords(['chart', 'hover'])).toEqual(['chart', { hover: true }]);
+  expect(tapWords(['chart', 'hover', 'at', '70', '30'])).toEqual(['chart', { hover: true, at: [70, 30] }]);
+  expect(() => tapWords(['chart', 'hover', 'at', '70'])).toThrow(MalformedOperation);
+  expect(() => tapWords(['chart', 'hover', 'modifiers', 'Control'])).toThrow(MalformedOperation);
+  expect(() => tapArguments({ hover: true, at: [70, 30] })).not.toThrow();
+  expect(() => tapArguments({ hover: true, at: [70, Number.NaN] })).toThrow(MalformedOperation);
   for (const extra of [{ at: [30, 40] }, { modifiers: 'Control' }]) {
     expect(() => tapArguments({ hover: true, wheel: [3, 12], ...extra })).not.toThrow();
-    expect(() => tapArguments({ hover: true, ...extra })).toThrow(MalformedOperation);
   }
+  expect(() => tapArguments({ hover: true, modifiers: 'Control' })).toThrow(MalformedOperation);
 });
 
 test('tap midi is a MIDI input\'s message, its bytes two hex digits each; a testId `midi` keeps the other forms (LLP 1125 §4)', () => {

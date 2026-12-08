@@ -419,11 +419,12 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
         guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit resolves barred dialog sheets in a scene window") }
         let session = try fixture("owner-barred-dialog-fit", in: scene)
         let p = session.presenter
-        p.dialogCommand("showModal", "barred-fitted-dialog")
+        let dialog = try node(session, "barred-fitted-dialog")
+        let dialogId = try XCTUnwrap(dialog.props["id"])
+        p.dialogCommand("showModal", dialogId)
         until("barred dialog presented") { self.sheet() != nil && !p.menus.inTransition }
         let nav = try XCTUnwrap(sheet() as? UINavigationController, "barred dialog is presented in a navigation controller")
         let controller = try XCTUnwrap(nav.sheetPresentationController)
-        let dialog = try node(session, "barred-fitted-dialog")
         let body = try node(session, "barred-dialog-body")
         let fitted = try XCTUnwrap(controller.detents.first)
         let barH = nav.navigationBar.frame.height
@@ -480,7 +481,7 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
             guard let v = fitted.resolvedValue(in: Context(800)) else { return false }
             return abs(v - expectedGrown) < 1.5
         }
-        p.dialogCommand("close", "barred-fitted-dialog")
+        p.dialogCommand("close", dialogId)
         until("barred dialog closed") { self.sheet() == nil && !p.menus.inTransition }
     }
 
@@ -505,7 +506,8 @@ final class FittedSheetOwnerIOSTests: XCTestCase {
         guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit lays out sheets in a scene window") }
         let session = try fixture("owner-reset-dialog-clears", in: scene)
         let p = session.presenter
-        p.dialogCommand("showModal", "barred-fitted-dialog")
+        let dialogId = try XCTUnwrap(try node(session, "barred-fitted-dialog").props["id"])
+        p.dialogCommand("showModal", dialogId)
         until("barred dialog presented") { self.sheet() != nil && !p.menus.inTransition }
         p.dialogs.reset()
         XCTAssertTrue(

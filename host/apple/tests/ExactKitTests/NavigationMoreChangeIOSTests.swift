@@ -177,8 +177,9 @@ extension NavigationMoreIOSTests {
         setSizeClasses(tabs, horizontal: .compact)
         XCTAssertNotNil(p.carriedFocus)
         let dialog = try self.node(session, "editor-dialog")
-        p.dialogCommand("showModal", "editor-dialog")
-        defer { p.dialogCommand("close", "editor-dialog") }
+        let dialogId = try XCTUnwrap(dialog.props["id"])
+        p.dialogCommand("showModal", dialogId)
+        defer { p.dialogCommand("close", dialogId) }
         XCTAssertEqual(p.menus.openModally(dialog), true, "the modal opens before the carry lands")
         waitForMainQueue("the carry lands after the move's sync")
         XCTAssertTrue(p.inertUnderModalDialog(node))

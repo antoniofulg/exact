@@ -626,7 +626,7 @@ export async function waitForInflight(waiting, deadline) {
   return true;
 }
 
-import { bundledAsset, admitsNetwork, admittingGrant, admitsFetchHop, isSelfGrant, sameOriginRequest, fetchConnectSrc, selfWithoutPage, coversPath, grantError, scopedGrantSet, timeoutRefusal } from './grant-admission.js';
+import { bundledAsset, admitsNetwork, admittingGrant, admitsFetchHop, isSelfGrant, sameOriginRequest, fetchConnectSrc, selfWithoutPage, coversPath, grantError, scopedGrantSet, timeoutRefusal, keepaliveRefusal } from './grant-admission.js';
 import { answeredFetch, captureSyncRequest, countFault, countStreamFailureByPrefix, countStreamFault, decodeBase64, faultMessage, immutableHeaders, matchFault, matchHold, matchStreamFault, nextFetchSeq, recordFetch, takeFault } from './faults.js';
 import { reachRefusal, redirectFor, UNATTRIBUTED } from './address-space.js';
 
@@ -642,6 +642,13 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
   // Request and stream idle deadlines (LLP 1016 D4, LLP 1016.000 D11), checked on the authored request before URL resolution.
   const deadlineWhy = timeoutRefusal(op, url);
   if (deadlineWhy) return failed(2, deadlineWhy);
+  let keepaliveBytes = bytes;
+  if (op.keepalive && body && !keepaliveBytes) {
+    try { keepaliveBytes = Uint8Array.from(atob(body), c => c.charCodeAt(0)); }
+    catch (error) { return failed(4, `invalid request body: ${error}`); }
+  }
+  const keepaliveWhy = keepaliveRefusal(keepaliveBytes ? { ...op, bodyBytes: keepaliveBytes } : op, url);
+  if (keepaliveWhy) return failed(2, keepaliveWhy);
   // An upload is an http: or https: request (LLP 1016.000 D10), whatever the scheme otherwise means here.
   if (op.upload && /^[a-z][a-z0-9+.-]*:/i.test(url) && !/^https?:/i.test(url)) return failed(2, /^wss?:/i.test(url) ? 'exactUploadProgress: a WebSocket sends no body' : 'exactUploadProgress: an upload is an http: or https: request');
   const native = url === 'exact-native:';
@@ -702,8 +709,8 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
     controller.streamUrl = url;
     return readSocket(url, op.maxResponseBytes ?? 1024 * 1024, message, controller, protocol && { ...protocol, admit: () => active() && admitsNetwork(scopedGrantSet(grantSet, op.scope), url, 'websocket') }, op.idleTimeoutMs, op.protocols);
   }
-  let decodedBody = bytes ?? undefined;
-  try { if (body && !bytes) decodedBody = Uint8Array.from(atob(body), c => c.charCodeAt(0)); }
+  let decodedBody = keepaliveBytes ?? undefined;
+  try { if (body && !decodedBody) decodedBody = Uint8Array.from(atob(body), c => c.charCodeAt(0)); }
   catch (error) { return failed(4, `invalid request body: ${error}`); }
   // @ref LLP 1103 — scripted HTTP stream fixture (`answer stream`): checked after
   // grants, reach, and request limits, before any file I/O or live network call.
@@ -983,7 +990,7 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
   }
   // A browser answers a `manual` redirect with an opaque-redirect response
   // (Fetch §2.2.6: status 0, no Location)
-  const init = { method, headers, credentials: op.credentials, redirect: redirectFor(op.origin, op.redirect ?? 'follow', op.reachState), cache: cache === undefined ? 'default' : cache, ...(op.mode !== undefined ? { mode: op.mode } : cache === 'only-if-cached' ? { mode: 'same-origin' } : {}), signal };
+  const init = { method, headers, credentials: op.credentials, redirect: redirectFor(op.origin, op.redirect ?? 'follow', op.reachState), cache: cache === undefined ? 'default' : cache, ...(op.mode !== undefined ? { mode: op.mode } : cache === 'only-if-cached' ? { mode: 'same-origin' } : {}), ...(op.keepalive ? { keepalive: true } : {}), signal };
   if (decodedBody) init.body = decodedBody;
   else if (fileBody) init.body = fileBody;
   if (op.stream && !headers.some(([k]) => k.toLowerCase() === 'accept')) init.headers = [...headers, ['accept', 'text/event-stream']];
@@ -1076,7 +1083,7 @@ export async function request(op, { grantSet, loadPageNative, moduleLoader, loca
 // is the asking commit's (LLP 1133.036 D6); a request without one is
 // checked as a non-app one is, never taken for the app's.
 export function streamed(req, grantSet, message, controller, bodyFile, protocol) {
-  return request({ method: req.method ?? 'GET', url: req.url, headers: req.headers ?? [], credentials: req.credentials, body: '', bodyBytes: req.raw?.length ? Uint8Array.from(req.raw) : undefined, bodyFrom: req.bodyFrom, cache: req.forced && req.cache !== 'no-store' ? 'reload' : req.cache, mode: req.mode, redirect: req.redirect, longPoll: req.longPoll, upload: req.upload, timeoutMs: req.timeoutMs, idleTimeoutMs: req.idleTimeoutMs, protocols: req.protocols, stream: true, streamOpen: req.streamOpen, maxResponseBytes: req.maxResponseBytes, scope: req.scope, origin: req.origin ?? UNATTRIBUTED },
+  return request({ method: req.method ?? 'GET', url: req.url, headers: req.headers ?? [], credentials: req.credentials, body: '', bodyBytes: req.raw?.length ? Uint8Array.from(req.raw) : undefined, bodyFrom: req.bodyFrom, cache: req.forced && req.cache !== 'no-store' ? 'reload' : req.cache, mode: req.mode, redirect: req.redirect, longPoll: req.longPoll, upload: req.upload, timeoutMs: req.timeoutMs, idleTimeoutMs: req.idleTimeoutMs, keepalive: req.keepalive, protocols: req.protocols, stream: true, streamOpen: req.streamOpen, maxResponseBytes: req.maxResponseBytes, scope: req.scope, origin: req.origin ?? UNATTRIBUTED },
     { grantSet, controllers: new Set(), controller, message, bodyFile, protocol, localAssetURL: url => new URL(url, location.href).href,
       loadPageNative: () => Promise.reject(new Error('a stream is not a page-module request')) })
     .then(outcome => controller.dropped ? { kind: 1, status: 0, headers: '', body: new TextEncoder().encode('stream dropped by test') } : outcome)

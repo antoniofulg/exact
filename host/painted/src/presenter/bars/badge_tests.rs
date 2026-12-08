@@ -84,7 +84,7 @@ fn leading_initial_badge_paints_authored_circle_with_48dp_target_and_ripple_abov
     // Pressing the leading badge target starts a ripple painted AFTER the badge face.
     let cx = target.rect.0 + target.rect.2 / 2.0;
     let cy = target.rect.1 + target.rect.3 / 2.0;
-    p.bar_event(crate::presenter::bars::TOP, 0, cx, cy, 100.0);
+    p.bar_tool(crate::presenter::bars::TOP, 0, (cx, cy), 1, 100.0);
     let ripple = p.bars.ripple.expect("press started ripple");
     let layout = &p.bars.top.as_ref().unwrap().layout;
     let mut engine = p.text.borrow_mut();
@@ -124,7 +124,7 @@ fn leading_initial_badge_paints_authored_circle_with_48dp_target_and_ripple_abov
     );
 
     // Lifting inside the target invokes the button's press handler (`said = "shared"`).
-    p.bar_event(crate::presenter::bars::TOP, 1, cx, cy, 180.0);
+    p.bar_tool(crate::presenter::bars::TOP, 1, (cx, cy), 1, 180.0);
     let kernel = p.host().kernel();
     let said_id = kernel
         .node_by_key(kernel.find_by_test_id("said")[0])
@@ -219,7 +219,7 @@ fn decoded_badge_picture_paints_object_fit_repaints_on_late_load_and_emits_disjo
     let target_rect = p.bars.top.as_ref().unwrap().layout.targets[0].rect;
     let cx = target_rect.0 + target_rect.2 / 2.0;
     let cy = target_rect.1 + target_rect.3 / 2.0;
-    p.bar_event(crate::presenter::bars::TOP, 0, cx, cy, 100.0);
+    p.bar_tool(crate::presenter::bars::TOP, 0, (cx, cy), 1, 100.0);
     assert_eq!(p.bars.pressed, Some((crate::presenter::bars::TOP, 0)));
     let bmp = solid_bitmap(80, 40, [0x10, 0x80, 0x40, 255]);
     p.images.bitmaps.insert(pic_id, bmp);
@@ -233,7 +233,7 @@ fn decoded_badge_picture_paints_object_fit_repaints_on_late_load_and_emits_disjo
         Some((crate::presenter::bars::TOP, 0)),
         "late badge decode must preserve an active bar press"
     );
-    p.bar_event(crate::presenter::bars::TOP, 1, cx, cy, 120.0);
+    p.bar_tool(crate::presenter::bars::TOP, 1, (cx, cy), 1, 120.0);
     assert!(p.bars.pressed.is_none());
 
     // object-fit: cover on an 80x40 image inside a 36x36 badge yields a 72x36 destination rect.

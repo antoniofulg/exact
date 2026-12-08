@@ -265,7 +265,7 @@ impl Lowerer<'_> {
             }
             folded
         };
-        self.replace_arms(stacks, &mut Vec::new())
+        self.replace_arms(stacks, 0, &mut Vec::new())
     }
 
     /// Refuses a runtime family of an enum type that can name a declared
@@ -320,16 +320,38 @@ impl Lowerer<'_> {
     /// string, becomes the stack's number (stage 6 C's type and family
     /// tokens).
     pub(super) fn replace_family(&mut self, e: &mut Expr) -> Result<(), LowerError> {
-        *e = self.replace_arms(e.clone(), &mut Vec::new())?;
+        *e = self.replace_arms(e.clone(), 0, &mut Vec::new())?;
         Ok(())
     }
 
+    /// `e`'s literal families replaced by their stacks once `unwrap` `some`
+    /// wrappers are taken off: an option match's binding names its
+    /// subject's payload, which [`contract_checking::value_leaves`] resolved
+    /// through ascriptions, `some` and names before `e` came here.
     fn replace_arms(
         &mut self,
         e: Expr,
-        locals: &mut Vec<(String, bool)>,
+        unwrap: usize,
+        locals: &mut Vec<FamilyLocal>,
     ) -> Result<Expr, LowerError> {
         Ok(match e {
+            // The original family passed its ascription before stack lowering.
+            Expr::Typed(value, ..) => self.replace_arms(*value, unwrap, locals)?,
+            Expr::Ident(name, span) => {
+                let index = locals
+                    .iter()
+                    .rposition(|local| local.name == name)
+                    .expect("literal family result resolves to a let or a some match");
+                let local = &mut locals[index];
+                // A binding's type fixes how many `some` wrap its family.
+                debug_assert!(local.unwrap.is_none_or(|u| u == unwrap));
+                local.unwrap = Some(unwrap);
+                Expr::Ident(stack_local(&name, index), span)
+            }
+            Expr::Some(payload, _) if unwrap > 0 => {
+                self.replace_arms(*payload, unwrap - 1, locals)?
+            }
+            _ if unwrap > 0 => unreachable!("a resolved some subject has only these"),
             // A clear stays a string so the runner retains its written bit.
             Expr::Str(ref name, _) if name.trim().is_empty() || family_clear(name) => e,
             Expr::Str(name, span) => {
@@ -379,8 +401,8 @@ impl Lowerer<'_> {
             }
             Expr::Ternary(cond, yes, no, span) => Expr::Ternary(
                 cond,
-                Box::new(self.replace_arms(*yes, locals)?),
-                Box::new(self.replace_arms(*no, locals)?),
+                Box::new(self.replace_arms(*yes, 0, locals)?),
+                Box::new(self.replace_arms(*no, 0, locals)?),
                 span,
             ),
             Expr::Match {
@@ -389,28 +411,43 @@ impl Lowerer<'_> {
                 some,
                 none,
                 span,
-            } => Expr::Match {
-                subject,
-                var,
-                some: Box::new(self.replace_arms(*some, locals)?),
-                none: Box::new(self.replace_arms(*none, locals)?),
-                span,
-            },
-            // The original family passed its ascription before stack lowering.
-            Expr::Typed(value, ..) => self.replace_arms(*value, locals)?,
+            } => {
+                let index = locals.len();
+                locals.push(FamilyLocal::new(&var));
+                let some = self.replace_arms(*some, 0, locals)?;
+                let local = locals.pop().unwrap();
+                debug_assert_eq!(locals.len(), index);
+                let none = self.replace_arms(*none, 0, locals)?;
+                // The payload's stack, read in the subject's scope.
+                let stack = match local.unwrap {
+                    Some(unwrap) => {
+                        Some(self.replace_arms((*subject).clone(), unwrap + 1, locals)?)
+                    }
+                    None => None,
+                };
+                let matched = Expr::Match {
+                    subject,
+                    var: var.clone(),
+                    some: Box::new(some),
+                    none: Box::new(none),
+                    span,
+                };
+                with_stack_local(matched, &var, index, stack, span)
+            }
             Expr::Let {
                 name,
                 value,
                 body,
                 span,
             } => {
-                locals.push((name.clone(), false));
-                let body = self.replace_arms(*body, locals)?;
-                let (_, used) = locals.pop().unwrap();
-                let stack_value = if used {
-                    Some(self.replace_arms((*value).clone(), locals)?)
-                } else {
-                    None
+                let index = locals.len();
+                locals.push(FamilyLocal::new(&name));
+                let body = self.replace_arms(*body, 0, locals)?;
+                let local = locals.pop().unwrap();
+                debug_assert_eq!(locals.len(), index);
+                let stack = match local.unwrap {
+                    Some(unwrap) => Some(self.replace_arms((*value).clone(), unwrap, locals)?),
+                    None => None,
                 };
                 let body = Expr::Let {
                     name: name.clone(),
@@ -418,30 +455,48 @@ impl Lowerer<'_> {
                     body: Box::new(body),
                     span,
                 };
-                if let Some(value) = stack_value {
-                    // The string local still serves conditions and subjects.
-                    // Its result uses share a separate stack-valued local.
-                    Expr::Let {
-                        name: format!("{name}@font-stack"),
-                        value: Box::new(value),
-                        body: Box::new(body),
-                        span,
-                    }
-                } else {
-                    body
-                }
-            }
-            Expr::Ident(name, span) => {
-                let (_, used) = locals
-                    .iter_mut()
-                    .rev()
-                    .find(|(local, _)| *local == name)
-                    .expect("literal family result resolves to a let");
-                *used = true;
-                Expr::Ident(format!("{name}@font-stack"), span)
+                with_stack_local(body, &name, index, stack, span)
             }
             _ => unreachable!("family_arms admitted only these"),
         })
+    }
+}
+
+/// A `let` or option match binding in scope while [`Lowerer::replace_arms`]
+/// rewrites a family, and, once a result reads it, how many `some` its
+/// stack-valued local unwraps from the binding's value.
+struct FamilyLocal {
+    name: String,
+    unwrap: Option<usize>,
+}
+
+impl FamilyLocal {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.to_string(),
+            unwrap: None,
+        }
+    }
+}
+
+/// The name of the stack-valued local beside binding `name`, `index` deep.
+/// The depth keeps a match's local, which also wraps the `none` arm, from
+/// capturing a same-named outer binding's there.
+fn stack_local(name: &str, index: usize) -> String {
+    format!("{name}@font-stack{index}")
+}
+
+/// `body` under binding `name`'s stack-valued local, when a result read
+/// it. The string binding still serves conditions and subjects.
+fn with_stack_local(body: Expr, name: &str, index: usize, stack: Option<Expr>, span: Span) -> Expr {
+    match stack {
+        Some(value) => Expr::Let {
+            name: stack_local(name, index),
+            value: Box::new(value),
+            body: Box::new(body),
+            span,
+        },
+        None => body,
     }
 }
 
@@ -546,10 +601,20 @@ fn fold_constant_families(value: &mut Expr, normalized: bool) {
             fold_constant_families(yes, normalized);
             fold_constant_families(no, normalized);
         }
-        Expr::Match { some, none, .. } => {
+        Expr::Match {
+            subject,
+            some,
+            none,
+            ..
+        } => {
+            // A `some` subject's payload is the binding's family.
+            if normalized {
+                fold_constant_families(subject, normalized);
+            }
             fold_constant_families(some, normalized);
             fold_constant_families(none, normalized);
         }
+        Expr::Some(payload, _) if normalized => fold_constant_families(payload, normalized),
         Expr::Let { value, body, .. } => {
             if normalized {
                 fold_constant_families(value, normalized);

@@ -154,6 +154,7 @@ final class ScrollPumpMacTests: XCTestCase {
             let key = TextRasterKey(spec: node.paragraphSpec(), size: node.bounds.size,
                                     box: node.paragraphBox(), scale: node.pixelScale ?? 2)
             node.textRasterKey = key
+            node.textRasterNamespace = node.text?.namespace
             node.showTextRaster(pixels, for: key, deferOffscreen: true)
         }
         p.pump()

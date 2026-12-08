@@ -1209,3 +1209,70 @@ fn mailbox_travel_survives_unpublished_create_only_fill_race_on_follow_end() {
     );
     assert_eq!(h.snapshot().scroll_sequence, after_seq);
 }
+
+#[test]
+fn collection_fill_act_flag_round_trips_and_rejects_unknown_bits() {
+    let h = Harness::new(20, false, false);
+    let feedback = h.feedback(100.0);
+    let fill = CollectionFill {
+        act: true,
+        scrolling: true,
+        ..CollectionFill::default()
+    };
+    let bytes = feedback.encode_with(fill).unwrap();
+    assert_eq!(
+        CollectionFeedback::decode_with_fill(&bytes).unwrap(),
+        (feedback, fill)
+    );
+    let mut bad = bytes;
+    let flags_at = 4 + 4 + 8 + 8 + 4 * 8 + 2 * 8 + 4 + 4 + 8 + 4;
+    bad[flags_at..flags_at + 4].copy_from_slice(&2048u32.to_le_bytes());
+    assert!(CollectionFeedback::decode_with_fill(&bad).is_err());
+}
+
+#[test]
+fn leading_claim_change_preserves_css_offset_and_keeps_follow_end() {
+    // Mid-list scroller: a leading D14 claim inset (positive or negative) updates `padding[0]`
+    // and `covered[0]` together without emitting a spurious anchor correction
+    let mut h = Harness::new(80, false, false);
+    let view = h.snapshot().view;
+    let css_scroll = 200.0;
+    h.send(h.feedback(css_scroll));
+    assert!(h.snapshot().correction.is_none());
+
+    h.tree.set_list_covered(view, [48.0, 0.0]);
+    let mut claimed = h.feedback(css_scroll - 48.0);
+    claimed.padding = [48.0, 0.0];
+    claimed.port_main += 48.0;
+    h.send(claimed);
+    assert!(
+        h.snapshot().correction.is_none(),
+        "positive leading claim must not shift CSS offset: {:?}",
+        h.snapshot().correction
+    );
+
+    h.tree.set_list_covered(view, [-12.0, 0.0]);
+    let mut negative = h.feedback(css_scroll + 12.0);
+    negative.padding = [-12.0, 0.0];
+    h.send(negative);
+    assert!(
+        h.snapshot().correction.is_none(),
+        "negative leading claim must not shift CSS offset: {:?}",
+        h.snapshot().correction
+    );
+
+    // Follow-end list resting at its end still follows the new end when a leading claim grows
+    let mut follow = Harness::new(80, false, true);
+    let fview = follow.snapshot().view;
+    let initial_end = 80.0 * 32.0 - 320.0;
+    follow.send(follow.feedback(initial_end));
+    follow.tree.set_list_covered(fview, [40.0, 0.0]);
+    let mut grown = follow.feedback(initial_end - 40.0);
+    grown.padding = [40.0, 0.0];
+    follow.send(grown);
+    assert_eq!(
+        follow.snapshot().correction.map(|c| c.offset),
+        Some(initial_end),
+        "follow-end list resting at end advances to the new end"
+    );
+}

@@ -13,13 +13,17 @@ import ExactMarkdown
 final class TextRasterIOSTests: XCTestCase {
     private var window: UIWindow!
 
-    private func fixture(_ label: String) -> ExactSession {
+    func fixture(_ label: String) -> ExactSession {
         let session = ExactApp.shared.makeSession(label: label)
         let p = session.presenter
         window = UIWindow(frame: CGRect(x: 0, y: 0, width: 400, height: 400))
         p.viewport.frame = window.bounds
         window.addSubview(p.viewport)
         window.makeKeyAndVisible()
+        // The data activation that follows a session's first draw lands an
+        // empty batch at a turn no test chooses, and a batch in a new text
+        // namespace draws every paragraph again: these tests have no data.
+        session.activatedGeneration = session.generation
         p.apply(wireBatch([
             ["op": "create", "id": 1, "kind": "view"],
             ["op": "create", "id": 2, "kind": "text",
@@ -44,9 +48,9 @@ final class TextRasterIOSTests: XCTestCase {
         return session
     }
     /// Where the list's scroll carries it: the view moves, nothing redraws.
-    private func move(_ p: Presenter, y: CGFloat) { p.views[2]?.frame.origin.y = y }
+    func move(_ p: Presenter, y: CGFloat) { p.views[2]?.frame.origin.y = y }
     /// Let the suspended worker queue run and its mailboxes publish.
-    private func drain(_ p: Presenter) {
+    func drain(_ p: Presenter) {
         RegionTextExecutor.queue.isSuspended = false
         RegionTextExecutor.queue.waitUntilAllOperationsAreFinished()
         let end = Date().addingTimeInterval(2)

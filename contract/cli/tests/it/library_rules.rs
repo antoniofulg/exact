@@ -209,6 +209,32 @@ fn a_controls_role_is_the_native_controls() {
         ),
         ("textarea", "      textarea aria-label=\"T\"\n", "`value`"),
         ("progress", "      progress\n", "`aria-label`"),
+        // An empty name is left out, and a blank one names nothing
+        (
+            "empty-label",
+            "      input type=\"checkbox\" checked=on aria-label=\"\"\n",
+            "`aria-label` or `aria-labelledby`",
+        ),
+        (
+            "blank-choice-label",
+            "      input type=\"checkbox\" checked=on aria-label=(on ? \"\" : \" \")\n",
+            "`aria-label` or `aria-labelledby`",
+        ),
+        (
+            "empty-labelledby",
+            "      textarea value=v aria-labelledby=`${\"\"}`\n",
+            "`aria-label`, `aria-labelledby` or `placeholder`",
+        ),
+        (
+            "match-some-empty-label",
+            "      input type=\"checkbox\" checked=on aria-label=(match some(\"\") { case some(x) => x, case none => \"\" })\n",
+            "`aria-label` or `aria-labelledby`",
+        ),
+        (
+            "match-some-blank-template",
+            "      input type=\"checkbox\" checked=on aria-label=(match some(\" \") { case some(x) => `${x}`, case none => \"\" })\n",
+            "`aria-label` or `aria-labelledby`",
+        ),
     ] {
         let all = build(&format!("ctl-{name}"), &card(body), APP, PLAIN);
         assert!(
@@ -221,7 +247,7 @@ fn a_controls_role_is_the_native_controls() {
     // whole build passes.
     let all = build(
         "ctl-ok",
-        &card("      text \"On\" id=\"on-label\"\n      input type=\"CHECKBOX\" checked=on aria-labelledby=\"on-label\"\n      input type=\"file\" aria-label=\"Upload\"\n"),
+        &card("      text \"On\" id=\"on-label\"\n      input type=\"CHECKBOX\" checked=on aria-labelledby=\"on-label\"\n      input type=\"checkbox\" checked=on aria-label=v\n      input type=\"checkbox\" checked=on aria-label=(on ? \"On\" : \"\")\n      input type=\"checkbox\" checked=on aria-label=(match some(\"On\") { case some(x) => x, case none => \"\" })\n      input type=\"file\" aria-label=\"Upload\"\n"),
         APP,
         PLAIN,
     );
@@ -352,6 +378,16 @@ fn a_library_package_never_reads_the_host() {
             "{name}: {all:?}"
         );
     }
+    // A `provide` line is judged as written: an inject of another shape
+    // that only an unused helper's line reaches.
+    let helper = "shape Host\n  displayMode: string\n\nshape Preview\n  displayMode: string\n\ncomponent Card\n  view\n    text \"card\"\n\ncomponent Helper\n  resource h = exactViewport() as shape Host\n  provide\n    view = h\n  view\n    Reader()\n\ncomponent Reader\n  inject\n    view: Preview\n  view\n    text view.displayMode\n";
+    let all = build("display-helper", helper, APP, PLAIN);
+    assert!(
+        ids(&all, id)
+            .iter()
+            .any(|e| e.message.contains("displayMode")),
+        "{all:?}"
+    );
     // Through a `fn` that passes it on or returns it, and an action's
     // parameter.
     for (name, src) in [
@@ -705,8 +741,38 @@ fn a_library_button_is_named_and_says_the_state_its_look_shows() {
             "without a name",
         ),
         (
+            "empty-labelledby",
+            "      button press=go aria-labelledby=\"\"\n        box width=4 height=4\n",
+            "without a name",
+        ),
+        (
+            "blank-choice-label",
+            "      button press=go aria-label=(selected ? \"\" : \" \")\n        box width=4 height=4\n",
+            "without a name",
+        ),
+        (
+            "empty-labelledby-unsaid",
+            "      button press=go aria-labelledby=`${\"\"}` opacity=(selected ? 1 : 0.5)\n        text \"Home\"\n",
+            "doesn't say aloud",
+        ),
+        (
+            "match-some-empty-button-label",
+            "      button press=go aria-label=(match some(\"\") { case some(x) => x, case none => \"\" })\n        box width=4 height=4\n",
+            "without a name",
+        ),
+        (
+            "match-some-empty-labelledby-unsaid",
+            "      button press=go aria-labelledby=(match some(\"\") { case some(x) => x, case none => \"\" }) opacity=(selected ? 1 : 0.5)\n        text \"Home\"\n",
+            "doesn't say aloud",
+        ),
+        (
             "hidden-text",
             "      button press=go\n        text \"Go\" aria-hidden=true\n",
+            "without a name",
+        ),
+        (
+            "hidden-text-some-true",
+            "      button press=go\n        text \"Go\" aria-hidden=some(true)\n",
             "without a name",
         ),
         (
@@ -742,6 +808,11 @@ fn a_library_button_is_named_and_says_the_state_its_look_shows() {
         (
             "hidden-text-says",
             "      button press=go opacity=(selected ? 1 : 0.5)\n        text \"Home\"\n        text (selected ? \"On\" : \"Off\") aria-hidden=true\n",
+            "doesn't say aloud",
+        ),
+        (
+            "hidden-text-says-some-true",
+            "      button press=go opacity=(selected ? 1 : 0.5)\n        text \"Home\"\n        text (selected ? \"On\" : \"Off\") aria-hidden=some(true)\n",
             "doesn't say aloud",
         ),
         (
@@ -792,29 +863,429 @@ fn a_library_button_is_named_and_says_the_state_its_look_shows() {
     assert!(all.is_empty(), "{all:?}");
 }
 
-#[test]
-fn a_library_packages_slot_exposes_nothing_yet() {
-    let id = "lower-library-slot-expose";
-    let exported = "component Card\n  state current = \"a\"\n  slot\n    cardValue = current\n  view\n    column\n      children\n";
-    let all = build("slot-expose-exported", exported, APP, PLAIN);
-    let found = ids(&all, id);
-    assert_eq!(found.len(), 1, "{all:?}");
-    assert!(
-        found[0]
-            .message
-            .contains("a library package's component cannot do yet"),
-        "{found:?}"
-    );
+/// The errors of app `app` over `@acme/lib`, its `package.json` `exports`
+/// `exports` and its files `files`.
+fn build_files(name: &str, exports: &str, files: &[(&str, &str)], app: &str) -> Vec<CompileError> {
+    build_packages(name, &[("lib", exports, files)], app)
+}
 
-    // So is a helper component the package does not export (LLP 1139 D6).
-    let helper = "component Card\n  slot\n  view\n    Inner()\n      children\n\ncomponent Inner\n  state current = \"a\"\n  slot\n    innerValue = current\n  view\n    column\n      children\n";
-    let all = build("slot-expose-helper", helper, APP, PLAIN);
-    let found = ids(&all, id);
-    assert_eq!(found.len(), 1, "{all:?}");
-    assert!(
-        found[0]
-            .message
-            .contains("a library package's component cannot do yet"),
-        "{found:?}"
+/// A package `@acme/<package>`, its `package.json` `exports` and its files.
+type Package<'a> = (&'a str, &'a str, &'a [(&'a str, &'a str)]);
+
+/// The errors of app `app` over packages `packages`.
+fn build_packages(name: &str, packages: &[Package], app: &str) -> Vec<CompileError> {
+    let dir = Dir::new(name);
+    for (package, exports, files) in packages {
+        let at = format!("app/node_modules/@acme/{package}");
+        dir.write(
+            &format!("{at}/package.json"),
+            &format!(r#"{{"name":"@acme/{package}","version":"1.0.0","private":true,"exports":{exports}}}"#),
+        );
+        let design = DESIGN.replace("lib", package);
+        dir.write(&format!("{at}/{package}.forma"), &design);
+        for (file, source) in *files {
+            dir.write(&format!("{at}/{file}"), source);
+        }
+    }
+    dir.write("app/app.forma", PLAIN);
+    let path = dir.write("app/app.contract", app);
+    let src = std::fs::read_to_string(&path).unwrap();
+    match contract::compile_path_source_all(&path, &src, false) {
+        Ok(_) => Vec::new(),
+        Err(all) => all,
+    }
+}
+
+#[test]
+fn a_library_groups_slot_hands_its_selection_to_the_parts_its_caller_writes() {
+    use crate::source::{boxed, NoData};
+    use exact_kernel::{Kernel, PropId};
+    use exact_runner::{Event, Runner};
+
+    let dir = Dir::new("slot-toggle");
+    let at = "app/node_modules/@acme/lib";
+    dir.write(
+        &format!("{at}/package.json"),
+        r#"{"name":"@acme/lib","version":"1.0.0","private":true,"exports":{".":"./index.contract"}}"#,
     );
+    dir.write(&format!("{at}/lib.forma"), DESIGN);
+    dir.write(
+        &format!("{at}/index.contract"),
+        "component ToggleGroup\n  props\n    label: string\n    initial: string\n  state current = initial\n  action select(v: string)\n    current = v\n  slot\n    groupValue = current\n    groupSelect = select\n  view\n    row role=\"group\" aria-label=label gap=\"lib.pad\"\n      children\n\ncomponent ToggleItem\n  props\n    value: string\n    label: string\n    tag: string\n  inject\n    groupValue: string\n    groupSelect: action\n  derive on = groupValue == value\n  view\n    button label testId=tag aria-pressed=on press=groupSelect(value)\n",
+    );
+    dir.write("app/app.forma", PLAIN);
+    let app = dir.write(
+        "app/app.contract",
+        "use ToggleGroup, ToggleItem from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      ToggleGroup(label=\"Formatting\", initial=\"bold\")\n        ToggleItem(value=\"bold\", label=\"Bold\", tag=\"bold\")\n        ToggleItem(value=\"italic\", label=\"Italic\", tag=\"italic\")\n      ToggleGroup(label=\"Alignment\", initial=\"left\")\n        ToggleItem(value=\"left\", label=\"Left\", tag=\"left\")\n        ToggleItem(value=\"right\", label=\"Right\", tag=\"right\")\n",
+    );
+    let plan = contract::compile_path(&app).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let pressed = |r: &Runner<_>| {
+        ["bold", "italic", "left", "right"].map(|id| {
+            let k = r.kernel();
+            let node = k.node_by_key(k.find_by_test_id(id)[0]).unwrap();
+            node.props.str(PropId::AccessibilityPressed) == Some("true")
+        })
+    };
+    let press = |r: &mut Runner<_>, id: &str| {
+        let key = r.kernel().find_by_test_id(id)[0];
+        let node = r.kernel().node_by_key(key).unwrap().id;
+        r.dispatch(node, Event::Press).unwrap();
+    };
+    assert_eq!(pressed(&r), [true, false, true, false]);
+    // A press selects in its own group only.
+    press(&mut r, "italic");
+    assert_eq!(pressed(&r), [false, true, true, false]);
+    press(&mut r, "right");
+    assert_eq!(pressed(&r), [false, true, false, true]);
+
+    // A helper the package doesn't export lists one too, and a capability
+    // of the viewport is no platform.
+    let all = build_files(
+        "slot-helper",
+        r#"{".":"./index.contract"}"#,
+        &[
+            ("index.contract", "use Inner from \"./parts.contract\"\n\ncomponent Card\n  view\n    Inner()\n      Read()\n\ncomponent Read\n  inject\n    innerValue: string\n  view\n    text innerValue\n"),
+            ("parts.contract", "component Inner\n  state current = \"a\"\n  slot\n    innerValue = current\n  view\n    column\n      children\n"),
+        ],
+        APP,
+    );
+    assert!(all.is_empty(), "{all:?}");
+    let all = build(
+        "slot-pointer",
+        "shape Viewport\n  pointer: string\n\ncomponent Group\n  resource vp = exactViewport() as shape Viewport\n  slot\n    view = vp\n  view\n    column\n      children\n\ncomponent Part\n  inject\n    view: Viewport\n  view\n    text view.pointer\n",
+        "use Group, Part from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Part()\n",
+        PLAIN,
+    );
+    assert!(all.is_empty(), "{all:?}");
+}
+
+#[test]
+fn a_library_slot_hands_on_no_host() {
+    let refused = |all: &[CompileError]| {
+        ids(all, "lower-library-platform")
+            .iter()
+            .any(|e| e.message.contains("displayMode"))
+    };
+    let shape = "shape Viewport\n  displayMode: string\n  pointer: string\n\n";
+    let group = "component Group\n  resource vp = exactViewport() as shape Viewport\n  slot\n    view = vp\n  view\n    column\n      children\n";
+    let mode = "component Mode\n  inject\n    view: Viewport\n  view\n    text view.displayMode\n";
+    let app =
+        "use Group, Mode from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Mode()\n";
+    // Read on the line; the viewport listed, through a derive, or bound to
+    // an action the line names; passed on by a second group's slot; passed
+    // by a part to an action a line names, as is, curried, through a derive,
+    // through a second group's slot, or forwarded by a `provide`; bound on
+    // a slot line to an action a `provide` line hands the group; and passed
+    // to an action only `provide` lines hand, in a package with no `slot`
+    // line.
+    let show = |params: &str, value: &str, line: &str| {
+        format!("{shape}component Group\n  resource vp = exactViewport() as shape Viewport\n  state m = \"\"\n  action show({params})\n    m = v.displayMode\n  slot\n    data = vp\n    {line} = {value}\n  view\n    column\n      children\n\n")
+    };
+    let caller = "component Mode\n  inject\n    data: Viewport\n    pick: action\n  view\n    button \"Show\" press=pick(data)\n";
+    let relay = "component Inner\n  inject\n    outer: action\n  slot\n    pick = outer\n  view\n    column\n      children\n\n";
+    let relayed = "use Group, Inner, Mode from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Inner()\n        Mode()\n";
+    let forward = "component Wrapper\n  inject\n    pick: action\n  provide\n    run = pick\n  view\n    Mode()\n\n";
+    let forwarded = "use Group, Wrapper from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Wrapper()\n";
+    let bound = "component Card\n  state m = \"\"\n  action show(v: Viewport)\n    m = v.displayMode\n  provide\n    run = show\n  view\n    Inner()\n      Press()\n\ncomponent Inner\n  resource vp = exactViewport() as shape Viewport\n  inject\n    run: action\n  slot\n    pick = run(vp)\n  view\n    column\n      children\n\ncomponent Press\n  inject\n    pick: action\n  view\n    button \"Do\" press=pick\n";
+    let provided = "component Card\n  state m = \"\"\n  action record(v: Viewport)\n    m = v.displayMode\n  provide\n    outer = record\n  view\n    Part()\n\ncomponent Part\n  resource vp = exactViewport() as shape Viewport\n  inject\n    outer: action\n  view\n    button \"Do\" press=outer(vp)\n";
+    let card = "use Card from \"@acme/lib\"\n\ncomponent App\n  view\n    Card()\n";
+    for (name, index, app) in [
+        ("slot-read", format!("{shape}component Group\n  resource vp = exactViewport() as shape Viewport\n  slot\n    view = vp.displayMode\n  view\n    column\n      children\n\ncomponent Mode\n  inject\n    view: string\n  view\n    text view\n"), app),
+        ("slot-whole", format!("{shape}{group}\n{mode}"), app),
+        ("slot-derive", format!("{shape}{}\n{mode}", group.replace("  slot\n    view = vp\n", "  derive alias = vp\n  slot\n    view = alias\n")), app),
+        ("slot-action", format!("{shape}component Group\n  resource vp = exactViewport() as shape Viewport\n  state m = \"\"\n  action show(v: Viewport)\n    m = v.displayMode\n  slot\n    view = show(vp)\n  view\n    column\n      children\n\ncomponent Mode\n  inject\n    view: action\n  view\n    button \"Show\" press=view\n"), app),
+        ("slot-second", format!("{shape}{}\ncomponent Inner\n  inject\n    outer: Viewport\n  slot\n    view = outer\n  view\n    column\n      children\n\n{mode}", group.replace("view = vp", "outer = vp")), relayed),
+        ("slot-call", format!("{}{caller}", show("v: Viewport", "show", "pick")), app),
+        ("slot-curried", format!("{}{caller}", show("label: string, v: Viewport", "show(\"mode\")", "pick")), app),
+        ("slot-call-second", format!("{}{relay}{caller}", show("v: Viewport", "show", "outer")), relayed),
+        ("slot-call-derive", format!("{}{caller}", show("v: Viewport", "callback", "pick").replace("  slot\n", "  derive callback = show\n  slot\n")), app),
+        ("slot-call-forwarded", format!("{}{forward}{}", show("v: Viewport", "show", "pick"), caller.replace("pick", "run")), forwarded),
+        ("slot-call-bound", format!("{shape}{bound}"), card),
+        ("provide-call", format!("{shape}{provided}"), card),
+    ] {
+        let all = build(name, &index, app, PLAIN);
+        assert!(refused(&all), "{name}: {all:?}");
+    }
+    // Said beside a type refusal, as a read through a `provide` line is.
+    let beside = mode.replace(
+        "    text view.displayMode\n",
+        "    text view.displayMode\n    text notKnown\n",
+    );
+    let all = build(
+        "slot-beside-type-error",
+        &format!("{shape}{group}\n{beside}"),
+        app,
+        PLAIN,
+    );
+    assert!(refused(&all), "{all:?}");
+    assert_eq!(ids(&all, "type-unknown-name").len(), 1, "{all:?}");
+
+    // A part its package doesn't export (a `use` in the entry would): under
+    // a component its caller writes in the fill, in a fill the package writes
+    // itself, and one an `exports` subpath reaches, which the app writes.
+    let entry = r#"{".":"./index.contract"}"#;
+    let parts = format!("{shape}component Wrapper\n  view\n    Mode()\n\n{mode}");
+    let index = format!("use Wrapper, Viewport from \"./parts.contract\"\n\n{group}");
+    let files = [
+        ("index.contract", index.as_str()),
+        ("parts.contract", parts.as_str()),
+    ];
+    let wrapped = "use Group, Wrapper from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Wrapper()\n";
+    assert!(refused(&build_files(
+        "slot-wrapped",
+        entry,
+        &files,
+        wrapped
+    )));
+    let parts =
+        format!("{shape}{group}\ncomponent Card\n  view\n    Group()\n      Mode()\n\n{mode}");
+    let files = [
+        ("index.contract", "use Card from \"./parts.contract\"\n"),
+        ("parts.contract", parts.as_str()),
+    ];
+    assert!(refused(&build_files("slot-own-fill", entry, &files, APP)));
+    let index = format!("use Viewport from \"./mode.contract\"\n\n{group}");
+    let mode_only = format!("{shape}{mode}");
+    let files = [
+        ("index.contract", index.as_str()),
+        ("mode.contract", mode_only.as_str()),
+    ];
+    let subpath = "use Group from \"@acme/lib\"\nuse Mode from \"@acme/lib/mode.contract\"\n\ncomponent App\n  view\n    Group()\n      Mode()\n";
+    let both = r#"{".":"./index.contract","./mode.contract":"./mode.contract"}"#;
+    assert!(refused(&build_files("slot-subpath", both, &files, subpath)));
+
+    // A nearer `provide` in the fill hides the slot's line from the part it
+    // wraps; an exported part the app may write in the fill itself.
+    let middle = format!("{shape}component Middle\n  props\n    alt: Viewport\n  provide\n    view = alt\n  view\n    Mode()\n\n{mode}");
+    let nearer = "use Group, Middle, Viewport from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Middle(alt=Viewport(displayMode=\"a\", pointer=\"b\"))\n";
+    let index = format!("use Middle, Viewport from \"./parts.contract\"\n\n{group}");
+    let files = [
+        ("index.contract", index.as_str()),
+        ("parts.contract", middle.as_str()),
+    ];
+    let all = build_files("slot-nearer", entry, &files, nearer);
+    assert!(all.is_empty(), "{all:?}");
+    let index = index.replace("use Middle,", "use Middle, Mode,");
+    let files = [
+        ("index.contract", index.as_str()),
+        ("parts.contract", middle.as_str()),
+    ];
+    let all = build_files("slot-nearer-exported", entry, &files, nearer);
+    assert!(refused(&all), "{all:?}");
+    // The slot's lines reach its fill, never the group's own view.
+    let own_view = group.replace(
+        "  view\n    column\n      children\n",
+        "  props\n    alt: Viewport\n  provide\n    view = alt\n  view\n    column\n      Mode()\n      children\n",
+    );
+    let parts = format!("{shape}{own_view}\n{mode}");
+    let files = [
+        (
+            "index.contract",
+            "use Group, Viewport from \"./parts.contract\"\n",
+        ),
+        ("parts.contract", parts.as_str()),
+    ];
+    let app = "use Group, Viewport from \"@acme/lib\"\n\ncomponent App\n  view\n    Group(alt=Viewport(displayMode=\"a\", pointer=\"b\"))\n      text \"fill\"\n";
+    let all = build_files("slot-own-view", entry, &files, app);
+    assert!(all.is_empty(), "{all:?}");
+
+    // An inject of another shape never holds the viewport, though another
+    // group's `slot` lists its name: that group would be `type-provide`.
+    let preview = format!("{shape}shape Preview\n  displayMode: string\n\n{group}\ncomponent PreviewGroup\n  props\n    p: Preview\n  slot\n    view = p\n  view\n    column\n      children\n\ncomponent PreviewItem\n  inject\n    view: Preview\n  view\n    text view.displayMode\n");
+    let app = "use Group, PreviewGroup, PreviewItem, Preview from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      PreviewGroup(p=Preview(displayMode=\"a\"))\n        PreviewItem()\n      Group()\n        text \"fill\"\n";
+    let all = build("slot-other-shape", &preview, app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+    // Nor beside a type refusal, where only the inject's written shape is
+    // asked.
+    let beside = preview.replace(
+        "    text view.displayMode\n",
+        "    text view.displayMode\n    text notKnown\n",
+    );
+    let all = build("slot-other-shape-beside", &beside, app, PLAIN);
+    assert!(!refused(&all), "{all:?}");
+    assert_eq!(ids(&all, "type-unknown-name").len(), 1, "{all:?}");
+    // A part the app writes takes a line only from a group the app writes,
+    // and only into an inject of the shape the line holds.
+    let parts = format!("{shape}component Card\n  view\n    Inner()\n      text \"inner\"\n\ncomponent Inner\n  resource vp = exactViewport() as shape Viewport\n  slot\n    view = vp\n  view\n    column\n      children\n\n{mode}");
+    let files = [
+        (
+            "index.contract",
+            "use Card, Mode, Viewport from \"./parts.contract\"\n",
+        ),
+        ("parts.contract", parts.as_str()),
+    ];
+    let side = "\n\ncomponent Side\n  provide\n    view = Viewport(displayMode=\"a\", pointer=\"b\")\n  view\n    Mode()\n";
+    let app = format!("use Card, Mode, Viewport from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      Card()\n      Side(){side}");
+    let all = build_files("slot-private-group", entry, &files, &app);
+    assert!(all.is_empty(), "{all:?}");
+    let shapes = "shape Window\n  displayMode: string\n\nshape Viewport\n  displayMode: string\n\n";
+    let index = format!("{shapes}component Group\n  resource w = exactViewport() as shape Window\n  slot\n    view = w\n  view\n    column\n      children\n\n{mode}\ncomponent Other\n  resource vp = exactViewport() as shape Viewport\n  view\n    text \"other\"\n");
+    let app = format!("use Group, Mode, Viewport from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      Group()\n        text \"fill\"\n      Side(){}", side.replace(", pointer=\"b\"", ""));
+    let all = build("slot-shape-elsewhere", &index, &app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+    // Nor does the viewport reach a part through a line of another type
+    // (`option<Viewport>`), a group that never renders its fill or a fill
+    // inside one, or an action's parameter of another shape; and lines that
+    // curry into each other's injects end the walk.
+    let reader =
+        "component Reader\n  inject\n    view: Viewport\n  view\n    text view.displayMode\n";
+    let index = format!(
+        "{shape}{}\n{reader}",
+        group.replace("view = vp", "view = some(vp)")
+    );
+    let app = format!("use Group, Reader, Viewport from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      Group()\n        text \"fill\"\n      Side(){}", side.replace("Mode()", "Reader()"));
+    let all = build("slot-option", &index, &app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+    let empty = group.replace("    column\n      children\n", "    text \"empty\"\n");
+    let parts =
+        format!("{shape}component Card\n  view\n    Group()\n      Reader()\n\n{empty}\n{reader}");
+    let files = [
+        ("index.contract", "use Card from \"./parts.contract\"\n"),
+        ("parts.contract", parts.as_str()),
+    ];
+    let all = build_files("slot-discarded", entry, &files, APP);
+    assert!(all.is_empty(), "{all:?}");
+    let drop = "component Drop\n  slot\n  view\n    text \"empty\"\n";
+    let parts = format!("{shape}component Card\n  view\n    Group()\n      Drop()\n        Reader()\n\n{group}\n{drop}\n{reader}");
+    let files = [
+        ("index.contract", "use Card from \"./parts.contract\"\n"),
+        ("parts.contract", parts.as_str()),
+    ];
+    let all = build_files("slot-dead-fill", entry, &files, APP);
+    assert!(all.is_empty(), "{all:?}");
+    let picker = |name: &str, ty: &str, field: &str| {
+        format!("component {name}\n  state s = \"\"\n  action show(v: {ty})\n    s = v.{field}\n  slot\n    pick = show\n  view\n    column\n      children\n\n")
+    };
+    let caller = "component Mode\n  resource data = exactViewport() as shape Viewport\n  inject\n    pick: action\n  view\n    button \"Show\" press=pick(data)\n";
+    let index = format!(
+        "{shape}shape Preview\n  displayMode: string\n\n{}{}{caller}",
+        picker("HostGroup", "Viewport", "pointer"),
+        picker("PreviewGroup", "Preview", "displayMode")
+    );
+    let app = "use HostGroup, PreviewGroup, Mode from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      HostGroup()\n        Mode()\n      PreviewGroup()\n        text \"preview\"\n";
+    let all = build("slot-call-other-shape", &index, app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+    // Nor are a read and a call a part writes in a fill its component never
+    // renders, nor a read written there in a package with no `slot` line.
+    let call = caller.replace("    button", "    Drop()\n      button");
+    let parts = format!("{shape}component Card\n  view\n    column\n      Group()\n        Reader()\n      Picker()\n        Mode()\n\n{group}\n{}{drop}\n{}\n{call}", picker("Picker", "Viewport", "displayMode"), reader.replace("    text", "    Drop()\n      text"));
+    let files = [
+        ("index.contract", "use Card from \"./parts.contract\"\n"),
+        ("parts.contract", parts.as_str()),
+    ];
+    let all = build_files("slot-dead-part", entry, &files, APP);
+    assert!(all.is_empty(), "{all:?}");
+    let no_slot = format!("{shape}component Card\n  resource vp = exactViewport() as shape Viewport\n  view\n    Drop()\n      text vp.displayMode\n\n{drop}");
+    let files = [
+        ("index.contract", "use Card from \"./parts.contract\"\n"),
+        ("parts.contract", no_slot.as_str()),
+    ];
+    let all = build_files("dead-fill-no-slot", entry, &files, APP);
+    assert!(all.is_empty(), "{all:?}");
+    let curry = |name: &str, other: &str, label: &str| {
+        format!("component {name}\n  inject\n    {other}: action\n  slot\n    {} = {other}(\"{label}\")\n  view\n    column\n      children\n\n", name.to_lowercase())
+    };
+    let index = format!(
+        "{shape}{}{}{}",
+        curry("First", "second", "one"),
+        curry("Second", "first", "two"),
+        caller.replace("pick", "first")
+    );
+    let mount = |name: &str, line: &str, fill: &str| {
+        format!("\n\ncomponent Mount{name}\n  state s = \"\"\n  action handle(label: string, v: Viewport)\n    s = label\n  provide\n    {line} = handle\n  view\n    {name}()\n      {fill}\n")
+    };
+    let app = format!("use First, Second, Mode, Viewport from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      MountFirst()\n      MountSecond(){}{}", mount("First", "second", "Mode()"), mount("Second", "first", "text \"fill\""));
+    let all = build("slot-curry-cycle", &index, &app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+
+    // One package's slot never reaches another package's part.
+    let (one, two) = (format!("{shape}{group}"), format!("{shape}{mode}"));
+    let one = [("index.contract", one.as_str())];
+    let two = [("index.contract", two.as_str())];
+    let app = "use Group from \"@acme/one\"\nuse Mode, Viewport from \"@acme/two\"\n\ncomponent App\n  view\n    column\n      Group()\n        text \"fill\"\n      Side()\n\ncomponent Side\n  provide\n    view = Viewport(displayMode=\"a\", pointer=\"b\")\n  view\n    Mode()\n";
+    let all = build_packages(
+        "slot-two-packages",
+        &[("one", entry, &one), ("two", entry, &two)],
+        app,
+    );
+    assert!(all.is_empty(), "{all:?}");
+    // A package's line reaches its own part through another package's
+    // component, a `slot` line as a `provide` line does.
+    let reader = format!(
+        "{shape}{}",
+        mode.replace("view:", "datum:").replace("view.", "datum.")
+    );
+    let wrapper = "use Mode from \"@acme/one/mode\"\n\ncomponent Wrapper\n  view\n    Mode()\n";
+    let head =
+        "use Viewport from \"./mode.contract\"\nuse Wrapper from \"@acme/two\"\n\ncomponent Card\n";
+    let through = |name: &str, card: &str| {
+        let one = [
+            ("index.contract", "use Card from \"./card.contract\"\n"),
+            ("card.contract", card),
+            ("mode.contract", reader.as_str()),
+        ];
+        let two = [("index.contract", wrapper)];
+        let exports = r#"{".":"./index.contract","./mode":"./mode.contract"}"#;
+        let packages = [("one", exports, &one[..]), ("two", entry, &two[..])];
+        build_packages(name, &packages, &APP.replace("lib", "one"))
+    };
+    let slot = format!(
+        "{head}  view\n    Group()\n      Wrapper()\n\n{}",
+        group.replace("view = vp", "datum = vp")
+    );
+    let provide = format!("{head}  resource vp = exactViewport() as shape Viewport\n  provide\n    datum = vp\n  view\n    Wrapper()\n");
+    assert!(refused(&through("slot-through-package", &slot)));
+    let all = through("provide-through-package", &provide);
+    assert!(refused(&all), "{all:?}");
+}
+
+#[test]
+fn a_part_says_aloud_a_state_it_injects() {
+    let unsaid = |all: &[CompileError]| {
+        ids(all, "lower-library-control")
+            .iter()
+            .any(|e| e.message.contains("its look reads `expanded`"))
+    };
+    let trigger = |says: &str| {
+        format!("component Trigger\n  inject\n    expanded: bool\n  view\n    button \"More\"{says} opacity=(expanded ? 1 : 0.5)\n")
+    };
+    let group = "component Group\n  state open = false\n  slot\n    expanded = open\n  view\n    column\n      children\n\n";
+    let app = "use Group, Trigger from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Trigger()\n";
+    let all = build(
+        "slot-state-unsaid",
+        &format!("{group}{}", trigger("")),
+        app,
+        PLAIN,
+    );
+    assert!(unsaid(&all), "{all:?}");
+    let said = format!("{group}{}", trigger(" aria-expanded=expanded"));
+    let all = build("slot-state-said", &said, app, PLAIN);
+    assert!(all.is_empty(), "{all:?}");
+    // Handed on by a wrapper's `provide`, or by a `provide` alone.
+    let wrapper = "component Group\n  state open = false\n  slot\n    pressed = open\n  view\n    column\n      children\n\ncomponent Wrapper\n  inject\n    pressed: bool\n  provide\n    expanded = pressed\n  view\n    Trigger()\n\n";
+    let app = "use Group, Wrapper from \"@acme/lib\"\n\ncomponent App\n  view\n    Group()\n      Wrapper()\n";
+    let all = build(
+        "slot-state-forwarded",
+        &format!("{wrapper}{}", trigger("")),
+        app,
+        PLAIN,
+    );
+    assert!(unsaid(&all), "{all:?}");
+    let card = "component Card\n  state open = false\n  provide\n    expanded = open\n  view\n    Trigger()\n\n";
+    let app = "use Card from \"@acme/lib\"\n\ncomponent App\n  view\n    Card()\n";
+    let all = build(
+        "provide-state",
+        &format!("{card}{}", trigger("")),
+        app,
+        PLAIN,
+    );
+    assert!(unsaid(&all), "{all:?}");
 }

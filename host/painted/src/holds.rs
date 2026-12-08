@@ -55,24 +55,55 @@ impl<D: DataSource> Host<D> {
         Some(committed)
     }
 
+    pub(crate) fn advance_retained_link_clock(
+        &mut self,
+        key: NodeKey,
+        href: &str,
+        now_ms: f64,
+    ) -> Option<bool> {
+        if !now_ms.is_finite()
+            || now_ms < self.now_ms
+            || !self.retained_action_eligible(key)
+            || !self.kernel().node_by_key(key).is_some_and(|node| {
+                node.props.link() == Some(href)
+                    && !self
+                        .runner
+                        .handlers_of(node.id)
+                        .contains(&exact_plan::EventKind::Press)
+            })
+        {
+            return None;
+        }
+        self.now_ms = now_ms;
+        let advanced = self.runner.advance_timed(now_ms);
+        let committed = !advanced.receipts.is_empty();
+        if let Some(error) = self.commit(
+            &advanced.receipts,
+            advanced.error.map(|error| format!("{error:?}")),
+        ) {
+            self.log(error);
+        }
+        Some(committed)
+    }
+
     /// The presenter revalidates its complete retained target after advancing.
     /// Recheck the binding and hold here; only a dispatched action can return Err.
     pub(crate) fn dispatch_retained(
         &mut self,
         key: NodeKey,
         binding: &exact_runner::runner::ActionBinding,
-        kind: exact_plan::EventKind,
+        event: Event,
         held: Option<HoldToken>,
     ) -> Result<bool, String> {
+        let kind = match event.bare() {
+            Event::Press | Event::PressWith(_) => exact_plan::EventKind::Press,
+            Event::Swiperight => exact_plan::EventKind::Swiperight,
+            Event::Swipeleft => exact_plan::EventKind::Swipeleft,
+            _ => return Ok(false),
+        };
         if !self.retained_input_eligible(key, binding, kind, held) {
             return Ok(false);
         }
-        let event = match kind {
-            exact_plan::EventKind::Press => Event::Press,
-            exact_plan::EventKind::Swiperight => Event::Swiperight,
-            exact_plan::EventKind::Swipeleft => Event::Swipeleft,
-            _ => return Ok(false),
-        };
         let result = self
             .runner
             .dispatch_bound(binding, event.acted(self.in_act()));

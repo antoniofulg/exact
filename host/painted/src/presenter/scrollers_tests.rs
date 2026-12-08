@@ -68,14 +68,11 @@ const PAGE_OF_SCROLLERS: &str = r#"component App
 /// What a statement says of scroller `id`: its flags, its revision, where
 /// it is, where its rows were painted, and its farthest offset.
 fn told(words: &[i32], id: ViewId) -> (i32, i32, [f32; 6]) {
-    let s = words
-        .as_chunks::<11>()
-        .0
-        .iter()
+    let s = statements(words)
         .find(|s| s[0] == id as i32)
         .unwrap_or_else(|| panic!("scroller {id} is not in {words:?}"));
     (
-        s[1],
+        s[1] & !PORT,
         s[2],
         std::array::from_fn(|i| f32::from_bits(s[3 + i] as u32)),
     )
@@ -88,7 +85,7 @@ fn the_scrollers_under_a_point_are_told_innermost_first() {
     assert_ne!(page, PAGE, "no node is the page's id");
     // Over the row: the page's scroller alone, up and down, 1,400 in 380.
     let under = p.scrollers_at(200., 50.);
-    assert_eq!(under.claims, (false, false));
+    assert_eq!(under.claims, PanSet::NONE);
     assert_eq!(
         under.chain,
         vec![Scroller {
@@ -291,10 +288,24 @@ fn the_reader_moves_a_scroller_and_is_told_where_it_is() {
         "not its axis"
     );
     // Told back with the same revisions: these were the reader's own moves.
-    // The page's rows were painted at 0 and are 400 px from there now.
+    // The page's rows were painted at 0 and are 400 px from there now, and
+    // scrolling the page carried `inner`'s port up to the top of the viewport.
     let all = p.reader_scrollers(&drawn, 2.).unwrap();
     assert_eq!(told(&all, inner), (2, 0, [0., 300., 0., 600., 0., 300.]));
+    let inner_stmt = statements(&all).find(|s| s[0] == inner as i32).unwrap();
+    assert_ne!(
+        inner_stmt[1] & PORT,
+        0,
+        "moved unclaimed scroller emits PORT"
+    );
+    let moved_port: [f32; 4] = std::array::from_fn(|i| f32::from_bits(inner_stmt[11 + i] as u32));
+    assert_eq!(moved_port, [0., 0., 800., 200.]);
     assert_eq!(told(&all, page), (2 | 4, 0, [0., 200., 0., 0., 0., 1020.]));
+    assert_eq!(
+        p.reader_scrollers(&drawn, 2.),
+        None,
+        "one-shot PORT does not re-emit"
+    );
 }
 
 #[test]
@@ -506,28 +517,30 @@ fn the_presenters_own_gestures_claim_their_axes() {
     };
     // A swipe row takes a sideways drag; up and down is the scroller's.
     let swipe = r#"box swipe=hear swipe-follow="right" touch-action="pan-y" width=400 height=100"#;
-    assert_eq!(claims(swipe, 200., 50.), (true, false));
-    assert_eq!(claims(swipe, 200., 150.), (false, false), "below the row");
+    assert_eq!(claims(swipe, 200., 50.), PanSet::X);
+    assert_eq!(claims(swipe, 200., 150.), PanSet::NONE, "below the row");
     // A `pan` hears what its `touch-action` keeps from scrolling.
     let pan =
         |action: &str| format!(r#"box pan=drag touch-action="{action}" width=400 height=100"#);
-    assert_eq!(claims(&pan("none"), 200., 50.), (true, true));
-    assert_eq!(claims(&pan("pan-y"), 200., 50.), (true, false));
-    assert_eq!(claims(&pan("pan-x"), 200., 50.), (false, true));
-    assert_eq!(claims(&pan("auto"), 200., 50.), (false, false));
-    // Any node's `touch-action` keeps its axes, from the one hit up to and
+    assert_eq!(claims(&pan("none"), 200., 50.), PanSet::ALL);
+    assert_eq!(claims(&pan("pan-y"), 200., 50.), PanSet::X);
+    assert_eq!(claims(&pan("pan-x"), 200., 50.), PanSet::Y);
+    assert_eq!(claims(&pan("pan-right pan-y"), 200., 50.), PanSet::LEFT);
+    assert_eq!(claims(&pan("pan-x pan-up"), 200., 50.), PanSet::DOWN);
+    assert_eq!(claims(&pan("auto"), 200., 50.), PanSet::NONE);
+    // Any node's `touch-action` keeps its directions, from the one hit up to and
     // including the nearest ancestor whose effective overflow on that axis is
     // `auto` or `scroll` (LLP 1057.001 §1 rule 2), not past it.
     let kept = |action: &str| format!(r#"box touch-action="{action}" width=400 height=100"#);
-    assert_eq!(claims(&kept("none"), 200., 50.), (true, true));
-    assert_eq!(claims(&kept("pan-y"), 200., 50.), (true, false));
+    assert_eq!(claims(&kept("none"), 200., 50.), PanSet::ALL);
+    assert_eq!(claims(&kept("pan-y"), 200., 50.), PanSet::X);
     let inside = r#"box touch-action="none" width=400 height=100
         box width=400 height=100"#;
-    assert_eq!(claims(inside, 200., 50.), (true, true), "an ancestor's");
+    assert_eq!(claims(inside, 200., 50.), PanSet::ALL, "an ancestor's");
     let beyond = r#"box touch-action="none" width=400 height=100
         scroll width=400 height=100
           box width=400 height=300"#;
-    assert_eq!(claims(beyond, 200., 50.), (false, false), "past a scroller");
+    assert_eq!(claims(beyond, 200., 50.), PanSet::NONE, "past a scroller");
 }
 
 /// A finger dragged on a node whose `touch-action` keeps the axis stays the
@@ -994,7 +1007,7 @@ fn reader_taps_offer_a_hosted_allocation_only_where_the_addressed_point_hits_it(
 #[test]
 fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestures() {
     // Ancestor horizontal drawer `pan` (`touch-action="pan-y"`) around a vertical `scroll`
-    // containing a hosted `test-view` scrubber: horizontal claim is yieldable (bit 0 + bit 7).
+    // containing a hosted `test-view` scrubber: both horizontal directions are yieldable.
     let mut drawer = boot(
         r#"component App
   state dx = 0
@@ -1002,15 +1015,21 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
     dx = dx + x
   view
     column pan=drag touch-action="pan-y" width=400 height=400
-      scroll testId="feed" width=400 height=400
+      scroll testId="feed" width=400 height=400 overflow-x="hidden"
         test-view testId="chart" width=400 height=160
         box testId="outside" width=400 height=600
 "#,
     );
+    let wire = |claims: PanSet, yields: PanSet| {
+        i32::from(claims.bits()) | (i32::from(yields.bits()) << UNDER_YIELD_SHIFT)
+    };
     let under = drawer.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (true, false));
-    assert_eq!(under.hard_claims, (false, false));
-    assert_eq!(drawer.reader_under(200., 80., 1.)[0], 0b1000_0001);
+    assert_eq!(under.claims, PanSet::X);
+    assert_eq!(under.hard_claims, PanSet::NONE);
+    assert_eq!(
+        drawer.reader_under(200., 80., 1.)[0],
+        wire(PanSet::X, PanSet::X)
+    );
 
     // `touch-action="pan-y"` directly on the hosted view or on a wrapper inside the scroll
     // stays yieldable (not an exclusive Exact gesture), with or without an ancestor `pan`.
@@ -1028,9 +1047,12 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = wrapped.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (true, false));
-    assert_eq!(under.hard_claims, (false, false));
-    assert_eq!(wrapped.reader_under(200., 80., 1.)[0], 0b1000_0001);
+    assert_eq!(under.claims, PanSet::X);
+    assert_eq!(under.hard_claims, PanSet::NONE);
+    assert_eq!(
+        wrapped.reader_under(200., 80., 1.)[0],
+        wire(PanSet::X, PanSet::X)
+    );
 
     let mut css_only = boot(
         r#"component App
@@ -1040,9 +1062,12 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
       box width=400 height=600
 "#,
     );
-    assert_eq!(css_only.reader_under(200., 80., 1.)[0], 0b1000_0001);
+    assert_eq!(
+        css_only.reader_under(200., 80., 1.)[0],
+        wire(PanSet::X, PanSet::X)
+    );
 
-    // Direct `pan` attached to the hit node itself is exclusive (bits 7 and 8 clear).
+    // Direct `pan` attached to the hit node itself is exclusive (yield bits clear).
     let mut self_pan = boot(
         r#"component App
   state dx = 0
@@ -1053,11 +1078,14 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = self_pan.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (true, false));
-    assert_eq!(under.hard_claims, (true, false));
-    assert_eq!(self_pan.reader_under(200., 80., 1.)[0], 0b0000_0001);
+    assert_eq!(under.claims, PanSet::X);
+    assert_eq!(under.hard_claims, PanSet::X);
+    assert_eq!(
+        self_pan.reader_under(200., 80., 1.)[0],
+        wire(PanSet::X, PanSet::NONE)
+    );
 
-    // An exclusive horizontal `swipeleft` row keeps bit 7 clear even under an ancestor drawer `pan`.
+    // An exclusive horizontal `swipeleft` row keeps yield bits clear even under an ancestor drawer `pan`.
     let mut swipe = boot(
         r#"component App
   state dx = 0
@@ -1072,11 +1100,14 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = swipe.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (true, false));
-    assert_eq!(under.hard_claims, (true, false));
-    assert_eq!(swipe.reader_under(200., 80., 1.)[0], 0b0000_0001);
+    assert_eq!(under.claims, PanSet::X);
+    assert_eq!(under.hard_claims, PanSet::X);
+    assert_eq!(
+        swipe.reader_under(200., 80., 1.)[0],
+        wire(PanSet::X, PanSet::NONE)
+    );
 
-    // Vertical ancestor `pan` (`touch-action="pan-x"`) sets vertical yield bit 8 (0b1_0000_0010).
+    // Vertical ancestor `pan` (`touch-action="pan-x"`) sets vertical yield bits.
     let mut vertical_pan = boot(
         r#"component App
   state dy = 0
@@ -1088,12 +1119,15 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = vertical_pan.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (false, true));
-    assert_eq!(under.hard_claims, (false, false));
-    assert_eq!(vertical_pan.reader_under(200., 80., 1.)[0], 0b1_0000_0010);
+    assert_eq!(under.claims, PanSet::Y);
+    assert_eq!(under.hard_claims, PanSet::NONE);
+    assert_eq!(
+        vertical_pan.reader_under(200., 80., 1.)[0],
+        wire(PanSet::Y, PanSet::Y)
+    );
 
     // Mixed hard horizontal (`swipe`) and yieldable vertical (ancestor `pan` with `pan-x`):
-    // bit 7 stays clear while bit 8 is set (0b1_0000_0011).
+    // X yield bits stay clear while Y yield bits are set.
     let mut mixed = boot(
         r#"component App
   state dy = 0
@@ -1108,11 +1142,14 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = mixed.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (true, true));
-    assert_eq!(under.hard_claims, (true, false));
-    assert_eq!(mixed.reader_under(200., 80., 1.)[0], 0b1_0000_0011);
+    assert_eq!(under.claims, PanSet::ALL);
+    assert_eq!(under.hard_claims, PanSet::X);
+    assert_eq!(
+        mixed.reader_under(200., 80., 1.)[0],
+        wire(PanSet::ALL, PanSet::Y)
+    );
 
-    // Exclusive vertical `heightDragFor` and exclusive 2D `transformDragFor` keep bits 7 and 8 clear.
+    // Exclusive vertical `heightDragFor` and exclusive 2D `transformDragFor` keep yield bits clear.
     let mut height_drag = boot(
         r#"component App
   action release(h: number, v: number)
@@ -1124,9 +1161,12 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = height_drag.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (false, true));
-    assert_eq!(under.hard_claims, (false, true));
-    assert_eq!(height_drag.reader_under(200., 80., 1.)[0], 0b0000_0010);
+    assert_eq!(under.claims, PanSet::Y);
+    assert_eq!(under.hard_claims, PanSet::Y);
+    assert_eq!(
+        height_drag.reader_under(200., 80., 1.)[0],
+        wire(PanSet::Y, PanSet::NONE)
+    );
 
     let mut transform_drag = boot(
         r#"component App
@@ -1143,11 +1183,11 @@ fn reader_under_distinguishes_ancestor_pan_and_touch_action_from_exclusive_gestu
 "#,
     );
     let under = transform_drag.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (false, true));
-    assert_eq!(under.hard_claims, (false, true));
+    assert_eq!(under.claims, PanSet::Y);
+    assert_eq!(under.hard_claims, PanSet::Y);
     assert_eq!(
         transform_drag.reader_under(200., 80., 1.)[0],
-        0b10_0000_0010
+        UNDER_PINCHES | wire(PanSet::Y, PanSet::NONE)
     );
 }
 
@@ -1163,7 +1203,7 @@ fn disabled_hosted_view_does_not_block_enabled_ancestor_pan_and_never_activates(
     taps = taps + 1
   view
     column pan=drag touch-action="pan-y" width=400 height=400
-      scroll width=400 height=380
+      scroll width=400 height=380 overflow-x="hidden"
         box press=tap width=400 height=160
           test-view testId="chart" disabled=true width=400 height=160
         box width=400 height=600
@@ -1172,9 +1212,12 @@ fn disabled_hosted_view_does_not_block_enabled_ancestor_pan_and_never_activates(
     );
     // Ancestor horizontal pan claim is still reported for Android hit-testing.
     let under = p.scrollers_at(200., 80.);
-    assert_eq!(under.claims, (true, false));
-    assert_eq!(under.hard_claims, (false, false));
-    assert_eq!(p.reader_under(200., 80., 1.)[0], 0b1000_0001);
+    assert_eq!(under.claims, PanSet::X);
+    assert_eq!(under.hard_claims, PanSet::NONE);
+    assert_eq!(
+        p.reader_under(200., 80., 1.)[0],
+        i32::from(PanSet::X.bits()) | (i32::from(PanSet::X.bits()) << UNDER_YIELD_SHIFT)
+    );
 
     // Tapping the disabled chart must not fire the enclosing press handler.
     assert!(p.pointer_down(200., 80., 10.).unwrap());
@@ -1199,7 +1242,7 @@ fn disabled_hosted_view_does_not_block_enabled_ancestor_pan_and_never_activates(
       text `${dx}` testId="log" height=20
 "#,
     );
-    assert_eq!(dead_drawer.scrollers_at(200., 80.).claims, (false, false));
+    assert_eq!(dead_drawer.scrollers_at(200., 80.).claims, PanSet::NONE);
     assert!(!dead_drawer.pointer_down(200., 80., 10.).unwrap());
 
     let mut inert_tree = boot(
@@ -1214,7 +1257,7 @@ fn disabled_hosted_view_does_not_block_enabled_ancestor_pan_and_never_activates(
       text `${dx}` testId="log" height=20
 "#,
     );
-    assert_eq!(inert_tree.scrollers_at(200., 80.).claims, (false, false));
+    assert_eq!(inert_tree.scrollers_at(200., 80.).claims, PanSet::NONE);
     assert!(!inert_tree.pointer_down(200., 80., 10.).unwrap());
 }
 
@@ -1308,126 +1351,91 @@ fn column_reverse_scrolls_into_negative_offsets_and_stops_at_zero() {
 }
 
 #[test]
-fn reader_under_marks_a_touch_a_second_finger_may_pair_on_a_transform() {
-    // The claims are the drag's own; what a pair does is exact2's to decide (`note_pair`).
-    for (touch_action, claims) in [("pan-y", 1), ("pan-x pan-y", 0), ("none", 3)] {
-        let src = format!(
-            r#"component App
-  state n = 0
-  action geom(w: number, h: number, pw: number, ph: number)
-    n = n
+fn a_transform_handle_above_an_overflow_boundary_has_no_claim_on_that_axis() {
+    let source = r#"component App
+  action geometry(w: number, h: number, pw: number, ph: number)
+    let _ = w
   action release(x: number, y: number, s: number, vx: number, vy: number, vs: number)
-    n = n
+    let _ = x
   view
-    scroll width=400 height=400
-      box width=400 height=240 overflow="hidden" box-sizing="border-box"
-        box id="card" width="100%" height="100%" box-sizing="border-box" translate="0px 0px" scale=1
-          box transformDragFor="card" transformgeometry=geom transformrelease=release touch-action="{touch_action}" width=400 height=240
-      box height=600
-"#
-        );
-        let mut p = boot(&src);
-        let w = p.reader_under(400., 240., 2.);
-        assert_eq!(w[0], 512 | claims, "touch-action={touch_action}");
-        // Nothing follows the one scroller's words.
-        assert_eq!(w.len(), 3 + 11, "touch-action={touch_action}");
+    box width=400 height=300 overflow="hidden" box-sizing="border-box"
+      box id="photo" width="100%" height="100%" box-sizing="border-box" translate="0px 0px" scale=1
+        box transformDragFor="photo" transformgeometry=geometry transformrelease=release touch-action="auto" width=400 height=300
+          scroll width=400 height=300
+            box testId="content" width=400 height=600
+"#;
+    for action in ["auto", "manipulation", "none"] {
+        let mut p = boot(&source.replace(
+            "touch-action=\"auto\"",
+            &format!("touch-action=\"{action}\""),
+        ));
+        let hit = p.host.kernel().find_by_test_id("content")[0];
+        assert!(p.transform_candidate(hit).is_some());
+        let under = p.scrollers_at(200., 80.);
+        assert_eq!(under.claims, PanSet::NONE, "{action}");
+        assert_eq!(under.hard_claims, PanSet::NONE, "{action}");
     }
-
-    let mut swipe = boot(
-        r#"component App
-  state n = 0
-  action archive
-    n = n + 1
-  view
-    scroll width=400 height=400
-      box swipe=archive swipe-follow="left" width=400 height=120
-      box height=600
-"#,
-    );
-    let w = swipe.reader_under(200., 60., 1.);
-    assert_eq!(w[0] & 512, 0);
 }
 
 #[test]
-fn swipe_candidate_yields_horizontal_claim_inside_gesture_edge() {
-    // Sub-case A: directional touch-action ("pan-right pan-y") does not keep X via touch_kept,
-    // so both claims and hard_claims come solely from Candidate::Swipe.
-    let mut directional = boot(
-        r#"component App
-  state count = 0
-  action archive
-    count = count + 1
+fn a_local_transform_and_the_reader_claim_the_same_physical_direction() {
+    let source = r#"component App
+  action geometry(w: number, h: number, pw: number, ph: number)
+    let _ = w
+  action release(x: number, y: number, s: number, vx: number, vy: number, vs: number)
+    let _ = x
   view
-    column width=400 height=400
-      box testId="row" swipe=archive swipe-follow="left" touch-action="pan-right pan-y" width=400 height=80
-"#,
-    );
-    assert!(directional
-        .set_window(Window {
-            size: (400., 400.),
-            gestures: [0., 12., 0., 12.],
-            ..Window::default()
-        })
-        .is_none());
-    settle(&mut directional);
-    let center = directional.scrollers_at(200., 40.);
-    assert_eq!(center.claims, (true, false));
-    assert_eq!(center.hard_claims, (true, false));
-    assert_eq!(directional.reader_under(400., 80., 2.)[0], 0b0000_0001);
-    // Exact boundary check: at < gestures[3] (12) or at >= size.0 - gestures[1] (388) yields.
-    for claimed_x in [12., 387.9] {
-        let inside = directional.scrollers_at(claimed_x, 40.);
-        assert_eq!(inside.claims, (true, false), "claimed x={claimed_x}");
-        assert_eq!(inside.hard_claims, (true, false), "claimed x={claimed_x}");
+    scroll width=400 height=300 overflow-x="scroll" overflow-y="hidden"
+      box width=800 height=240 overflow="hidden" box-sizing="border-box"
+        box id="photo" width="100%" height="100%" box-sizing="border-box" translate="0px 0px" scale=1 transformDragAxis="x"
+          box transformDragFor="photo" transformgeometry=geometry transformrelease=release touch-action="pan-right pan-y" width="100%" height="100%"
+"#;
+    for (end, held) in [(140., false), (260., true)] {
+        let mut p = boot(source);
+        p.set_pointer_kind(crate::presenter::PointerKind::Touch);
+        let under = p.scrollers_at(200., 80.);
+        assert!(under.chain.iter().any(|s| s.axes.0));
+        assert_eq!(under.hard_claims, PanSet::LEFT);
+        p.pointer_down(200., 80., 0.).unwrap();
+        p.pointer_move(end, 80., 16.).unwrap();
+        assert_eq!(p.contact_has_gesture(), held);
+        p.pointer_move(400. - end, 80., 32.).unwrap();
+        assert_eq!(p.contact_has_gesture(), held);
     }
-    for edge_x in [5., 11.9, 388., 392.] {
-        let edge = directional.scrollers_at(edge_x, 40.);
-        assert_eq!(edge.claims, (false, false), "directional edge x={edge_x}");
-        assert_eq!(
-            edge.hard_claims,
-            (false, false),
-            "directional edge x={edge_x}"
-        );
-        assert_eq!(
-            directional.reader_under(edge_x * 2., 80., 2.)[0],
-            0b0000_0000,
-            "directional wire flags at scale=2 x={edge_x}"
-        );
-    }
+}
 
-    // Sub-case B: touch-action="pan-y" keeps X as a soft CSS touch_kept claim, while
-    // Candidate::Swipe yields its exclusive (hard) claim inside the system gesture edges.
-    let mut pan_y = boot(
-        r#"component App
-  state count = 0
-  action archive
-    count = count + 1
+#[test]
+fn interactive_keyboard_dismiss_padding_encodes_quarter_points_in_reader_flags() {
+    for (mode, padding, expected_qpt) in [
+        ("interactive", "44.25px", 177),
+        ("interactive-with-accessory", "20px", 80),
+        ("on-drag", "44px", 0),
+        ("none", "44px", 0),
+    ] {
+        let source = format!(
+            r#"component App
   view
-    column width=400 height=400
-      box testId="row" swipe=archive swipe-follow="left" touch-action="pan-y" width=400 height=80
-"#,
-    );
-    assert!(pan_y
-        .set_window(Window {
-            size: (400., 400.),
-            gestures: [0., 12., 0., 12.],
-            ..Window::default()
-        })
-        .is_none());
-    settle(&mut pan_y);
-    let center = pan_y.scrollers_at(200., 40.);
-    assert_eq!(center.claims, (true, false));
-    assert_eq!(center.hard_claims, (true, false));
-    assert_eq!(pan_y.reader_under(400., 80., 2.)[0], 0b0000_0001);
-    for edge_x in [5., 11.9, 388., 392.] {
-        let edge = pan_y.scrollers_at(edge_x, 40.);
-        assert_eq!(edge.claims, (true, false), "pan-y edge x={edge_x}");
-        assert_eq!(edge.hard_claims, (false, false), "pan-y edge x={edge_x}");
-        // Bit 7 (128) marks the remaining X claim as yieldable to hosted views.
+    scroll testId="sc" width=300 height=200 keyboardDismissMode="{mode}" -exact-keyboard-dismiss-padding="{padding}"
+      box width=300 height=600
+"#
+        );
+        let mut p = boot(&source);
+        let sc = id(&p, "sc");
+        let under = p.reader_under(150., 100., 1.);
+        assert_eq!(under[3], sc as i32);
         assert_eq!(
-            pan_y.reader_under(edge_x * 2., 80., 2.)[0],
-            0b1000_0001,
-            "pan-y wire flags at scale=2 x={edge_x}"
+            (under[4] >> 16) & 0x7FFF,
+            expected_qpt,
+            "reader_under {mode}"
+        );
+        let all = p.reader_scrollers(&[], 1.).unwrap();
+        assert_eq!(
+            (told(&all, sc).0 >> 16) & 0x7FFF,
+            expected_qpt,
+            "reader_scrollers {mode}"
         );
     }
 }
+
+#[path = "scrollers_direction_tests.rs"]
+mod scrollers_direction_tests;

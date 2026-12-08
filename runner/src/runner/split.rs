@@ -42,12 +42,12 @@
 //! the web at 840 px.
 
 use super::{DataSource, Runner, RunnerError};
-use crate::instance::InstanceError;
+use crate::instance::{tabs, InstanceError};
 use exact_kernel::{
     CommitReceipt, Display, FlexDirection, GridAutoFlow, NodeType, Op, PropId, PropValue, StyleId,
     StyleProps, ViewId,
 };
-use exact_plan::{EventKind, NodesId, Plan, Value};
+use exact_plan::{EventKind, NodesId, Plan, RegionsId, Value};
 
 /// The press handler's router write-set fact, shared with web projection.
 /// A handler that writes the router may push, go back or open a sheet.
@@ -208,6 +208,59 @@ impl<D: DataSource> Runner<D> {
     /// placeholders are allowed); its current eligibility is still this rule's.
     pub fn stack_split(&self, route: ViewId, retained: Option<ViewId>) -> Option<StackSplit> {
         self.stack_split_excluding(route, retained, None)
+    }
+
+    /// Whether `root`'s stack can hold three columns, read once from the plan (LLP 1127 D1).
+    pub fn stack_split_triple(&self, root: ViewId) -> bool {
+        let Some((n, s)) = self.kernel.node(root).zip(self.plan_site_of(root)) else {
+            return false;
+        };
+        let r = &self.split_middle_sites().0;
+        let ok = r
+            .binary_search_by_key(&s, |x| x.0)
+            .is_ok_and(|i| self.stack_row(root, r[i].1, 0) == Some(s));
+        debug_assert!(!ok || n.props.presentation().is_none());
+        ok
+    }
+
+    /// Whether mounted `route` is the middle column of a three-column split (LLP 1127 D1).
+    pub fn stack_split_middle(&self, route: ViewId) -> bool {
+        (|| {
+            let site = self.plan_site_of(route)?;
+            let &(each, n, p) = self.split_middle_sites().1.get(&site)?;
+            // Router { tab, tabs: Tab { name, stack: Entry[] }[] } (`runner/router.rs`).
+            fn list(v: &Value) -> Option<(&str, &[Value])> {
+                let Value::Record(r) = v else { return None };
+                let [a, Value::List(x), ..] = &r[..] else {
+                    return None;
+                };
+                Some((a.as_str()?, x))
+            }
+            let (tab, tabs) = list(self.slots.get(self.router.as_deref()?.slot().0 as usize)?)?;
+            let [Value::Record(r0), Value::Record(r1), ..] =
+                tabs.iter().find_map(|t| list(t).filter(|x| x.0 == tab))?.1
+            else {
+                return None;
+            };
+            let ok = r0.get(1)?.as_str()? == self.plan.str(p)
+                && r1.get(1)?.as_str()? == self.plan.str(n);
+            let found = ok.then(|| self.stack_row(route, each, 1))??;
+            debug_assert_eq!(found, site);
+            Some(())
+        })()
+        .is_some()
+    }
+
+    fn stack_row(&self, view: ViewId, each: RegionsId, pos: usize) -> Option<NodesId> {
+        self.kernel.node(view)?.props.str(PropId::NavigationKey)?;
+        let up = |v| self.kernel.node(v)?.parent;
+        let g = (&self.plan, |v| self.ids.site(v));
+        self.tree.as_ref()?.in_row(view, each, pos, up, g).0
+    }
+
+    fn split_middle_sites(&self) -> &tabs::SplitMiddleSites {
+        self.split_middle_sites
+            .get_or_init(|| tabs::split_middle_sites(&self.plan, self.sites.deps()))
     }
 
     /// On iOS a header's results list does not qualify its sidebar as a split.
@@ -558,3 +611,7 @@ fn grid_of_columns(list: &exact_kernel::NodeRef<'_>) -> bool {
                 GridAutoFlow::Column | GridAutoFlow::ColumnDense
             ))
 }
+
+#[cfg(test)]
+#[path = "split_triple_tests.rs"]
+mod split_triple_tests;

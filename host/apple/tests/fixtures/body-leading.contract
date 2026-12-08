@@ -1,4 +1,7 @@
 component App
+  state runtimeFamily: string = ""
+  action installRuntimeFont
+    runtimeFamily = "Courier"
   view
     column align-items="start"
       text testId="body" width="3.5rem" "A word A word A word"
@@ -17,3 +20,11 @@ component App
       textarea testId="bare-area" appearance="none" value="A word\nA word"
       textarea testId="fixed-area" appearance="none" font-size=17 value="A word\nA word"
       textarea testId="authored-area" line-height="28px" value="A word\nA word"
+      textarea testId="markdown-content-sized" appearance="none" markup="markdown" field-sizing="content" width="136px" font-size=16 value="# A heading\n\n- A list item long enough to wrap onto two lines\n\nSee **bold** [a link](https://example.com/very/long/path)"
+      text testId="markdown-content-after" "After"
+      textarea testId="markdown-content-sized-tall-leading" appearance="none" markup="markdown" field-sizing="content" width="136px" font-size=16 line-height="100px" value="# A heading\n\n- A list item long enough to wrap onto two lines\n\nSee **bold** [a link](https://example.com/very/long/path)"
+      textarea testId="markdown-footnote" appearance="none" markup="markdown" field-sizing="content" width="185px" font-size=16 value="Read [^longreference] here."
+      textarea testId="markdown-placeholder" appearance="none" markup="markdown" field-sizing="content" font-size=16 placeholder="\\* \\* \\*"
+      textarea testId="plain-placeholder" appearance="none" field-sizing="content" font-size=16 placeholder="\\* \\* \\*"
+      button testId="install-runtime-font" press=installRuntimeFont "Font"
+      text testId="runtime-font-sibling" font-family=(runtimeFamily == "" ? "system-ui" : runtimeFamily) "Sample"

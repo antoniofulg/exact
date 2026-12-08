@@ -25,7 +25,7 @@ use exact_runner::ControlValue;
 
 #[cfg(target_os = "android")]
 pub(super) mod android;
-mod open_url;
+pub(super) mod open_url;
 pub(crate) mod packages;
 #[cfg(test)]
 mod packages_tests;
@@ -77,13 +77,14 @@ pub enum Request {
     /// The software keyboard: hidden (0), shown for an `input` (1) or for a
     /// `textarea` (3); and the field it is for where the shell hosts that
     /// field (LLP 1115.001 D8), which then takes the focus and shows its
-    /// own keyboard, else 0 (a field this host paints).
-    Keyboard(u32, ViewId),
+    /// own keyboard, else 0 (a field this host paints). The flag suppresses
+    /// the editor's ancestor scroll request when it takes focus.
+    Keyboard(u32, ViewId, bool),
     /// The top layer's surface (LLP 1115.001 D10): the window the shell
     /// shows for a confirmation or a menu, with its picture, or that it
     /// closed. A statement, told when it changes (`top.rs`). The shell says
     /// what happens in the window by a call of its own
-    /// ([`Presenter::surface_event`]), not by this request's id.
+    /// ([`Presenter::surface_tool`]), not by this request's id.
     Surface(super::top::Surface),
     /// Whether a displayed element says `wakelock="screen"` (LLP 1125 D11):
     /// the shell keeps the screen on while it does. A statement, told when it
@@ -426,7 +427,10 @@ fn encode(id: u32, request: &Request, out: &mut Vec<i32>) {
         Request::Back(goes) | Request::KeepScreenOn(goes) | Request::PadInput(goes) => {
             out.push(i32::from(*goes));
         }
-        Request::Keyboard(kind, field) => out.extend([*kind as i32, *field as i32]),
+        Request::Keyboard(kind, field, prevent_scroll) => {
+            out.extend([*kind as i32, *field as i32]);
+            out.extend(prevent_scroll.then_some(1));
+        }
         // 0 for none; else 1, the types' bits (portrait-primary 1,
         // portrait-secondary 2, landscape-primary 4, landscape-secondary 8),
         // `natural`, `current`, the count of holders, then each one's view
@@ -890,10 +894,12 @@ impl<D: DataSource> Presenter<D> {
                 }
             }
         }
-        let keyboard = (self.editing(), self.hosted_focus());
+        let field = self.hosted_focus();
+        let keyboard = (self.editing(), field);
         if self.requests.keyboard != Some(keyboard) {
             self.requests.keyboard = Some(keyboard);
-            self.queue(Request::Keyboard(keyboard.0, keyboard.1));
+            let prevent_scroll = field != 0 && self.focus_prevented_scroll.take() == Some(field);
+            self.queue(Request::Keyboard(keyboard.0, keyboard.1, prevent_scroll));
         }
         let pad_input = self.pad_target().is_some();
         if self.requests.pad_input != Some(pad_input) {

@@ -57,6 +57,8 @@ package protocol NavigationHosting: AnyObject {
     /// A key's default: Escape or Command-period goes Back one route from a full-screen presentation painted in
     /// `window`. True when the key was its to take.
     func closeFullscreen(_ event: NSEvent, in window: NSWindow?) -> Bool
+    /// The window of the route shown as AppKit's popover, while one is (LLP 1123 D7).
+    var popoverWindow: NSWindow? { get }
 
     // A modal route in its sheet, on the core's top-layer stack (`DialogHost`).
     /// The sheet's own rows round the route: its title, Back, cancel and confirm.
@@ -287,6 +289,7 @@ package final class NoNavigation: NavigationHosting {
     package func goForward() -> Bool { false }
     package func dismiss(_ route: NodeView) -> String? { "its stack has no navigation root" }
     package func closeFullscreen(_ event: NSEvent, in window: NSWindow?) -> Bool { false }
+    package var popoverWindow: NSWindow? { nil }
     package func makeRouteChrome() -> (any SheetChrome)? { nil }
     package func adoptRouteSheet(_ entry: DialogHost.Entry, _ sheet: DialogSheet) {}
     package func releaseRouteSheet(_ entry: DialogHost.Entry) {}

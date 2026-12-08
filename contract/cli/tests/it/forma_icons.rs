@@ -606,6 +606,33 @@ fn a_button_a_url_template_binaries_and_the_graph() {
     assert!(e.message.contains("no source for linux"), "{e:?}");
 }
 
+/// A linked `app.contract` reads its design beside the link, and that
+/// design's icons under the link's `assets/`, not its target's: so does the
+/// graph a watcher watches.
+#[cfg(unix)]
+#[test]
+fn a_linked_roots_icons_are_read_beside_the_link() {
+    let design = "  icon.reply = icon(sf \"bubble.left\", svg \"icons/reply.svg\")\n";
+    let path = app("linked", "\"ios\": {}", design, &view("symbol:icon.reply"));
+    let dir = path.parent().unwrap();
+    std::fs::create_dir(dir.join("src")).unwrap();
+    std::fs::rename(&path, dir.join("src/original.contract")).unwrap();
+    std::os::unix::fs::symlink("src/original.contract", &path).unwrap();
+    contract::compile_path(&path).unwrap_or_else(|e| panic!("{e:?}"));
+    let graph = contract::source_graph(&path);
+    let svg = dir.join("assets/icons/reply.svg").canonicalize().unwrap();
+    let paths: Vec<_> = graph.sources.iter().map(|s| &s.path).collect();
+    assert!(paths.contains(&&svg), "{paths:?}");
+    assert!(
+        graph
+            .consulted
+            .iter()
+            .all(|p| !p.starts_with(dir.join("src"))),
+        "{:?}",
+        graph.consulted
+    );
+}
+
 /// theme2's ruling: an app's target crate (`web/`, `linux/`, `android/`) is
 /// a target it ships.
 #[test]

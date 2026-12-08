@@ -33,7 +33,7 @@ class HostedDragAxesTest {
     private class Fixture(
         val accepts: Boolean = true,
         val scroller: Boolean = true,
-        val claims: Int = 1 or 128, // horizontal yieldable ancestor pan
+        val claims: Int = TouchPolicy.X or TouchPolicy.yieldsOf(TouchPolicy.X), // horizontal yieldable ancestor pan
         val axis: Int = 2, // vertical scroll
         var dragAxes: Int = NativeModule.DRAG_HORIZONTAL,
         val contextPending: Boolean = false,
@@ -219,10 +219,10 @@ class HostedDragAxesTest {
         }
     }
 
-    /** An exclusive Exact horizontal claim (e.g., swipe row or direct self-pan, bit 7 clear) still wins over DRAG_HORIZONTAL. */
+    /** An exclusive Exact horizontal claim (e.g., swipe row or direct self-pan, yield bits clear) still wins over DRAG_HORIZONTAL. */
     @Test fun exclusiveHorizontalGestureStillBeatsHostedDragAxes() {
         for (context in listOf(false, true)) {
-            val f = Fixture(claims = 1, contextPending = context) // bit 0 set, bit 7 clear
+            val f = Fixture(claims = TouchPolicy.X, contextPending = context) // hard X, yield bits clear
             f.touch(MotionEvent.ACTION_DOWN, x = 100f, y = 100f, time = 100)
             f.touch(MotionEvent.ACTION_MOVE, x = 140f, y = 100f, time = 120)
             f.touch(MotionEvent.ACTION_UP, x = 140f, y = 100f, time = 140)
@@ -257,7 +257,7 @@ class HostedDragAxesTest {
 
     /** Catching a shared fling still lets a declared drag finish with UP, while a tap without drag stays suppressed. */
     @Test fun sharedFlingCatchAllowsDeclaredScrubUpWhileSuppressingTap() {
-        for (claims in listOf(0, 1 or 128)) {
+        for (claims in listOf(0, TouchPolicy.X or TouchPolicy.yieldsOf(TouchPolicy.X))) {
             // 1. Declared horizontal scrub after catching a shared fling receives DOWN, MOVE, UP (no CANCEL).
             val scrub = Fixture(claims = claims, axis = 2, dragAxes = NativeModule.DRAG_HORIZONTAL)
             val s = scrub.scrolling()
@@ -325,17 +325,17 @@ class HostedDragAxesTest {
         vert.view.running(false, false)
     }
 
-    /** Vertical dragAxes works over vertical ancestor pan (bit 8), modal sheet (bit 2), and nested-sheet directions
-     * (bits 3/4 with and without the 5-word bit-5 header), while horizontal movement still scrolls a horizontal scroller. */
+    /** Vertical dragAxes works over vertical ancestor pan, modal sheet, and nested-sheet directions
+     * (with and without the 5-word nested-sheet header), while horizontal movement still scrolls a horizontal scroller. */
     @Test fun verticalDragAxesKeepsVerticalDragOverAncestorPanAndSheetWithoutBlockingHorizontalScroll() {
         val sheetPayload = intArrayOf(1, 1, 200f.toBits(), 80f.toBits(), 400f.toBits())
         val cases = listOf(
-            Triple(2 or 256, -40f, intArrayOf()),
-            Triple(6, -40f, intArrayOf()),
-            Triple(8, -40f, intArrayOf()),
-            Triple(16, 40f, intArrayOf()),
-            Triple(8 or 32, -40f, sheetPayload),
-            Triple(16 or 32, 40f, sheetPayload),
+            Triple(TouchPolicy.Y or TouchPolicy.yieldsOf(TouchPolicy.Y), -40f, intArrayOf()),
+            Triple(TouchPolicy.Y or TouchPolicy.SHEET, -40f, intArrayOf()),
+            Triple(TouchPolicy.SHEET_UP, -40f, intArrayOf()),
+            Triple(TouchPolicy.SHEET_DOWN, 40f, intArrayOf()),
+            Triple(TouchPolicy.SHEET_UP or TouchPolicy.NESTED_SHEET, -40f, sheetPayload),
+            Triple(TouchPolicy.SHEET_DOWN or TouchPolicy.NESTED_SHEET, 40f, sheetPayload),
         )
         for ((claims, dy, payload) in cases) {
             val f = Fixture(claims = claims, axis = 1, dragAxes = NativeModule.DRAG_VERTICAL, nestedSheetWords = payload)
@@ -349,7 +349,7 @@ class HostedDragAxesTest {
         }
 
         // Horizontal movement (dragging left from offset 0) on the same vertical-axis view scrolls the horizontal scroller.
-        val horiz = Fixture(claims = 2 or 256, axis = 1, dragAxes = NativeModule.DRAG_VERTICAL)
+        val horiz = Fixture(claims = TouchPolicy.Y or TouchPolicy.yieldsOf(TouchPolicy.Y), axis = 1, dragAxes = NativeModule.DRAG_VERTICAL)
         horiz.touch(MotionEvent.ACTION_DOWN, x = 180f, y = 100f, time = 100)
         horiz.touch(MotionEvent.ACTION_MOVE, x = 140f, y = 100f, time = 120)
         horiz.touch(MotionEvent.ACTION_MOVE, x = 100f, y = 100f, time = 140)
@@ -423,5 +423,26 @@ class HostedDragAxesTest {
         } finally {
             if (prev == null) made.remove("pkg") else made["pkg"] = prev
         }
+    }
+
+    /** Mixed hard and yieldable directional claims on one axis: hard RIGHT beats DRAG_HORIZONTAL on finger-left
+     * while soft LEFT yields to DRAG_HORIZONTAL on finger-right. */
+    @Test fun directionalHardAndYieldableClaimsArbitrateEachDirectionSeparately() {
+        val mixed = TouchPolicy.X or TouchPolicy.yieldsOf(TouchPolicy.LEFT)
+        val rightDrag = Fixture(claims = mixed, axis = 1, dragAxes = NativeModule.DRAG_HORIZONTAL)
+        rightDrag.touch(MotionEvent.ACTION_DOWN, x = 100f, y = 100f, time = 100)
+        rightDrag.touch(MotionEvent.ACTION_MOVE, x = 140f, y = 100f, time = 120)
+        rightDrag.touch(MotionEvent.ACTION_UP, x = 140f, y = 100f, time = 140)
+        assertEquals(listOf(0, 2, 1), rightDrag.events)
+        assertEquals(listOf(0, 3), HostedTouchTest.Engine.touches)
+        rightDrag.view.running(false, false)
+
+        val leftDrag = Fixture(claims = mixed, axis = 1, dragAxes = NativeModule.DRAG_HORIZONTAL)
+        leftDrag.touch(MotionEvent.ACTION_DOWN, x = 140f, y = 100f, time = 100)
+        leftDrag.touch(MotionEvent.ACTION_MOVE, x = 100f, y = 100f, time = 120)
+        leftDrag.touch(MotionEvent.ACTION_UP, x = 100f, y = 100f, time = 140)
+        assertEquals(listOf(0, 3), leftDrag.events)
+        assertEquals(listOf(0, 2, 1), HostedTouchTest.Engine.touches)
+        leftDrag.view.running(false, false)
     }
 }

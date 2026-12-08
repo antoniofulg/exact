@@ -1,16 +1,14 @@
-//! SVG element attribute admission, named refusals, and staged host checks
-//! (LLP 1055.000 D17).
+//! SVG element attribute admission and named refusals (LLP 1055.000 D17).
 
 use crate::{err, svg, tags, LowerError};
-use contract_syntax::{Attr, Span};
+use contract_syntax::Attr;
 use std::borrow::Cow;
 
 const DEFS: &str =
     "defs linearGradient radialGradient stop symbol clipPath marker mask pattern filter";
 
 /// Decide an attribute on an SVG element (`tag`) that `svg::owners` does not
-/// claim: admit it (subject to staged host support), or refuse it with its
-/// named diagnostic (`lower-svg-attr`).
+/// claim: admit it, or refuse it with its named diagnostic (`lower-svg-attr`).
 pub(crate) fn check(tag: &str, a: &Attr) -> Result<(), LowerError> {
     debug_assert!(svg::is_element(tag) || matches!(tag, "svg" | "text"));
     debug_assert!(svg::owners(&a.name).is_none());
@@ -33,7 +31,7 @@ pub(crate) fn check(tag: &str, a: &Attr) -> Result<(), LowerError> {
         || (tag == "svg" && matches!(a.name.as_str(), "overflow" | "overflow-x" | "overflow-y"))
         || (fe && (svg::is_length_prop(&a.name) || a.name == "type"));
     if admitted {
-        return check_pointer_host(&a.name, a.span);
+        return Ok(());
     }
     let why: Cow<'static, str> = match a.name.as_str() {
         _ if ptr && tag == "tspan" => format!(
@@ -82,31 +80,4 @@ fn handler_refusal(event: &str) -> Cow<'static, str> {
         "submit" => "it belongs to `input`".into(),
         _ => "it does not apply to an SVG element".into(),
     }
-}
-
-/// Staged refusal while Android, macOS and iOS lack shape `hover` and macOS
-/// lacks shape `cursor` (LLP 1055.000 D17); deleted when those slices land.
-fn check_pointer_host(attr: &str, span: Span) -> Result<(), LowerError> {
-    let blocked: &[&str] = match attr {
-        "hover" => &["android", "ios", "macos"],
-        "cursor" => &["macos"],
-        _ => return Ok(()),
-    };
-    let targets: Vec<_> = crate::icons::shipped()
-        .into_iter()
-        .filter(|t| blocked.contains(&t.name.as_str()))
-        .map(|t| t.described())
-        .collect();
-    if targets.is_empty() {
-        return Ok(());
-    }
-    let tail = match attr {
-        "hover" => "It works on the web, Linux and Windows; `hover` on the `svg` works on macOS and iOS, while Android forwards no mouse hover yet",
-        _ => "It works on the web, Linux and Windows, and `cursor` on the `svg` works everywhere today",
-    };
-    let msg = format!(
-        "`{attr}` on an SVG element is not implemented on {} yet (LLP 1055.000 D17). {tail}",
-        targets.join(", "),
-    );
-    err("lower-svg-pointer-host", msg, span)
 }

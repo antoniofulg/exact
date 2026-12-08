@@ -168,13 +168,13 @@ extension NodeView {
         // The owed re-snap is the outermost batch's to judge, or a scroll's end (`Presenter.settleOwedSnaps`).
         guard owed != layout else { return }
         guard ScrollSnap.Kind(style["scroll_snap_type"]?.string)?.mandatory == true else { return state.finishTypeChange() }
+        // Skip snapping while a finger, UIKit scroll/zoom, or the app's own motion holds the scroll view
+        guard !scrollUnderWay(sv), !authorOwnsScroll(sv), !followingEndAnimated, toTopBegan == nil,
+              scrollEnd?.live != true else { return }
         if owed {
-            // Not while a finger, UIKit, the app's own scroll or a zoom moves it, nor before it has a box or a held offset is written.
-            guard hasLayoutBox, hiddenScroll == nil, pendingScrollTop == nil, pendingScrollLeft == nil, !sv.bounds.isEmpty,
-                  !scrollUnderWay(sv), !authorOwnsScroll(sv), !sv.isZooming, !sv.isZoomBouncing, !followingEndAnimated, toTopBegan == nil,
-                  scrollEnd?.live != true else { return }
+            guard hasLayoutBox, hiddenScroll == nil, pendingScrollTop == nil, pendingScrollLeft == nil, !sv.bounds.isEmpty else { return }
         } else {
-            guard sv is ScrollView, !sv.isTracking, !sv.isDecelerating else { return }
+            guard sv is ScrollView else { return }
         }
         let at = sv.contentOffset, target = snapTarget(at, in: sv, keeping: true)
         if owed { state.finishTypeChange() }
@@ -185,8 +185,8 @@ extension NodeView {
             if target.x == at.x { to.x = at.x }
             if target.y == at.y { to.y = at.y }
         }
-        guard abs(to.x - at.x) > 0.5 || abs(to.y - at.y) > 0.5 else { return }
-        sv.contentOffset = to
+        guard abs(to.x - at.x) > 0.5 || abs(to.y - at.y) > 0.5, !PixelGrid.same(to, at, in: sv) else { return }
+        ScrollView.writingOffset { sv.contentOffset = to }
     }
 
     /// A scroll ended, outside a batch: the re-snap it held, if one is owed.

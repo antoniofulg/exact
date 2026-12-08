@@ -24,6 +24,16 @@ use super::*;
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
+/// Outcome of a live owned resource instance after a launch boot.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OwnedLaunch {
+    /// Settled to a concrete value for its evaluated arguments.
+    Settled(Vec<Value>, Value),
+    /// Asked during launch but left pending, failed, showing a placeholder,
+    /// reading the store, or tainted for its evaluated arguments.
+    Unsettled(Vec<Value>),
+}
+
 /// The runner's row for one instance's request.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
@@ -34,7 +44,7 @@ pub(super) struct OwnedRow {
     /// and names it in the agent's `state` and the journal.
     pub(super) path: String,
     /// The instance's storage: gone once the render destroys the instance.
-    storage: Weak<RefCell<vm::Owned>>,
+    pub(super) storage: Weak<RefCell<vm::Owned>>,
     /// The gate and arguments the instance's frames read at the last render.
     pub(super) want: Want,
     /// Its instance was destroyed: its request was let go, and it settles to
@@ -174,8 +184,12 @@ impl<D: DataSource> Runner<D> {
                             && crate::compare::unchanged_arguments(&o.want.args, &want.args);
                         if !same {
                             // Dropping the launch arguments needs no settlement.
-                            changed |= o.want.open || want.open;
+                            let needs_settle = o.want.open || want.open;
+                            changed |= needs_settle;
                             o.want = want;
+                            if needs_settle {
+                                self.mark_member_dirty(r);
+                            }
                         }
                         r
                     }
@@ -265,9 +279,9 @@ impl<D: DataSource> Runner<D> {
     fn add_owned(&mut self, site: usize, owner: &crate::instance::OwnerInst, want: Want) -> usize {
         let free = (0..self.resources.len()).find(|&r| {
             self.owned_row(r).is_some_and(|o| o.gone && o.site == site)
-                && !self.pending.iter().any(|p| p.target == Target::Resource(r))
+                && !self.pending.has_target(Target::Resource(r))
         });
-        let row = resources::ResourceRow {
+        let mut row = resources::ResourceRow {
             owned: Some(OwnedRow {
                 site,
                 path: owner.path.clone(),
@@ -278,10 +292,11 @@ impl<D: DataSource> Runner<D> {
             }),
             ..Default::default()
         };
-        match free {
+        let r = match free {
             Some(r) => {
                 self.refresh_next.retain(|x| *x != r);
                 self.forget_resource_row(r);
+                row.dirty = self.resources[r].dirty;
                 self.resources[r] = row;
                 r
             }
@@ -289,22 +304,27 @@ impl<D: DataSource> Runner<D> {
                 self.resources.push(row);
                 self.resources.len() - 1
             }
-        }
+        };
+        self.mark_member_dirty(r);
+        r
     }
 
     /// Let go of each row in `gone`, whose instance the render destroyed: its
     /// request goes, and a late answer to it is dropped (D4).
     fn let_go_owned(&mut self, gone: &[usize]) {
         for &r in gone {
-            self.forget(Target::Resource(r));
+            self.forget_ticket_removed(Target::Resource(r));
             let mut owned = self.resources[r].owned.take().expect("owned");
             owned.gone = true;
             owned.storage = Weak::new();
+            let dirty = self.resources[r].dirty;
             self.resources[r] = resources::ResourceRow {
                 owned: Some(owned),
+                dirty,
                 ..Default::default()
             };
             self.refresh_next.retain(|x| *x != r);
+            self.mark_member_dirty(r);
         }
         self.sync_pending_flags();
     }
@@ -313,6 +333,9 @@ impl<D: DataSource> Runner<D> {
     /// storage, which its view reads; the resources whose requests changed,
     /// whose readers the render must visit.
     pub(super) fn sync_owned(&mut self) -> Vec<usize> {
+        if !self.plan.resources.iter().any(|r| r.owner.is_some()) {
+            return Vec::new();
+        }
         let mut changed = Vec::new();
         for r in 0..self.resources.len() {
             let Some(o) = self.owned_row(r).filter(|o| !o.gone) else {
@@ -392,6 +415,41 @@ impl<D: DataSource> Runner<D> {
             b.set_resource_initial(id, state.value.get(&self.plan));
             b.set_resource_initial_args(id, &state.args);
         }
+    }
+
+    /// Every live owned instance's launch outcome on this boot: `(plan_row,
+    /// Option<OwnedLaunch>)`. `None` when the instance was asleep;
+    /// `Unsettled(args)` when it was pending, failed, showed a placeholder,
+    /// read the store, or was tainted; `Settled(args, value)` when it
+    /// settled cleanly.
+    pub fn launch_owned_answers(&self, dated: &[bool]) -> Vec<(usize, Option<OwnedLaunch>)> {
+        let mut out = Vec::new();
+        for r in 0..self.resources.len() {
+            let Some(o) = self.owned_row(r).filter(|o| !o.gone) else {
+                continue;
+            };
+            let row = &self.resources[r];
+            let (clock, entropy) = self.resource_ambient_taint(r);
+            let skip = row.pending
+                || entropy
+                || clock
+                || row.store_reader
+                || dated.get(o.site) == Some(&true);
+            let outcome = if !o.want.open {
+                None
+            } else if skip || row.failed_args.is_some() {
+                Some(OwnedLaunch::Unsettled(o.want.args.clone()))
+            } else if let Some(state) = row.state.as_ref().filter(|s| !s.placeholder) {
+                Some(OwnedLaunch::Settled(
+                    state.args.clone(),
+                    state.value.get(&self.plan).clone(),
+                ))
+            } else {
+                Some(OwnedLaunch::Unsettled(o.want.args.clone()))
+            };
+            out.push((o.site, outcome));
+        }
+        out
     }
 
     /// Each live instance request, for the agent's `state` (D8): its

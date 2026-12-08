@@ -197,6 +197,14 @@ package final class WindowActs {
             for session in ExactApp.shared.sessions where views.contains(where: { session.presenter.mounts($0) }) {
                 _ = acts.act(for: session)
             }
+        } else if event.type == .presses, let presses = event as? UIPressesEvent {
+            // Open acts on remote and hardware key presses too so tvOS focus moves and key events renew the budget (LLP 1123 D6)
+            let windows = Set(presses.allPresses.compactMap(\.window).map(ObjectIdentifier.init))
+            for session in ExactApp.shared.sessions {
+                if let win = session.view?.window, windows.contains(ObjectIdentifier(win)) {
+                    _ = acts.act(for: session)
+                }
+            }
         }
         acts.dispatch(send)
     }

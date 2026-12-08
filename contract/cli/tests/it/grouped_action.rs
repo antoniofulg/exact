@@ -328,3 +328,84 @@ fn a_link_ending_in_a_chevron_an_if_shows_is_the_labels_colour() {
         "a link with no chevron keeps the link's colour"
     );
 }
+
+#[test]
+fn optional_aria_selected_classifies_grouped_button_by_effective_presence() {
+    let mut r = boot(
+        r#"component App
+  state opt: option<bool> = none
+  action toFalse
+    opt = some(false)
+  action toTrue
+    opt = some(true)
+  action clear
+    opt = none
+  view
+    column testId="root" width=402 height=874
+      list appearance="auto" testId="list" flex=1
+        section
+          button press=toFalse testId="omitted"
+            text "Omitted" testId="omitted-title"
+          button press=toFalse aria-selected=none testId="lit-none"
+            text "None" testId="lit-none-title"
+          button press=toFalse aria-selected=some(false) testId="lit-false"
+            text "False" testId="lit-false-title"
+          button press=toFalse aria-selected=some(true) testId="lit-true"
+            text "True" testId="lit-true-title"
+          button press=toFalse aria-selected=opt testId="dyn"
+            text "Dynamic" testId="dyn-title"
+      button "False" press=toFalse testId="to-false"
+      button "True" press=toTrue testId="to-true"
+      button "Clear" press=clear testId="clear"
+      text "accent" color="AccentColor" testId="accent"
+"#,
+    );
+    let label = ColorValue::Role(exact_kernel::style::roles::role("-exact-label").unwrap());
+    let accent = colour(&r, "accent");
+
+    assert!(row(&r, "omitted").action);
+    assert_eq!(colour(&r, "omitted-title"), accent);
+    assert!(
+        row(&r, "lit-none").action,
+        "aria-selected=none stays an action"
+    );
+    assert_eq!(colour(&r, "lit-none-title"), accent);
+    assert!(
+        !row(&r, "lit-false").action,
+        "aria-selected=some(false) is a choice"
+    );
+    assert_eq!(colour(&r, "lit-false-title"), label);
+    assert!(
+        !row(&r, "lit-true").action,
+        "aria-selected=some(true) is a choice"
+    );
+    assert_eq!(colour(&r, "lit-true-title"), label);
+
+    assert!(row(&r, "dyn").action, "dynamic none starts as an action");
+    assert_eq!(colour(&r, "dyn-title"), accent);
+
+    let to_false = id(&r, "to-false");
+    let to_true = id(&r, "to-true");
+    let clear = id(&r, "clear");
+
+    r.dispatch(to_false, exact_runner::Event::Press).unwrap();
+    layout(&mut r);
+    assert!(
+        !row(&r, "dyn").action,
+        "dynamic some(false) becomes a choice"
+    );
+    assert_eq!(colour(&r, "dyn-title"), label);
+
+    r.dispatch(to_true, exact_runner::Event::Press).unwrap();
+    layout(&mut r);
+    assert!(!row(&r, "dyn").action, "dynamic some(true) stays a choice");
+    assert_eq!(colour(&r, "dyn-title"), label);
+
+    r.dispatch(clear, exact_runner::Event::Press).unwrap();
+    layout(&mut r);
+    assert!(
+        row(&r, "dyn").action,
+        "dynamic back to none restores action"
+    );
+    assert_eq!(colour(&r, "dyn-title"), accent);
+}

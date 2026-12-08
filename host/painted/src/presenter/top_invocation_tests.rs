@@ -54,7 +54,7 @@ component App
           text "More"
         button press=retarget commandfor=subName command="show-popover" testId="to-retargeted"
           text "Elsewhere"
-        button press=keep commandfor="dpm" command="show-modal" testId="to-confirm"
+        button id="to-confirm" press=keep commandfor="dpm" command="show-modal" testId="to-confirm"
           text "Ask first"
       column id="sub" popover="auto" role="menu"
         button disabled=true press=keep popovertarget="sub" popovertargetaction="hide"
@@ -231,6 +231,16 @@ fn a_material_menu_taller_than_its_window_scrolls() {
     };
     let last = menu(&p).layout.targets.len() - 1;
     assert!(!in_view(&p, last));
+    let target = id(&p, "to-confirm");
+    assert_eq!(
+        p.focus_command(&[Value::str("to-confirm"), Value::Bool(true)]),
+        Some(target)
+    );
+    assert_eq!(menu(&p).focused, Some(last));
+    assert_eq!(offset(&p), 0.);
+    assert_eq!(p.focus_command(&[Value::str("to-confirm")]), Some(target));
+    assert!(in_view(&p, last), "ordinary focus reveals the row");
+    p.surface_key("Home", 0.);
     for _ in 0..=last {
         p.surface_key("ArrowDown", 1.);
     }
@@ -241,11 +251,11 @@ fn a_material_menu_taller_than_its_window_scrolls() {
     assert!(offset(&p) > 0.);
     // A finger drags the rows back down: the menu scrolls, and no row is chosen.
     let serial = menu(&p).serial;
-    p.surface_event(serial, 0, 40., 40., 2.);
-    p.surface_event(serial, 2, 40., 44., 3.);
+    p.surface_tool(serial, 0, (40., 40.), 1, 2.);
+    p.surface_tool(serial, 2, (40., 44.), 1, 3.);
     assert!(offset(&p) > 0., "within the touch slop nothing scrolls");
-    p.surface_event(serial, 2, 40., 400., 4.);
-    p.surface_event(serial, 1, 40., 400., 5.);
+    p.surface_tool(serial, 2, (40., 400.), 1, 4.);
+    p.surface_tool(serial, 1, (40., 400.), 1, 5.);
     assert_eq!(offset(&p), 0.);
     assert!(in_view(&p, 0));
     assert!(p.surface().is_some(), "a drag chooses no row");
@@ -255,8 +265,8 @@ fn a_material_menu_taller_than_its_window_scrolls() {
         let (x, y, w, h) = menu(&p).layout.targets[0].rect;
         (x + w / 2., y + h / 2.)
     };
-    p.surface_event(serial, 0, x, y, 6.);
-    p.surface_event(serial, 1, x, y, 7.);
+    p.surface_tool(serial, 0, (x, y), 1, 6.);
+    p.surface_tool(serial, 1, (x, y), 1, 7.);
     p.run_commands(|| ());
     assert_eq!(p.host().runner().slot("said"), Some(&Value::str("renamed")));
 }
@@ -319,9 +329,9 @@ fn desktop_menu_overflow_keeps_focus_pointer_and_accessibility_inside_the_window
         p.wheel_at(left + 20., top + 20., 0., -1000.);
         visible(&p, 0);
         let x = left + width - 7.;
-        p.overlay_pointer(0, x, top + 8., 6.);
-        p.overlay_pointer(2, x, top + height - 8., 7.);
-        p.overlay_pointer(1, x, top + height - 8., 8.);
+        p.overlay_at(0, (x, top + 8.), Some((1, "mouse")), 6.);
+        p.overlay_at(2, (x, top + height - 8.), None, 7.);
+        p.overlay_at(1, (x, top + height - 8.), None, 8.);
         visible(&p, 3);
         assert!(p.surface().is_some(), "dragging the thumb chooses no item");
         p.surface_key("End", 9.);
@@ -333,8 +343,8 @@ fn desktop_menu_overflow_keeps_focus_pointer_and_accessibility_inside_the_window
         let target = open.layout.targets[0].rect;
         let x = open.frame[0] as f32 / open.scale + target.0 + 8.;
         let y = open.frame[1] as f32 / open.scale + target.1 + 8.;
-        p.overlay_pointer(0, x, y, 11.);
-        p.overlay_pointer(1, x, y, 12.);
+        p.overlay_at(0, (x, y), Some((1, "mouse")), 11.);
+        p.overlay_at(1, (x, y), None, 12.);
         assert!(p.surface().is_none());
         assert_eq!(p.host().runner().slot("said"), Some(&Value::str("renamed")));
     }
@@ -389,7 +399,7 @@ fn desktop_alert_pointer_motion_preserves_focus_and_tab_follows_visual_order() {
         open.layout.targets[open.focused.unwrap()].node
     };
     assert_eq!(focused(&p), cancel);
-    p.overlay_pointer(2, 1., 1., 1.);
+    p.overlay_at(2, (1., 1.), None, 1.);
     assert_eq!(focused(&p), cancel);
     let open = p.top.open.as_ref().unwrap();
     let index = open
@@ -401,30 +411,33 @@ fn desktop_alert_pointer_motion_preserves_focus_and_tab_follows_visual_order() {
     let target = open.layout.targets[index].rect;
     let x = open.frame[0] as f32 / open.scale + target.0 + 8.;
     let y = open.frame[1] as f32 / open.scale + target.1 + 8.;
-    p.overlay_pointer(2, x, y, 1.1);
+    p.overlay_at(2, (x, y), None, 1.1);
     assert_eq!(focused(&p), cancel);
     assert_eq!(p.top.open.as_ref().unwrap().hovered, Some(index));
     let revision = p.top.open.as_ref().unwrap().revision;
     p.dirty = false;
-    p.overlay_pointer(2, x + 1., y + 1., 1.2);
+    p.overlay_at(2, (x + 1., y + 1.), None, 1.2);
     assert_eq!(p.top.open.as_ref().unwrap().revision, revision);
     assert!(!p.dirty, "unchanged hover does not repaint the overlay");
     p.pointer_lost(1.21).unwrap();
     assert_eq!(p.top.open.as_ref().unwrap().hovered, None);
     assert_eq!(focused(&p), cancel);
-    p.overlay_pointer(0, x, y, 1.22);
+    p.overlay_at(0, (x, y), Some((1, "mouse")), 1.22);
     p.pointer_cancel(1.23).unwrap();
     assert_eq!(p.top.open.as_ref().unwrap().pressed, None);
-    p.overlay_pointer(1, x, y, 1.24);
+    p.overlay_at(1, (x, y), None, 1.24);
     assert!(
         p.surface().is_some(),
         "a lost capture cannot activate on release"
     );
-    p.overlay_pointer(0, x, y, 1.3);
-    assert_eq!(p.top.open.as_ref().unwrap().pressed, Some(index));
-    p.overlay_pointer(2, 1., 1., 1.4);
+    p.overlay_at(0, (x, y), Some((1, "mouse")), 1.3);
+    assert_eq!(
+        p.top.open.as_ref().unwrap().pressed.map(|p| p.0),
+        Some(index)
+    );
+    p.overlay_at(2, (1., 1.), None, 1.4);
     assert_eq!(p.top.open.as_ref().unwrap().pressed, None);
-    p.overlay_pointer(1, x, y, 1.5);
+    p.overlay_at(1, (x, y), None, 1.5);
     assert!(
         p.surface().is_some(),
         "dragging away cancels the button press"
@@ -473,10 +486,10 @@ fn windows_dialog_focus_outline_follows_input_without_losing_action() {
         assert_eq!(keep, id(&p, "dpm-keep"));
         let x = open.frame[0] as f32 / open.scale + 30.;
         let y = open.frame[1] as f32 / open.scale + 40.;
-        p.overlay_pointer(2, x, y, 5.);
+        p.overlay_at(2, (x, y), None, 5.);
         assert!(outlined(&mut p), "hover does not hide keyboard feedback");
-        p.overlay_pointer(0, x, y, 6.);
-        p.overlay_pointer(1, x, y, 7.);
+        p.overlay_at(0, (x, y), Some((1, "mouse")), 6.);
+        p.overlay_at(1, (x, y), None, 7.);
         assert!(!outlined(&mut p), "a body click hides the ring");
         let open = p.top.open.as_ref().unwrap();
         assert_eq!(open.layout.targets[open.focused.unwrap()].node, keep);
@@ -558,8 +571,8 @@ fn windows_dialog_casts_a_shadow_outside_its_hit_area() {
         far > near + 10,
         "the dialog casts a soft shadow: {near}, {far}"
     );
-    p.overlay_pointer(0, x as f32, bottom as f32 + 20., 1.);
-    p.overlay_pointer(1, x as f32, bottom as f32 + 20., 2.);
+    p.overlay_at(0, (x as f32, bottom as f32 + 20.), Some((1, "mouse")), 1.);
+    p.overlay_at(1, (x as f32, bottom as f32 + 20.), None, 2.);
     assert_eq!(
         p.top.open.as_ref().unwrap().frame,
         [left, top, width, height]
@@ -737,7 +750,7 @@ fn choose(p: &mut Presenter<()>, name: &str) {
         .expect("a row for it")
         .rect;
     for action in [0, 1] {
-        p.surface_event(serial, action, x + w / 2.0, y + h / 2.0, 0.0);
+        p.surface_tool(serial, action, (x + w / 2.0, y + h / 2.0), 1, 0.0);
     }
     p.run_commands(|| ());
 }
@@ -755,7 +768,7 @@ fn surface_key(p: &mut Presenter<()>, overlay: bool, name: &str) {
             _ => panic!("unexpected key {name}"),
         };
         let serial = p.surface().unwrap().serial;
-        p.surface_event(serial, event, 0., 0., 0.);
+        p.surface_tool(serial, event, (0., 0.), 0, 0.);
     }
     p.run_commands(|| ());
 }
@@ -934,7 +947,7 @@ fn a_shell_dismissal_fires_cancel_but_cannot_keep_the_window_open() {
     assert_eq!(p.surface().unwrap().serial, serial);
     assert!(p.system_back(0.));
     assert_eq!(p.surface().unwrap().serial, serial);
-    p.surface_event(serial, top::event::DISMISSED, 0., 0., 0.);
+    p.surface_tool(serial, top::event::DISMISSED, (0., 0.), 0, 0.);
     p.run_commands(|| ());
     assert!(p.surface().is_none());
     assert_eq!(p.focus(), Some(id(&p, "open-dpm")));
@@ -950,7 +963,7 @@ fn a_shell_dismissal_fires_cancel_but_cannot_keep_the_window_open() {
     assert_eq!(events, "cancel,cancel,cancel,close,");
     invoke(&mut p, "open-dpm");
     let reopened = p.surface().unwrap().serial;
-    p.surface_event(serial, top::event::DISMISSED, 0., 0., 0.);
+    p.surface_tool(serial, top::event::DISMISSED, (0., 0.), 0, 0.);
     assert_eq!(p.surface().unwrap().serial, reopened);
 }
 
@@ -1046,7 +1059,7 @@ fn replacing_the_only_window_keeps_system_back_registered() {
         ACTIVE.with_borrow_mut(|r| r.push(layers[1] != 0))
     }));
     let key = p.host.kernel().find_by_id("notice")[0];
-    assert!(p.present(Some(key), "notice", None, None, true, 3.));
+    assert!(p.present(Some(key), "notice", None, None, SurfaceOpen::Modal, 3.));
     assert_ne!(first, p.surface().unwrap().serial);
     ACTIVE.with_borrow_mut(|values| {
         let active = std::mem::take(values);
@@ -1176,9 +1189,162 @@ fn a_toggle_popover_that_mounts_no_menu_still_refuses_and_reverts_open_state() {
 
     // Re-presenting an already-open desktop popover does not fire another open toggle.
     let key = p.host().kernel().find_by_id("card")[0];
-    assert!(p.present(Some(key), "card", None, None, false, 10.));
+    assert!(p.present(Some(key), "card", None, None, SurfaceOpen::Popover, 10.));
     p.run_commands(|| ());
     assert_eq!(p.host().runner().slot("toggles"), Some(&Value::Number(3.)));
+}
+
+/// On Android a popover's `toggle` handler runs before its shape is read even
+/// under an open modal dialog, and leaves the dialog open: a card the handler
+/// paints is refused by name and its toggle reverts; rows it mounts make a
+/// painted listbox a menu, which opens as it would from the page
+/// (LLP 1035.001 D11).
+#[test]
+fn under_a_modal_dialog_a_toggle_handler_settles_the_popovers_shape() {
+    let source = r##"style Painted
+  background-color="#ccddee"
+
+component App
+  state listOpen = false
+  state cardOpen = false
+  state cardToggles = 0
+  state picked = ""
+  action ask
+    showModal("dlg")
+  action pick(v: string)
+    picked = v
+  action listToggled(e: ToggleEvent)
+    listOpen = e.newState == "open"
+  action cardToggled(e: ToggleEvent)
+    cardOpen = e.newState == "open"
+    cardToggles = cardToggles + 1
+  view
+    column padding=16 gap=12
+      button press=ask testId="ask" height=40
+        text "Ask"
+      dialog id="dlg" testId="dlg" background-color="#ffffff" padding=16 width=200
+        button popovertarget="card" testId="show-card" height=40
+          text "Card"
+        button popovertarget="list" testId="choose" height=40
+          text "Choose"
+      column id="card" popover="auto" toggle=cardToggled class=(cardOpen ? Painted : none)
+        text "Card"
+      column id="list" popover="auto" toggle=listToggled role="listbox" aria-label="Fruit" background-color="#eeeeee"
+        if listOpen
+          button press=pick("Apple") popovertarget="list" popovertargetaction="hide" role="option" testId="apple"
+            text "Apple"
+"##;
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        (),
+        (400., 800.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.serve_windows(Box::new(Nothing));
+    p.frame();
+    p.tap(id(&p, "ask")).unwrap();
+    p.run_commands(|| ());
+    let dialog = id(&p, "dlg");
+    assert_eq!(p.alert_root(), Some(dialog));
+
+    p.tap(id(&p, "show-card")).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(p.alert_root(), Some(dialog), "the dialog stays open");
+    assert_eq!(
+        p.host().runner().slot("cardOpen"),
+        Some(&Value::Bool(false))
+    );
+    assert_eq!(
+        p.host().runner().slot("cardToggles"),
+        Some(&Value::Number(2.))
+    );
+    assert!(
+        (p.host().runner().journal())
+            .any(|l| l.contains("popover \"card\" refused: an alert or a modal dialog is open")),
+        "the card is refused by name"
+    );
+
+    p.tap(id(&p, "choose")).unwrap();
+    p.run_commands(|| ());
+    let shown = p.surface().expect("the listbox opens as a menu");
+    assert_eq!(shown.kind, SurfaceKind::Menu);
+    let titles: Vec<&str> = shown.plan.rows().map(|r| r.title.as_str()).collect();
+    assert_eq!(titles, vec!["Apple"]);
+    assert!(!(p.host().runner().journal()).any(|l| l.contains("popover \"list\" refused")));
+}
+
+/// On Android a painted popover's `toggle` handler runs before its shape is
+/// read even when it already holds a row: a handler that replaces the row
+/// with text leaves a card, which opens from the page and is refused by name
+/// under a modal dialog, which stays open (LLP 1035.001 D11).
+#[test]
+fn a_painted_popovers_toggle_handler_runs_before_its_rows_make_it_a_menu() {
+    let source = r##"component App
+  state defined = false
+  action toggled(e: ToggleEvent)
+    defined = e.newState == "open"
+  action ask
+    showModal("dlg")
+  action retry
+    defined = false
+  view
+    column padding=16 gap=12
+      button popovertarget="card" testId="define" height=40
+        text "Define"
+      button press=ask testId="ask" height=40
+        text "Ask"
+      dialog id="dlg" testId="dlg" background-color="#ffffff" padding=16 width=200
+        button popovertarget="card" testId="define-in-dialog" height=40
+          text "Define"
+      column id="card" testId="card" popover="auto" toggle=toggled background-color="#ccddee" padding=16
+        if defined
+          text "A word's meaning"
+        else
+          button press=retry
+            text "Retry"
+"##;
+    let (mut p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        (),
+        (400., 800.),
+        1.,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p.serve_windows(Box::new(Nothing));
+    p.frame();
+    let card = id(&p, "card");
+
+    p.tap(id(&p, "define")).unwrap();
+    p.run_commands(|| ());
+    assert!(p.surface().is_none(), "no menu opens");
+    assert_eq!(p.alert_root(), Some(card), "the card opens as painted");
+    assert_eq!(p.host().runner().slot("defined"), Some(&Value::Bool(true)));
+    p.key_down("Escape", 2.0);
+    p.run_commands(|| ());
+    assert_eq!(p.alert_root(), None);
+    assert_eq!(p.host().runner().slot("defined"), Some(&Value::Bool(false)));
+
+    p.tap(id(&p, "ask")).unwrap();
+    p.run_commands(|| ());
+    let dialog = id(&p, "dlg");
+    assert_eq!(p.alert_root(), Some(dialog));
+    p.tap(id(&p, "define-in-dialog")).unwrap();
+    p.run_commands(|| ());
+    assert_eq!(p.alert_root(), Some(dialog), "the dialog stays open");
+    assert!(p.surface().is_none(), "no menu replaces the dialog");
+    assert_eq!(p.host().runner().slot("defined"), Some(&Value::Bool(false)));
+    assert!(
+        (p.host().runner().journal())
+            .any(|l| l.contains("popover \"card\" refused: an alert or a modal dialog is open")),
+        "the card is refused by name"
+    );
 }
 
 #[test]
@@ -1236,7 +1402,14 @@ fn eager_popover_toggle_preserves_replacement_order_and_revalidates_after_blur()
     assert_eq!(open(&p).as_deref(), Some("a"));
     // Present B directly while A is open (as a command/menu switch does): A closes before B opens.
     let b_key = p.host().kernel().find_by_id("b")[0];
-    assert!(p.present(Some(b_key), "b", Some(id(&p, "open-b")), None, false, 1.));
+    assert!(p.present(
+        Some(b_key),
+        "b",
+        Some(id(&p, "open-b")),
+        None,
+        SurfaceOpen::Popover,
+        1.
+    ));
     p.run_commands(|| ());
     assert_eq!(open(&p).as_deref(), Some("b"));
     assert_eq!(p.host().runner().slot("active"), Some(&Value::str("B")));

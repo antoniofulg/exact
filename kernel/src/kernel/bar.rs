@@ -219,14 +219,24 @@ pub(crate) fn has_bars(arena: &NodeArena, slot: u32) -> bool {
 /// a parent with bars has its slots begin past its unsafe area inside its border, what it
 /// observes there with what it reserves, `reserved`, and on its scrollport where it is a scroller
 /// (Taffy patch 81).
-pub(crate) fn lay_out(arena: &NodeArena, slot: u32, reserved: Reserved, s: &mut taffy::Style) {
+pub(crate) fn lay_out(
+    arena: &NodeArena,
+    slot: u32,
+    style: &crate::StyleProps,
+    env: &crate::style::Env,
+    reserved: Reserved,
+    s: &mut taffy::Style,
+) {
     if arena.observations.bars.styled.is_empty() {
         return;
     }
     if let Some(e) = edge(arena, slot) {
+        let pos = crate::style::top_layer::layout_position(arena, slot);
         s.position = taffy::style::Position::Absolute;
         s.rare.bar = Some(e as u8);
         s.rare.bar_region = wants_region(arena, slot);
+        s.rare.bar_relative = pos == crate::PositionType::Relative;
+        zero_raw_bar_depth(e, style, env, s);
     }
     if has_bars(arena, slot) {
         // An owner's root begins its slots at its content root, past what its host clears,
@@ -254,6 +264,84 @@ pub(crate) fn lay_out(arena: &NodeArena, slot: u32, reserved: Reserved, s: &mut 
             bottom,
             left,
         };
+    }
+}
+
+/// Zeroes any depth-axis sizing or spacing property on a D12 bar whose value reads a raw
+/// observation directly, in a fallback, or through a custom property (LLP 1123 D5, "Provenance").
+fn zero_raw_bar_depth(
+    edge: usize,
+    style: &crate::StyleProps,
+    env: &crate::style::Env,
+    s: &mut taffy::Style,
+) {
+    use crate::style::{Dimension, RowValue};
+    use crate::StyleId;
+    let is_raw = |id: StyleId| {
+        matches!(
+            style.get(id),
+            RowValue::Dimension(Dimension::Compare(c)) if c.reads_raw(env)
+        )
+    };
+    let zero_lp = taffy::style::LengthPercentage::length(0.0);
+    let zero_lpa = taffy::style::LengthPercentageAuto::length(0.0);
+    let zero_dim = taffy::style::Dimension::length(0.0);
+    if edge % 2 == 0 {
+        if is_raw(StyleId::Height) {
+            s.size.height = zero_dim;
+        }
+        if is_raw(StyleId::MinHeight) {
+            s.min_size.height = zero_dim;
+        }
+        if is_raw(StyleId::MaxHeight) {
+            s.max_size.height = taffy::style::Dimension::auto();
+        }
+        if is_raw(StyleId::PaddingTop) {
+            s.padding.top = zero_lp;
+        }
+        if is_raw(StyleId::PaddingBottom) {
+            s.padding.bottom = zero_lp;
+        }
+        if is_raw(StyleId::MarginTop) {
+            s.margin.top = zero_lpa;
+        }
+        if is_raw(StyleId::MarginBottom) {
+            s.margin.bottom = zero_lpa;
+        }
+        if is_raw(StyleId::BorderWidthTop) {
+            s.border.top = zero_lp;
+        }
+        if is_raw(StyleId::BorderWidthBottom) {
+            s.border.bottom = zero_lp;
+        }
+    } else {
+        if is_raw(StyleId::Width) {
+            s.size.width = zero_dim;
+        }
+        if is_raw(StyleId::MinWidth) {
+            s.min_size.width = zero_dim;
+        }
+        if is_raw(StyleId::MaxWidth) {
+            s.max_size.width = taffy::style::Dimension::auto();
+        }
+        if is_raw(StyleId::PaddingLeft) {
+            s.padding.left = zero_lp;
+        }
+        if is_raw(StyleId::PaddingRight) {
+            s.padding.right = zero_lp;
+        }
+        if is_raw(StyleId::MarginLeft) {
+            s.margin.left = zero_lpa;
+        }
+        if is_raw(StyleId::MarginRight) {
+            s.margin.right = zero_lpa;
+        }
+        if is_raw(StyleId::BorderWidthLeft) {
+            s.border.left = zero_lp;
+        }
+        if is_raw(StyleId::BorderWidthRight) {
+            s.border.right = zero_lp;
+        }
     }
 }
 

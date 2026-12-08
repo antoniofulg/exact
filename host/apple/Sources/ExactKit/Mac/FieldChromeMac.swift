@@ -11,6 +11,7 @@ final class FieldChromeCache: @unchecked Sendable {
     }
     struct Key: Hashable {
         let kind: UInt8
+        let controlSize: UInt8
         let family: UInt16
         let name: String
         let size: CGFloat
@@ -41,13 +42,15 @@ final class FieldChromeCache: @unchecked Sendable {
     }
     func key(_ request: ExactFieldChromeRequest, font: NSFont) -> Key {
         lock.lock(); defer { lock.unlock() }
-        return Key(kind: request.kind & 7, family: request.family_id, name: font.fontName,
+        let kind = request.kind & 7
+        let controlSize: UInt8 = kind & 3 == 3 ? 2 : request.control_size
+        return Key(kind: kind, controlSize: controlSize, family: request.family_id, name: font.fontName,
                    size: font.pointSize, weight: request.weight, italic: request.italic != 0, traits: traits)
     }
     func prefill(family: UInt16, font: NSFont, weight: UInt16, italic: Bool) {
         precondition(Thread.isMainThread)
         for kind in UInt8(0)...7 {
-            let request = ExactFieldChromeRequest(kind: kind, family_id: family, size: Float(font.pointSize), weight: weight, italic: italic ? 1 : 0)
+            let request = ExactFieldChromeRequest(kind: kind, control_size: 2, family_id: family, size: Float(font.pointSize), weight: weight, italic: italic ? 1 : 0)
             let k = key(request, font: font)
             lock.lock(); let known = entries[k] != nil; lock.unlock()
             if !known { store(measure(k, font: font), for: k) }
@@ -62,7 +65,8 @@ final class FieldChromeCache: @unchecked Sendable {
         if let exact = entries[k] { lock.unlock(); return exact }
         let nearest = entries.min { a, b in
             func distance(_ other: Key) -> CGFloat {
-                (other.kind == k.kind ? 0 : 10000) + (other.traits == k.traits ? 0 : 1000)
+                (other.kind == k.kind ? 0 : 10000) + (other.controlSize == k.controlSize ? 0 : 5000)
+                    + (other.traits == k.traits ? 0 : 1000)
                     + (other.family == k.family ? 0 : 100) + abs(other.size - k.size)
             }
             return distance(a.key) < distance(b.key)
@@ -115,6 +119,7 @@ final class FieldChromeCache: @unchecked Sendable {
                 return
             }
             let field = Self.platformField(kind: key.kind & 3)
+            field.controlSize = NSControl.ControlSize.exact(code: key.controlSize)
             if key.kind & 4 != 0 { field.isBezeled = false; field.isBordered = false }
             field.font = font; field.stringValue = "Hg"
             let height = field.fittingSize.height
@@ -164,13 +169,16 @@ extension TextEngine {
     }
     static let controlText: ExactControlTextFn = { ctx, kind, family in
         // The toolbar hosts no readout: no bar item font (kind 5).
-        guard let ctx, kind <= 4 else { return ExactControlFont() }
+        // Kinds 1–4 are button sizes and 6–9 are single-line field sizes
+        // (mini, small, medium, large); both use NSControl.ControlSize.
+        guard let ctx, kind <= 4 || (6...9).contains(kind) else { return ExactControlFont() }
         let engine = Unmanaged<TextEngine>.fromOpaque(ctx).takeUnretainedValue()
         guard let cache = engine.fieldChrome else { return ExactControlFont() }
         let font = Owner.shared.callMain {
             if kind == 0 { return cache.body }
             let sizes: [NSControl.ControlSize] = [.mini, .small, .regular, .large]
-            return NSFont.systemFont(ofSize: NSFont.systemFontSize(for: sizes[Int(kind) - 1]))
+            let index = Int(kind >= 6 ? kind - 6 : kind - 1)
+            return NSFont.systemFont(ofSize: NSFont.systemFontSize(for: sizes[index]))
         }
         if kind == 0 || engine.platformControlID == nil { engine.registerControlFont(font, family: family) }
         let weight = UInt16(controlWeight(font)), italic = font.fontDescriptor.symbolicTraits.contains(.italic)

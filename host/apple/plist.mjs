@@ -13,6 +13,11 @@ export function mediaPlistKeys(manifest, ios) {
   return keys;
 }
 
+/** Whether a remote push arriving in front is suppressed when the focused window already shows its `navigate` route
+ * (LLP 1133.004 §9 P5). Baked on iOS, iPadOS and macOS; tvOS has no UserNotifications banners. */
+export const quietPush = ({ manifest }, tv = false) =>
+  !tv && manifest?.quiet_push_when_shown === true ? { ExactQuietPushWhenShown: true } : {};
+
 // Python's standard plistlib handles Apple's XML and binary encodings on a Linux builder.
 const PLIST_TOOL = String.raw`
 import base64, datetime, json, pathlib, plistlib, re, sys
@@ -393,6 +398,7 @@ export function appleMetadataOwners() {
     [['ios', 'macos'], ['ExactDevelopmentURLScheme', 'ExactDevelopmentOrigins', 'ExactDevelopmentToken']],
     [['ios', 'macos'], ['ExactOrigin', 'ExactWebMount']],
     [['ios', 'macos'], ['ExactStartURL']],
+    [['ios', 'macos'], ['ExactQuietPushWhenShown']],
     [['macos'], ['ExactLaunchMode']],
     [['ios', 'macos'], ['ExactUpdateActivate']],
     [['ios', 'macos'], ['ExactUpdateCheckInterval']],

@@ -58,20 +58,23 @@ mod window_tray_wire;
 
 use exact_painted::app::{print_baked_receipt, row_reuse_from_env, Config};
 use exact_painted::content_region::ContentRegionRegistration;
-use exact_painted::Composed;
 use exact_runner::DataSource;
 use std::time::Instant;
 
-/// Run a Contract app without application data, sharing its compiled host.
-pub fn run_empty(baked: &[u8], compat: &str) -> i32 {
-    run::<()>(baked, compat)
+/// Run a Contract app without application data, sharing its compiled host,
+/// with the services its bake selected.
+pub fn run_empty(baked: &[u8], compat: &str, services: Services) -> i32 {
+    run::<()>(baked, compat, services)
 }
 
 /// Run the app: the process's exit code. `compat` is the binary's
-/// `compat.json` (LLP 1030 D3a), which the `delivery` resource answers from.
-pub fn run<D: DataSource + Default>(baked: &[u8], compat: &str) -> i32 {
-    run_composed::<D>(baked, compat, Composed::default())
+/// `compat.json` (LLP 1030 D3a), which the `delivery` resource answers from,
+/// and `services` carries the capabilities its bake selected.
+pub fn run<D: DataSource + Default>(baked: &[u8], compat: &str, services: Services) -> i32 {
+    run_composed::<D>(baked, compat, Composed::default(), services)
 }
+
+pub use exact_painted::{app::Services, Composed};
 
 /// [`run`] with the app's hatches (LLP 1075.003.000.001 §5): `H` is the one
 /// type its `modules/linux` names, and `words` the hatch words `app.json`
@@ -82,6 +85,7 @@ pub fn run_with_hatches<D: DataSource + Default, H: exact_painted::Hatches>(
     baked: &[u8],
     compat: &str,
     words: &'static [&'static str],
+    services: Services,
 ) -> i32 {
     let hatches = Some(exact_painted::hatches::install::<H>(words));
     run_composed::<D>(
@@ -91,27 +95,31 @@ pub fn run_with_hatches<D: DataSource + Default, H: exact_painted::Hatches>(
             hatches,
             ..Default::default()
         },
+        services,
     )
 }
 
 /// [`run`] with what the app's build composed: its hatches, if it has
-/// any, and its packages' Linux implementations (`exact_painted::package`).
+/// any, its packages' Linux implementations (`exact_painted::package`), and
+/// the services its bake selected.
 pub fn run_composed<D: DataSource + Default>(
     baked: &[u8],
     compat: &str,
     composed: Composed,
+    services: Services,
 ) -> i32 {
-    run_composed_with::<D>(baked, compat, None, composed)
+    run_composed_with::<D>(baked, compat, None, composed, services)
 }
 
 /// Launch an explicitly registered consumer using the ordinary environment,
-/// receipt and store preflight. No generic worker or authoring schema is added.
+/// receipt and store preflight, with the services its bake selected.
 pub fn run_with_content_region<D: DataSource + Default>(
     baked: &[u8],
     compat: &str,
     region: ContentRegionRegistration,
+    services: Services,
 ) -> i32 {
-    run_composed_with::<D>(baked, compat, Some(region), Composed::default())
+    run_composed_with::<D>(baked, compat, Some(region), Composed::default(), services)
 }
 
 fn run_composed_with<D: DataSource + Default>(
@@ -119,6 +127,7 @@ fn run_composed_with<D: DataSource + Default>(
     compat: &str,
     region: Option<ContentRegionRegistration>,
     composed: Composed,
+    services: Services,
 ) -> i32 {
     #[cfg(target_os = "linux")]
     if let Some(code) = drag_copy_helper() {
@@ -138,7 +147,7 @@ fn run_composed_with<D: DataSource + Default>(
         return 1;
     }
     let started = Instant::now();
-    let mut config = Config::from_env(baked, compat);
+    let mut config = Config::from_bake::<true>(baked, compat, services);
     config.read_linux_launch();
     config.content_region = region;
     config.hatches = composed.hatches;
@@ -569,13 +578,20 @@ mod tests {
             }
         }
         let compat = r#"{"inputs":{"store":{"L":"0"}},"embedded":{"analysis":true,"seq":null}}"#;
-        assert_eq!(super::run::<MustNotBoot>(b"EXPL", compat), 1);
+        assert_eq!(
+            super::run::<MustNotBoot>(b"EXPL", compat, super::Services::default()),
+            1
+        );
     }
 
     #[test]
     fn a_core_only_entry_refuses_an_update_capable_compatibility_record() {
         assert_eq!(
-            super::run::<()>(b"not read", r#"{"inputs":{"store":{"L":"A"}}}"#),
+            super::run::<()>(
+                b"not read",
+                r#"{"inputs":{"store":{"L":"A"}}}"#,
+                super::Services::default()
+            ),
             1
         );
     }
@@ -997,6 +1013,94 @@ mod tests {
         assert!(!recovered.timed_out(start + Duration::from_secs(10), Some(5), true));
         assert!(!recovered.timed_out(start + Duration::from_secs(14), Some(5), true));
         assert!(recovered.timed_out(start + Duration::from_secs(15), Some(5), true));
+    }
+
+    #[test]
+    fn run_entry_points_link_fold_accents_from_services() {
+        if let Ok(mode) = std::env::var("EXACT_TEST_FOLD_BAKED") {
+            let plan = contract::compile("component App\n  view\n    text foldAccents(\"Café\")\n")
+                .expect("compile foldAccents fixture")
+                .encode();
+            let compat = r#"{"inputs":{"platform":"linux","store":{"L":"0"},"linked":["format","fold_accents"]}}"#;
+            let (entry, linked) = mode.split_once(':').expect("entry:linked");
+            let linked = linked == "linked";
+            let services = if linked {
+                super::Services::default().with_fold_accents()
+            } else {
+                super::Services::default()
+            };
+            let code = match entry {
+                "empty" => super::run_empty(&plan, compat, services),
+                "composed" => {
+                    super::run_composed::<()>(&plan, compat, Default::default(), services)
+                }
+                _ => panic!("unknown mode {mode}"),
+            };
+            assert_eq!(code, if linked { 0 } else { 1 });
+            return;
+        }
+        let exe = std::env::current_exe().expect("test executable");
+        let spawn = |mode: &str| {
+            use std::io::Write;
+            use std::process::{Command, Stdio};
+            let mut child = Command::new(&exe)
+                .args([
+                    "--exact",
+                    "tests::run_entry_points_link_fold_accents_from_services",
+                    "--nocapture",
+                ])
+                .env("EXACT_TEST_FOLD_BAKED", mode)
+                .env("EXACT_AGENT", "1")
+                .env_remove("DISPLAY")
+                .env_remove("WAYLAND_DISPLAY")
+                .env_remove("WAYLAND_SOCKET")
+                .env_remove("EXACT_VNC")
+                .env_remove("EXACT_DRM")
+                .env_remove("EXACT_PLAN")
+                .env_remove("EXACT_DEV_PLAN")
+                .env_remove("EXACT_SMOKE")
+                .env_remove("EXACT_SHOT")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn fold test subprocess");
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(b"{\"op\":\"tree\"}\n")
+                .unwrap();
+            child
+                .wait_with_output()
+                .expect("wait for fold test subprocess")
+        };
+
+        for entry in ["empty", "composed"] {
+            let linked = spawn(&format!("{entry}:linked"));
+            let linked_out = String::from_utf8_lossy(&linked.stdout);
+            let linked_err = String::from_utf8_lossy(&linked.stderr);
+            assert!(
+                linked.status.success(),
+                "{entry}: stdout={linked_out}\nstderr={linked_err}"
+            );
+            assert!(
+                linked_out.contains("\"Cafe\""),
+                "{entry}: stdout={linked_out}"
+            );
+
+            let unlinked = spawn(&format!("{entry}:unlinked"));
+            let unlinked_out = String::from_utf8_lossy(&unlinked.stdout);
+            let unlinked_err = String::from_utf8_lossy(&unlinked.stderr);
+            assert!(
+                unlinked.status.success(),
+                "{entry}: stdout={unlinked_out}\nstderr={unlinked_err}"
+            );
+            assert!(
+                unlinked_err.contains("fold_accents"),
+                "{entry}: stderr={unlinked_err}"
+            );
+        }
     }
 }
 

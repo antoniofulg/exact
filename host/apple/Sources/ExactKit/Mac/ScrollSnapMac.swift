@@ -26,9 +26,9 @@ extension NodeView {
             // The snapport is the padding box less the clip's insets and `scroll-padding`
             // (§4.1); positions are where its start is, an origin plus `shift`.
             let size = vertical ? clip.bounds.height : clip.bounds.width
-            let inset = clip.contentInsets
+            let inset = clip.contentInsets, z = max(sv.magnification, 0.01)
             let (before, after) = snapportInsets(size, vertical: vertical)
-            let lead = vertical ? inset.top : inset.left, trail = vertical ? inset.bottom : inset.right
+            let lead = (vertical ? inset.top : inset.left) / z, trail = (vertical ? inset.bottom : inset.right) / z
             let shift = lead + before
             let port = max(1, size - lead - trail - before - after)
             let low = (vertical ? document.frame.minY : document.frame.minX) - lead
@@ -39,7 +39,7 @@ extension NodeView {
                 for node in NodeView.committed(view.subviews) where !node.isHidden {
                     if let align = ScrollSnap.align(node.style["scroll_snap_align"]?.string, vertical: vertical) {
                         // The area is the border box grown by `scroll-margin` (§4.3).
-                        let rect = IntoView.area(node.convert(node.bounds, to: clip), style: node.style)
+                        let rect = IntoView.area(node.convert(node.laidOutBox, to: clip), style: node.style)
                         areas.append(ScrollSnap.area(lo: vertical ? rect.minY : rect.minX, hi: vertical ? rect.maxY : rect.maxX, align: align,
                                                      stop: node.style["scroll_snap_stop"]?.string == "always", port: port, range: range, id: node.id))
                     }
@@ -97,13 +97,12 @@ extension NodeView {
         // The owed re-snap is the outermost batch's to judge, or a scroll's end (`Presenter.settleOwedSnaps`).
         guard owed != layout else { return }
         guard ScrollSnap.Kind(style["scroll_snap_type"]?.string)?.mandatory == true else { return sv.snap.finishTypeChange() }
-        // Not while a gesture, a wheel, an animation or the snap's own ease moves it.
-        guard scrollEnd?.live != true, !sv.snapSettling, scrollEnd?.elementAnimation == nil, sv.snapWheel == nil else { return }
+        // Not while a gesture, a wheel, an animation, a zoom, a list's own scroll, or the snap's own ease moves it.
+        guard scrollEnd?.live != true, !sv.scrollsItself, !sv.snapSettling, scrollEnd?.elementAnimation == nil, sv.snapWheel == nil,
+              presenter?.collections.animating.contains(id) != true, presenter?.collections.snapshot(id)?.underWay != true else { return }
         let clip = sv.contentView, at = clip.bounds.origin
         if owed {
-            // Nor while AppKit's live scroll, a zoom or a list's own scroll moves it, nor before it has a box.
-            guard hasLayoutBox, hiddenScroll == nil, !clip.bounds.isEmpty, !sv.liveScrolling, sv.zoom?.magnifying != true,
-                  presenter?.collections.animating.contains(id) != true, presenter?.collections.snapshot(id)?.underWay != true else { return }
+            guard hasLayoutBox, hiddenScroll == nil, !clip.bounds.isEmpty else { return }
         } else {
             guard ProcessInfo.processInfo.systemUptime - sv.wheelAt > 0.3 else { return }
         }
@@ -188,6 +187,7 @@ extension NodeView {
             context.timingFunction = CAMediaTimingFunction(name: .easeOut)
             clip.animator().setBoundsOrigin(to)
         }, completionHandler: { [weak self, weak sv] in
+            if let sv { sv.reflectScrolledClipView(sv.contentView) }
             guard end.elementAnimation == token else { return }
             sv?.snapSettling = false
             end.elementAnimation = nil
@@ -195,7 +195,6 @@ extension NodeView {
             end.live = false
             self?.endScroll()
         })
-        sv.reflectScrolledClipView(clip)
     }
 }
 #endif

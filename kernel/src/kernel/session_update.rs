@@ -4,13 +4,16 @@
 //! the hosts' shared wire form, its fields encoded as an owner update's are.
 
 use super::owner_update::{
-    configuration_in, floats, four, keyboard_in, keyboard_out, optional, regions_in, regions_out,
-    targets_in, targets_out, window_map_in, window_map_out,
+    check_scroll_facts, chrome_in, chrome_out, configuration_in, floats, four, keyboard_in,
+    keyboard_out, keyboard_tracking_in, keyboard_tracking_out, margins_in, margins_out, optional,
+    regions_in, regions_out, scroll_facts_in, scroll_facts_out, targets_in, targets_out,
+    window_map_in, window_map_out, KeyboardTracking, OwnerChrome, ScrollGeometry,
 };
-use super::{Kernel, KeyboardPolicy, KeyboardReport, ReservedRegion, WindowMap};
+use super::{Kernel, KeyboardPolicy, KeyboardReport, OwnerMargins, ReservedRegion, WindowMap};
 use crate::error::{KernelError, LayoutError};
 use crate::style::targets::NativeTargets;
 use crate::wire::codec::{Reader, Writer};
+use crate::ViewId;
 
 /// What the host reports of the session view.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -37,6 +40,16 @@ pub struct SessionUpdate {
     /// The session's margins, top right bottom left in the document's space (D13, "The session's
     /// margins"): the view's safe-area inset on each edge D1's fitting sets the page's area in by.
     pub margins: [f32; 4],
+    /// The session view's chrome (D6's `chrome`), when the host reports chrome outside a native
+    /// block owner (e.g. a single-column macOS window's auxiliary areas).
+    pub chrome: Option<OwnerChrome>,
+    /// The session view's toolkit margins (D8), when the host reports margins outside a native
+    /// block owner.
+    pub owner_margins: Option<OwnerMargins>,
+    /// The session view's keyboard tracking state (`near`/`away` edges, D6, D7).
+    pub keyboard_tracking: Option<KeyboardTracking>,
+    /// Native insets and guides of scrollers outside every owner (D6, D14).
+    pub scroll_facts: Vec<(ViewId, ScrollGeometry)>,
 }
 
 impl Kernel {
@@ -57,10 +70,24 @@ impl Kernel {
         owed |= self.track_band(None, update.configuration);
         self.set_regions(None, update.regions);
         owed |= self.set_session_margins(update.margins);
+        owed |= self.set_session_owner_margins(update.owner_margins);
+        self.arena.observations.session_chrome = update.chrome;
+        self.arena.observations.session_keyboard_tracking = update.keyboard_tracking;
+        self.arena.observations.session_scroll_facts = update.scroll_facts.into_iter().collect();
         if let Some(kept) = kept {
             self.reports.session(kept, owed);
         }
         Ok(owed)
+    }
+
+    fn set_session_owner_margins(&mut self, margins: Option<OwnerMargins>) -> bool {
+        let obs = &mut self.arena.observations;
+        if obs.session_owner_margins == margins {
+            return false;
+        }
+        obs.session_owner_margins = margins;
+        let bits = super::observe::margins_bits();
+        obs.forget_readings(&self.arena.readers.observed, bits, |o| o.is_none())
     }
 
     /// Set the session's margins (D13, "The session's margins"), which move only reach and the terms
@@ -99,6 +126,15 @@ impl Kernel {
         if let Some(why) = super::regions::refusal(update.regions.as_deref()) {
             return Err(LayoutError::NativeTarget(why).into());
         }
+        if let Some(why) = update.chrome.as_ref().and_then(OwnerChrome::refusal) {
+            return Err(LayoutError::NativeTarget(why).into());
+        }
+        if let Some(m) = &update.owner_margins {
+            super::margins::check(m)?;
+        }
+        if let Some(why) = check_scroll_facts(&update.scroll_facts) {
+            return Err(LayoutError::NativeTarget(why).into());
+        }
         Ok(())
     }
 }
@@ -122,9 +158,23 @@ impl SessionUpdate {
                 regions: regions_in(r)?,
                 // An update that ends before its margins carries none
                 margins: if r.is_empty() { [0.0; 4] } else { four(r)? },
+                chrome: None,
+                owner_margins: None,
+                keyboard_tracking: None,
+                scroll_facts: Vec::new(),
             })
         };
-        match (read(&mut r), r.is_empty()) {
+        let read_with_ext = |r: &mut Reader<'_>| {
+            let mut u = read(r)?;
+            if !r.is_empty() {
+                u.chrome = chrome_in(r)?;
+                u.owner_margins = margins_in(r)?;
+                u.keyboard_tracking = keyboard_tracking_in(r)?;
+                u.scroll_facts = scroll_facts_in(r)?;
+            }
+            Some(u)
+        };
+        match (read_with_ext(&mut r), r.is_empty()) {
             (Some(update), true) => Ok(update),
             _ => Err("a session update is truncated, malformed or followed by bytes; encode it as `SessionUpdate::encode` does"),
         }
@@ -148,6 +198,16 @@ impl SessionUpdate {
         optional(&mut w, self.configuration.as_ref(), |w, c| w.u64(*c));
         regions_out(&mut w, self.regions.as_deref());
         floats(&mut w, &self.margins);
+        if self.chrome.is_some()
+            || self.owner_margins.is_some()
+            || self.keyboard_tracking.is_some()
+            || !self.scroll_facts.is_empty()
+        {
+            chrome_out(&mut w, self.chrome.as_ref());
+            margins_out(&mut w, self.owner_margins.as_ref());
+            keyboard_tracking_out(&mut w, self.keyboard_tracking.as_ref());
+            scroll_facts_out(&mut w, &self.scroll_facts);
+        }
         w.into_vec()
     }
 }

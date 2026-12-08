@@ -15,12 +15,11 @@ import { basename, resolve } from 'node:path';
 import { browserDiagnosticNoise, open as openAgent, render, runTests as runAgentTests } from './agent.mjs';
 import { pollUntil } from './agent-launch.mjs';
 import { HOST_DEV, authoredTests, resolveApp, withAppFixture } from './app.mjs';
-import { accessibilitySmoke, agree, appDriveStore, explainNode, hostSections, httpFrameSmoke, formControlsSmoke, poolingDrive, messageKeys, rebooted, isDeckURL, webSmokeBuild, webSmokeSweep } from './smoke-inspect.mjs';
-import { DirectoryOrigin, parseWebRoot, webReleasePath, webRootPath } from './origin.mjs';
+import { accessibilitySmoke, agree, appDriveStore, explainNode, hostSections, httpFrameSmoke, formControlsSmoke, poolingDrive, messageKeys, rebooted, replacementGenerations, isDeckURL, webSmokeBuild, webSmokeSweep } from './smoke-inspect.mjs';
+import { DirectoryOrigin, channelOf, isAppdropSpec, parseWebRoot, webReleasePath, webRootPath } from './origin.mjs';
 import { jsTargetBuild, readStaticFile, serveStatic } from '../host/web/serve.mjs';
 import { canonicalBytes, readAssetIndex, webRelease } from './deploy.mjs';
 import { admitHead } from './deploy-heads.mjs';
-import { channelOf } from './origin.mjs';
 import { crop, decodePng, diff, encodePng } from './png.mjs';
 import { requireNativeBuilds } from './parity.mjs';
 import { fileURLToPath } from 'node:url';
@@ -202,11 +201,13 @@ if (host === 'deploy') {
   try {
     if (!check(!!keyId, `${app.name}/app.json names no deploy.signing.key`)) throw new Error('no key');
     // 1. A throwaway key, and the dry run before the manifest is touched (the table, nothing written).
-    const kg = deploy(['keygen', keyId, '--keys', keys, '--json']);
+    const ed = isAppdropSpec(manifest.app?.origin) || Object.values(manifest.deploy?.channels ?? {}).some(isAppdropSpec);
+    const kg = deploy(['keygen', keyId, ...(ed ? ['--algorithm', 'ed25519'] : []), '--keys', keys, '--json']);
     let publicKey;
     try { publicKey = JSON.parse(kg.stdout).publicKey; }
     catch { throw new Error(`keygen printed no JSON: ${kg.error?.message ?? ''} ${kg.stderr}${kg.stdout}`); }
-    check(Buffer.from(publicKey, 'base64').length === 32, `keygen printed ${publicKey}`);
+    const rawKey = ed ? publicKey : publicKey.startsWith('MLDSA65-Ed25519-SHA512:') ? publicKey.slice(23) : '';
+    check(Buffer.from(rawKey, 'base64').length === (ed ? 32 : 1984), `keygen printed ${publicKey}`);
     const dry = table();
     check(dry.dryRun === true && dry.rows[0]?.kind === 'origin' && dry.rows[0].action === 'publish', `the dry run's origin row is ${JSON.stringify(dry.rows[0])}`);
     check(streams(dry).length >= 1 && streams(dry).every((r) => r.action === 'bundle' && r.seq === 1 && r.head === null), `the dry run's stream rows are ${JSON.stringify(streams(dry).map((r) => [r.platform, r.action, r.seq]))}`);
@@ -215,7 +216,7 @@ if (host === 'deploy') {
     const https = deploy([app.name, '--origin', 'https://updates.invalid', '--yes'], 1);
     check(/https origin, read-only/.test(https.stderr + https.stdout), `https --yes did not refuse as read-only: ${https.stderr + https.stdout}`);
     // 2. The manifest names the throwaway key; --yes publishes; every head verifies with it.
-    manifest.deploy.signing.keys[keyId] = publicKey;
+    manifest.deploy.signing.keys = { [keyId]: publicKey };
     writeFileSync(manifestPath, JSON.stringify(manifest, null, 2) + '\n');
     deploy([app.name, '--origin', origin], 1); // dirty without --dirty refuses
     deploy([app.name, '--origin', origin, '--dirty', '--snapshot', 'deadbeef'], 1);

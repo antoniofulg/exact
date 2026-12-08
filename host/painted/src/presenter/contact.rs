@@ -10,13 +10,15 @@ pub(super) mod crossing;
 #[path = "contact/crossing_tests.rs"]
 mod crossing_tests;
 mod hold;
+mod lift;
 mod mouse;
 mod pinch;
 pub(super) mod policy;
 mod time;
 use crate::host::press::Edge;
+use crate::surfaces::controls::PressTarget;
 pub(super) use candidate::Candidate;
-use crossing::Crossing;
+use crossing::{Crossing, Slop};
 use exact_kernel::{NodeKey, TransformDragBinding};
 use exact_motion::{HoldEnd, HoldStart, Value, VelocityTracker};
 pub(super) use hold::Hold;
@@ -42,6 +44,7 @@ pub(super) enum HeldKind {
         list: Option<height_drag::ListDrag>,
     },
 }
+#[derive(Default)]
 pub(super) struct Contact {
     /// The geometric down hit; a control's expanded margin can have none.
     hit: Option<NodeKey>,
@@ -66,45 +69,57 @@ pub(super) struct Contact {
     feedback: Option<NodeKey>,
     /// Keep the activation route chosen at down when feedback gains or loses paint.
     press_activates: bool,
+    press_cancelled: bool,
     /// Mouse focus was decided on down; its prior focus, possibly none.
     focus_before_down: Option<Option<ViewId>>,
     focus_blocked: bool,
     /// The canvas that owns this contact and sees its down, moves and up.
     canvas: Option<ViewId>,
-    /// The axes the `touch-action` under the down keeps from the platform's
-    /// panning ([`Presenter::touch_kept`]), read once, as a browser reads it
-    /// at the touch's start.
-    touch: (bool, bool),
+    /// Directions CSS keeps from platform panning, and the transform's own
+    /// claims within that walk. Both are captured before `pointerdown`.
+    touch: policy::PanSet,
+    transform_claim: policy::PanSet,
     /// Whether a finger stays the page's past the slop, decided at its
     /// first move past it and kept, as the reader decides once whose the
     /// drag is.
     kept: Option<bool>,
+    /// The owning device plus `(click count >= 1, device label)` of the contact that went down.
+    press: (PointerKind, (u32, &'static str)),
 }
-impl<D: DataSource> Presenter<D> {
-    pub(super) fn input_allowed(&self, key: NodeKey) -> bool {
-        let Some(node) = self.host.kernel().node_by_key(key) else {
-            return false;
-        };
-        self.alert_allows(node.id)
-            && !self.host.route_visibility(node.id).1
-            && !self.brush.region_blocks_action(node.id)
+impl Contact {
+    fn new(
+        origin: (f32, f32),
+        last_ms: f64,
+        event_ms: f64,
+        press: (PointerKind, (u32, &'static str)),
+    ) -> Self {
+        Self {
+            origin,
+            position: origin,
+            last_ms,
+            event_ms,
+            press,
+            ..Self::default()
+        }
     }
-    pub(super) fn input_live(&self, key: NodeKey) -> bool {
-        if !self.input_allowed(key) {
+}
+impl Contact {
+    #[cfg(any(target_os = "android", test))]
+    pub(super) fn record_pan_sample(&mut self, x: f32, y: f32, at_ms: f64) -> bool {
+        if !self.panning
+            || self.canvas.is_some()
+            || self.pinch.is_some()
+            || self.hold.is_some()
+            || self.group
+        {
             return false;
         }
-        let mut at = self.host.kernel().node_by_key(key).map(|n| n.id);
-        while let Some(id) = at {
-            let Some(node) = self.host.kernel().node(id) else {
-                return false;
-            };
-            if node.props.bool(PropId::Disabled) == Some(true) {
-                return false;
-            }
-            at = node.parent;
-        }
+        self.pan_velocity
+            .push(at_ms / 1000., Value::new(x as f64, y as f64));
         true
     }
+}
+impl<D: DataSource> Presenter<D> {
     /// Whether a contact that went down on `hit` is still canvas `canvas`'s
     /// input: the contact's own, and each other finger's on Android.
     pub(crate) fn canvas_input_live(&self, hit: NodeKey, canvas: ViewId) -> bool {
@@ -258,6 +273,13 @@ impl<D: DataSource> Presenter<D> {
             .as_ref()
             .map_or(self.host.now(), |c| self.host.now().max(c.last_ms))
     }
+    /// The device that owns the active contact, if any.
+    pub(crate) fn contact_owner(&self) -> Option<PointerKind> {
+        self.contact.as_ref().map(|c| c.press.0)
+    }
+    pub(crate) fn stage_owner(&self) -> Option<PointerKind> {
+        self.stage_contact().map(|c| c.owner)
+    }
     /// The node the held contact went down on.
     pub(super) fn contact_hit(&self) -> Option<NodeKey> {
         self.contact.as_ref().and_then(|contact| contact.hit)
@@ -269,25 +291,61 @@ impl<D: DataSource> Presenter<D> {
         self.feedback_contains(key, c.position.0, c.position.1)
             .then_some(key)
     }
+    /// Whether a contact pressing `key` is inside it at (`x`, `y`): in its
+    /// own hit area, or in the hit slop of an inline run inside it, which
+    /// reaches past its box, wherever the contact began.
     fn feedback_contains(&self, key: NodeKey, x: f32, y: f32) -> bool {
+        self.node_feedback_contains(key, x, y) || self.inline_slop_inside(key, x, y)
+    }
+    /// Whether `id`, which a touch went down on, may still take the press
+    /// of a lift inside it that does not hit it: shown in the acknowledged
+    /// picture, rendered, out of flight and taking the pointer, as hitting
+    /// it again would require.
+    fn holds_release(&self, id: ViewId) -> bool {
+        let kernel = self.host.kernel();
+        kernel.node(id).is_some_and(|node| {
+            self.display.allows(kernel, id)
+                && self.focus_refusal(id).is_none()
+                && node.computed_row(exact_kernel::StyleId::PointerEvents, |s| s.pointer_events)
+                    != exact_kernel::PointerEvents::None
+        })
+    }
+    /// Whether an inline run of a paragraph inside `key` takes (`x`, `y`)
+    /// with its hit slop.
+    fn inline_slop_inside(&self, key: NodeKey, x: f32, y: f32) -> bool {
+        let Some(owner) = self.host.kernel().node_by_key(key).map(|n| n.id) else {
+            return false;
+        };
+        self.boxes.iter().any(|b| {
+            b.id != owner
+                && self
+                    .brush
+                    .inline_text
+                    .get(&b.id)
+                    .is_some_and(|inline| inline.may_have_slop())
+                && self.paragraph_inline_slop_contains(&b.for_hit(), x, y)
+                && self.is_inside(b.id, owner)
+        })
+    }
+    fn node_feedback_contains(&self, key: NodeKey, x: f32, y: f32) -> bool {
         let Some(node) = self.host.kernel().node_by_key(key) else {
             return false;
         };
-        self.boxes
-            .iter()
-            .find(|b| b.id == node.id)
-            .cloned()
-            .or_else(|| self.inline_box(node.id))
-            .is_some_and(|b| {
+        let kernel = self.host.kernel();
+        match self.boxes.iter().find(|b| b.id == node.id).cloned() {
+            Some(b) => {
                 let clipped = self
                     .host
                     .presented_clip(node.id)
                     .as_ref()
                     .map_or(node.style.rare.clip_path.has_path(), |c| c.has_path());
                 let b = b.for_hit().unpressed(clipped);
-                (b.contains(x, y) && crate::paint::hits(self.host.kernel(), &b, x, y))
-                    || crate::paint::slop_hits(self.host.kernel(), &b, x, y)
-            })
+                (b.contains(x, y) && crate::paint::hits(kernel, &b, x, y))
+                    || crate::paint::slop_hits(kernel, &b, x, y)
+                    || self.paragraph_inline_slop_contains(&b, x, y)
+            }
+            None => self.inline_feedback_contains(node.id, x, y),
+        }
     }
     /// Where the held contact is, if one is held.
     pub fn contact_position(&self) -> Option<(f32, f32)> {
@@ -424,54 +482,80 @@ impl<D: DataSource> Presenter<D> {
     /// synthesis; then the node's `pointerdown` (LLP 1005 §3), which the
     /// contact never waits for.
     pub fn pointer_down(&mut self, x: f32, y: f32, now_ms: f64) -> Result<bool, String> {
-        self.pointer_down_counted(x, y, now_ms, now_ms, 1)
+        self.pointer_down_counted(x, y, now_ms, now_ms, (1, self.pointer_kind.label()))
     }
 
-    fn pointer_down_counted(
+    /// Primary down whose press reports `device` (`None` -> `""`) without changing `pointer_kind`.
+    pub fn pointer_down_device(
+        &mut self,
+        (x, y): (f32, f32),
+        now: f64,
+        dev: Option<PointerKind>,
+    ) -> Result<bool, String> {
+        self.pointer_down_counted(x, y, now, now, (1, dev.map_or("", PointerKind::label)))
+    }
+
+    pub(super) fn pointer_down_counted(
         &mut self,
         x: f32,
         y: f32,
         now_ms: f64,
         event_ms: f64,
-        clicks: u32,
+        (clicks, device): (u32, &'static str),
     ) -> Result<bool, String> {
         self.advance_overdue(now_ms);
-        self.defer_role_recovery(|p| p.pointer_down_inner((x, y), (now_ms, event_ms), clicks))
+        self.defer_role_recovery(|p| {
+            p.pointer_down_inner((x, y), (now_ms, event_ms), (clicks, device))
+        })
     }
 
     fn pointer_down_inner(
         &mut self,
         (x, y): (f32, f32),
         (now_ms, event_ms): (f64, f64),
-        clicks: u32,
+        (clicks, device): (u32, &'static str),
     ) -> Result<bool, String> {
         // Before anything routes it: a scrollbar's, a sheet's or a menu's
         // press makes no contact, and holds a replacement all the same.
-        self.pressed |= 1;
-        self.pointers.cancelled &= !1;
-        self.agent_contact.supersede();
+        if let Some(prev) = self.agent_contact.supersede() {
+            self.buttons_released(prev.press_bit());
+        }
+        let bit = self.pointer_kind.press_bit();
+        self.pressed |= bit;
+        self.pointers.cancelled &= !bit;
+        self.pointers.held_mask[3] |= self.pointer_kind.bit();
         self.brush.ripples.input(now_ms);
         // A finger of an earlier touch whose up never came.
         #[cfg(any(target_os = "android", test))]
         self.cancel_fingers(now_ms);
-        super::pointer::cancel_all(self, now_ms);
+        super::pointer::cancel_all(self, now_ms, false);
         self.touched();
-        if self.stage_down(x, y, now_ms, event_ms) {
+        if !self.shape_surface_open() {
+            self.top.overlay.pressed = None;
+        }
+        let click = (clicks.max(1), device);
+        if self.overlay_at(0, (x, y), Some(click), now_ms) {
+            self.cancel_before_chrome(now_ms, 2)?;
             return Ok(true);
         }
-        if self.overlay_pointer(0, x, y, now_ms) || self.scrollbar_pointer(0, x, y) {
+        if self.scrollbar_pointer(0, x, y) {
+            self.cancel_before_chrome(now_ms, 4)?;
             return Ok(true);
         }
         // A hatch observes after this dispatch, and claims nothing
         // (LLP 1075.003.000.001 §2.2.2); so for a move, an up and a cancel.
         // Under an open surface of the top layer the page takes no touch.
-        if self.top_takes_pointer(now_ms) || self.alert_pointer(x, y, now_ms) {
+        if self.top_takes_pointer(x, y, false, now_ms) || self.alert_pointer(x, y, now_ms) {
             return Ok(false);
+        }
+        if self.stage_down(x, y, now_ms, event_ms, click) {
+            self.cancel_before_chrome(now_ms, 1)?;
+            return Ok(true);
         }
         let mark = self.hatch_pointer_mark(crate::hatches::Phase::Down, x, y);
         // The presenter's double-tap deadline runs on the session clock.
         self.zoom_contact_down((x, y), now_ms, event_ms);
-        let result = match self.contact_down(x, y, now_ms, event_ms) {
+        let result = match self.contact_down(x, y, now_ms, event_ms, click) {
             Ok(taken) => {
                 // Keep the down target's identity before its handler can remove it.
                 let focus = self.contact.as_ref().and_then(|c| {
@@ -573,7 +657,15 @@ impl<D: DataSource> Presenter<D> {
         }
         self.focus_for_press(hit.unwrap(), point, now_ms, false);
     }
-    fn contact_down(&mut self, x: f32, y: f32, now_ms: f64, event_ms: f64) -> Result<bool, String> {
+    fn contact_down(
+        &mut self,
+        x: f32,
+        y: f32,
+        now_ms: f64,
+        event_ms: f64,
+        click: (u32, &'static str),
+    ) -> Result<bool, String> {
+        let press = (self.pointer_kind, click);
         self.pointer_sample(x, y, now_ms)?;
         if self.host.content_region().is_some() {
             if let Some(view) = self
@@ -595,26 +687,9 @@ impl<D: DataSource> Presenter<D> {
                 let candidate = retained.swipe_target().map(|t| Candidate::Swipe(t.key));
                 self.contact = Some(Contact {
                     hit: Some(hit),
-                    activation: None,
                     candidate,
-                    rest: Vec::new(),
-                    origin: (x, y),
-                    position: (x, y),
-                    last_ms: now_ms,
-                    event_ms,
-                    hold: None,
-                    pinch: None,
-                    group: false,
                     retained: Some(retained),
-                    feedback: None,
-                    press_activates: false,
-                    focus_before_down: None,
-                    focus_blocked: false,
-                    canvas: None,
-                    touch: (false, false),
-                    kept: None,
-                    panning: false,
-                    pan_velocity: VelocityTracker::new(),
+                    ..Contact::new((x, y), now_ms, event_ms, press)
                 });
                 self.set_collection_interaction(Some(view));
                 return Ok(true);
@@ -648,27 +723,9 @@ impl<D: DataSource> Presenter<D> {
             let mut pan_velocity = VelocityTracker::new();
             pan_velocity.push(event_ms / 1000., Value::new(x as f64, y as f64));
             self.contact = Some(Contact {
-                hit: None,
-                activation: None,
                 candidate: Some(pan),
-                rest: Vec::new(),
-                origin: (x, y),
-                position: (x, y),
-                last_ms: now_ms,
-                event_ms,
-                hold: None,
-                pinch: None,
-                group: false,
-                panning: false,
                 pan_velocity,
-                retained: None,
-                feedback: None,
-                press_activates: false,
-                focus_before_down: None,
-                focus_blocked: false,
-                canvas: None,
-                touch: (false, false),
-                kept: None,
+                ..Contact::new((x, y), now_ms, event_ms, press)
             });
             self.set_collection_interaction(view);
             return Ok(true);
@@ -699,26 +756,9 @@ impl<D: DataSource> Presenter<D> {
         {
             self.contact = Some(Contact {
                 hit,
-                activation: None,
-                candidate: None,
                 rest,
-                origin: (x, y),
-                position: (x, y),
-                last_ms: now_ms,
-                event_ms,
-                hold: None,
-                pinch: None,
-                group: false,
-                panning: false,
-                pan_velocity: VelocityTracker::new(),
-                retained: None,
-                feedback: None,
-                press_activates: false,
-                focus_before_down: None,
-                focus_blocked: false,
                 canvas: Some(canvas),
-                touch: (false, false),
-                kept: None,
+                ..Contact::new((x, y), now_ms, event_ms, press)
             });
             return Ok(true);
         }
@@ -749,6 +789,16 @@ impl<D: DataSource> Presenter<D> {
             self.press_feedback(key, Edge::Down, now_ms);
             self.dirty = true;
         }
+        let (touch, transform_claim) = hit.map_or(Default::default(), |hit| {
+            let (allowed, ends) = policy::walk(self.host.kernel(), hit);
+            let claim = rest.iter().find_map(|c| match *c {
+                Candidate::Transform(b) => {
+                    Some(self.transform_claim(b, self.claim_scope(hit, b.handle, ends), x))
+                }
+                _ => None,
+            });
+            (allowed.kept(), claim.unwrap_or_default())
+        });
         let candidate = (!rest.is_empty()).then(|| rest.remove(0));
         let mut pan_velocity = VelocityTracker::new();
         pan_velocity.push(event_ms / 1000., Value::new(x as f64, y as f64));
@@ -757,23 +807,12 @@ impl<D: DataSource> Presenter<D> {
             activation,
             candidate,
             rest,
-            origin: (x, y),
-            position: (x, y),
-            last_ms: now_ms,
-            event_ms,
-            hold: None,
-            pinch: None,
-            group: false,
-            panning: false,
             pan_velocity,
-            retained: None,
             feedback,
             press_activates,
-            focus_before_down: None,
-            focus_blocked: false,
-            canvas: None,
-            touch: hit.map_or((false, false), |hit| self.touch_kept(hit)),
-            kept: None,
+            touch,
+            transform_claim,
+            ..Contact::new((x, y), now_ms, event_ms, press)
         });
         self.set_collection_interaction(view);
         Ok(true)
@@ -807,20 +846,32 @@ impl<D: DataSource> Presenter<D> {
         now_ms: f64,
         event_ms: f64,
     ) -> Result<bool, String> {
+        self.pointer_move_with_slop(x, y, now_ms, event_ms, Slop::Local)
+    }
+
+    pub(super) fn pointer_move_with_slop(
+        &mut self,
+        x: f32,
+        y: f32,
+        now_ms: f64,
+        event_ms: f64,
+        slop: Slop,
+    ) -> Result<bool, String> {
         self.advance_overdue(now_ms);
         self.handler_tap_moved((x, y), event_ms);
         if self.brush.winui_focus {
             self.brush.pointer_modality = true;
         }
         // A sheet's scrim, or its drag once past the slop (`stage/touch.rs`).
-        if self.stage_move(x, y, now_ms, event_ms) {
+        if self.stage_move(x, y, now_ms, event_ms, slop) {
             return Ok(true);
         }
-        if self.overlay_pointer(2, x, y, now_ms) || self.scrollbar_pointer(2, x, y) {
+        if self.overlay_at(2, (x, y), None, now_ms) || self.scrollbar_pointer(2, x, y) {
             return Ok(true);
         }
         let mark = self.hatch_pointer_mark(crate::hatches::Phase::Move, x, y);
-        let moved = self.pointer_moved(x, y, now_ms, event_ms);
+        let hover = self.pointer_can_hover();
+        let moved = self.pointer_moved((x, y), (now_ms, event_ms), hover, slop);
         // The device's motion belongs to this move alone, sent or not.
         self.clear_raw_motion();
         // A node's `pointermove` (LLP 1056 §3 stage 3), as pan's, per move.
@@ -834,22 +885,23 @@ impl<D: DataSource> Presenter<D> {
     }
     fn pointer_moved(
         &mut self,
-        x: f32,
-        y: f32,
-        now_ms: f64,
-        event_ms: f64,
+        (x, y): (f32, f32),
+        (now_ms, event_ms): (f64, f64),
+        hover: bool,
+        slop: Slop,
     ) -> Result<bool, String> {
         self.retire_pointer();
-        // A finger hovers nothing, down or lifted (LLP 1115.001 D7.4): what
-        // a mouse hovered before it came is left.
-        let at = (!self.direct()).then_some((x, y));
+        if self.contact_owner().is_some_and(|c| c != self.pointer_kind) {
+            return Ok(false);
+        }
+        let at = hover.then_some((x, y));
         if let Some(error) = self.hover_at(at, now_ms) {
             return Err(error);
         }
         if self.contact.is_none() {
             // A canvas under a free pointer sees it move, as the web's
             // pointermove (mouse look, hover aims).
-            if self.pointer_can_free_move() {
+            if hover && self.pointer_can_free_move() {
                 if let Some(canvas) = self.hover_canvas(x, y) {
                     self.canvas_pointer(canvas, "move", 0, x, y, now_ms);
                 }
@@ -895,18 +947,46 @@ impl<D: DataSource> Presenter<D> {
         }
         let origin = (contact.origin.0 as f64, contact.origin.1 as f64);
         let dx = x as f64 - origin.0;
-        let crossing =
-            Crossing::of(origin, &[(x as f64, y as f64)], self.slop).map(|(_, crossing)| crossing);
-        if let Some(crossing) =
-            crossing.filter(|_| contact.hold.is_none() && !contact.group && !contact.panning)
-        {
+        let crossing = slop.at(origin, (x as f64, y as f64), self.slop);
+        let unowned = matches!(slop, Slop::ReaderUnowned);
+        let pending = contact.hold.is_none() && !contact.group && !contact.panning;
+        if unowned && pending {
+            // A page pan may use the move without closing the reader's other axis.
+            let pan = contact
+                .candidate
+                .iter()
+                .chain(&contact.rest)
+                .copied()
+                .find(|c| matches!(c, Candidate::Pan(_)));
+            if let Some(pan) = pan {
+                contact.candidate = Some(pan);
+                contact.rest.clear();
+            } else {
+                if !contact.press_activates {
+                    contact.press_cancelled = true;
+                    if let Some(key) = contact.feedback.take() {
+                        self.press_feedback(key, Edge::Cancel, now_ms);
+                    }
+                }
+                contact.position = (x, y);
+                self.contact = Some(contact);
+                return Ok(false);
+            }
+        } else if let Some(crossing) = crossing.filter(|_| pending) {
             // The first candidate whose axis rule accepts begins; the ones
             // before it fall away (LLP 1057.001 §1).
             let mut rest = std::mem::take(&mut contact.rest);
-            if self.separate_surface_windows() && self.contact_is_direct() && !contact.touch.1 {
-                let takes_move = |c: &Candidate| !matches!(c, Candidate::Arrange(_));
-                contact.candidate = contact.candidate.filter(takes_move);
-                rest.retain(takes_move);
+            if self.contact_is_direct() {
+                let direction = crossing.direction();
+                let css_keeps = contact.touch.intersects(direction);
+                let keep = |c: &Candidate| match c {
+                    Candidate::Transform(_) => contact.transform_claim.intersects(direction),
+                    Candidate::Arrange(_) => css_keeps || !self.separate_surface_windows(),
+                    Candidate::Swipe(_) => css_keeps || contact.retained.is_some(),
+                    _ => true,
+                };
+                contact.candidate = contact.candidate.filter(keep);
+                rest.retain(keep);
             }
             let mut queue = contact.candidate.into_iter().chain(rest);
             while let Some(next) = queue.find(|c| {
@@ -933,7 +1013,7 @@ impl<D: DataSource> Presenter<D> {
             let dx = x as f64 - from.0 as f64;
             let dy = y as f64 - from.1 as f64;
             contact.position = (x, y);
-            if contact.panning || crossing.is_some() {
+            if contact.panning || crossing.is_some() || unowned {
                 contact.panning = true;
                 if let Some(key) = contact.feedback.take() {
                     self.press_feedback(key, Edge::Cancel, now_ms);
@@ -1040,13 +1120,11 @@ impl<D: DataSource> Presenter<D> {
                 }
                 _ => {
                     // A finger is the platform's to pan with past the slop,
-                    // except along an axis its `touch-action` keeps; which,
+                    // except along a direction its `touch-action` keeps; which,
                     // by its first move past it, for the rest of the touch.
-                    let touch = contact.touch;
-                    let kept = *contact.kept.get_or_insert(match crossing.sideways {
-                        true => touch.0,
-                        false => touch.1,
-                    });
+                    let kept = *contact
+                        .kept
+                        .get_or_insert(contact.touch.intersects(crossing.direction()));
                     if (contact.press_activates && contact.feedback.is_some())
                         || (contact.candidate.is_none()
                             && contact.retained.is_none()
@@ -1137,16 +1215,32 @@ impl<D: DataSource> Presenter<D> {
         event_ms: f64,
     ) -> Result<bool, String> {
         self.advance_overdue(now_ms);
-        self.pressed &= !1;
-        self.pointers.cancelled &= !1;
-        self.agent_contact = crate::agent::contact::AgentContact::None;
+        let (k, bit) = (self.pointer_kind, self.pointer_kind.press_bit());
+        self.pressed &= !bit;
+        self.pointers.cancelled &= !bit;
+        self.pointers.held_mask[3] &= !k.bit();
         self.brush.ripples.input(now_ms);
-        if self.stage_up(x, y, now_ms, event_ms) {
+        if self.stage_up(x, y, now_ms, event_ms)
+            || self.overlay_at(1, (x, y), None, now_ms)
+            || self.scrollbar_pointer(1, x, y)
+        {
+            if self.agent_contact.kind() == Some(k) {
+                self.agent_contact = crate::agent::contact::AgentContact::None;
+            }
             return Ok(true);
         }
-        if self.overlay_pointer(1, x, y, now_ms) || self.scrollbar_pointer(1, x, y) {
-            return Ok(true);
+        if self.contact_owner().is_some_and(|c| c != k)
+            || (self.contact.is_none()
+                && self.pointer_held.is_some()
+                && self.pointers.primary.0 != k)
+            || self.brush.scrollbars.pressed.is_some_and(|p| p != k)
+            || self.stage_contact().is_some_and(|c| c.owner != k)
+            || self.top.overlay.pressed.is_some_and(|p| p != k)
+            || self.painted_menu_owner().is_some_and(|p| p != k)
+        {
+            return Ok(false);
         }
+        self.agent_contact = crate::agent::contact::AgentContact::None;
         let mark = self.hatch_pointer_mark(crate::hatches::Phase::Up, x, y);
         let result = self.defer_role_recovery(|p| p.pointer_lift(x, y, now_ms, event_ms));
         self.field_drag = None;
@@ -1156,6 +1250,12 @@ impl<D: DataSource> Presenter<D> {
         self.hatch_pointer(mark, crate::hatches::Phase::Up, x, y);
         result
     }
+    pub(super) fn disarm_plain_press(&mut self) {
+        if let Some(contact) = &mut self.contact {
+            contact.press_cancelled |= !contact.press_activates;
+        }
+    }
+
     fn pointer_lift(&mut self, x: f32, y: f32, now_ms: f64, event_ms: f64) -> Result<bool, String> {
         // The physical release target precedes authored pointerup mutations.
         // The retained pointerup path is not the mouse's hit at release.
@@ -1163,14 +1263,18 @@ impl<D: DataSource> Presenter<D> {
             .then(|| self.mouse_click_target(x, y))
             .flatten();
         // DOM's order: the node's `pointerup`, then any click.
-        if let Some(error) = self.pointer_lifted(Some((x, y)), now_ms) {
-            return Err(error);
+        if self.pointers.primary.0 == self.pointer_kind {
+            if let Some(error) = self.pointer_lifted(Some((x, y)), now_ms) {
+                return Err(error);
+            }
         }
         self.retire_pointer();
+        // A pen lift is a contact sample. Only a separate proximity move can start hover.
+        let hover = self.pointer_kind == PointerKind::Mouse;
         if self.contact.is_none() {
             self.end_range_drag();
             return self
-                .hover_at((!self.direct()).then_some((x, y)), now_ms)
+                .hover_at(hover.then_some((x, y)), now_ms)
                 .map_or(Ok(false), Err);
         }
         self.pointer_sample(x, y, now_ms)?;
@@ -1178,7 +1282,12 @@ impl<D: DataSource> Presenter<D> {
             held.lifting = true;
         }
         self.handler_tap_moved((x, y), event_ms);
-        let moved = self.pointer_moved(x, y, now_ms, event_ms);
+        let slop = if self.reader.lifting_touch && self.contact_is_direct() {
+            Slop::Reader(None)
+        } else {
+            Slop::Local
+        };
+        let moved = self.pointer_moved((x, y), (now_ms, event_ms), hover, slop);
         self.clear_raw_motion();
         let accepted = match moved {
             Ok(accepted) => accepted,
@@ -1275,6 +1384,8 @@ impl<D: DataSource> Presenter<D> {
                     .map_or(Ok(true), Err),
                 _ => Ok(true),
             }
+        } else if contact.press_cancelled {
+            Ok(false)
         } else if !self.contact_is_direct() && contact.retained.is_none() {
             if let Some(hit) = click
                 .filter(|_| self.menu.is_none())
@@ -1285,7 +1396,10 @@ impl<D: DataSource> Presenter<D> {
                 let focus = contact
                     .focus_before_down
                     .or_else(|| (Some(key) != contact.hit).then_some(self.focus));
-                self.press_hit_after_down(id, (x, y), now_ms, focus, true);
+                let s = Some(((x, y), contact.press.1));
+                self.with_press(s, |p| {
+                    p.press_hit_after_down(id, (x, y), now_ms, focus, PressTarget::Clicked)
+                });
             }
             Ok(false)
         } else if self.zoom_contact_lifted((x, y)) {
@@ -1309,128 +1423,6 @@ impl<D: DataSource> Presenter<D> {
             self.dirty = true;
         }
         result
-    }
-    /// A touch's or a pen's press at its lift at (`x`, `y`): the control its
-    /// feedback showed, the activation chosen at its down, or what it hit.
-    pub(super) fn press_lifted(
-        &mut self,
-        contact: Contact,
-        x: f32,
-        y: f32,
-        now_ms: f64,
-    ) -> Result<bool, String> {
-        if let Some(key) = contact.feedback.filter(|_| contact.press_activates) {
-            let hit = contact
-                .hit
-                .and_then(|hit| self.host.kernel().node_by_key(hit).map(|n| n.id));
-            let visible = |id| {
-                self.host.kernel().node(id).is_some_and(|n| {
-                    n.computed_row(exact_kernel::StyleId::Visibility, |s| s.visibility)
-                        == exact_kernel::Visibility::Visible
-                })
-            };
-            let expanded = contact.activation.is_some_and(|target| {
-                self.depth(target, key).is_some()
-                    && self.touch_activation_contains(target, None, x, y)
-            });
-            if (self.feedback_contains(key, x, y) || expanded) && self.input_live(key) {
-                if let Some(id) = self
-                    .host
-                    .kernel()
-                    .node_by_key(key)
-                    .filter(|n| {
-                        // A hidden ancestor still hears a visible descendant's click.
-                        self.focus_refusal(n.id).is_none()
-                            && (visible(n.id)
-                                || hit.is_some_and(|hit| {
-                                    visible(hit)
-                                        && self.focus_refusal(hit).is_none()
-                                        && self.is_inside(hit, n.id)
-                                }))
-                    })
-                    .map(|n| n.id)
-                {
-                    // Focus is decided from what the finger touched, as
-                    // `press_at` decides it: a `retainFocus` child counts.
-                    let hit = hit.unwrap_or(id);
-                    self.note_press_from(hit, contact.focus_before_down.unwrap_or(self.focus));
-                    if contact.focus_before_down.is_none()
-                        && !contact.focus_blocked
-                        && !self.pointerdown_prevents_focus(hit)
-                    {
-                        self.focus_for_press(hit, (x, y), now_ms, self.contact_is_direct());
-                    }
-                    self.press_point = Some((x, y));
-                    let link = self.link_at(hit, Some((x, y)));
-                    if self.link_listener(hit, id, link.as_ref())
-                        || link.as_ref().is_some_and(|link| link.owner == id)
-                            && self.top_invoker(id) == Some(id)
-                    {
-                        self.activate(id, now_ms);
-                    }
-                    if let Some(link) = link {
-                        self.follow_press_link(hit, link, now_ms);
-                    }
-                }
-            }
-            Ok(false)
-        } else if let Some(key) = contact.activation {
-            if self.menu.is_none() {
-                let at = self
-                    .hit(x, y)
-                    .and_then(|id| self.host.kernel().node(id).map(|n| n.key));
-                if self.touch_activation_contains(key, at, x, y) {
-                    if let Some(id) = self.host.kernel().node_by_key(key).map(|n| n.id) {
-                        self.press_hit_after_down(
-                            id,
-                            (x, y),
-                            now_ms,
-                            contact.focus_before_down,
-                            false,
-                        );
-                    }
-                }
-            }
-            Ok(false)
-        } else {
-            let at = self
-                .hit(x, y)
-                .and_then(|id| self.host.kernel().node(id).map(|n| n.key));
-            if contact.hit.is_some() && at == contact.hit {
-                if let Some(retained) = &contact.retained {
-                    if let Some(target) = &retained.press {
-                        self.retained_press_target(target, now_ms);
-                    }
-                } else if self.menu.is_none() {
-                    self.press_at_after_down(x, y, now_ms, contact.focus_before_down);
-                }
-            }
-            Ok(false)
-        }
-    }
-
-    /// Record an intermediate historical or coalesced touch sample for pan release
-    /// velocity without dispatching a redundant `Event::Pan` commit. Returns `false`
-    /// before a pan is recognized or when a canvas, pinch, hold, group, or drag
-    /// surface wants every raw point.
-    #[cfg(any(target_os = "android", test))]
-    pub(crate) fn record_pan_sample(&mut self, x: f32, y: f32, at_ms: f64) -> bool {
-        if self.field_drag.is_some()
-            || self.range_drag.is_some()
-            || self.mouse_selection.anchor_held()
-            || self.stage_contact().is_some()
-        {
-            return false;
-        }
-        let Some(c) = self.contact.as_mut() else {
-            return true;
-        };
-        if !c.panning || c.canvas.is_some() || c.pinch.is_some() || c.hold.is_some() || c.group {
-            return false;
-        }
-        c.pan_velocity
-            .push(at_ms / 1000., Value::new(x as f64, y as f64));
-        true
     }
 }
 

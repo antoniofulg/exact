@@ -283,7 +283,7 @@ fn queued_recordings_pair_painted_pixel_basis_and_scale_with_scroller_statements
     // Deliver Paint 1: Native.painted() reports 0, and Native.driven() pairs at=100 with Paint 1's painted=0.
     let mut delivered = super::super::present::Delivered::default();
     let s1 = next_stream().expect("queued first");
-    delivered.accept(s1.groups, s1.painted_basis);
+    delivered.accept(s1.groups, s1.painted_basis, s1.visit);
     assert_eq!(delivered.groups, vec![(list, (0., 0.))]);
     assert_eq!(delivered.drawn, vec![(list, (0., 0.))]);
     assert_eq!(delivered.scale, Some(1.));
@@ -294,7 +294,7 @@ fn queued_recordings_pair_painted_pixel_basis_and_scale_with_scroller_statements
 
     // Deliver Paint 2: painted pixel advances to 100, matching at=100.
     let s2 = next_stream().expect("queued second");
-    delivered.accept(s2.groups, s2.painted_basis);
+    delivered.accept(s2.groups, s2.painted_basis, s2.visit);
     assert_eq!(delivered.groups, vec![(list, (0., 100.))]);
     assert_eq!(delivered.drawn, vec![(list, (0., 100.))]);
     let d2 = p
@@ -315,7 +315,7 @@ fn queued_recordings_pair_painted_pixel_basis_and_scale_with_scroller_statements
 
     // Delivering the queued 2x paint keeps its 2x basis (20 px) and 2x scale until the 3x paint is delivered.
     let s3 = next_stream().expect("queued 2x paint");
-    delivered.accept(s3.groups, s3.painted_basis);
+    delivered.accept(s3.groups, s3.painted_basis, s3.visit);
     assert_eq!(delivered.scale, Some(2.));
     let d3 = p
         .reader_driven(list, &delivered.drawn, delivered.scale.unwrap())
@@ -323,14 +323,14 @@ fn queued_recordings_pair_painted_pixel_basis_and_scale_with_scroller_statements
     assert_eq!((f(d3[1]), f(d3[2])), (100., 20.));
 
     // A SHIFT stream (painted_basis = None) updates logical groups while preserving the last delivered paint's basis.
-    delivered.accept(vec![(list, (0., 10.25))], None);
+    delivered.accept(vec![(list, (0., 10.25))], None, None);
     assert_eq!(delivered.groups, vec![(list, (0., 10.25))]);
     assert_eq!(delivered.drawn, vec![(list, (0., 10.))]);
     assert_eq!(delivered.scale, Some(2.));
 
     // Delivering the queued 3x paint advances the basis to 3x (300 px).
     let s4 = next_stream().expect("queued 3x paint");
-    delivered.accept(s4.groups, s4.painted_basis);
+    delivered.accept(s4.groups, s4.painted_basis, s4.visit);
     assert_eq!(delivered.scale, Some(3.));
     let d4 = p
         .reader_driven(list, &delivered.drawn, delivered.scale.unwrap())

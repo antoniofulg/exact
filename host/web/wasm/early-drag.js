@@ -70,6 +70,9 @@ function earlyMime(file, entryType) {
 function earlyIsDir(item) {
   try { return Boolean(item?.webkitGetAsEntry?.()?.isDirectory); } catch { return false; }
 }
+// Each file item's own File, or `files` when the transfer has no file items: `files` lists only the items
+// that have a File (some browsers give a folder none), so `files[i]` need not be item i's (`drag-in.js`).
+const earlyItemFiles = (fileItems, dtFiles) => (fileItems.length ? fileItems.map((i) => i.getAsFile?.() ?? null) : dtFiles);
 const earlyIsEnding = (p) => p.length >= 2 && p.length <= 16 && p.charCodeAt(0) === 0x2e && p.charCodeAt(p.length - 1) !== 0x2e && EARLY_ENDING_RE.test(p);
 const earlyIsFileTok = (p) => p === "files" || earlyIsEnding(p) || (EARLY_FILE_MIME_RE.test(p) && p !== "text/plain" && p !== "text/uri-list");
 const earlyIsValidTok = (p) => p === "text/plain" || p === "text/uri-list" || earlyIsFileTok(p) || (EARLY_CUSTOM_RE.test(p) && p.length <= 100);
@@ -188,6 +191,7 @@ export function earlyDeliverDrop(el, e, info, { fire, live, track: trackFn, glue
     const fileItems = rawItems.filter((i) => i?.kind === "file");
     const stringItems = rawItems.filter((i) => i?.kind === "string");
     const dtFiles = dt?.files ? [...dt.files] : [];
+    const itemFiles = earlyItemFiles(fileItems, dtFiles);
     const dtTypes = [...(dt?.types ?? [])];
     const allowText = isOmitted || toks.includes("text/plain");
     const allowUrl = isOmitted || toks.includes("text/uri-list");
@@ -229,12 +233,11 @@ export function earlyDeliverDrop(el, e, info, { fire, live, track: trackFn, glue
     if (hasTextC) typeSet.add("text/plain");
     if (hasUrlC) typeSet.add("text/uri-list");
     for (const c of customTypes) typeSet.add(c);
-    if (fileItems.length || dtFiles.length) {
+    if (itemFiles.length) {
       typeSet.add("files");
-      const count = fileItems.length || dtFiles.length;
-      for (let i = 0; i < count; i++) {
+      for (let i = 0; i < itemFiles.length; i++) {
         if (earlyIsDir(fileItems[i])) continue;
-        const m = earlyMime(dtFiles[i], fileItems[i]?.type);
+        const m = earlyMime(itemFiles[i], fileItems[i]?.type);
         if (m && earlyIsOfferFileMime(m)) typeSet.add(m);
       }
     } else if (liftOwnFiles.length) {
@@ -248,9 +251,8 @@ export function earlyDeliverDrop(el, e, info, { fire, live, track: trackFn, glue
     if (allowFiles) {
       const fileToks = isOmitted ? ["files"] : toks.filter(earlyIsFileTok);
       filteredOwn = own.filter((f) => fileToks.some((tok) => earlyMatchesFileToken(tok, earlyTrimLower(String(f.type || "").split(";")[0]), f.name ?? null)));
-      const count = fileItems.length || dtFiles.length;
-      for (let i = 0; i < count; i++) {
-        const item = fileItems[i], file = dtFiles[i];
+      for (let i = 0; i < itemFiles.length; i++) {
+        const item = fileItems[i], file = itemFiles[i];
         let entry = null;
         try { entry = item?.webkitGetAsEntry?.() ?? null; } catch {}
         if (entry?.isDirectory) {
@@ -452,13 +454,13 @@ function earlyClearOver(state, point, leave = true) {
   for (const end of ends) { try { end?.(); } catch (err) { if (!threw) { threw = true; firstErr = err; } } }
   if (threw) throw firstErr;
 }
-function earlyBuildOffer({ fileItems, dtFiles, ownFilesMeta, types, hasText, hasUrl, customTypes, offerTypes, copyAllowed, lift, probeFiles = null, isProbe = Boolean(probeFiles) }) {
+function earlyBuildOffer({ fileItems, itemFiles, ownFilesMeta, types, hasText, hasUrl, customTypes, offerTypes, copyAllowed, lift, probeFiles = null, isProbe = Boolean(probeFiles) }) {
   const items = [];
   if (fileItems.length) {
     for (let i = 0; i < fileItems.length; i++) {
       const probeMeta = Array.isArray(probeFiles) ? probeFiles[i] : null;
       const isDir = probeMeta ? Boolean(probeMeta.isDirectory) : earlyIsDir(fileItems[i]);
-      const file = !isProbe && !isDir ? dtFiles[i] : null;
+      const file = !isProbe && !isDir ? itemFiles[i] : null;
       const rawType = isDir
         ? ""
         : probeMeta
@@ -468,7 +470,7 @@ function earlyBuildOffer({ fileItems, dtFiles, ownFilesMeta, types, hasText, has
       items.push({ has_text: false, has_url: false, has_file: true, file_mimes: rawType ? [rawType] : [], unknown_file_type: !isDir && (probeMeta?.unknown ? true : !rawType), provisional_uri_list: false, provisional_text_link: false, file_name: fileName, unknown_file_name: !isDir && !file, custom_types: [], local_custom_data: null });
     }
   } else if (types.includes("Files")) {
-    const files = !isProbe ? dtFiles : [];
+    const files = !isProbe ? itemFiles : [];
     if (files.length) {
       for (const f of files) {
         const rawType = earlyMime(f);
@@ -671,7 +673,7 @@ export function guardEarlyRefusal(doc) {
     let lift = earlyVerifiedLift(ev, dt);
     const fileItems = items.filter((i) => i?.kind === "file");
     const stringItems = items.filter((i) => i?.kind === "string");
-    const dtFiles = dt?.files ? [...dt.files] : [];
+    const itemFiles = earlyItemFiles(fileItems, dt?.files ? [...dt.files] : []);
     const ownFilesMeta = !fileItems.length && !types.includes("Files") && lift?.filesMeta?.length ? lift.filesMeta : [];
     const hasFiles = fileItems.length > 0 || types.includes("Files") || ownFilesMeta.length > 0;
     const hasText = stringItems.some((i) => i.type === "text/plain") || (!stringItems.length && !fileItems.some((i) => i.type === "text/plain") && types.includes("text/plain"));
@@ -692,10 +694,9 @@ export function guardEarlyRefusal(doc) {
           if (m && earlyIsOfferFileMime(m)) offerTypeSet.add(m);
         }
       } else {
-        const count = fileItems.length || dtFiles.length;
-        for (let i = 0; i < count; i++) {
+        for (let i = 0; i < itemFiles.length; i++) {
           if (earlyIsDir(fileItems[i])) continue;
-          const m = earlyMime(dtFiles[i], fileItems[i]?.type);
+          const m = earlyMime(itemFiles[i], fileItems[i]?.type);
           if (m && earlyIsOfferFileMime(m)) offerTypeSet.add(m);
         }
       }
@@ -704,7 +705,7 @@ export function guardEarlyRefusal(doc) {
     const copyAllowed = Boolean(ev.exactProbe) || EARLY_COPY_ALLOWED.has(dt?.effectAllowed ?? "uninitialized");
     const t = ev.target?.nodeType === 3 ? ev.target.parentElement : ev.target;
     const probeFiles = ev.exactProbe && Array.isArray(ev.exactProbeFiles) ? ev.exactProbeFiles : null;
-    const curOffer = earlyBuildOffer({ fileItems, dtFiles, ownFilesMeta, types, hasText, hasUrl, customTypes, offerTypes, copyAllowed, lift, probeFiles, isProbe: Boolean(ev.exactProbe) });
+    const curOffer = earlyBuildOffer({ fileItems, itemFiles, ownFilesMeta, types, hasText, hasUrl, customTypes, offerTypes, copyAllowed, lift, probeFiles, isProbe: Boolean(ev.exactProbe) });
     const res = evalOfferAt(t, curOffer, isDrop, isDrop ? dt : null);
     if (!isDrop) {
       if (!hasExactItems) {

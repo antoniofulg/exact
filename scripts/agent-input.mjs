@@ -82,7 +82,7 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
     /** The contact this session holds, `{x, y}` in the viewport's space, or null. */
     contact: null,
     /** A press on the target through the host's input path (an iframe target accepts guest `selector` or `x`/`y`);
-     * with `{ wheel: [dx, dy] }`, a wheel over it (dy > 0 scrolls down); with `{ hover: true }`, the pointer moved
+     * with `{ wheel: [dx, dy] }`, a wheel over it (dy > 0 scrolls down); with `{ hover: true[, at: [x, y]] }`, the pointer moved
      * onto it (a hover — and off whatever it was over); with `{ down: true[, at: [x, y]] }`, a contact goes down on
      * it (at its centre, or at an offset from its corner) and stays down until `pointer('up')` (LLP 1035.003 D1).
      * Every reply says how it was delivered (`delivery`), by which carrier, in which mode. */
@@ -145,7 +145,7 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
           throw new Error(
             `part ${owner.part}: ${JSON.stringify(target)} changed from view ${owner.id} to view ${found.id} between the aim and the delivery`,
           );
-        node = { id: found.id, handlers: found.handlers };
+        node = { id: found.id, ...(found.type ? { type: found.type } : {}), handlers: found.handlers };
       } else {
         const resolved = {};
         const part = await partTap({ s, host, touch, resolved }, target, opts);
@@ -281,14 +281,15 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
       const pressAt =
         !button.length &&
         !opts.wheel &&
+        !opts.hover &&
         opts.down !== true &&
         opts.pinch === undefined &&
         opts.fingers === undefined &&
         !opts.drag &&
         opts.at !== undefined;
       const form =
-        (button.length || opts.wheel || pressAt) && opts.at !== undefined
-          ? (button[0] ?? (opts.wheel ? 'wheel' : 'a press'))
+        (button.length || opts.wheel || opts.hover || pressAt) && opts.at !== undefined
+          ? (button[0] ?? (opts.wheel ? 'wheel' : opts.hover ? 'hover' : 'a press'))
           : null;
       const targetLayout = async () => {
         const layout = await s.layout();
@@ -305,13 +306,14 @@ export function sessionInput(s, { carrier, host, timing, touch, app }) {
             'macos',
             'mac',
             'host',
-            ...(pressAt || ['contextmenu', 'dblclick'].includes(form) ? ['ios', 'host-ios'] : []),
+            ...(pressAt || ['contextmenu', 'dblclick', 'hover'].includes(form) ? ['ios', 'host-ios'] : []),
           ].includes(host)
         )
           // iOS: a press, and the long press and double tap that select text there (LLP 1115.000 D11.6)
           throw new Error(`${host} does not carry ${form} at an explicit point`);
         const { box: b } = await targetLayout(), [x, y] = opts.at;
-        if (!b || x < 0 || y < 0 || x >= b.w || y >= b.h) throw new Error(`${form} at must be inside the target box`);
+        const svgOverflow = String(node.type ?? '').toLowerCase() === 'svg' && ['hover', 'a press'].includes(form);
+        if (!b || (!svgOverflow && (x < 0 || y < 0 || x >= b.w || y >= b.h))) throw new Error(`${form} at must be inside the target box`);
       }
       if (opts.pinch !== undefined && !['web', 'ios', 'macos', 'mac', 'android', 'windows'].includes(host))
         return s.tagged({
@@ -679,7 +681,7 @@ export async function partTap({ s, host, touch, resolved }, target, opts = {}) {
   if (!Array.isArray(nodes)) throw new Error('tree reply has no nodes');
   const whole = await s.find(target, false, false, nodes);
   if (whole) {
-    if (resolved) resolved.node = { id: whole.id, handlers: whole.handlers };
+    if (resolved) resolved.node = { id: whole.id, ...(whole.type ? { type: whole.type } : {}), handlers: whole.handlers };
     return null;
   }
   const node = await s.find(of, false, true, nodes).catch((error) => {

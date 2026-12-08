@@ -5,8 +5,9 @@ use super::{Engine, HostState};
 use exact_runner::{CacheMode, Outcome, Redirect, Request};
 use serde_json::{json, Value as Json};
 
-pub(crate) fn request_from_json(text: &str, body: Option<&[u8]>) -> Result<Request, String> {
-    let j: Json = serde_json::from_str(text).map_err(|e| e.to_string())?;
+pub(crate) fn request_from_json(t: &str, body: Option<&[u8]>) -> Result<(Request, bool), String> {
+    let j: Json = serde_json::from_str(t).map_err(|e| e.to_string())?;
+    let same = j["same_origin_credentials"].as_bool().unwrap_or(false);
     let field = |k: &str| j.get(k).and_then(Json::as_str).map(str::to_string);
     let mut headers = Vec::new();
     if let Some(list) = j.get("headers").and_then(Json::as_array) {
@@ -34,6 +35,7 @@ pub(crate) fn request_from_json(text: &str, body: Option<&[u8]>) -> Result<Reque
             },
         },
         continuation: None,
+        source_turn: false,
         independent_continuation: None,
         fetch_body_pull: None,
         local: false,
@@ -135,6 +137,11 @@ pub(crate) fn request_from_json(text: &str, body: Option<&[u8]>) -> Result<Reque
             Some(Json::Bool(value)) => *value,
             Some(_) => return Err("exactPrefetch is true or false".into()),
         },
+        keepalive: match j.get("keepalive") {
+            None | Some(Json::Null) => false,
+            Some(Json::Bool(value)) => *value,
+            Some(_) => return Err("keepalive is true or false".into()),
+        },
         held: j.get("held").and_then(Json::as_bool).unwrap_or(false),
         mutation_ticket: None,
         call: Default::default(),
@@ -172,11 +179,12 @@ pub(crate) fn request_from_json(text: &str, body: Option<&[u8]>) -> Result<Reque
         .or(request.upload_progress_refusal())
         .or(request.idle_timeout_refusal())
         .or(request.stream_open_refusal())
+        .or(request.keepalive_refusal())
     {
         Some(why) => Err(why.into()),
         None => match request.listen_refusal() {
             Some(why) => Err(why),
-            None => Ok(request),
+            None => Ok((request, same)),
         },
     }
 }
@@ -526,7 +534,50 @@ mod tests {
         wire["preload"] = json!("feed-2");
         assert_eq!(
             request_from_json(&wire.to_string(), None).unwrap(),
-            request.preload("feed-2").unwrap()
+            (request.0.preload("feed-2").unwrap(), false)
+        );
+    }
+
+    #[test]
+    fn keepalive_is_validated_at_the_wire() {
+        let base = json!({"method": "POST", "url": "https://example.test/beacon"});
+        for bad in [json!(1), json!("true"), json!([]), json!({})] {
+            let mut wire = base.clone();
+            wire["keepalive"] = bad;
+            assert_eq!(
+                request_from_json(&wire.to_string(), None).unwrap_err(),
+                "keepalive is true or false"
+            );
+        }
+        let mut wire = base.clone();
+        wire["keepalive"] = json!(true);
+        let ok_body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES];
+        let (req, _) = request_from_json(&wire.to_string(), Some(&ok_body)).unwrap();
+        assert!(req.keepalive);
+        assert_eq!(req.body.len(), exact_runner::MAX_KEEPALIVE_BYTES);
+
+        let over_body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES + 1];
+        assert_eq!(
+            request_from_json(&wire.to_string(), Some(&over_body)).unwrap_err(),
+            "keepalive: request body exceeds 64 KiB"
+        );
+        let mut stream = wire.clone();
+        stream["stream"] = json!(true);
+        assert_eq!(
+            request_from_json(&stream.to_string(), None).unwrap_err(),
+            "keepalive: a stream cannot use keepalive"
+        );
+        let mut non_http =
+            json!({"method": "GET", "url": "ftp://example.test/x", "keepalive": true});
+        assert_eq!(
+            request_from_json(&non_http.to_string(), None).unwrap_err(),
+            "keepalive: only HTTP takes keepalive"
+        );
+        non_http["url"] = json!("https://example.test/beacon");
+        non_http["body_to"] = json!("app:/a");
+        assert_eq!(
+            request_from_json(&non_http.to_string(), None).unwrap_err(),
+            "keepalive: cannot be combined with exactBodyTo"
         );
     }
 }

@@ -298,45 +298,67 @@ chromeTest('Markdown editor preserves absent field hints on install and after cl
   }, {}, {}, 'js');
 }, 180_000);
 
-const EXCLUSION_SOURCE = `routes nav
+const REFERENCES_AND_TABS_SOURCE = `routes nav
   home "/" render=build activate=idle
 
 component Repro
   state empty = ""
+  state custom = false
+  state sameHeading = false
+  action fill
+    custom = true
+    sameHeading = false
+  action fillSame
+    custom = false
+    sameHeading = true
+  action clear
+    custom = false
+    sameHeading = false
   view
     column navigationBack="nav" navigationKey="sheet"
-      row role="tablist" aria-orientation=empty testId="tablist"
-        button role="tab" aria-controls=empty testId="empty-tab"
+      row role="tablist" aria-orientation=(custom ? "vertical" : "") testId="tablist"
+        button role="tab" aria-controls=(custom ? "panel-c" : "") testId="empty-tab"
           text "First"
         button role="tab" aria-controls="panel-b" aria-selected=true testId="second-tab"
           text "Second"
       column role="tabpanel" id=empty testId="empty-panel"
         column navigationKey="first"
-          text "First route"
+          text "First route" testId="first-route-text"
       column role="tabpanel" id="panel-b" testId="second-panel"
         column navigationKey="base"
           header
             h1 "Base"
-        column navigationKey="sheet" navigationPresentation="modal" aria-labelledby=empty testId="sheet"
+        column navigationKey="sheet" navigationPresentation="modal" aria-labelledby=(sameHeading ? "sheet-heading" : (custom ? "custom-heading" : "")) aria-label=(sameHeading ? "Fallback" : "") testId="sheet"
           header
             h2 "Sheet Title" id="sheet-heading"
-          button "Action" aria-label=empty testId="empty-label"
+          text "Custom Heading" id="custom-heading"
+          button "Action" aria-label=(custom ? "Custom Action" : "") testId="empty-label"
+          image "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='1' height='1'/%3E" width=1 height=1 alt=(custom ? "Photo" : "") testId="decor-bound"
+          button "Fill" press=fill testId="fill-refs"
+          button "Same" press=fillSame testId="fill-same-heading"
+          button "Clear" press=clear testId="clear-refs"
 `;
 
-// Recorded on main (110d84b0a8) before empty-attribute omission.
-const MAIN_SERVED_ROOT = `<div id="exact-root"><div class="c1" data-exact-f="4229" navigationBack="nav" navigationKey="sheet" data-site="0" data-exact-policy data-exact-paint="[4261,null]" style="isolation:isolate;"><div class="c2" data-exact-f="4096" data-testid="tablist" role="tablist" data-site="1" aria-orientation><button class="c3" data-button-style="bordered" data-exact-f="28672" data-native data-testid="empty-tab" role="tab" type="button" data-site="2" aria-controls><span class="c4" data-exact-f="2048" data-exact-text data-site="3">First</span></button><button class="c3" aria-controls="panel-b" aria-selected="true" data-button-style="bordered" data-exact-f="28672" data-native data-testid="second-tab" role="tab" type="button" data-site="4"><span class="c4" data-exact-f="2048" data-exact-text data-site="5">Second</span></button></div><div class="c5" data-exact-f="4096" data-testid="empty-panel" role="tabpanel" data-site="6" id data-exact-paint="[4128,null]" inert style="visibility:hidden;"><!----><div class="c6" data-exact-f="4097" navigationKey="first" data-site="7" data-exact-unbuilt></div><!----></div><div class="c5" data-exact-f="4096" data-testid="second-panel" id="panel-b" role="tabpanel" data-site="9" data-exact-paint="[4128,null]" style="isolation:isolate;"><!----><div class="c1" data-exact-f="4097" navigationKey="base" data-site="10" inert><header data-exact-f="0" data-site="11" data-exact-bar><h1 class="c8" aria-level="1" data-exact-f="2048" data-exact-text data-fontshorthand="true" role="heading" data-site="12">Base</h1></header></div><div class="c9" data-exact-f="4101" data-testid="sheet" navigationKey="sheet" navigationPresentation="modal" data-site="13" aria-labelledby data-exact-policy style="isolation:isolate;"><header data-exact-f="0" data-site="14" data-exact-bar><h2 class="c10" aria-level="2" data-exact-f="2048" data-exact-text data-fontshorthand="true" id="sheet-heading" role="heading" data-site="15">Sheet Title</h2></header><button class="c3" data-button-style="bordered" data-exact-f="28672" data-native data-testid="empty-label" type="button" data-site="16" aria-label><span class="c4" data-exact-f="2048" data-exact-text data-site="17">Action</span></button></div><!----></div></div></div>\n`;
-const MAIN_ADOPTED_ROOT = `<div class="c1" data-exact-f="4229" navigationback="nav" navigationkey="sheet" data-site="0" data-exact-policy="" data-exact-paint="[4261,null]" style="isolation:isolate;" data-exact-tab-bar-placed="" data-exact-sidebar=""><div class="c2" data-exact-f="4096" data-testid="tablist" role="tablist" data-site="1" aria-orientation="" inert="" data-exact-sidebar-tabs=""><button class="c3" data-button-style="bordered" data-exact-f="28672" data-native="" data-testid="empty-tab" role="tab" type="button" data-site="2" aria-controls=""><span class="c4" data-exact-f="2048" data-exact-text="" data-site="3">First</span></button><button class="c3" aria-controls="panel-b" aria-selected="true" data-button-style="bordered" data-exact-f="28672" data-native="" data-testid="second-tab" role="tab" type="button" data-site="4"><span class="c4" data-exact-f="2048" data-exact-text="" data-site="5">Second</span></button></div><div class="c5" data-exact-f="4096" data-testid="empty-panel" role="tabpanel" data-site="6" id="" data-exact-paint="[4128,null]" inert="" style="visibility:hidden;"><!----><div class="c6" data-exact-f="4097" navigationkey="first" data-site="7" data-exact-unbuilt=""></div><!----></div><div class="c5" data-exact-f="4096" data-testid="second-panel" id="panel-b" role="tabpanel" data-site="9" data-exact-paint="[4128,null]" style="isolation:isolate;" data-exact-scrim="on"><!----><div class="c1" data-exact-f="4097" navigationkey="base" data-site="10" inert="" data-exact-covered=""><header data-exact-f="0" data-site="11" data-exact-bar=""><h1 class="c8" aria-level="1" data-exact-f="2048" data-exact-text="" data-fontshorthand="true" role="heading" data-site="12">Base</h1></header></div><div class="c9" data-exact-f="4101" data-testid="sheet" navigationkey="sheet" navigationpresentation="modal" data-site="13" aria-labelledby="" data-exact-policy="" style="isolation:isolate;" data-exact-dialog="" role="dialog" aria-modal="true"><header data-exact-f="0" data-site="14" data-exact-bar=""><h2 class="c10" aria-level="2" data-exact-f="2048" data-exact-text="" data-fontshorthand="true" id="sheet-heading" role="heading" data-site="15">Sheet Title</h2></header><button class="c3" data-button-style="bordered" data-exact-f="28672" data-native="" data-testid="empty-label" type="button" data-site="16" aria-label=""><span class="c4" data-exact-f="2048" data-exact-text="" data-site="17">Action</span></button></div><!----></div></div>`;
-const MAIN_SHELL_WRITES = new Set([
+const SHEET_SHELL_WRITES = new Set([
   'div:data-exact-tab-bar-placed', 'div:data-exact-sidebar', 'tablist:data-exact-sidebar-tabs',
   'second-panel:data-exact-scrim', 'tablist:inert', 'div:data-exact-covered',
-  'sheet:data-exact-dialog', 'sheet:role', 'sheet:aria-modal',
+  'sheet:data-exact-dialog', 'sheet:role', 'sheet:aria-modal', 'sheet:aria-labelledby',
 ]);
 
-chromeTest('host-read ARIA attributes bound to "" serve and adopt byte-identically to main with zero prop writes', async () => {
-  await renderedPages(EXCLUSION_SOURCE, async (_, html, dist) => {
+chromeTest('empty ARIA references, orientation and labels omit on mount/update, never pair empty tab ids, and preserve decorative img alt=""', async () => {
+  await renderedPages(REFERENCES_AND_TABS_SOURCE, async (_, html, dist) => {
     const pageHtml = html('');
     const rootHtml = pageHtml.slice(pageHtml.indexOf('<div id="exact-root">'), pageHtml.indexOf('<script type="application/vnd.exact.checkpoint"'));
-    expect(rootHtml).toBe(MAIN_SERVED_ROOT);
+    const tagOf = id => rootHtml.match(new RegExp(`<[^>]*data-testid="${id}"[^>]*>`))?.[0] ?? '';
+    expect(tagOf('tablist')).not.toContain('aria-orientation');
+    expect(tagOf('empty-tab')).not.toContain('aria-controls');
+    expect(tagOf('sheet')).not.toContain('aria-labelledby');
+    expect(tagOf('empty-label')).not.toContain('aria-label');
+    expect(tagOf('decor-bound')).toContain(' alt');
+    // An empty `aria-controls=""` must not pair with a `tabpanel` whose `id` is `""`.
+    expect(tagOf('empty-panel')).not.toContain('inert');
+    expect(tagOf('empty-panel')).not.toContain('visibility:hidden');
+    expect(rootHtml).toContain('First route');
 
     const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
       return new Response(Bun.file(resolve(dist, new URL(req.url).pathname.slice(1) || 'index.html')));
@@ -352,19 +374,93 @@ chromeTest('host-read ARIA attributes bound to "" serve and adopt byte-identical
         null,
         { timeout: 10000 },
       );
-      const result = await page.evaluate(() => ({
+      const snapshot = () => page.evaluate(() => {
+        const q = id => document.querySelector(`[data-testid="${id}"]`);
+        const img = q('decor-bound');
+        return {
+          orientation: q('tablist').getAttribute('aria-orientation'),
+          controls: q('empty-tab').getAttribute('aria-controls'),
+          emptyPanelInert: q('empty-panel').hasAttribute('inert'),
+          emptyPanelText: q('first-route-text')?.textContent ?? null,
+          sheetLabelledBy: q('sheet').getAttribute('aria-labelledby'),
+          sheetLabel: q('sheet').getAttribute('aria-label'),
+          sheetDialog: q('sheet').getAttribute('data-exact-dialog'),
+          label: q('empty-label').getAttribute('aria-label'),
+          imgHasAlt: img.hasAttribute('alt'),
+          imgAlt: img.getAttribute('alt'),
+        };
+      });
+      const adoption = await page.evaluate(() => ({
         startedBefore: globalThis.__startedBefore,
-        reused: ['tablist', 'empty-tab', 'empty-panel', 'sheet', 'empty-label'].every(
+        reused: ['tablist', 'empty-tab', 'empty-panel', 'sheet', 'empty-label', 'decor-bound'].every(
           id => globalThis.__served?.[id] && document.querySelector(`[data-testid="${id}"]`) === globalThis.__served[id],
         ),
         writes: globalThis.__drainWrites(),
-        adoptedRootHtml: document.getElementById('exact-root').innerHTML,
       }));
-      expect(result.startedBefore).toBe(false);
-      expect(result.reused).toBe(true);
-      expect(result.adoptedRootHtml).toBe(MAIN_ADOPTED_ROOT);
-      const nonShellWrites = Object.fromEntries(Object.entries(result.writes).filter(([k]) => !MAIN_SHELL_WRITES.has(k)));
+      expect(adoption.startedBefore).toBe(false);
+      expect(adoption.reused).toBe(true);
+      const nonShellWrites = Object.fromEntries(Object.entries(adoption.writes).filter(([k]) => !SHEET_SHELL_WRITES.has(k)));
       expect(nonShellWrites).toEqual({});
+      expect(await snapshot()).toEqual({
+        orientation: null,
+        controls: null,
+        emptyPanelInert: false,
+        emptyPanelText: 'First route',
+        sheetLabelledBy: 'sheet-heading',
+        sheetLabel: null,
+        sheetDialog: 'named',
+        label: null,
+        imgHasAlt: true,
+        imgAlt: '',
+      });
+
+      // Author explicitly binds `aria-labelledby` to the same ID the host's
+      // fallback already wrote, alongside `aria-label="Fallback"`: the authored
+      // `aria-labelledby` must survive instead of being stripped as host-owned.
+      await page.locator('[data-testid="fill-same-heading"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="sheet"]')?.getAttribute('aria-label') === 'Fallback');
+      expect(await snapshot()).toEqual({
+        orientation: null,
+        controls: null,
+        emptyPanelInert: false,
+        emptyPanelText: 'First route',
+        sheetLabelledBy: 'sheet-heading',
+        sheetLabel: 'Fallback',
+        sheetDialog: '',
+        label: null,
+        imgHasAlt: true,
+        imgAlt: '',
+      });
+
+      await page.locator('[data-testid="fill-refs"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="empty-tab"]')?.getAttribute('aria-controls') === 'panel-c');
+      expect(await snapshot()).toEqual({
+        orientation: 'vertical',
+        controls: 'panel-c',
+        emptyPanelInert: false,
+        emptyPanelText: 'First route',
+        sheetLabelledBy: 'custom-heading',
+        sheetLabel: null,
+        sheetDialog: '',
+        label: 'Custom Action',
+        imgHasAlt: true,
+        imgAlt: 'Photo',
+      });
+
+      await page.locator('[data-testid="clear-refs"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="empty-tab"]')?.hasAttribute('aria-controls'));
+      expect(await snapshot()).toEqual({
+        orientation: null,
+        controls: null,
+        emptyPanelInert: false,
+        emptyPanelText: 'First route',
+        sheetLabelledBy: 'sheet-heading',
+        sheetLabel: null,
+        sheetDialog: 'named',
+        label: null,
+        imgHasAlt: true,
+        imgAlt: '',
+      });
       await page.close();
     } finally { await browser.close(); server.stop(true); }
   }, {}, {}, 'js');
@@ -731,4 +827,275 @@ chromeTest('production builds ship no omitted-attribute record while keeping emp
     await browser.close();
     rmSync(tmp, { recursive: true, force: true });
   }
+}, 180_000);
+
+const OPTION_BOOL_ARIA_SOURCE = `routes nav
+  home "/" render=build activate=idle
+
+component Repro
+  state opt: option<bool> = none
+  state hasChildren = false
+  state open = false
+  state dropBranch = false persist
+  action toFalse
+    opt = some(false)
+    hasChildren = true
+    open = false
+  action toTrue
+    opt = some(true)
+    hasChildren = true
+    open = true
+  action clear
+    opt = none
+    hasChildren = false
+  action toggleBranch
+    dropBranch = !dropBranch
+  view
+    column
+      column role="tree" aria-label="Files"
+        text "notes.txt" role="treeitem" aria-expanded=none tabindex=0 testId="leaf-lit"
+        text "folder" role="treeitem" aria-expanded=(hasChildren ? some(open) : none) tabindex=0 testId="leaf-dyn"
+        text "expanded.txt" role="treeitem" aria-expanded=some(true) tabindex=0 testId="leaf-true"
+        text "collapsed.txt" role="treeitem" aria-expanded=some(false) tabindex=0 testId="leaf-false"
+      column testId="all-opt" aria-checked=opt aria-selected=opt aria-expanded=opt aria-disabled=opt aria-busy=opt aria-hidden=opt aria-modal=opt aria-required=opt aria-atomic=opt aria-pressed=opt aria-invalid=opt aria-haspopup=opt aria-current=opt
+      box role="checkbox" aria-checked=opt background-color="rgb(10, 20, 30)" testId="chk-box"
+        :checked
+          background-color = "rgb(100, 110, 120)"
+      box role="option" aria-selected=opt background-color="rgb(10, 20, 30)" testId="sel-box"
+        :checked
+          background-color = "rgb(130, 140, 150)"
+      box role="button" aria-pressed=opt background-color="rgb(10, 20, 30)" testId="prs-box"
+        :checked
+          background-color = "rgb(160, 170, 180)"
+      if dropBranch
+        text "Branch" role="treeitem" aria-expanded=none tabindex=0 testId="branch"
+      else
+        text "Branch" role="treeitem" aria-expanded=some(true) tabindex=0 testId="branch"
+      button "False" press=toFalse testId="to-false"
+      button "True" press=toTrue testId="to-true"
+      button "Clear" press=clear testId="clear"
+      button "ToggleBranch" press=toggleBranch testId="toggle-branch"
+`;
+
+const OPTION_BOOL_ATTRS = [
+  'aria-checked',
+  'aria-selected',
+  'aria-expanded',
+  'aria-disabled',
+  'aria-busy',
+  'aria-hidden',
+  'aria-modal',
+  'aria-required',
+  'aria-atomic',
+  'aria-pressed',
+  'aria-invalid',
+  'aria-haspopup',
+  'aria-current',
+];
+
+chromeTest('option<bool> ARIA attributes omit on none, flip live, drive :checked and Chromium AX tree, and adopt without writes', async () => {
+  await renderedPages(OPTION_BOOL_ARIA_SOURCE, async (_, html, dist) => {
+    const pageHtml = html('');
+    const rootHtml = pageHtml.slice(pageHtml.indexOf('<div id="exact-root">'), pageHtml.indexOf('<script type="application/vnd.exact.checkpoint"'));
+    const tagOf = id => rootHtml.match(new RegExp(`<[^>]*data-testid="${id}"[^>]*>`))?.[0] ?? '';
+    expect(tagOf('leaf-lit')).not.toContain('aria-expanded');
+    expect(tagOf('leaf-dyn')).not.toContain('aria-expanded');
+    expect(tagOf('leaf-true')).toContain('aria-expanded="true"');
+    expect(tagOf('leaf-false')).toContain('aria-expanded="false"');
+    for (const attr of OPTION_BOOL_ATTRS) expect(tagOf('all-opt')).not.toContain(attr);
+    expect(tagOf('branch')).toContain('aria-expanded="true"');
+
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+      return new Response(Bun.file(resolve(dist, new URL(req.url).pathname.slice(1) || 'index.html')));
+    } });
+    const browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage();
+      await page.addInitScript(watchAttributes);
+      await page.goto(server.url.href);
+      await page.waitForFunction(() => globalThis.exact?.ready === true, null, { timeout: 10000 });
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      expect(await page.evaluate(() => ({
+        startedBefore: globalThis.__startedBefore,
+        reusedLeaf: globalThis.__served?.['leaf-dyn'] != null && document.querySelector('[data-testid="leaf-dyn"]') === globalThis.__served['leaf-dyn'],
+        reusedAll: globalThis.__served?.['all-opt'] != null && document.querySelector('[data-testid="all-opt"]') === globalThis.__served['all-opt'],
+        writes: globalThis.__drainWrites(),
+      }))).toEqual({ startedBefore: false, reusedLeaf: true, reusedAll: true, writes: {} });
+
+      const readAria = id => page.evaluate(t => Object.fromEntries([...document.querySelector(`[data-testid="${t}"]`).attributes].filter(a => a.name.startsWith('aria-')).map(a => [a.name, a.value])), id);
+      const readBg = id => page.evaluate(t => getComputedStyle(document.querySelector(`[data-testid="${t}"]`)).backgroundColor, id);
+      const readAgent = () => page.evaluate(async () => {
+        const read = (globalThis.__readAgent ??= await globalThis.exact.attachReads());
+        return Object.fromEntries((await read({ op: 'tree' })).nodes.filter(n => n.props?.testId).map(n => [n.props.testId, n.props]));
+      });
+      const axExpanded = async name => {
+        const cdp = await page.context().newCDPSession(page);
+        try {
+          const node = (await cdp.send('Accessibility.getFullAXTree')).nodes.find(n => n.role?.value === 'treeitem' && n.name?.value === name);
+          if (!node) return 'MISSING';
+          const prop = node.properties?.find(p => p.name === 'expanded');
+          return prop ? prop.value.value : null;
+        } finally { await cdp.detach(); }
+      };
+
+      expect(await readAria('leaf-lit')).toEqual({});
+      expect(await readAria('leaf-dyn')).toEqual({});
+      expect(await readAria('leaf-true')).toEqual({ 'aria-expanded': 'true' });
+      expect(await readAria('leaf-false')).toEqual({ 'aria-expanded': 'false' });
+      expect(await readAria('all-opt')).toEqual({});
+      expect([await axExpanded('notes.txt'), await axExpanded('folder'), await axExpanded('expanded.txt'), await axExpanded('collapsed.txt')])
+        .toEqual([null, null, true, false]);
+      expect([await readBg('chk-box'), await readBg('sel-box'), await readBg('prs-box')])
+        .toEqual(['rgb(10, 20, 30)', 'rgb(10, 20, 30)', 'rgb(10, 20, 30)']);
+      const agentNone = (await readAgent())['all-opt'];
+      for (const k of ['accessibilityDisabled', 'accessibilityBusy', 'accessibilityElementsHidden', 'accessibilityModal', 'accessibilityPressed', 'accessibilityInvalid', 'accessibilityCurrent']) {
+        expect(agentNone?.[k], `none ${k}`).toBeUndefined();
+      }
+
+      await page.locator('[data-testid="to-false"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="leaf-dyn"]')?.getAttribute('aria-expanded') === 'false');
+      expect(await readAria('leaf-dyn')).toEqual({ 'aria-expanded': 'false' });
+      expect(await readAria('all-opt')).toEqual(Object.fromEntries(OPTION_BOOL_ATTRS.map(a => [a, 'false'])));
+      expect(await axExpanded('folder')).toBe(false);
+      expect([await readBg('chk-box'), await readBg('sel-box'), await readBg('prs-box')])
+        .toEqual(['rgb(10, 20, 30)', 'rgb(10, 20, 30)', 'rgb(10, 20, 30)']);
+      const agentFalse = (await readAgent())['all-opt'];
+      expect([agentFalse?.accessibilityPressed, agentFalse?.accessibilityInvalid, agentFalse?.accessibilityCurrent]).toEqual(['false', 'false', 'false']);
+
+      await page.locator('[data-testid="to-true"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="leaf-dyn"]')?.getAttribute('aria-expanded') === 'true');
+      expect(await readAria('leaf-dyn')).toEqual({ 'aria-expanded': 'true' });
+      expect(await readAria('all-opt')).toEqual(Object.fromEntries(OPTION_BOOL_ATTRS.map(a => [a, 'true'])));
+      expect(await axExpanded('folder')).toBe(true);
+      expect([await readBg('chk-box'), await readBg('sel-box'), await readBg('prs-box')])
+        .toEqual(['rgb(100, 110, 120)', 'rgb(130, 140, 150)', 'rgb(160, 170, 180)']);
+      const agentTrue = (await readAgent())['all-opt'];
+      for (const k of ['accessibilityDisabled', 'accessibilityBusy', 'accessibilityElementsHidden', 'accessibilityModal']) {
+        expect(agentTrue?.[k], `true ${k}`).toBe(true);
+      }
+      expect([agentTrue?.accessibilityPressed, agentTrue?.accessibilityInvalid, agentTrue?.accessibilityCurrent]).toEqual(['true', 'true', 'true']);
+
+      await page.locator('[data-testid="clear"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="leaf-dyn"]')?.hasAttribute('aria-expanded'));
+      expect(await readAria('leaf-dyn')).toEqual({});
+      expect(await readAria('all-opt')).toEqual({});
+      expect(await axExpanded('folder')).toBeNull();
+      expect([await readBg('chk-box'), await readBg('sel-box'), await readBg('prs-box')])
+        .toEqual(['rgb(10, 20, 30)', 'rgb(10, 20, 30)', 'rgb(10, 20, 30)']);
+      const agentCleared = (await readAgent())['all-opt'];
+      for (const k of ['accessibilityDisabled', 'accessibilityBusy', 'accessibilityElementsHidden', 'accessibilityModal', 'accessibilityPressed', 'accessibilityInvalid', 'accessibilityCurrent']) {
+        expect(agentCleared?.[k], `cleared ${k}`).toBeUndefined();
+      }
+
+      // Persisted branch reload: served element carried aria-expanded="true", adopted branch writes none.
+      await page.locator('[data-testid="toggle-branch"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="branch"]')?.hasAttribute('aria-expanded'));
+      await page.reload();
+      await page.waitForFunction(() => globalThis.exact?.ready === true, null, { timeout: 10000 });
+      expect(await page.evaluate(() => ({
+        reused: globalThis.__served?.branch != null && document.querySelector('[data-testid="branch"]') === globalThis.__served.branch,
+        attr: document.querySelector('[data-testid="branch"]')?.getAttribute('aria-expanded'),
+      }))).toEqual({ reused: true, attr: null });
+      await page.close();
+    } finally { await browser.close(); server.stop(true); }
+  }, {}, {}, 'js');
+}, 180_000);
+
+const MARKDOWN_ARIA_DISABLED_SOURCE = `routes nav
+  home "/" render=build activate=idle
+
+component Repro
+  state text = "Hello"
+  state off = false
+  state ad: option<bool> = none
+  action setAdTrue
+    ad = some(true)
+  action setAdFalse
+    ad = some(false)
+  action clearAd
+    ad = none
+  action toggleDisabled
+    off = !off
+  view
+    column
+      textarea value=text markup="markdown" aria-label="Notes" disabled=off aria-disabled=ad testId="md"
+      input type="checkbox" checked=true aria-checked=none aria-label="Optional checkbox" testId="cb-none"
+      input type="checkbox" checked=true aria-checked=false aria-label="Bool checkbox" testId="cb-bool"
+      button "AdTrue" press=setAdTrue testId="ad-true"
+      button "AdFalse" press=setAdFalse testId="ad-false"
+      button "AdClear" press=clearAd testId="ad-clear"
+      button "ToggleDis" press=toggleDisabled testId="toggle-dis"
+`;
+
+chromeTest('Markdown editor preserves authored aria-disabled and applies disabled override only while disabled, and a checkbox exposes its checked state whatever aria-checked says', async () => {
+  await renderedPages(MARKDOWN_ARIA_DISABLED_SOURCE, async (_, html, dist) => {
+    const pageHtml = html('');
+    const rootHtml = pageHtml.slice(pageHtml.indexOf('<div id="exact-root">'), pageHtml.indexOf('<script type="application/vnd.exact.checkpoint"'));
+    const tagOf = id => rootHtml.match(new RegExp(`<[^>]*data-testid="${id}"[^>]*>`))?.[0] ?? '';
+    expect(tagOf('md')).not.toContain('aria-disabled');
+    expect(tagOf('cb-none')).toContain('aria-checked="true"');
+    expect(tagOf('cb-bool')).toContain('aria-checked="true"');
+
+    const server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(req) {
+      return new Response(Bun.file(resolve(dist, new URL(req.url).pathname.slice(1) || 'index.html')));
+    } });
+    const browser = await suiteBrowser();
+    try {
+      const page = await browser.newPage();
+      await page.goto(server.url.href);
+      await page.waitForFunction(() => globalThis.exact?.ready === true && !!document.querySelector('[data-testid="md"]')?.exactMarkup, null, { timeout: 10000 });
+
+      const mdAttr = () => page.evaluate(() => document.querySelector('[data-testid="md"]')?.getAttribute('aria-disabled'));
+      expect(await page.evaluate(() => ({
+        none: document.querySelector('[data-testid="cb-none"]')?.getAttribute('aria-checked'),
+        bool: document.querySelector('[data-testid="cb-bool"]')?.getAttribute('aria-checked'),
+      }))).toEqual({ none: 'true', bool: 'true' });
+      const cdp = await page.context().newCDPSession(page);
+      try {
+        const ax = (await cdp.send('Accessibility.getFullAXTree')).nodes;
+        const checkedOf = name => ax.find(n => n.role?.value === 'checkbox' && n.name?.value === name)
+          ?.properties?.find(p => p.name === 'checked')?.value?.value;
+        expect([checkedOf('Optional checkbox'), checkedOf('Bool checkbox')]).toEqual(['true', 'true']);
+      } finally { await cdp.detach(); }
+
+      // Enabled editor with aria-disabled=none -> some(true) -> none.
+      expect(await mdAttr()).toBeNull();
+      await page.locator('[data-testid="ad-true"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="md"]')?.getAttribute('aria-disabled') === 'true');
+      expect(await mdAttr()).toBe('true');
+      await page.locator('[data-testid="ad-clear"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="md"]')?.hasAttribute('aria-disabled'));
+      expect(await mdAttr()).toBeNull();
+
+      // disabled=true overrides aria-disabled to "true", and disabled=false restores absent.
+      await page.locator('[data-testid="toggle-dis"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="md"]')?.hasAttribute('disabled'));
+      expect(await mdAttr()).toBe('true');
+      await page.locator('[data-testid="toggle-dis"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="md"]')?.hasAttribute('disabled'));
+      expect(await mdAttr()).toBeNull();
+
+      // disabled=true over aria-disabled=some(false) restores "false" on re-enable.
+      await page.locator('[data-testid="ad-false"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="md"]')?.getAttribute('aria-disabled') === 'false');
+      await page.locator('[data-testid="toggle-dis"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="md"]')?.hasAttribute('disabled'));
+      expect(await mdAttr()).toBe('true');
+      await page.locator('[data-testid="toggle-dis"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="md"]')?.hasAttribute('disabled'));
+      expect(await mdAttr()).toBe('false');
+
+      // Author sets aria-disabled=some(true) while disabled=true; re-enabling preserves "true".
+      await page.locator('[data-testid="ad-clear"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="md"]')?.hasAttribute('aria-disabled'));
+      await page.locator('[data-testid="toggle-dis"]').click();
+      await page.waitForFunction(() => document.querySelector('[data-testid="md"]')?.hasAttribute('disabled'));
+      await page.locator('[data-testid="ad-true"]').click();
+      await page.evaluate(() => new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r))));
+      await page.locator('[data-testid="toggle-dis"]').click();
+      await page.waitForFunction(() => !document.querySelector('[data-testid="md"]')?.hasAttribute('disabled'));
+      expect(await mdAttr()).toBe('true');
+      await page.close();
+    } finally { await browser.close(); server.stop(true); }
+  }, {}, {}, 'js');
 }, 180_000);

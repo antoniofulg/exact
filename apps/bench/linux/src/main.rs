@@ -12,10 +12,5 @@ fn embedded_data() -> ExactEmbeddedData {
 include!(concat!(env!("OUT_DIR"), "/logic.rs"));
 // The packages' Linux implementations the build composes (`exact_packages()`).
 include!(concat!(env!("OUT_DIR"), "/packages.rs"));
-fn main() {
-    let composed = exact_painted::Composed {
-        packages: exact_packages(),
-        ..Default::default()
-    };
-    std::process::exit(exact_linux::run_composed::<AppData>(PLAN, COMPAT, composed));
-}
+include!(concat!(env!("OUT_DIR"), "/hatches.rs"));
+include!(concat!(env!("OUT_DIR"), "/linux.rs"));

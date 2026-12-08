@@ -36,6 +36,16 @@ pub(super) struct State {
     delivering: bool,
 }
 impl<D: DataSource> Presenter<D> {
+    /// Run `f` with nothing observing layout: no transform geometry, resize, intersection or
+    /// geometry fact that its commits' layouts change is delivered. A refused `prefer` puts its
+    /// facts back so, each against the geometry that stood with it (`Runner::hold_measured`).
+    pub(crate) fn unobserved<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = std::mem::replace(&mut self.transform_geometry.busy, true);
+        let out = f(self);
+        self.transform_geometry.busy = was;
+        out
+    }
+
     fn transform_geometry(&self, binding: TransformDragBinding) -> Option<Geometry> {
         if !self.host.transform_path_ready(binding) {
             return None;
@@ -249,7 +259,9 @@ impl<D: DataSource> Presenter<D> {
                     continue;
                 }
                 let now = self.host.now();
+                self.use_live_scroll_layout(true);
                 let dispatched = self.host.dispatch_at(view, Event::Resize(rect), now);
+                self.use_live_scroll_layout(false);
                 let after = self.after_commit();
                 error = error.or(dispatched).or(after);
             }

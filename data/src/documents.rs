@@ -121,16 +121,16 @@ impl Drop for Temporary {
 }
 
 /// A path a host checked as spelled, free of links, with its folder (for a
-/// file, its parent) held open and its leaf seen through that folder as no
-/// link: what [`mint_checked`] enters without reading the file system
-/// again (a Flatpak sandbox's drop, LLP 1094.001 D8).
+/// file, its parent) held open and its leaf's size read through that folder
+/// on the worker thread: what [`mint_checked`] enters without reading the
+/// file system again (a Flatpak sandbox's drop, LLP 1094.001 D8).
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct Checked {
     real: PathBuf,
     folder: bool,
     directory: File,
-    size: Option<Size>,
+    size: Size,
 }
 
 #[cfg(target_os = "linux")]
@@ -139,10 +139,14 @@ impl Checked {
     /// when it now resolves elsewhere, when the folder opened for it is not
     /// the one at that path (`/proc/self/fd`), as a link put in place
     /// meanwhile would make it, or when its leaf, seen through that folder,
-    /// is a link.
+    /// is a link or non-regular entry whose size cannot be read.
     pub fn of(real: &Path) -> Option<Checked> {
         use std::os::fd::AsRawFd;
         if std::fs::canonicalize(real).ok()? != real {
+            return None;
+        }
+        let name = real.file_name()?.to_str()?;
+        if name.is_empty() || name == "." || name == ".." {
             return None;
         }
         let folder = std::fs::symlink_metadata(real).ok()?.is_dir();
@@ -153,9 +157,9 @@ impl Checked {
             return None;
         }
         let size = if folder {
-            Some(FOLDER)
+            FOLDER
         } else {
-            checked_file_size(&directory, real.file_name()?.to_str()?)?
+            size_at(&directory, name, true).ok()?
         };
         Some(Checked {
             real: real.to_path_buf(),
@@ -166,15 +170,9 @@ impl Checked {
     }
 
     /// Byte size and folder flag read on the worker thread when `real` was checked.
-    pub fn size(&self) -> Option<Size> {
+    pub fn size(&self) -> Size {
         self.size
     }
-}
-
-#[cfg(target_os = "linux")]
-fn checked_file_size(directory: &File, leaf: &str) -> Option<Option<Size>> {
-    let stat = crate::storage::fstatat_unix(directory, leaf).ok()?;
-    ((stat.st_mode & libc::S_IFMT) != libc::S_IFLNK).then(|| size_of_stat(&stat, true).ok())
 }
 
 /// The handle for a [`Checked`] path, as [`mint`] gives one for a path.
@@ -187,6 +185,54 @@ pub fn mint_checked(checked: Checked, owner: u64) -> Option<String> {
         owner,
         true,
     )
+}
+
+/// [`mint`] for a file or folder a drop or a paste hands over, with its
+/// size read through the folder held for it before any entry is made. The
+/// path is resolved as [`mint`] resolves a picker's choice, so a link the
+/// person dropped stands for its target. A path that is gone, or whose leaf
+/// seen through that folder is neither a file nor a folder (a socket, or a
+/// link put in place since it was resolved), is refused and leaves nothing
+/// in the table.
+pub fn mint_sized(real: &Path, owner: u64) -> std::io::Result<(String, Size)> {
+    let (real, folder, directory, size) = held_sized(real)?;
+    let doc = enter(&real, folder, directory, owner, true)
+        .ok_or_else(|| std::io::Error::other("no handle could be given"))?;
+    Ok((doc, size))
+}
+
+/// The size [`mint_sized`] reads for `real`, entering nothing: what a host
+/// checks before it keeps a dropped document (LLP 1069.010.000 D3).
+pub fn handed_size(real: &Path) -> std::io::Result<Size> {
+    held_sized(real).map(|(.., size)| size)
+}
+
+/// `real` resolved, whether it is a folder, the folder held for it and its
+/// size read through that folder ([`mint_sized`]).
+fn held_sized(real: &Path) -> std::io::Result<(PathBuf, bool, File, Size)> {
+    use std::io::{Error, ErrorKind};
+    let real = std::fs::canonicalize(real)?;
+    let folder = std::fs::metadata(&real)?.is_dir();
+    let name = real
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(ErrorKind::InvalidInput)?;
+    let opened = if folder {
+        real.as_path()
+    } else {
+        real.parent().ok_or(ErrorKind::InvalidInput)?
+    };
+    let directory =
+        retain(opened, folder).ok_or_else(|| Error::other("its folder could not be held"))?;
+    let size = if folder {
+        FOLDER
+    } else {
+        size_at(&directory, name, true).map_err(|e| match e.kind() {
+            ErrorKind::InvalidInput => Error::new(e.kind(), "it is not a file or folder"),
+            _ => e,
+        })?
+    };
+    Ok((real, folder, directory, size))
 }
 
 /// [`mint`], reusing an entry for the same path when `reuse` says so; a
@@ -642,6 +688,11 @@ mod win {
 #[cfg(windows)]
 use win::{open_traverse_dir, size_at};
 
+#[cfg(not(any(unix, windows)))]
+fn size_at(_: &File, _: &str, _: bool) -> std::io::Result<Size> {
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
 /// The folder a picker opens at for `path` (LLP 1173 D2, `startIn`): a
 /// chosen folder, or one beneath it, itself; a chosen file's, or a file
 /// beneath a chosen folder's, parent. `None` for a path `owner` does not
@@ -787,6 +838,49 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn a_sized_mint_enters_only_what_it_could_size() {
+        let root = crate::TempDir(
+            std::env::temp_dir().join(format!("exact-docs-sized-{}", std::process::id())),
+        );
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.md"), "abc").unwrap();
+        let socket = root.join("socket");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let refused = mint_sized(&socket, 7208).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(refused.to_string(), "it is not a file or folder");
+        assert_eq!(
+            handed_size(&socket).unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+        assert!(mint_sized(&root.join("gone.md"), 7208).is_err());
+        assert!(
+            table().entries.values().all(|e| e.owner != 7208),
+            "a refused path holds no folder"
+        );
+        let (doc, size) = mint_sized(&root.join("a.md"), 7208).unwrap();
+        assert!(doc.ends_with("/a.md"));
+        assert_eq!(
+            size,
+            Size {
+                bytes: 3,
+                folder: false,
+            }
+        );
+        assert_eq!(super::size(&doc, 7208).unwrap(), size);
+        assert_eq!(handed_size(&root.join("a.md")).unwrap(), size);
+        // A dropped link stands for its target, as `mint` resolves a picker's choice.
+        std::os::unix::fs::symlink(root.join("a.md"), root.join("alias.md")).unwrap();
+        let (aliased, aliased_size) = mint_sized(&root.join("alias.md"), 7208).unwrap();
+        assert_eq!((aliased.as_str(), aliased_size), (doc.as_str(), size));
+        let (folder, size) = mint_sized(&root, 7208).unwrap();
+        assert_eq!(size, FOLDER);
+        assert_eq!(super::size(&folder, 7208).unwrap(), FOLDER);
+        forget(7208);
+    }
+
+    #[test]
     #[cfg(target_os = "linux")]
     fn a_checked_path_is_minted_from_the_folder_its_check_held() {
         use std::os::unix::fs::symlink;
@@ -799,22 +893,23 @@ mod tests {
         std::fs::write(root.join("secret.md"), "secret").unwrap();
         let shared = std::fs::canonicalize(root.join("shared")).unwrap();
         symlink(&shared, root.join("link")).unwrap();
+        use std::os::unix::net::UnixListener;
         let checked_file = Checked::of(&shared.join("a.md")).unwrap();
         assert_eq!(
             checked_file.size(),
-            Some(Size {
+            Size {
                 bytes: 1,
                 folder: false,
-            })
+            }
         );
         assert!(mint_checked(checked_file, 7205).is_some());
         let checked_folder = Checked::of(&shared).expect("a folder");
         assert_eq!(
             checked_folder.size(),
-            Some(Size {
+            Size {
                 bytes: 0,
                 folder: true,
-            })
+            }
         );
         let through = std::fs::canonicalize(&root).unwrap().join("link/a.md");
         assert!(Checked::of(&through).is_none(), "a path through a link");
@@ -823,30 +918,25 @@ mod tests {
             Checked::of(&shared.join("b.md")).is_none(),
             "a leaf that is a link"
         );
-        // If a regular file becomes a directory between the initial stat and the
-        // retained-directory check, keep the non-link handle with unread size.
-        let replaced = shared.join("became-dir");
-        std::fs::create_dir(&replaced).unwrap();
-        let shared_dir = retain(&shared, true).unwrap();
-        assert_eq!(
-            checked_file_size(&shared_dir, "a.md"),
-            Some(Some(Size {
-                bytes: 1,
-                folder: false,
-            }))
+        let sock = shared.join("sock");
+        let _listener = UnixListener::bind(&sock).unwrap();
+        assert!(
+            Checked::of(&sock).is_none(),
+            "a non-regular entry is rejected on the worker before minting"
         );
-        assert_eq!(
-            checked_file_size(&shared_dir, "became-dir"),
-            Some(None),
-            "a file replaced by a directory keeps its handle with unread size"
-        );
-        assert_eq!(checked_file_size(&shared_dir, "b.md"), None);
-        assert_eq!(checked_file_size(&shared_dir, "missing"), None);
         // The folder moves, and another takes its path, between the check and the mint
         let checked = Checked::of(&shared.join("a.md")).unwrap();
         std::fs::rename(&shared, root.join("moved")).unwrap();
         std::fs::create_dir(&shared).unwrap();
         std::fs::write(shared.join("a.md"), "replacement").unwrap();
+        assert_eq!(
+            checked.size(),
+            Size {
+                bytes: 1,
+                folder: false,
+            },
+            "worker-checked size stays on the original file without re-statting"
+        );
         let doc = mint_checked(checked, 7205).unwrap();
         let Resolved::Real {
             directory, path, ..

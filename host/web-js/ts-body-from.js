@@ -58,7 +58,7 @@ export async function fromFile(input, init, redirect, started, origin = 'app', a
   const from = init.exactBodyFrom !== undefined, to = init.exactBodyTo !== undefined;
   const refusal = (from ? bodyFromRefusal(input, init) : null) ?? (to ? bodyToRefusal(input, init) : null);
   if (refusal) throw new TypeError(refusal);
-  const ms = init.exactTimeout, rest = ownWithout(init, ['exactBodyFrom', 'exactBodyTo', 'redirect', ...(to ? ['exactIndependentHttp'] : [])]);
+  const ms = init.exactTimeout, rawKeepalive = init.keepalive, rest = ownWithout(init, ['exactBodyFrom', 'exactBodyTo', 'redirect', 'keepalive', ...(to ? ['exactIndependentHttp'] : [])]);
   if (ms !== undefined && (!Number.isInteger(ms) || ms < 1 || ms > 3600000)) throw new TypeError('exactTimeout must be an integer number of milliseconds from 1 to 3600000');
   // The file work counts against the deadline and yields to the caller's
   // abort, as the exchange does: nothing is sent once either has ended it.
@@ -94,7 +94,7 @@ export async function fromFile(input, init, redirect, started, origin = 'app', a
     const spent = clock.now() - started;
     if (ms !== undefined && spent >= ms) throw new FetchError('Timeout', `the request timed out after ${ms} ms`);
     const left = ms === undefined ? undefined : Math.max(1, Math.ceil(ms - spent));
-    const sent = { ...rest, signal, ...(to ? { exactBodyTo: init.exactBodyTo } : {}), ...(from ? { body } : {}), ...(left === undefined ? {} : { exactTimeout: left }) }, expires = ms === undefined ? null : { at: started + ms, ms };
+    const sent = { ...rest, signal, ...(rawKeepalive !== undefined ? { keepalive: Boolean(rawKeepalive) } : {}), ...(to ? { exactBodyTo: init.exactBodyTo } : {}), ...(from ? { body } : {}), ...(left === undefined ? {} : { exactTimeout: left }) }, expires = ms === undefined ? null : { at: started + ms, ms };
     if (!to) return await fetchWith(tsGrantSet, input, sent, expires, redirect, undefined, origin, true, forced, wait, seq);
     // A 2xx body goes to the file, counted as it arrives, within the deadline;
     // any other reply is read as usual, at most 1 MiB, and the file is untouched.

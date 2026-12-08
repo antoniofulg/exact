@@ -170,13 +170,13 @@ component NavigationBars
               if e.name == "start" and place.locale == "fr-FR"
                 head title="Sections en français"
               if e.name == "detail"
-                button "Show history dialog" testId="open-history-dialog" command="show-modal" commandfor="history-dialog"
-                dialog id="history-dialog" navigationDetent="300 large"
+                button "Show history dialog" testId="open-history-dialog" command="show-modal" commandfor=`history-dialog-${e.id}`
+                dialog id=`history-dialog-${e.id}` navigationDetent="300 large"
                   ::backdrop
                     background-color="transparent"
                   column
                     head title="Dialog title"
-                    button "Close" testId="close-history-dialog" command="close" commandfor="history-dialog"
+                    button "Close" testId="close-history-dialog" command="close" commandfor=`history-dialog-${e.id}`
       for e in stack(nav).filter(x => x.name == "glass") key=e.id
         column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="medium large" testId="route-glass" position="absolute" inset=0
           header testId="header-glass" display="flex" align-items="center" padding="8px 16px"

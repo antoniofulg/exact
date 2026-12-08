@@ -286,7 +286,18 @@ fn a_line_ending_ends_a_link_destination() {
         // A closer across the line break stays shown: hidden, the break
         // would draw an empty line.
         assert_eq!(hidden(source, None), Vec::<String>::new(), "{source}");
+        assert!(!styled.links[0].hides, "{source}");
     }
+    // U+2028 and U+2029 end no destination in CommonMark, but a text layout
+    // breaks a line at each, so a closer that holds one stays shown too.
+    for separator in ['\u{2028}', '\u{2029}'] {
+        let source = format!("[a](b \"x{separator}y\") tail");
+        let styled = style(&source, None);
+        assert_eq!(styled.spans[0].href, "b", "{source:?}");
+        assert!(!styled.links[0].hides, "{source:?}");
+        assert_eq!(hidden(&source, None), Vec::<String>::new(), "{source:?}");
+    }
+    assert!(style("[a](b \"x y\") tail", None).links[0].hides);
 }
 
 #[test]

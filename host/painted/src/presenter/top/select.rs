@@ -1,13 +1,13 @@
 //! A select's menu as the top layer's (LLP 1069.001 D7, LLP 1115.001 D10,
 //! LLP 1115.004 D10.4). Where a shell presents the top layer (Android's
-//! windows, Windows' overlays), a select's options open as its menu, a
-//! popup of the platform's, as Material's exposed dropdown menu, Android's
-//! `Spinner` and WinUI's `ComboBox` open theirs: a row for each option, the
-//! chosen one checked, hung under the select and no narrower than it (a
-//! `ComboBox` opens its list over its box instead, which is not built).
-//! Choosing a row sets the select's value as a press on the
-//! painted menu's row does (`select.rs`), which is what desktop Linux,
-//! with no top layer, still shows.
+//! windows, the overlays of Windows and Linux), a select's options open as
+//! its menu, a popup of the platform's, as Material's exposed dropdown
+//! menu, Android's `Spinner` and WinUI's `ComboBox` open theirs: a row for
+//! each option, the chosen one checked, hung under the select and no
+//! narrower than it (a `ComboBox` opens its list over its box instead,
+//! which is not built). Choosing a row sets the select's value as a press
+//! on the painted menu's row does (`select.rs`), which is what a host with
+//! no top layer shows.
 //!
 //! The select keeps the focus while its menu is open, as a combobox keeps
 //! it with its listbox open; the surface's focused row is the combobox's
@@ -17,11 +17,17 @@ use super::*;
 use exact_kernel::ControlKind;
 
 /// How [`Presenter::open_surface`] is opening a top-layer surface.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SurfaceOpen {
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::presenter) enum SurfaceOpen {
+    /// By the target's `popover` state (`showPopover`, `popovertarget`).
     Popover,
+    /// `showModal`, `command="show-modal"`.
     Modal,
+    /// A `<select>` control's own option list.
     SelectList,
+    /// A status item's menu or submenu: the host's own window, whatever
+    /// its `popover` state (LLP 1133.025 D4).
+    Status,
 }
 
 impl<D: DataSource> Presenter<D> {
@@ -35,6 +41,15 @@ impl<D: DataSource> Presenter<D> {
     pub(in crate::presenter) fn select_surface(&self) -> Option<ViewId> {
         let open = self.top.open.as_ref()?;
         self.is_select(open.node).then_some(open.node)
+    }
+
+    /// Whether the open manual select is inert: a modal box is open that
+    /// does not hold it (HTML's blocked by a modal dialog).
+    pub(in crate::presenter) fn manual_surface_inert(&self) -> bool {
+        self.manual_surface()
+            && self
+                .select_surface()
+                .is_some_and(|id| !self.alert_allows(id))
     }
 
     /// Select `id`'s menu: an item for each option, the chosen one checked.
@@ -115,16 +130,42 @@ impl<D: DataSource> Presenter<D> {
 
     /// Close any prior shape surface and any unrelated non-manual popover
     /// before opening select `id`'s option list. Holders of `id` and manual
-    /// popovers stay open.
+    /// popovers stay open; a manual select's list waits aside
+    /// (`open_surface`).
     pub(in crate::presenter) fn close_unrelated_for_select(&mut self, id: ViewId, now_ms: f64) {
-        if self.top.open.is_some() {
-            self.close_shape_surface(now_ms, false);
+        let holder_hint = self
+            .alerts
+            .iter()
+            .rev()
+            .find(|a| {
+                self.open_holds_key(a.key, id)
+                    && self.alert_stack(a) == Some(exact_kernel::PopoverKind::Hint)
+            })
+            .map(|a| a.serial);
+        // The list stacks on the hint that holds the select, so that hint
+        // and its ancestors stay open when the surface they were shown from
+        // gives the shell's window up to the list. A hint written inside
+        // that surface goes with it.
+        if let Some(open) = self.top.open.as_ref().filter(|_| !self.manual_surface()) {
+            let inside = self.open_holds_key(open.key, id);
+            let keep = holder_hint.filter(|_| !inside).unwrap_or(0);
+            self.close_shape_surface_above(keep, now_ms, false);
         }
+        let keep_owner = holder_hint.and_then(|_| self.first_hint_owner());
         let unrelated: Vec<NodeKey> = self
             .alerts
             .iter()
             .rev()
-            .filter(|a| !a.modal && !self.manual_popover(a) && !self.open_holds_key(a.key, id))
+            .filter(|a| {
+                !a.modal
+                    && !self.manual_popover(a)
+                    && !self.open_holds_key(a.key, id)
+                    && !holder_hint.is_some_and(|s| {
+                        a.serial <= s
+                            && self.alert_stack(a) == Some(exact_kernel::PopoverKind::Hint)
+                    })
+                    && keep_owner != Some(a.key)
+            })
             .map(|a| a.key)
             .collect();
         for key in unrelated {
@@ -207,6 +248,7 @@ impl<D: DataSource> Presenter<D> {
             SurfaceOpen::SelectList,
             (Some(id), None),
             None,
+            None,
             now,
         ) {
             return;
@@ -285,7 +327,7 @@ impl<D: DataSource> Presenter<D> {
     pub(in crate::presenter) fn focus_select_row(&mut self, at: usize) {
         let row = (self.top.open.as_ref()).and_then(|o| o.layout.targets.get(at).map(|t| t.node));
         if let Some(row) = row {
-            self.surface_focus(row);
+            self.surface_focus(row, true);
         }
     }
 
@@ -310,12 +352,18 @@ impl<D: DataSource> Presenter<D> {
             .map_or(open.layout.size.1, |clip| clip.3);
         let row = targets.first().map_or(shows, |t| t.rect.3).max(1.0);
         let page = ((shows / row).floor().max(2.0) as usize) - 1;
+        let manual = !open.select_list && self.manual_surface();
         let to = match name {
             "Tab" => {
-                self.close_surface(now_ms);
+                if !manual {
+                    self.close_surface(now_ms);
+                }
                 return Some(false);
             }
             "Enter" | " " if open.focused.is_none() => {
+                if manual {
+                    return Some(false);
+                }
                 self.close_surface(now_ms);
                 return Some(true);
             }

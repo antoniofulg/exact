@@ -80,9 +80,9 @@ test "a refused add keeps its text and says why; the next one clears it"
 `pending` guards against a second Enter replacing the first request. A request
 failure runs no `then`. Check the [route](navigation-stack.md) before closing a form.
 
-On native hosts and wasm web, share a handler for replies of one type. It takes
-the last reply admitted before it runs, even if the slot changed. With `queue`,
-each reply runs it in send order. Web JS uses the parameterless form above.
+Share a handler for replies of one type. It takes the last reply admitted before
+it runs, even if the slot changed. With `queue`, each reply runs it in send
+order.
 
 ```text
   mutation added as shape Reply refreshes tags then finish

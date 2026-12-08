@@ -12,7 +12,7 @@ pub struct Scene<'a> {
     /// A node's presentation values.
     pub presented: &'a dyn Fn(ViewId) -> Presented,
     /// Nodes whose played or held scale differs from identity.
-    pub scaled_presented: &'a std::collections::BTreeSet<ViewId>,
+    pub transformed_presented: &'a std::collections::BTreeSet<ViewId>,
     /// A path's `d` while a transition moves it (LLP 1055.000 D15).
     pub paths: &'a dyn Fn(ViewId) -> Option<exact_motion::PathValue>,
     /// A `filter` while a transition moves it (LLP 1003.002 D8).

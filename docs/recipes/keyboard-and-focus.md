@@ -65,8 +65,8 @@ test "Return adds and keeps typing; Done puts the keyboard away"
 
 - **Return** calls `submit`; `enterkeyhint` labels the key. iOS dismisses the keyboard;
   `next` moves to the next field. Call `focus("draft")` in its submit action to keep typing.
-- **`blur()`** puts the keyboard away from an action, `blur("draft")` from that field only;
-  **`focus("id")`** moves it to a field by its `id` (a sheet's first field: `autofocus=true`).
+- **`blur()`** puts the keyboard away, `blur("draft")` from that field only; **`focus("id")`**
+  moves it to that field, without scrolling if `preventScroll=true` (sheets: `autofocus=true`).
 - **iOS Back:** The keyboard travels with its screen; `blur()` dismisses it. A returning editor can claim focus; custom animator setup may withdraw an early claim.
 - **`focus=` and `blur=`** say when a field is being edited: here the bar shows Done meanwhile.
 - **Search** lives in the bar: `contract vocab search`. Native iOS Back commits its edit and blur before removing the route.

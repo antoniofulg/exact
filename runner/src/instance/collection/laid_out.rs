@@ -7,33 +7,49 @@ use exact_kernel::{Frame, Kernel};
 
 impl Tree {
     /// Each mounted list's rows that the last layout settled, measured
-    /// ([`Collection::measure_laid_out`]); whether any snapshot changed.
-    pub(crate) fn measure_laid_out(&mut self, kernel: &Kernel) -> Result<bool, InstanceError> {
+    /// ([`Collection::measure_laid_out`]); whether any snapshot or slack spacer changed.
+    pub(crate) fn measure_laid_out(
+        &mut self,
+        u: &mut Update<'_>,
+        kernel: &Kernel,
+    ) -> Result<bool, InstanceError> {
         if !self.has_collections {
             return Ok(false);
         }
-        let mut changed = false;
-        let mut stack: Vec<_> = self.children.iter_mut().collect();
-        while let Some(child) = stack.pop() {
-            match child {
-                Child::Node(node) => {
-                    if let Some(collection) = super::state::list_mut(&mut node.rare) {
-                        changed |= collection.operate(|c| c.measure_laid_out(kernel))?;
-                        collection.add_children_mut(&mut stack);
-                    }
-                    if node.contains_collections {
-                        stack.extend(node.children.iter_mut());
-                    }
-                }
-                Child::Region(region) if region.contains_collections => match &mut region.active {
-                    Active::Arm { roots, .. } => stack.extend(roots.iter_mut()),
-                    Active::Rows { rows } => {
-                        for row in rows {
-                            stack.extend(row.roots.iter_mut());
+        // Lists nest one level deep. A list whose rows hold lists goes last, and only when theirs moved no slack
+        // spacer: a moved spacer moves the row that holds it, which is measured once laid out again
+        let (mut changed, mut holds_lists) = (false, false);
+        for holding in [false, true] {
+            if holding && (!holds_lists || !u.ops.is_empty()) {
+                break;
+            }
+            let mut stack: Vec<_> = self.children.iter_mut().collect();
+            while let Some(child) = stack.pop() {
+                match child {
+                    Child::Node(node) => {
+                        if let Some(collection) = super::state::list_mut(&mut node.rare) {
+                            holds_lists |= collection.inner.is_some();
+                            if collection.inner.is_some() == holding {
+                                changed |= collection.operate(|c| c.measure_laid_out(u, kernel))?;
+                            }
+                            collection.add_children_mut(&mut stack);
+                        }
+                        if node.contains_collections {
+                            stack.extend(node.children.iter_mut());
                         }
                     }
-                },
-                Child::Region(_) => {}
+                    Child::Region(region) if region.contains_collections => {
+                        match &mut region.active {
+                            Active::Arm { roots, .. } => stack.extend(roots.iter_mut()),
+                            Active::Rows { rows } => {
+                                for row in rows {
+                                    stack.extend(row.roots.iter_mut());
+                                }
+                            }
+                        }
+                    }
+                    Child::Region(_) => {}
+                }
             }
         }
         Ok(changed)
@@ -48,11 +64,18 @@ impl Collection {
     /// extent. A row counts only where layout settled it (no estimated text,
     /// no size a host has yet to report) at the cross size the host last
     /// reported, or at any before a first report. It builds and retires no
-    /// row and fires no edge: the rows' sizes move no spacer, which counts
-    /// only rows not mounted, so the layout already shows what it measures.
+    /// row, fires no edge and moves no unmounted-row spacer. The leading
+    /// underflow slack spacer of an `align-content: end` list
+    /// (`exact-list-slack`) counts mounted rows, so it is synced here, to the
+    /// smaller of the last report's port and the port the list now has; the
+    /// caller lays out again when it moved.
     /// A lead or trail item is still measured by reports. Whether the
-    /// snapshot changed (`live` is the snapshot's too).
-    pub(super) fn measure_laid_out(&mut self, kernel: &Kernel) -> Result<bool, InstanceError> {
+    /// snapshot or slack spacer changed (`live` is the snapshot's too).
+    pub(super) fn measure_laid_out(
+        &mut self,
+        u: &mut Update<'_>,
+        kernel: &Kernel,
+    ) -> Result<bool, InstanceError> {
         // Skip a reorder's preview, a group's incoming gap and a drag's hidden row: they move rows reports measure
         if self.preview.is_some() || self.incoming.is_some() || self.hidden.is_some() {
             return Ok(false);
@@ -151,7 +174,14 @@ impl Collection {
         // no other. Owing a correction, neither: the host's report after it lands does both
         self.settle_start();
         self.note_settled();
-        if self.snapshot() == previous {
+        // The slack fills the last report's port, or the smaller one the list's box has shrunk to since. A box that
+        // grew may stand only by its slack's excess, which filling it would keep; a host reports a port it grew to
+        let laid = kernel
+            .node(self.view)
+            .and_then(|n| kernel.laid_out_node(n.key));
+        let grown = (self.port_box.zip(laid)).map_or(0.0, |(at, n)| f64::from(n.frame.height - at));
+        let slack_moved = self.sync_slack_spacer(u, grown.min(0.0), true)?;
+        if !slack_moved && self.snapshot() == previous {
             return Ok(false);
         }
         self.bump_revision()?;

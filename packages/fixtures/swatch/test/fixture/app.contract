@@ -53,10 +53,10 @@ component Fixture
               button id="close" press=back aria-label="Back" testId="close"
                 text "Back"
               text "Screen" role="heading" aria-level=2
-            button commandfor="sheet" command="show-modal" testId="open-sheet"
+            button commandfor=`sheet-${e.id}` command="show-modal" testId="open-sheet"
               text "Sheet"
             swatch-box tint=tint message=tapped flex=1 testId="screen-box"
-            dialog id="sheet" aria-label="Sheet"
+            dialog id=`sheet-${e.id}` aria-label="Sheet"
               swatch-box tint=tint message=tapped width=160 height=90 testId="sheet-box"
-              button commandfor="sheet" command="close" testId="close-sheet"
+              button commandfor=`sheet-${e.id}` command="close" testId="close-sheet"
                 text "Done"

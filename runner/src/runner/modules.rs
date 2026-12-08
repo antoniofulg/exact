@@ -80,7 +80,7 @@ mod views;
 use super::event::absent_is_none;
 use admit::Route;
 pub use declared::AppState;
-pub(super) use declared::{CHOSEN, HYDRATED};
+pub(super) use declared::{Numbers, CHOSEN, HYDRATED};
 pub(super) use disclosed::STATED;
 pub(super) use events::EMITTED;
 pub(super) use services::CLAIMED;
@@ -532,33 +532,6 @@ impl<D: DataSource> Runner<D> {
             self.release(token, json!({ "error": "TIMEOUT" }));
             self.native_slot().changed("");
         }
-    }
-
-    /// The reply to a held module request, as `fulfill` parses it.
-    fn module_parse_linked(
-        &mut self,
-        target: Target,
-        ty: TypesId,
-        source: &str,
-        outcome: Outcome,
-    ) -> Result<Answer, DataError> {
-        let row = self.module_row(source);
-        let key = self.key(&row);
-        let Outcome::Response(Response { body, .. }) = outcome else {
-            return Err(DataError::Unavailable(format!("{key}: no answer")));
-        };
-        let json = bound::parse_json(&body, self.exact_capture_numbers(&row, true))
-            .map_err(|e| DataError::Unavailable(format!("{key}: {e}")))?;
-        let json = self.overlaid(&row, json);
-        let json = self.presence_status(&row, json);
-        self.note_poll_answer(&row, target, &json);
-        if let (Target::Resource(i), None) = (target, error_code(&json)) {
-            let cause = self.cause_for(target);
-            self.extensions.samples.asking = Some((samples::Reader::Resource(i), cause));
-            self.sampled_answered(&row, &json);
-            self.extensions.samples.asking = None;
-        }
-        self.answer_json(ty, &key, &json).map(Answer::Now)
     }
 
     fn module_row(&self, source: &str) -> ModulesRow {
@@ -1135,6 +1108,9 @@ impl<D: DataSource> Runner<D> {
         if row.send != send {
             return Some(super::module_seam::unsupported_call());
         }
+        if let Some(refusal) = self.registration_withdrawn(&row, native) {
+            return Some(now(refusal));
+        }
         let (exact, mut args) = self.exact_args(&row, body, &v);
         self.clamp_bounds(&row, &mut args);
         self.resolve_of(&row, &mut args);
@@ -1200,6 +1176,9 @@ impl<D: DataSource> Runner<D> {
                         (Some(decl), samples::Reader::Data(id)) => {
                             this.cursored(work, id, decl["cursor"].as_str().unwrap_or("sequence"))
                         }
+                        // Handed over in the order the runner decided it,
+                        // before any release after it (LLP 1133.002 D14).
+                        _ if this.registers(&row) => Pending::run_now(work),
                         _ => work,
                     })
                 }

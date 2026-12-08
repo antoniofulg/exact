@@ -90,6 +90,32 @@ fn events_keep_postorder_and_incoming_facts_while_reverse_keeps_arm_order() {
             .collect::<Vec<_>>(),
         [8, 3, 4, 7, 5]
     );
+    let regions: Vec<_> = view
+        .structure()
+        .events_regions_with(0u8, |node, &arm| {
+            if node.is_choice() {
+                [Some(1), Some(2)]
+            } else {
+                [Some(arm), None]
+            }
+        })
+        .map(|(node, arm, entering)| (node.span().line, arm, entering))
+        .collect();
+    assert_eq!(
+        regions,
+        [
+            (3, 0, true),
+            (4, 0, true),
+            (5, 1, true),
+            (5, 1, false),
+            (7, 2, true),
+            (7, 2, false),
+            (4, 0, false),
+            (3, 0, false),
+            (8, 0, true),
+            (8, 0, false),
+        ]
+    );
 }
 
 #[test]

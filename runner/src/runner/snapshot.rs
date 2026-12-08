@@ -46,6 +46,7 @@ impl<D: DataSource> Runner<D> {
             .activate()
             .map_err(|e| format!("refresh activation: {e:?}"))?;
         let mut store = Store::new_linked(self.data.grants(), snapshot, self.links.grants);
+        store.set_web_callback(self.delivery.web_callback.clone());
         if Instant::now() >= deadline {
             return Err("widget refresh timed out".into());
         }

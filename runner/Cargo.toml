@@ -27,6 +27,11 @@ exact-route = { path = "../route" }
 sha2 = "0.10"
 serde_json = { version = "1.0", features = ["raw_value"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Pinned together so NFD decomposition and General_Category Mn share one Unicode version.
+icu_normalizer = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
+icu_properties = { version = "=2.3.0", default-features = false, features = ["compiled_data"] }
+
 [dev-dependencies]
 # Compiles every app's Contract source for the incremental-equals-full test.
 contract = { path = "../contract/cli" }

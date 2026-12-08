@@ -236,3 +236,40 @@ export async function buildHostGlue(root, { production = false, packageViews = f
     rmSync(stage, { recursive: true, force: true });
   }
 }
+
+/** Specialize the staged runtime's URL boundaries for a non-root `siteBase` (`/sub/`). */
+export function applySiteBase(gen, here, siteBase, runtime) {
+  writeFileSync(resolve(gen, 'site.js'), readFileSync(resolve(here, 'site.js'), 'utf8').replace('__EXACT_SITE_BASE__', JSON.stringify(siteBase)));
+  runtime.push('site.js');
+  const edits = [
+    ['rt.js', "export { animationClocks, launchVisits } from './navigation.js';", `export { animationClocks } from './navigation.js';
+import { launchVisits as browserVisits } from './navigation.js';
+import { appLocation } from './site.js'; export const launchVisits = () => browserVisits().map(appLocation);`],
+    ['rt.js', 'export const launchLocation = pageLocation;', 'export const launchLocation = () => appLocation(pageLocation());'],
+    ['router.js', 'import { canonical, fragmentOf,', 'import { fragmentOf,'],
+    ['document.js', 'import { canonical } from "./route-pattern.js";', 'import { appLocation, siteCanonical as canonical } from "./site.js";'],
+    ['router.js', 'export { canonical };', `import { canonical, appLocation, siteLocation } from './site.js';
+export { canonical };`],
+    ['router.js', 'let at = browserLocation();', 'let at = appLocation(browserLocation());'],
+    ['router.js', 'index = matchPattern(Routes, url, (name, value) => { params[Names.indexOf(name)] = value; });', 'index = url.startsWith("/") ? matchPattern(Routes, url, (name, value) => { params[Names.indexOf(name)] = value; }) : -1;'],
+    ['document.js', 'projectRoots(history, dispatchNavigation, say, After, hostBack, hostGo, routeMatches, canonical);',
+      'projectRoots(history, (location, traversal) => dispatchNavigation(appLocation(location), traversal), say, After, hostBack, hostGo && ((location, traversal) => hostGo(appLocation(location), traversal)), routeMatches && (href => routeMatches(appLocation(href))), canonical);'],
+    ['router.js', 'url: top[5] ? `${top[2]}#${top[5]}` : top[2]', 'url: siteLocation(top[5] ? `${top[2]}#${top[5]}` : top[2])'],
+    ['router.js', '[e[0], e[2]]', '[e[0], siteLocation(e[2])]'],
+    ['router.js', 'e && [e[0], e[5] ? `${e[2]}#${e[5]}` : e[2]]', 'e && [e[0], siteLocation(e[5] ? `${e[2]}#${e[5]}` : e[2])]'],
+    ['router.js', 'const url = t && canonical(t.url)', 'const url = t && canonical(appLocation(t.url))'],
+    ['router.js', '[...t.beneath.slice(held), [t.visit, url]]', '[...t.beneath.slice(held).map(([id, u]) => [id, u == null ? u : appLocation(u)]), [t.visit, url]]'],
+    ['router.js', 'map(d => [d.url, d.tab])', 'map(d => [siteLocation(d.url), d.tab])'],
+    ['router.js', 'linkDestination(a, shown[2])', 'linkDestination(a, siteLocation(shown[2]))'],
+    ['router.js', 'm = matchRoute(canonical(to))', 'm = matchRoute(canonical(appLocation(to)))'],
+    ['router.js', 'canonical(to) === shown?.[2]', 'canonical(appLocation(to)) === shown?.[2]'],
+    ['router.js', 'const target = to + url.hash;', 'const target = appLocation(to + url.hash);'],
+    ['elements.js', readFileSync(resolve(here, 'elements.js'), 'utf8').match(/let Release;[\s\S]*? : v;/)[0], `export { siteAsset as releaseAsset } from './site.js';`],
+    ['document.js', 'const MOUNTED = null;', `import { siteHref as MOUNTED } from './site.js';`],
+  ];
+  for (const [file, from, to] of edits) {
+    const path = resolve(gen, file), source = readFileSync(path, 'utf8');
+    if (!source.includes(from)) throw new Error(`${file} has no URL boundary to mount: ${from}`);
+    writeFileSync(path, source.replace(from, to));
+  }
+}

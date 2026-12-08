@@ -21,7 +21,6 @@ mod recipes;
 mod records;
 mod scroll;
 mod window;
-
 use concepts::Concept;
 use contract::functions::{self, Function};
 use contract_lower::tags::{self, AttrTarget, Tag};
@@ -203,6 +202,9 @@ const CONTROL_RECORDS: &[(&str, &str, &str)] = &[
     ("InputEvent", "selectionchange", "`selectionchange=act` on a text field or textarea hands its action the `InputEvent` as an optional last parameter"),
     ("MarkdownSelection", "select", "`select=act` on the Markdown editor calls `action act(selection: MarkdownSelection)`; its `atom` is the selected atom's source"),
     ("FrameNavigation", "navigate", "`navigate=act` on an `iframe` calls `action act`, or `action act(event: FrameNavigation)` for its `FrameNavigation` (LLP 1020.002 D2)"),
+    ("Picked", "change", "`change=act` on `input type=\"file\"` calls `action act(files: Picked[])` (LLP 1069.002)"),
+    ("Picked", "drop", "`drop=act` hands `DragEvent.files` as `Picked[]`: `path` is a `doc:` handle, `name` is its last segment, `size` is the bytes (0 and `type` `\"\"` for a folder), and `width`, `height` and `duration` are `none` (LLP 1094.001 D1)"),
+    ("Picked", "paste", "`paste=act` hands `ClipboardEvent.files` as `Picked[]`: `path` is a `doc:` handle and `width`, `height` and `duration` are `none` (LLP 1069.010)"),
 ];
 
 fn event(name: &str) -> Option<Event> {
@@ -855,6 +857,7 @@ const NOTIFICATIONS: &str = "a name of the standard module `@exact/notifications
 /// A host command: an action statement, never a value.
 fn command_text(name: &str) -> String {
     let what = match name {
+        "preventDefault" => "; `preventDefault()` cancels the default action of the event that ran this action (a key, a wheel scroll, `beforeinput`, `pointerdown` focus/selection, `contextmenu`'s browser menu, `beforeunload`, clipboard, or a `dialog`'s `cancel`). On a `dialog`'s `cancel` (web JS target; other hosts are stated as each is built), a synchronous call keeps the dialog open while the browser's `cancel` event is cancelable: HTML's close-watcher rule makes Escape cancelable once per user activation, so a second Escape with no click or key between still closes the dialog, whereas a backdrop press under `closedby=\"any\"` is always cancelable. `close(id)` and `command=\"close\"` fire no `cancel`; `close` still fires whenever the dialog closes, so reset there what `cancel` set (LLP 1021 §4)",
         "requestMIDIAccess" | "sendMIDI" => "; `sendMIDI` to an output that is not connected drops the message; to `\"\"`, no output, it reaches no device and `exactMIDI().sent` lists it, with no access needed (`contract vocab exactMIDI`); MIDI answers only under the grant `device.midi purpose.midi` (a line of app.ts's `export const grants`), whose second word is a strings key: `\"purpose.midi\": \"…\"` in strings/en.json, the text the person is shown when asked (apps/metronome)",
         "setRangeText" =>"; `setRangeText(id, text[, start, end[, selectionMode]])`: web/macOS/iOS/Linux plain text field replacement, and on web/macOS/iOS the Markdown editor's, over its source; UTF-16 offsets, selectionMode preserve (default), select, start or end; one input (InputEvent.inputType insertReplacementText); no undo step on a plain field, one undo step each on the Markdown editor (LLP 1045 D1). Markdown on Linux, Windows, Android and terminal are not supported yet (LLP 1069.001)",
         "startTrace_EXPERIMENTAL" | "stopTrace_EXPERIMENTAL" => "; experimental: `startTrace_EXPERIMENTAL()` records each display-link callback from now, in any build; `stopTrace_EXPERIMENTAL()` ends the recording and puts its trace on the clipboard as JSON: on iOS each drag and glide of an element's scroller, a route's page or the document with an estimate of its hitch time ratio, and each late frame with what the main thread did in it; `stopTrace_EXPERIMENTAL(maxBytes)` copies it cut to that many bytes, the frames late the longest first, for a conversation that limits a message (a budget too small for its totals copies a note naming the size that fits them). Apple hosts (tvOS, with no clipboard, only saves the file); the web and Linux refuse it in the journal",
@@ -864,7 +867,7 @@ fn command_text(name: &str) -> String {
         "exitFullscreen" => "; `exitFullscreen()` leaves the session's full-screen window on Windows and macOS, or the document's full screen on the web. Windows restores the window's previous frame and state. Read the confirmed mode from `exactViewport().displayMode` (LLP 1069.010, LLP 1039 D7)",
         "setLocale" => "; `setLocale(\"de\")` makes the app's `t(…)` texts read the strings table that tag resolves to (the same lookup as the host's locale: `de-AT`, then `de`, then the base), with `lang`, `exactPage().lang` and `exactTime().resolvedLocale`; `dir` and `exactPage().dir` follow that table's script direction except where the host fixes its process direction at launch (such as macOS); `exactTime().locale` and `formatLocale` stay the device's. The choice is kept across launches and read before the first frame; `setLocale(\"\")` forgets it and follows the host's locale again. An app with strings tables only",
         "setRootFontSize" => "; `setRootFontSize(px)` sets CSS's `:root { font-size }`, the size every `rem` follows (px above 0), over the host's own; `setRootFontSize(\"125%\")` sets a percentage of the host's size that keeps following it (Dynamic Type, the browser's setting); `setRootFontSize(\"medium\")` hands it back (LLP 1069.000 D3, LLP 1121 D6)",
-        "scrollBy" => "; `scrollBy(x, y)` scrolls the document viewport (`Window.scrollBy`) and `scrollBy(id, x, y)` scrolls a named container (`Element.scrollBy`), in CSS pixels, clamped to its travel (zero travel moves zero). Web JS and painted hosts (Linux, Android, Windows) run both. Terminal (no page scroller) and watchOS refuse `scrollBy(x, y)` at compile time (`lower-scroll-by-host`); iOS, macOS, tvOS and watchOS refuse it in `exact-bake` and at boot; terminal and the wasm web host refuse it at boot (the wasm web build accepts it). In a dev loop a save that adds `scrollBy(x, y)` reaches an Apple or wasm client, which refuses the plan by name at boot. `scrollBy(x, y)` neither follows nor releases a `scroll document` with `scrollFollowEnd` (LLP 1010 §6.5, LLP 1101.004 R3). Terminal runs `scrollBy(id, x, y)`",
+        "scrollBy" => "; `scrollBy(x, y)` scrolls the document viewport (`Window.scrollBy`) and `scrollBy(id, x, y)` scrolls a named container (`Element.scrollBy`), in CSS pixels, clamped to its travel (zero travel moves zero). Both web targets (JS and wasm) and painted hosts (Linux, Android, Windows) run both. Terminal (no page scroller) and watchOS refuse `scrollBy(x, y)` at compile time (`lower-scroll-by-host`). iOS, macOS, tvOS and watchOS refuse it in `exact-bake` and at boot. The terminal also refuses it at boot. In a dev loop a save that adds `scrollBy(x, y)` reaches an Apple client, which refuses the plan by name at boot. `scrollBy(x, y)` neither follows nor releases a `scroll document` with `scrollFollowEnd` (LLP 1010 §6.5, LLP 1101.004 R3). Terminal runs `scrollBy(id, x, y)`",
         _ => frames::command(name).or_else(|| window::command(name)).unwrap_or(""),
     };
     format!("host command, an action statement (docs/contract-grammar.md#host-commands){what}")
@@ -901,7 +904,7 @@ fn prop_type(p: PropId) -> String {
     if p == PropId::Decorations {
         return "TextDecorations(value, spans): the text the spans were computed for, and TextDecorationSpan(name, start, end) in UTF-16 offsets".into();
     }
-    format!("{:?}", tags::prop_ty(p)).to_lowercase()
+    vocab::prop_type_name(p).into()
 }
 
 /// What a long press (a right click) opens: the menu `contextPopover` names.
@@ -917,7 +920,7 @@ const LINE_HEIGHT: &str = "on iOS a text style's line height is the pitch UIKit 
 
 const SCALE: &str = "one or two factors, x then y, as CSS scale: `scale=\"1 0.5\"` keeps width and halves height; one value applies to both axes. Numbers and percentages work on rows and in keyframes, transitions and springs. `none` is `1 1`.";
 
-const TRANSLATE: &str = "one or two lengths, x then y, and an optional z in px, as CSS's `translate`: each of x and y px, a percentage of the box's own border box, or a `calc()` of the two (`translate=\"calc(50% - 12px) 0\"`); transitions and keyframes interpolate the px and the percentage separately, as CSS does a `calc()`. A `rem`, viewport or `env()` length is refused";
+const TRANSLATE: &str = "one or two lengths, x then y, and an optional z length, as CSS's `translate`: each of x and y is px (unitless zero allowed), `rem`, a percentage of the box's own border box, or a `calc()` of them (`translate=\"calc(50% - 12px) 0\"`, `translate=\"calc(1rem - 4px) 0px\"`), and z is px, `rem`, or a `calc()` of them; `rem` resolves against the root font size and updates when it changes, and transitions interpolate the length and the percentage separately, as CSS does a `calc()`. Viewport, `em` and `env()` lengths are refused (and `@keyframes` takes px and percentages only)";
 /// Charlie, 2026-11-10 (issues/20261021-scroll-drag-events-and-hit-slop.md).
 const HIT_SLOP: &str = "not CSS: how far past its box a pointer still reaches the node, one to four nonnegative lengths as `padding` takes them (React Native's `hitSlop`): `-exact-hit-slop=\"8px\"` on a 28px icon button takes a tap 8px outside it. Layout, paint and accessibility never see it, and `tap <target>` still aims at the box's middle. Where boxes overlap the front one takes the pointer, slop and all; an `overflow` other than `visible` on the node or an ancestor clips it. On the web a positioned pseudo-element is the slop: it reaches from the padding edge, so a border's width comes off it, and a node that says no `position` becomes `position: relative`. An `image`, `input` or other replaced element refuses it (`lower-hit-slop`): give the slop to the box or button that holds it";
 /// LLP 1057.001.000 D1–D4.
@@ -1049,7 +1052,7 @@ fn attr_json(name: &str, a: &AttrTarget) -> Value {
             doc["prop"] = p.name().into();
             doc["type"] = prop_type(*p).into();
             if let Some(accepts) = vocab::accepts(*p) {
-                doc["accepts"] = accepts.into();
+                doc["accepts"] = accepts.into_owned().into();
             }
         }
         AttrTarget::Handler(event) => {

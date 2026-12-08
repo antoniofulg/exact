@@ -29,7 +29,7 @@ import {
   simulatorAppContainer,
   simulatorScreenshot,
 } from '../host/apple/devices.mjs';
-import { appleExecutableName, resolveApp } from './app.mjs';
+import { appleExecutableName, resolveApp, scopeAppTarget } from './app.mjs';
 export const simulatorOrientation = name => simulatorTurns.some(turn => turn.scene === name);
 const appContainers = new Map();
 const containerKey = (udid, id) => JSON.stringify([udid, id]);
@@ -48,22 +48,26 @@ export async function openIOS({
   hostFixture = false,
   touch = 'agent',
   ax = false,
+  bin,
   onProcess,
 }) {
-  const a = resolveApp(app);
+  const childEnv = { ...process.env, ...extra };
+  const a = scopeAppTarget(resolveApp(app), childEnv);
   // What the simulator gives the app (openIOSOwned); a marked setting there is the launch's (LLP 1153.002 D2).
   const launched = simulatorLaunch(extra);
   const built = nativeBuild('ios', a, {
       sample: hostFixture,
-      checked: process.env.EXACT_BUILD_CHECKED,
+      checked: childEnv.EXACT_BUILD_CHECKED,
       launch: launched,
+      env: childEnv,
+      built: bin,
     }),
     bundle = built.built;
   if (!built.missing) refuseBackendOrigin(built, a);
   const id = hostFixture ? `${a.id}.host` : a.id;
   // An app's exact.mjs builds first instead, or bakes a plan-only edit to run on this build (agent-build.mjs,
   // LLP 1116.003).
-  const override = plan || Object.hasOwn(extra, 'EXACT_PLAN') || hostFixture ? null : planOverride('ios', a, built);
+  const override = plan || Object.hasOwn(extra, 'EXACT_PLAN') || hostFixture ? null : planOverride('ios', a, built, undefined, childEnv);
   if (override) plan = override.plan;
   else refuseBuild('ios', built, a, { sample: hostFixture });
   const dev = simulator(undefined, { app: id, dir: a.dir, cached: true, hint: '--sim <udid|name> (or EXACT_SIM)' });
@@ -419,7 +423,7 @@ async function openIOSOwned({ a, bundle, id, dev, plan, size, extra, session, ho
                 : ['drop', 'dragenter', 'dragleave'].includes(kind)
                   ? await ask({ op: 'tap', id, [kind]: opts[kind], text: opts.text, url: opts.url, ...(opts.items ? { items: opts.items } : {}), ...(opts.at ? { at: opts.at } : {}) })
                   : kind === 'hover'
-                      ? await ask({ op: 'tap', id, hover: true })
+                      ? await ask({ op: 'tap', id, hover: true, ...(opts.at !== undefined ? { at: opts.at } : {}) })
                       : kind === 'press'
                         ? await ask({
                             op: 'tap',

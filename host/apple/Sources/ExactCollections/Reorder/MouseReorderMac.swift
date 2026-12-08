@@ -129,18 +129,17 @@ extension ReorderHold {
     func portFacts() -> (top: Double, inside: Bool, offset: Double, height: Double)? {
         guard let presenter, let scroll = presenter.views[state.list]?.scroll,
               let top = presenter.collections.mainOffset(state.list) else { return nil }
-        let clip = scroll.contentView, port = clip.bounds
+        let clip = scroll.contentView, port = scroll.visibleScrollport
         let p = clip.convert(point, from: nil)
         let offset = clip.isFlipped ? p.y - port.minY : port.maxY - p.y
         return (top, port.contains(p), Double(offset), Double(port.height))
     }
     /// Move the List's offset within its document; the clip view reports it.
     func scrollList(by delta: Double) -> Bool {
-        guard let scroll = presenter?.views[state.list]?.scroll, let document = scroll.documentView,
+        guard let scroll = presenter?.views[state.list]?.scroll, scroll.documentView != nil,
               delta.isFinite else { return false }
-        let clip = scroll.contentView
-        let maximum = max(0, document.frame.height - clip.bounds.height)
-        let y = min(maximum, max(0, clip.bounds.minY + CGFloat(clip.isFlipped ? delta : -delta)))
+        let clip = scroll.contentView, r = scroll.scrollRange
+        let y = min(r.maxY, max(r.minY, clip.bounds.minY + CGFloat(clip.isFlipped ? delta : -delta)))
         guard y != clip.bounds.minY else { return false }
         clip.scroll(to: NSPoint(x: clip.bounds.minX, y: y))
         scroll.reflectScrolledClipView(clip)

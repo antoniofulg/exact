@@ -45,7 +45,7 @@ pub(super) fn single_tab(tablist: Visit<'_>, out: &mut Vec<LowerError>) {
                 doubt = true;
             } else if literal(attrs, "role") == Some("tab") {
                 tabs += 1;
-                controls |= has(attrs, "aria-controls");
+                controls |= crate::controls::has_nonempty_attr(attrs, "aria-controls");
             }
         } else {
             doubt = true;

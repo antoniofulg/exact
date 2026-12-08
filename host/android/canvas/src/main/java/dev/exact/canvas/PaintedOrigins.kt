@@ -23,6 +23,9 @@ internal class PaintedOrigins {
     val frameClips get() = tracksFrames || planHasFrames || hasHostedViews || tracksFields
     @Volatile var version = 0L
         private set
+    /** Increments whenever any recorded placement or hosted-view transform changes. */
+    @Volatile var changedVersion = 0L
+        private set
     private var topology = 0L
     private val paths = WeakHashMap<RenderNode, List<Placement>>()
     private val owners = WeakHashMap<RenderNode, MutableSet<RenderNode>>()
@@ -33,6 +36,7 @@ internal class PaintedOrigins {
     @Volatile private var hasRecordings = false
 
     @Synchronized fun moved(node: RenderNode) {
+        if (hasHostedViews || tracksFrames) changedVersion++
         if (!tracksFrames) return
         val frames = owners[node] ?: return
         version++
@@ -40,7 +44,7 @@ internal class PaintedOrigins {
     }
 
     fun translate(node: RenderNode, x: Float, y: Float) {
-        if ((node.setTranslationX(x) or node.setTranslationY(y)) && tracksFrames) moved(node)
+        if ((node.setTranslationX(x) or node.setTranslationY(y)) && (hasHostedViews || tracksFrames)) moved(node)
     }
 
     fun record(node: RenderNode?, children: List<Placement>) {
@@ -56,9 +60,10 @@ internal class PaintedOrigins {
             } else if (recordings.remove(node) == null) return
         } else {
             hasRecordings = true
-            if (tracksFrames && children == (if (node == null) root else recordings[node].orEmpty())) return
+            if ((tracksFrames || hasHostedViews) && children == (if (node == null) root else recordings[node].orEmpty())) return
             if (node == null) root = children else recordings[node] = children
         }
+        changedVersion++
         if (tracksFrames || paths.isNotEmpty()) {
             paths.clear(); owners.clear(); changed.clear()
             topology = ++version

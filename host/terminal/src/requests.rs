@@ -62,9 +62,15 @@ impl<D: DataSource> Host<D> {
     /// Run what the last commit asked for, and what it released.
     pub(crate) fn run_requests(&mut self) {
         for r in self.runner.take_requests() {
-            // A long poll on work that is no HTTP request (LLP 1016.000 D8): refused before its work runs, its
-            // refusal landing as any outcome does (this host settles no admission refusals of its own).
-            if let Some(why) = r.request.long_poll_refusal() {
+            // A long poll on work that is no HTTP request (LLP 1016.000 D8), then the deadline and keepalive
+            // rules every host applies (LLP 1016 D4), in the executor's order: refused before its work runs,
+            // its refusal landing as any outcome does (this host settles no admission refusals of its own).
+            if let Some(why) = r
+                .request
+                .long_poll_refusal()
+                .or(r.request.timeout_refusal())
+                .or(r.request.keepalive_refusal())
+            {
                 let reply = self.requests.reply(r.ticket);
                 reply(Outcome::Failed {
                     kind: exact_runner::FailureKind::Refused,
@@ -200,5 +206,74 @@ mod tests {
         host.runner.data().release = Some(4);
         host.act("nudge");
         assert!(host.requests.parked.is_empty(), "a request released runs");
+    }
+
+    /// Answers one request; counts the work it is asked to run and keeps what `parse` is given.
+    struct Refused {
+        request: Request,
+        dispatched: u32,
+        parsed: Option<Outcome>,
+    }
+
+    impl DataSource for Refused {
+        fn query(&mut self, source: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(source.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            Ok(Answer::Later(self.request.clone()))
+        }
+        fn dispatch(&mut self, _: u64, _: &Store) -> Dispatch {
+            self.dispatched += 1;
+            Dispatch::Run(exact_runner::Work::Now(Box::new(|| {
+                Outcome::Storage(Vec::new())
+            })))
+        }
+        fn parse(
+            &mut self,
+            _: &mut Store,
+            _: &str,
+            _: &[Value],
+            outcome: Outcome,
+        ) -> Result<Answer, DataError> {
+            self.parsed = Some(outcome);
+            Ok(Answer::Now(Value::Number(1.0)))
+        }
+    }
+
+    /// The deadline rules come before keepalive's, as on every host, and both before the work runs.
+    #[test]
+    fn work_with_a_deadline_or_keepalive_is_refused_before_it_runs() {
+        let work = || Request::continuation::<TestWork>(1);
+        for (request, why) in [
+            (work().timeout(5_000), "only HTTP takes a timeout"),
+            (
+                work().timeout(5_000).keepalive(),
+                "only HTTP takes a timeout",
+            ),
+            (work().keepalive(), "keepalive: only HTTP takes keepalive"),
+        ] {
+            let plan = contract::compile(
+                "component App\n  state n = 0\n  resource item = item(n) as shape number\n  view\n    text `${n}`\n",
+            )
+            .unwrap();
+            let source = Refused {
+                request,
+                dispatched: 0,
+                parsed: None,
+            };
+            let mut host = Host::boot(plan, source, Mode::Inline, 20, 4).unwrap();
+            host.land_requests();
+            let data = host.runner.data();
+            assert_eq!(data.dispatched, 0, "{why}");
+            assert!(
+                matches!(
+                    &data.parsed,
+                    Some(Outcome::Failed { kind: exact_runner::FailureKind::Refused, message })
+                        if message == why
+                ),
+                "{why}: {:?}",
+                data.parsed
+            );
+        }
     }
 }

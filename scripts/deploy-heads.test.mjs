@@ -1,16 +1,18 @@
-// The next seq of a long-lived AppDrop stream (LLP 1030.000 D3 item 5): above every release record it has
-// authenticated, reading over the network only the records this machine has not authenticated before.
+// The next seq of a long-lived stream (LLP 1030.000 D3 item 5): above every release record it has authenticated,
+// checking only the records this machine has not authenticated before.
 import { afterAll, expect, test } from 'bun:test';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { compatibilityId } from './app.mjs';
 import { admitHead, authenticatedReleaseFloor, binaryInputFile, cohortFiles, cohortReceipt, keepRecord, latestRecord, nextSeq, sameCohortPayload } from './deploy-heads.mjs';
 import { resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
 import { binarySourceInputs } from './cargo-dep-info.mjs';
 import { canonicalBytes, classify } from './deploy.mjs';
-import { envelopeBytes } from './deploy-signing.mjs';
+import { generateCompositeKeyPair } from './deploy-composite.mjs';
+import { canonicalJson, envelopeBytes, loadSigner, stringifyExactJson } from './deploy-signing.mjs';
 import { publishStream, readBinaryInputFile, streamHead, streams } from './publisher.mjs';
 import { streamBundle } from './texture-families.mjs';
 import { blobPath, DirectoryOrigin, HttpsOrigin, sha256, streamPath } from './origin.mjs';
@@ -39,9 +41,11 @@ const record = (seq, fields = {}) => {
   return Buffer.from(JSON.stringify({ release: `r${seq}`, envelope }));
 };
 
-/** An origin of `kind` holding `records` by name, counting its reads. */
+/** An origin of `kind` holding `records` by name, counting its reads. Each is a distinct origin to the record cache. */
+let origins = 0;
 function origin(kind, records) {
-  const o = { kind, gets: 0, describe: () => `https://appdrop.test/${kind}`,
+  const name = `https://origin.test/${kind}/${++origins}`;
+  const o = { kind, gets: 0, describe: () => name,
     list: async () => Object.keys(records),
     get: async (path) => { o.gets++; return records[path.split('/').at(-1)] ?? null; } };
   return o;
@@ -63,7 +67,7 @@ test('an AppDrop stream reads each release record once, and still allocates abov
   expect(appdrop.gets).toBe(1);
   // One this machine published is kept as it is written; a record kept that the origin no longer lists counts no more.
   records['r102.json'] = record(102);
-  keepRecord(appdrop, app, stream, 'r102.json', 102);
+  keepRecord(appdrop, app, stream, 'r102.json', records['r102.json'], 102);
   delete records['r101.json'];
   appdrop.gets = 0;
   expect(await nextSeq(appdrop, app, stream, head(100), 'the head')).toBe(103);
@@ -75,15 +79,13 @@ test('an AppDrop stream reads each release record once, and still allocates abov
   expect(appdrop.gets).toBe(1);
 });
 
-test('a record that does not authenticate is read again, and a directory origin keeps nothing', async () => {
+test('AppDrop reads a record that did not authenticate again, and elsewhere an Ed25519 record is read on every scan', async () => {
   const records = { 'r1.json': record(1), 'bad.json': Buffer.from('{"envelope":{}}') };
-  const appdrop = origin('appdrop', records);
-  appdrop.describe = () => 'https://appdrop.test/unauthenticated';
-  for (let i = 0; i < 2; i++) expect(await nextSeq(appdrop, app, stream, null, 'the head')).toBe(2);
-  expect(appdrop.gets).toBe(3);
-  const directory = origin('directory', records);
-  for (let i = 0; i < 2; i++) expect(await nextSeq(directory, app, stream, null, 'the head')).toBe(2);
-  expect(directory.gets).toBe(4);
+  for (const [kind, gets] of [['appdrop', 3], ['directory', 4], ['https', 4]]) {
+    const each = origin(kind, records);
+    for (let i = 0; i < 2; i++) expect(await nextSeq(each, app, stream, null, 'the head')).toBe(2);
+    expect(each.gets, kind).toBe(gets);
+  }
 });
 
 test('AppDrop release sequences are cached only for the app and keys that authenticated them', async () => {
@@ -113,11 +115,11 @@ test('deploy repairs a missing asset index with the signed cohort receipt bytes'
   try {
     const key = app.manifest.deploy.signing.keys.test;
     const signer = { keyId: 'test', sign: head => ({ keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }) };
-    const stream = { channel: 'prod', compatibilityId: 'a'.repeat(32) };
+    const inputs = { app: app.id, platform: 'ios', store: { L: 'A' }, trust: 'production', keys: { test: key } };
+    const stream = { channel: 'prod', compatibilityId: compatibilityId(inputs) };
     const asset = Buffer.from('asset');
     const update = { ...bundle, assets: [{ name: 'assets/fixture.txt', sha256: sha256(asset), bytes: asset }] };
-    const build = { version: 1, compat: { id: stream.compatibilityId, target: 'fixture',
-      inputs: { platform: 'ios', store: { L: 'A' }, keys: { test: key } } },
+    const build = { version: 1, compat: { id: stream.compatibilityId, target: 'fixture', inputs },
       graph: { version: 1, sources: {}, artifacts: [] }, binary: { sha256: '0'.repeat(64) } };
     const cohort = cohortReceipt(build);
     const receiptBytes = Buffer.from(JSON.stringify(cohort, null, 2));
@@ -147,7 +149,7 @@ test('deploy repairs a missing asset index with the signed cohort receipt bytes'
 
 test.each(['.0', 'e0', 'BOM'])('a signed cohort manifest refuses invalid encodings (%s)', async variant => {
   const receipt = canonicalBytes({
-    version: 1, compat: { id: stream.compatibilityId, inputs: {} }, sources: {}, binary: '0'.repeat(64),
+    version: 1, compat: { id: stream.compatibilityId, inputs: { keys: app.manifest.deploy.signing.keys } }, sources: {}, binary: '0'.repeat(64),
   });
   const chunk = { url: './chunk', sha256: sha256(receipt), bytes: receipt.length };
   const jsonManifest = JSON.stringify({ chunks: [chunk] });
@@ -167,7 +169,7 @@ test.each(['.0', 'e0', 'BOM'])('a signed cohort manifest refuses invalid encodin
 
 test('cohort cards resolve on the head origin and preserve their query', async () => {
   const receipt = Buffer.from(JSON.stringify({
-    version: 1, compat: { id: stream.compatibilityId, inputs: {} }, sources: {}, binary: '0'.repeat(64),
+    version: 1, compat: { id: stream.compatibilityId, inputs: { keys: app.manifest.deploy.signing.keys } }, sources: {}, binary: '0'.repeat(64),
   }));
   const suffix = `/${streamPath(stream)}/exact.json`;
   let cardUrl;
@@ -201,7 +203,7 @@ test('cohort cards resolve on the head origin and preserve their query', async (
 });
 
 test('a signed cohort card can spell the same IPv6 address differently from the head URL', async () => {
-  const cohort = { version: 1, compat: { id: stream.compatibilityId, inputs: {} }, sources: {}, binary: '0'.repeat(64) };
+  const cohort = { version: 1, compat: { id: stream.compatibilityId, inputs: { keys: app.manifest.deploy.signing.keys } }, sources: {}, binary: '0'.repeat(64) };
   const receipt = canonicalBytes(cohort);
   const remote = { ...origin('https', {}), url: 'https://[::1]',
     getURL: async url => url === 'https://[::1]/receipt' ? receipt : null };
@@ -279,14 +281,18 @@ test.each(['without release record', 'with release record'])('a healthy older iO
       id: app.id, name: 'multi', displayName: app.displayName, dir: exactRoot, workspace: exactRoot, target: root,
       manifest: { host: { ios: {} }, deploy: { signing: { key: 'test', keys: { test: key } } } },
     };
-    const makeBuild = (id, binarySha) => ({
-      version: 1, trust: 'production',
-      compat: { id, target: 'aarch64-apple-ios', inputs: { platform: 'ios', store: { L: 'A' }, executors: [], keys: { test: key } } },
-      graph: { version: 1, sources: {}, artifacts: [{ name: 'app.plan', requires: {}, sha256: bundle.plan.sha256, bytes: bundle.plan.bytes.length }] },
-      binary: { sha256: binarySha, sourceInputs: { version: 1, files: [] } },
-    });
-    const olderBuild = makeBuild('a'.repeat(32), '1'.repeat(64));
-    const currentBuild = makeBuild('b'.repeat(32), '2'.repeat(64));
+    const makeBuild = (tag, binarySha) => {
+      const inputs = { app: app.id, platform: 'ios', store: { L: 'A' }, executors: [], trust: 'production', keys: { test: key }, tag };
+      const id = compatibilityId(inputs);
+      return {
+        version: 1, trust: 'production',
+        compat: { id, target: 'aarch64-apple-ios', inputs },
+        graph: { version: 1, sources: {}, artifacts: [{ name: 'app.plan', requires: {}, sha256: bundle.plan.sha256, bytes: bundle.plan.bytes.length }] },
+        binary: { sha256: binarySha, sourceInputs: { version: 1, files: [] } },
+      };
+    };
+    const olderBuild = makeBuild('older', '1'.repeat(64));
+    const currentBuild = makeBuild('current', '2'.repeat(64));
     const olderStream = { channel: 'prod', compatibilityId: olderBuild.compat.id };
     const currentStream = { channel: 'prod', compatibilityId: currentBuild.compat.id };
     const [olderReceipt] = cohortFiles(cohortReceipt(olderBuild));
@@ -313,7 +319,7 @@ test.each(['without release record', 'with release record'])('a healthy older iO
 
     const calls = [], output = [];
     const bindings = {
-      ROOT: exactRoot, canonicalPath: x => x, basename: path => path.split('/').at(-1), dirname,
+      ROOT: exactRoot, stringifyExactJson, canonicalPath: x => x, basename: path => path.split('/').at(-1), dirname,
       inside: (parent, child) => child.startsWith(parent + '/'),
       process: { env: {}, stderr: { write() {} } }, console: { log: text => output.push(text) },
       resolveApp: () => deployApp, requireReleasePins() {}, channelOf: () => 'prod', validateChannel: x => x,
@@ -376,10 +382,11 @@ test.each(['blob card', 'inline cohort'])('a cohort receipt surviving only in a 
   try {
     const key = app.manifest.deploy.signing.keys.test;
     const signer = { keyId: 'test', sign: head => ({ keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }) };
-    const targetStream = { channel: 'prod', compatibilityId: 'd'.repeat(32) };
+    const inputs = { app: app.id, platform: 'ios', store: { L: 'A' }, executors: [], trust: 'production', keys: { test: key } };
+    const targetStream = { channel: 'prod', compatibilityId: compatibilityId(inputs) };
     const build = {
       version: 1, trust: 'production',
-      compat: { id: targetStream.compatibilityId, target: 'aarch64-apple-ios', inputs: { platform: 'ios', store: { L: 'A' }, executors: [], keys: { test: key } } },
+      compat: { id: targetStream.compatibilityId, target: 'aarch64-apple-ios', inputs },
       graph: { version: 1, sources: {}, artifacts: [{ name: 'app.plan', requires: {}, sha256: bundle.plan.sha256, bytes: bundle.plan.bytes.length }] },
       binary: { sha256: '3'.repeat(64) },
     };
@@ -453,7 +460,7 @@ test.each(['blob card', 'inline cohort'])('a cohort receipt surviving only in a 
 });
 
 test('a signed cohort card compares IDN origins in ASCII form and rejects malformed URLs', async () => {
-  const cohort = { version: 1, compat: { id: stream.compatibilityId, inputs: {} }, sources: {}, binary: '0'.repeat(64) };
+  const cohort = { version: 1, compat: { id: stream.compatibilityId, inputs: { keys: app.manifest.deploy.signing.keys } }, sources: {}, binary: '0'.repeat(64) };
   const receipt = canonicalBytes(cohort);
   const check = async (originUrl, cardUrl) => {
     const requested = [];
@@ -495,3 +502,163 @@ test('a signed cohort card compares IDN origins in ASCII form and rejects malfor
     expect(requested).toEqual([]);
   }
 });
+
+test('authenticatedReleaseFloor scans large release histories without retaining parsed record bodies while latestRecord still recovers', async () => {
+  const pad = 'x'.repeat(1024 * 1024);
+  const cohort = { version: 1, compat: { id: stream.compatibilityId, inputs: { app: app.id, platform: 'ios', store: { L: 'A' }, trust: 'production', keys: app.manifest.deploy.signing.keys } }, sources: {}, binary: '0'.repeat(64) };
+  const makeLargeRecord = (seq) => {
+    const base = JSON.parse(record(seq, seq === 32 ? { cohort } : {}));
+    return Buffer.from(JSON.stringify({ ...base, pad }));
+  };
+  const names = Array.from({ length: 32 }, (_, i) => `r${i + 1}.json`);
+  let peakHeap = 0;
+  const largeOrigin = {
+    kind: 'directory', describe: () => 'large-history',
+    list: async () => names,
+    get: async (path) => {
+      Bun.gc(true);
+      peakHeap = Math.max(peakHeap, process.memoryUsage().heapUsed);
+      const match = /\/releases\/r(\d+)\.json$/.exec(path);
+      return match ? makeLargeRecord(Number(match[1])) : null;
+    },
+  };
+  Bun.gc(true);
+  const beforeHeap = process.memoryUsage().heapUsed;
+  const scanned = await authenticatedReleaseFloor(largeOrigin, app, stream);
+  Bun.gc(true);
+  const afterHeap = process.memoryUsage().heapUsed;
+  expect(scanned).toEqual({ known: true, empty: false, floor: 32 });
+  // 32 x 1 MiB records would retain > 32 MiB if stored in a Map; streaming keeps growth bounded.
+  expect(peakHeap - beforeHeap).toBeLessThan(16 * 1024 * 1024);
+  expect(afterHeap - beforeHeap).toBeLessThan(8 * 1024 * 1024);
+
+  // Recovery still reads and recovers the cohort from the highest signed record.
+  const recovered = await latestRecord(origin('directory', { 'r32.json': record(32, { cohort }) }), app, stream);
+  expect(recovered).toMatchObject({ cohort, envelope: { stream: { seq: 32 } } });
+});
+
+/** An app whose one key is a fresh composite key, its PEM in `root`, and a signer for its heads. */
+async function compositeApp(root) {
+  const pair = await generateCompositeKeyPair();
+  writeFileSync(join(root, 'pq1.pem'), pair.pem, { mode: 0o600 });
+  const compApp = { id: 'com.exact.comp', displayName: 'Comp', dir: root, manifest: { deploy: { signing: { key: 'pq1', keys: { pq1: pair.publicKey } } } } };
+  const compStream = { channel: 'prod', compatibilityId: 'c'.repeat(32) };
+  const signer = loadSigner(compApp, root);
+  const signed = async (seq, fields = {}) => {
+    const head = { ...streamHead({ app: compApp, bundle, stream: compStream, seq, release: `r${seq}` }), ...fields };
+    head.signature = await signer.sign(head);
+    return head;
+  };
+  return { compApp, compStream, signed };
+}
+
+test('a release record raises the floor when its envelope, written compactly, fits 64 KiB and its signature verifies', async () => {
+  const floor = async (bytes, ...scope) => (await authenticatedReleaseFloor(origin('directory', { 'r1.json': Buffer.from(bytes) }), ...scope)).floor;
+  const overBound = { sunset: { message: 'x'.repeat(70_000) } };
+  const edCompact = JSON.parse(record(1)).envelope;
+  const edIndented = `{"release":"r1","envelope":${JSON.stringify(edCompact).replace('{', `{${' '.repeat(70_000)}`)}}`;
+  expect(edIndented.length).toBeGreaterThan(65_536);
+  expect(await floor(edIndented, app, stream)).toBe(1);
+  expect(await floor(record(1, overBound), app, stream)).toBeNull();
+
+  // A composite record names its envelope's canonical bytes, and an indented copy signs the same head.
+  const root = mkdtempSync(join(tmpdir(), 'exact-heads-comp-ws-'));
+  try {
+    const { compApp, compStream, signed } = await compositeApp(root);
+    const head = await signed(1);
+    const canonical = canonicalJson(head);
+    for (const indented of [
+      `{\n  "release": "r1",${' '.repeat(70_000)}\n  "envelope": ${canonical}\n}\n`,
+      `${JSON.stringify({ release: 'r1', envelope: head }, null, 2)}\n`,
+      `{"release":"r1","envelope":${canonical.replace('{', `{${' '.repeat(70_000)}`)}}`,
+    ]) expect(await floor(indented, compApp, compStream)).toBe(1);
+    const altered = { ...head, stream: { ...head.stream, seq: 9 } };
+    expect(await floor(JSON.stringify({ release: 'r1', envelope: altered }, null, 2), compApp, compStream)).toBeNull();
+    expect(await floor(JSON.stringify({ release: 'r1', envelope: await signed(1, overBound) }), compApp, compStream)).toBeNull();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 120_000);
+
+/** `authenticatedReleaseFloor` over successive scans of one directory origin's release records, each `{ app, roots,
+ * records }`, in a process whose `verifyHeads` counts what it is given: each scan's floor, and the envelopes in each
+ * `exact-bake verify-head` run. */
+function countedScans(scanStream, scans) {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const verifyUrl = pathToFileURL(resolve(here, 'verify-heads.mjs')).href;
+  const headsUrl = pathToFileURL(resolve(here, 'deploy-heads.mjs')).href;
+  const file = join(cache, `states-${++origins}.json`);
+  const encoded = scans.map(({ records, ...scan }) => ({ ...scan, records: Object.fromEntries(Object.entries(records).map(([name, bytes]) => [name, bytes.toString('base64')])) }));
+  writeFileSync(file, JSON.stringify(encoded));
+  const script = `
+    import { mock } from 'bun:test';
+    import { readFileSync } from 'node:fs';
+    const verify = await import(${JSON.stringify(verifyUrl)});
+    const { verifyHeads } = verify, runs = [];
+    mock.module(${JSON.stringify(verifyUrl)}, () => ({ ...verify, verifyHeads(bodies, ...rest) {
+      runs.push(bodies.length);
+      return verifyHeads(bodies, ...rest);
+    } }));
+    const { authenticatedReleaseFloor } = await import(${JSON.stringify(headsUrl)});
+    let records = {};
+    const read = (path) => records[path.split('/').at(-1)];
+    const origin = { kind: 'directory', describe: () => 'counted', list: async () => Object.keys(records),
+      get: async (path) => (read(path) ? Buffer.from(read(path), 'base64') : null) };
+    const out = [];
+    for (const scan of JSON.parse(readFileSync(${JSON.stringify(file)}, 'utf8'))) {
+      ({ records } = scan);
+      runs.length = 0;
+      const { floor } = await authenticatedReleaseFloor(origin, scan.app, ${JSON.stringify(scanStream)}, scan.roots);
+      out.push({ floor: String(floor), runs: [...runs] });
+    }
+    console.log(JSON.stringify(out));`;
+  const run = Bun.spawnSync([process.execPath, '--eval', script], { env: process.env, stdout: 'pipe', stderr: 'pipe' });
+  expect(run.exitCode, run.stderr.toString()).toBe(0);
+  return JSON.parse(run.stdout.toString());
+}
+
+test('a composite release record is checked once on this machine while its bytes stay the same, in batches the verifier takes', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'exact-heads-comp-batch-'));
+  try {
+    const { compApp, compStream, signed } = await compositeApp(root);
+    const recordOf = async (release, seq) => Buffer.from(stringifyExactJson({ release, envelope: await signed(seq) }));
+    const records = {};
+    for (let seq = 1; seq <= 70; seq++) records[`r${seq}.json`] = await recordOf(`r${seq}`, seq);
+    const forged = await signed(70);
+    forged.stream = { ...forged.stream, seq: 99 };
+    records['forged.json'] = Buffer.from(JSON.stringify({ release: 'forged', envelope: forged }));
+    // Another directory at the origin's address, whose r70.json authenticates seq 99.
+    const replaced = { ...records, 'r70.json': await recordOf('r70', 99) };
+    const wide = { 'wide.json': await recordOf('wide', 2n ** 53n + 1n) };
+    expect(countedScans(compStream, [records, records, replaced, wide, wide].map((each) => ({ app: compApp, records: each })))).toEqual([
+      { floor: '70', runs: [64, 7] },
+      // A later scan, as each save under `push --watch` makes, checks only the record that did not authenticate.
+      { floor: '70', runs: [1] },
+      { floor: '99', runs: [2] },
+      { floor: '9007199254740993', runs: [1] },
+      { floor: '9007199254740993', runs: [] },
+    ]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 300_000);
+
+test('a release record counts, and is kept, under the key table the stream\'s binary embeds, whatever the manifest names now', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'exact-heads-comp-roots-'));
+  try {
+    const { compApp, compStream, signed } = await compositeApp(root);
+    const second = await generateCompositeKeyPair();
+    writeFileSync(join(root, 'pq2.pem'), second.pem, { mode: 0o600 });
+    const roots = { ...compApp.manifest.deploy.signing.keys, pq2: second.publicKey };
+    const bothApp = { ...compApp, manifest: { deploy: { signing: { key: 'pq2', keys: roots } } } };
+    const head9 = streamHead({ app: compApp, bundle, stream: compStream, seq: 9, release: 'r9' });
+    head9.signature = await loadSigner(bothApp, root).sign(head9);
+    const records = {
+      'r3.json': Buffer.from(stringifyExactJson({ release: 'r3', envelope: await signed(3) })),
+      'r9.json': Buffer.from(stringifyExactJson({ release: 'r9', envelope: head9 })),
+    };
+    expect(countedScans(compStream, [
+      { app: bothApp, roots, records },
+      // The manifest dropped pq2, which the binary still carries: its record still counts, kept under the same table.
+      { app: compApp, roots, records },
+      // Under another table, such as the manifest's, each record is checked again and pq2's does not count.
+      { app: compApp, records },
+    ])).toEqual([{ floor: '9', runs: [2] }, { floor: '9', runs: [] }, { floor: '3', runs: [2] }]);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+}, 300_000);

@@ -25,7 +25,7 @@ static LEAN: std::sync::LazyLock<bool> =
     std::sync::LazyLock::new(|| std::env::var("EXACT_LEAN").is_ok_and(|v| v == "1"));
 
 /// One future model position, not the acknowledged picture's input position.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct ModelScroll {
     pub(super) key: NodeKey,
     pub(super) sequence: u64,
@@ -54,10 +54,10 @@ pub(super) struct State {
     queue: VecDeque<ViewId>,
     interaction: Option<ViewId>,
     authored_scroll: Option<bool>,
-    scroll_events: VecDeque<(ViewId, NodeKey)>,
+    scroll_events: VecDeque<(ViewId, NodeKey, bool)>,
     /// Scrollers whose input moved an anchor-corrected model ([`Presenter::owe_scroll`]): the
     /// offset the reader last saw reported, `None` when an earlier move's event was still queued.
-    owed_scrolls: BTreeMap<ViewId, (NodeKey, Option<(f32, f32)>)>,
+    owed_scrolls: BTreeMap<ViewId, (NodeKey, Option<(f32, f32)>, bool)>,
     /// The list's own positions a reader's move carries onto its next input sequence.
     carried: BTreeMap<ViewId, ModelScroll>,
     /// The host runs a scroll's collection pass itself, after the frame it
@@ -238,10 +238,16 @@ impl Cursor {
     }
 }
 impl State {
-    pub(super) fn scroll_event(&mut self, view: ViewId, key: NodeKey) {
-        if !self.scroll_events.contains(&(view, key)) {
-            self.scroll_events.retain(|(id, _)| *id != view);
-            self.scroll_events.push_back((view, key));
+    pub(super) fn scroll_event(&mut self, view: ViewId, key: NodeKey, act: bool) {
+        if let Some(e) = self
+            .scroll_events
+            .iter_mut()
+            .find(|(id, k, _)| (*id, *k) == (view, key))
+        {
+            e.2 |= act;
+        } else {
+            self.scroll_events.retain(|(id, _, _)| *id != view);
+            self.scroll_events.push_back((view, key, act));
         }
     }
     pub(super) fn pending(&self) -> bool {
@@ -384,32 +390,80 @@ fn containing_width(kernel: &Kernel, view: ViewId, viewport: f64) -> f64 {
 
 /// Under a scroller claim (LLP 1123 D14), `claim`, the port on the main axis is the reached scrollport, the insets lie
 /// in the padding before and after the content, and the range follows from both.
-fn geometry(
-    kernel: &Kernel,
+fn geometry<D: DataSource>(
+    host: &Host<D>,
     snapshot: &CollectionSnapshot,
     viewport: f64,
     claim: Option<crate::safe_area::ScrollClaim>,
-    box_transform: bool,
 ) -> Option<Geometry> {
+    let kernel = host.kernel();
     let node = kernel.node(snapshot.view)?;
-    let [top, right, bottom, left] = node.style.border_widths();
-    let width = (node.frame.width - left - right).max(0.) as f64;
-    let height = (node.frame.height - top - bottom).max(0.) as f64;
+    let mut g = geometry_of(
+        kernel,
+        &node,
+        snapshot.axis,
+        snapshot.total_extent,
+        snapshot.rows.first().map(|r| r.view),
+        viewport,
+        claim,
+    )?;
+    let range = crate::paint::ScrollBounds::capture_with(
+        &node,
+        kernel,
+        Some(g.max),
+        &|id| {
+            let mut shown = host.presented(id);
+            if id == node.id {
+                shown.scroll = claim;
+            }
+            shown
+        },
+        host.transformed_presented(),
+        host.box_transform_enabled(),
+    );
+    g.max = main_of(g.axis, range.max);
+    Some(g)
+}
+
+/// The logical range extends beyond the mounted rows.
+pub(super) fn logical_max(
+    kernel: &Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    axis: ListAxis,
+    total_extent: f64,
+    first_row: Option<ViewId>,
+    viewport: f64,
+    claim: Option<crate::safe_area::ScrollClaim>,
+) -> Option<f32> {
+    geometry_of(kernel, node, axis, total_extent, first_row, viewport, claim).map(|g| g.max)
+}
+
+fn geometry_of(
+    kernel: &Kernel,
+    node: &exact_kernel::NodeRef<'_>,
+    axis: ListAxis,
+    total_extent: f64,
+    first_row: Option<ViewId>,
+    viewport: f64,
+    claim: Option<crate::safe_area::ScrollClaim>,
+) -> Option<Geometry> {
+    let view = node.id;
+    let (width, height) = crate::paint::ScrollBounds::client_size(kernel, node);
+    let (width, height) = (f64::from(width), f64::from(height));
     // Read the origin from authored style, independently of the mounted row.
     // Subtracting an f64 logical row top from its f32 layout position invents
     // padding at large offsets, invalidating valid anchor corrections.
     let basis = std::cell::OnceCell::new();
     let pad = |d: Dimension| {
         let basis = if d.has_percent() {
-            *basis.get_or_init(|| containing_width(kernel, snapshot.view, viewport))
+            *basis.get_or_init(|| containing_width(kernel, view, viewport))
         } else {
             0.
         };
-        length(kernel, snapshot.view, d, basis)
+        length(kernel, view, d, basis)
     };
     let s = node.style;
     let [left, right] = node.physical_sides(exact_kernel::style::sides::Pair::Padding);
-    let axis = snapshot.axis;
     let c = claim.unwrap_or_default();
     let (lead, trail, before, after) = match axis {
         ListAxis::Vertical => (c.reach[0], c.reach[2], c.insets[0], c.insets[2]),
@@ -439,33 +493,20 @@ fn geometry(
     };
     // A wrapper stretched across reports the actual cross size Taffy offered
     // the row, including its real containing block's percentage padding.
-    let cross = snapshot
-        .rows
-        .first()
-        .and_then(|r| kernel.node(r.view))
-        .map_or_else(
-            || (port_cross - cross_pad).max(0.),
-            |wrapper| match axis {
-                ListAxis::Vertical => wrapper.frame.width as f64,
-                ListAxis::Horizontal => wrapper.frame.height as f64,
-            },
-        );
-    let content = crate::paint::space::content_size_for(&node, kernel, box_transform);
-    let (content, frame) = match axis {
-        ListAxis::Vertical => (content.1, node.frame.height),
-        ListAxis::Horizontal => (content.0, node.frame.width),
-    };
+    let cross = first_row.and_then(|r| kernel.node(r)).map_or_else(
+        || (port_cross - cross_pad).max(0.),
+        |wrapper| match axis {
+            ListAxis::Vertical => wrapper.frame.width as f64,
+            ListAxis::Horizontal => wrapper.frame.height as f64,
+        },
+    );
     (width > 0. && height > 0. && cross > 0.).then_some(Geometry {
         axis,
         width,
         height,
         cross,
         origin,
-        // Native layout may omit the trailing border from content_size. The
-        // scroll range must still reach the index's end through the inner port.
-        max: (content - frame + before + after - lead - trail)
-            .max((snapshot.total_extent + origin + end - main) as f32)
-            .max(0.),
+        max: (total_extent + origin + end - main).max(0.) as f32,
         padding: [origin, end],
     })
 }
@@ -584,7 +625,7 @@ impl<D: DataSource> Presenter<D> {
                 &node,
                 None,
                 &|id| self.host.presented(id),
-                self.host.scaled_presented(),
+                self.host.transformed_presented(),
             );
             let end_port = tracks_end.then(|| {
                 let kernel = self.host.kernel();
@@ -671,7 +712,8 @@ impl<D: DataSource> Presenter<D> {
                 // page hears none, its input opening after them (rt.js
                 // `Booting`; Messages' rows opened at scrollLeft 70).
                 if *offset != before && !self.booting {
-                    self.collection.scroll_event(view, node.key);
+                    self.collection
+                        .scroll_event(view, node.key, self.host.in_act());
                     self.executor.notify();
                 }
                 self.dirty = true;
@@ -687,47 +729,6 @@ impl<D: DataSource> Presenter<D> {
                 || live.contains(view)
                 || (cursor.anchored && (*view == PAGE || self.host.kernel().node(*view).is_some()))
         });
-    }
-
-    pub(super) fn has_pending_scroll(&self, view: ViewId) -> bool {
-        self.collection
-            .scroll_events
-            .iter()
-            .any(|(id, _)| *id == view)
-    }
-
-    // Browser scroll events are coalesced per event-loop turn. Report the
-    // current acknowledged position, never an unpresented model target.
-    pub(super) fn dispatch_authored_scroll(&mut self) -> Option<String> {
-        self.release_owed_scrolls();
-        let events = std::mem::take(&mut self.collection.scroll_events);
-        let mut error = None;
-        for (view, key) in events {
-            // The offset the event would report is not yet shown.
-            if self.scroll_owed(view) {
-                self.collection.scroll_event(view, key);
-                continue;
-            }
-            if self.host.kernel().node(view).is_none_or(|n| n.key != key)
-                || self.host.route_visibility(view).0
-                || (self.host.route_visibility(view).1 && !self.tracks_scroll_end(view))
-                || !self
-                    .host
-                    .runner()
-                    .handlers_of(view)
-                    .contains(&EventKind::Scroll)
-            {
-                continue;
-            }
-            // An earlier handler may have changed this pending target. Fold
-            // that change into this event, at its original queue position.
-            self.collection.scroll_events.retain(|(id, _)| *id != view);
-            let event = self.scroll_event(view);
-            let result = self.host.dispatch_at(view, event, self.host.now());
-            let after = self.after_commit();
-            error = error.or(result).or(after);
-        }
-        error
     }
 
     pub(super) fn anchor_scroll_pending(&self, view: ViewId) -> bool {
@@ -809,11 +810,10 @@ impl<D: DataSource> Presenter<D> {
             return false;
         };
         let Some(g) = geometry(
-            self.host.kernel(),
+            &self.host,
             snapshot,
             self.viewport.0 as f64,
             self.list_claim(snapshot),
-            self.host.box_transform_enabled(),
         ) else {
             return false;
         };
@@ -831,51 +831,16 @@ impl<D: DataSource> Presenter<D> {
             && facts.row_width == g.cross
     }
 
-    /// The authored `scroll` event at the port's offset, with its extents
-    /// (chat F4): the box is the port, as the scroll range is measured, and
-    /// the content is the port plus the range the offset clamps to.
-    fn scroll_event(&self, view: ViewId) -> Event {
-        let (x, y) = self.scroll_of(view);
-        let kernel = self.host.kernel();
-        let (port, max) = kernel.node(view).map_or(((0., 0.), (0., 0.)), |node| {
-            let bounds = self.display.bounds(kernel, view).unwrap_or_else(|| {
-                let limit = self.collection_scroll_limits().get(&view).copied();
-                self.brush.scroll_bounds(
-                    kernel,
-                    self.host.content_region(),
-                    &node,
-                    limit,
-                    &|id| self.host.presented(id),
-                    self.host.scaled_presented(),
-                )
-            });
-            (
-                (node.frame.width, node.frame.height),
-                (bounds.max.0 - bounds.min.0, bounds.max.1 - bounds.min.1),
-            )
-        });
-        Event::Scroll(ScrollEvent {
-            left: x as f64,
-            top: y as f64,
-            width: (port.0 + max.0) as f64,
-            height: (port.1 + max.1) as f64,
-            client_width: port.0 as f64,
-            client_height: port.1 as f64,
-            zoom: self.reported_zoom(view),
-        })
-    }
-
     pub(super) fn collection_scroll_limits(&self) -> BTreeMap<ViewId, f32> {
         self.host
             .collections_shallow()
             .iter()
             .filter_map(|snapshot| {
                 geometry(
-                    self.host.kernel(),
+                    &self.host,
                     snapshot,
                     self.viewport.0 as f64,
                     self.list_claim(snapshot),
-                    self.host.box_transform_enabled(),
                 )
                 .map(|g| (snapshot.view, g.max))
             })
@@ -952,7 +917,9 @@ impl<D: DataSource> Presenter<D> {
         // folded into this move's own below.
         self.release_owed_scrolls();
         if moved {
-            self.collection.scroll_events.retain(|(id, _)| *id != view);
+            self.collection
+                .scroll_events
+                .retain(|(id, _, _)| *id != view);
         }
         if let Some(cursor) = self.collection.cursors.get_mut(&view) {
             cursor.reader_moved |= moved;
@@ -976,6 +943,8 @@ impl<D: DataSource> Presenter<D> {
         // Input carrying an anchor correction gets its event when the corrected
         // picture is acknowledged. Collection work still runs below.
         let mut error = if authored && moved && !self.scroll_owed(view) {
+            self.publish_scroll_offset(view);
+            self.sync_scroll_state();
             let event = self.scroll_event(view);
             self.host.dispatch_at(view, event, self.host.now())
         } else {
@@ -1044,11 +1013,10 @@ impl<D: DataSource> Presenter<D> {
             return;
         };
         let Some(g) = geometry(
-            self.host.kernel(),
+            &self.host,
             &snapshot,
             self.viewport.0 as f64,
             self.list_claim(&snapshot),
-            self.host.box_transform_enabled(),
         ) else {
             return;
         };
@@ -1126,7 +1094,7 @@ impl<D: DataSource> Presenter<D> {
     /// `scrollend` once the glide lands. Not the reader's travel: no report.
     pub(super) fn collection_glided(&mut self, view: ViewId) {
         if let Some(key) = self.host.kernel().node(view).map(|n| n.key) {
-            self.collection.scroll_event(view, key);
+            self.collection.scroll_event(view, key, self.host.in_act());
         }
         self.scroll_end_moved(view, Completion::Glide);
         self.executor.notify();
@@ -1183,13 +1151,7 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             }
             let claim = self.host.safe_area.scroll_claim(key);
-            let Some(g) = geometry(
-                self.host.kernel(),
-                snapshot,
-                self.viewport.0 as f64,
-                claim,
-                self.host.box_transform_enabled(),
-            ) else {
+            let Some(g) = geometry(&self.host, snapshot, self.viewport.0 as f64, claim) else {
                 continue;
             };
             let planned = cursor.sequence;
@@ -1291,7 +1253,7 @@ impl<D: DataSource> Presenter<D> {
                         ListAxis::Horizontal => dest.0 = to,
                     }
                     if dest != was || self.glides.has(view) {
-                        self.glides.begin(view, was, dest, now);
+                        self.glides.begin(view, was, dest, now, self.host.in_act());
                     }
                 } else {
                     // An ordinary correction stops a glide where it is, and lands.
@@ -1481,8 +1443,10 @@ impl<D: DataSource> Presenter<D> {
             }
         }
         for &(view, key) in &moved {
-            self.collection.scroll_event(view, key);
+            self.publish_scroll_offset(view);
+            self.collection.scroll_event(view, key, self.host.in_act());
         }
+        self.sync_collections();
         self.finish_collection_scroll_ends();
         self.collections_end_act();
         if self.collection.pending() || !moved.is_empty() {

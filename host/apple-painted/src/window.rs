@@ -1,7 +1,7 @@
 use exact_ink::counters;
 use exact_ink::device::apple::{trace_mark, BootTicks, DisplayLink, Layer, Trace};
 use exact_painted::{
-    app::{self, Config},
+    app::{self, Config, Services},
     keys::from_winit,
     Presenter,
 };
@@ -71,7 +71,12 @@ impl<D: DataSource> Drop for App<D> {
     }
 }
 
-pub fn run<D: DataSource + Default + 'static>(name: &str, plan: &[u8], compat: &str) -> i32 {
+pub fn run<D: DataSource + Default + 'static>(
+    name: &str,
+    plan: &[u8],
+    compat: &str,
+    services: Services,
+) -> i32 {
     trace_mark(c"boot host entry", || 0.);
     let entry_trace = Trace::new(c"boot configuration and event loop");
     let started = Instant::now();
@@ -91,7 +96,7 @@ pub fn run<D: DataSource + Default + 'static>(name: &str, plan: &[u8], compat: &
         std::env::set_var("EXACT_PAINTER", "ink");
     }
     app::show_neutral_look();
-    let mut config = Config::from_env(plan, compat);
+    let mut config = Config::from_bake::<true>(plan, compat, services);
     if std::env::var_os("EXACT_ASSETS").is_none() {
         if let Some(resources) = std::env::current_exe()
             .ok()

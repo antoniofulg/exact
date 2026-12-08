@@ -1,6 +1,7 @@
-//! Private `RouterContext` verb dispatch, location sanitization, and shape helpers.
+//! Private `RouterContext` verb dispatch, location sanitization and external
+//! admission, and shape helpers.
 
-use super::{invalid, Reads, RouterChange, RouterContext};
+use super::{invalid, DataSource, Reads, RouterChange, RouterContext, Routing, Runner};
 use crate::RunnerError;
 use exact_plan::{Plan, Stdlib, TypeKind, TypesId, Value};
 use exact_route::{Destination, Entry, Router, Traversal};
@@ -230,6 +231,23 @@ impl RouterContext {
             },
             external_fallback: plan.routes_external_fallback.map(|p| p.0 as usize),
         }
+    }
+
+    /// [`Routing::admitted_external`]: the canonical location an external
+    /// entry at `location` keeps.
+    pub(super) fn admitted_external_loc(&self, location: &str) -> Option<String> {
+        let url = exact_route::canonical(&self.sanitize_location(location));
+        self.opens_external(&url).then_some(url)
+    }
+
+    /// Whether an external entry at the canonical `url` keeps it
+    /// (`RouterChange::external`): the table's `external=` policy admits it,
+    /// neither redirected nor refused (LLP 1038 D8).
+    pub(super) fn opens_external(&self, url: &str) -> bool {
+        matches!(
+            self.table.check_external(url),
+            exact_route::ExternalEntry::Admit
+        )
     }
 
     /// Resolve an external entry against the table's `external=` policy (LLP 1038 D8).
@@ -606,4 +624,29 @@ pub(super) fn list(v: &Value) -> Option<&[Value]> {
 pub(super) fn integer(v: &Value) -> Option<u64> {
     let n = v.as_number()?;
     (n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)).then_some(n as u64)
+}
+
+/// Whether a launch at `location` lands on a route, asked before boot so a
+/// command line refuses a location before anything starts (LLP 1101.003
+/// D3): a declared pattern matches it, or the table declares `notfound`.
+/// A plan with no router has one location, `/`, with any query.
+pub fn launch_matches(plan: &Plan, location: &str) -> Result<bool, RunnerError> {
+    match RouterContext::from_plan(plan)? {
+        Some(router) => {
+            Ok(router.matches_pattern(location) || router.table.routes.iter().any(|r| r.notfound))
+        }
+        None => Ok(exact_route::canonical(location).split(['?', '#']).next() == Some("/")),
+    }
+}
+
+impl<D: DataSource> Runner<D> {
+    /// The canonical location an external entry at `location` (a push's tap)
+    /// opens, when the route table's `external=` policy admits it unchanged
+    /// (`RouterChange::external`); `None` when the table redirects or refuses
+    /// it, and without a router. Where the entry then goes, a navigation
+    /// root's `navigate` or a route, is the host's (LLP 1133.004 §9 P5).
+    /// Journals nothing.
+    pub fn admitted_external(&self, location: &str) -> Option<String> {
+        self.router.as_deref()?.admitted_external(location)
+    }
 }

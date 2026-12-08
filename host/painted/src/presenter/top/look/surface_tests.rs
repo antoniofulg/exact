@@ -931,7 +931,7 @@ fn system_role_background_refreshes_on_palette_update_and_keeps_scroll_and_press
     {
         let open = p.top.open.as_mut().unwrap();
         assert!(open.layout.scroll_content(60.));
-        open.pressed = Some(2);
+        open.pressed = Some((2, (1, "touch")));
     }
     let before_scroll = p.top.open.as_ref().unwrap().layout.menu_scroll().unwrap().0;
     // Update the reported palette while the menu stays open.
@@ -950,7 +950,7 @@ fn system_role_background_refreshes_on_palette_update_and_keeps_scroll_and_press
         "paint-only palette refresh preserves scroll offset"
     );
     assert_eq!(
-        open.pressed,
+        open.pressed.map(|p| p.0),
         Some(2),
         "paint-only palette refresh preserves active press"
     );

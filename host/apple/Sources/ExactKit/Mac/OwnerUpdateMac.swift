@@ -57,6 +57,12 @@ enum OwnerUpdateMac {
 
     static func edges(_ i: NSEdgeInsets) -> OwnerUpdateWire.Edges { .init(top: i.top, right: i.right, bottom: i.bottom, left: i.left) }
 
+    /// Native insets and guides of one AppKit scroll view in its own coordinates (D6, D14).
+    static func scrollGeometry(of scroll: NSScrollView) -> OwnerUpdateWire.ScrollGeometry {
+        .init(adjustedContentInset: edges(scroll.contentInsets), frameLayoutGuide: scroll.bounds,
+              contentLayoutGuide: scroll.documentView?.frame ?? .zero)
+    }
+
     /// The container's margins (D8) as AppKit gives them, less Exact's contributions as the band is (D11), which AppKit
     /// adds to them as to the safe area, a negative one included. AppKit sets no view's own margins, so a plain view's
     /// are the container's less its safe area. Each is taken from AppKit's signed distances and is at least 0 after.

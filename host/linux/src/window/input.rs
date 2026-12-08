@@ -16,6 +16,8 @@ use winit::{
 pub(super) const SCROLL_LINE: f32 = 48.;
 /// The left button's Linux code (`BTN_LEFT`).
 const LEFT: u32 = 0x110;
+// Match the standalone Linux input's GTK default double-click interval.
+const DOUBLE_CLICK_MS: u32 = 400;
 
 #[derive(Default)]
 pub(super) struct Input {
@@ -39,7 +41,7 @@ pub(super) struct Input {
     /// Whether hover and the cursor still owe the seat the window turned to
     /// a move to its point.
     rehover: bool,
-    previous_click: Option<(f64, (f32, f32), u32)>,
+    previous_click: Option<(ClickTime, (f32, f32), u32)>,
     focused: bool,
     occluded: bool,
     /// Leave winit's IME off on X11, where input methods are not claimed (LLP 1015 §7).
@@ -48,6 +50,25 @@ pub(super) struct Input {
     session: Option<Target>,
     preedit: Preedit,
     ime_area: Option<(f32, f32, f32, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum ClickTime {
+    Native(u32),
+    Dispatch(f64),
+}
+
+impl ClickTime {
+    fn within_double_click(self, previous: Self) -> bool {
+        // Native timestamps can wrap. The two clocks have unrelated origins.
+        match (self, previous) {
+            (Self::Native(at), Self::Native(then)) => at.wrapping_sub(then) <= DOUBLE_CLICK_MS,
+            (Self::Dispatch(at), Self::Dispatch(then)) => {
+                (0.0..=f64::from(DOUBLE_CLICK_MS)).contains(&(at - then))
+            }
+            _ => false,
+        }
+    }
 }
 
 /// A seat's pointer over the window: where it is, the buttons it holds by
@@ -61,7 +82,7 @@ struct SeatPointer {
     heard: u32,
 }
 
-#[derive(Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 enum Preedit {
     #[default]
     Idle,
@@ -90,6 +111,7 @@ impl Input {
     ) -> Result<(), String> {
         self.listened = false;
         self.seats.clear();
+        self.previous_click = None;
         self.release_all();
         presenter.pointer_lost(now_ms)
     }
@@ -142,8 +164,18 @@ impl Input {
             }
             Pointed::Left => self.left(presenter, window, now_ms),
             Pointed::Button {
-                button, pressed, ..
-            } => self.button(presenter, window, bit_of(button), pressed, now_ms),
+                time,
+                button,
+                pressed,
+                ..
+            } => self.button(
+                presenter,
+                window,
+                bit_of(button),
+                pressed,
+                now_ms,
+                Some(time),
+            ),
             Pointed::Wheel { lines, x, y } => {
                 let line = if lines { SCROLL_LINE } else { 1. };
                 self.wheel(presenter, window, (x * line, y * line), now_ms);
@@ -168,6 +200,7 @@ impl Input {
                 serial,
                 button,
                 pressed,
+                ..
             } => {
                 state.held.retain(|b| b != button);
                 // The grab is the first press's, as the compositor's
@@ -201,6 +234,7 @@ impl Input {
                 serial,
                 button,
                 pressed,
+                ..
             } => {
                 let bit = bit_of(button);
                 let heard = &mut self.seats.entry(seat).or_default().heard;
@@ -304,20 +338,7 @@ impl Input {
         now_ms: f64,
     ) -> Result<(), String> {
         match event {
-            WindowEvent::Focused(focused) => {
-                self.focused = focused;
-                self.previous_click = None;
-                if !focused {
-                    presenter.ime_end();
-                    presenter.pointer_lost(now_ms)?;
-                    self.release_all();
-                    self.session = None;
-                    self.preedit = Preedit::Idle;
-                    presenter.forget_pads();
-                }
-                presenter.set_window_active(focused);
-                presenter.surface_lifecycle(self.occluded, !focused);
-            }
+            WindowEvent::Focused(focused) => self.window_focused(presenter, focused, now_ms)?,
             WindowEvent::Occluded(occluded) => {
                 self.occluded = occluded;
                 presenter.surface_lifecycle(occluded, !self.focused);
@@ -350,6 +371,7 @@ impl Input {
                     bit,
                     state == ElementState::Pressed,
                     now_ms,
+                    None,
                 )?;
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -407,6 +429,42 @@ impl Input {
             _ => {}
         }
         self.update_ime(presenter, window);
+        Ok(())
+    }
+
+    /// The window took or lost the keyboard focus. A field composing as it
+    /// loses it commits what it composed (`Presenter::ime_leave`), as
+    /// Chromium commits a composition on GTK's focus-out; a preedit already
+    /// cleared in this turn (`Preedit::Clearing`) finishes cancelling first so
+    /// focus loss does not commit it. The input method's own session is
+    /// dropped, so nothing it sends after reaches the field.
+    fn window_focused<D: DataSource>(
+        &mut self,
+        presenter: &mut Presenter<D>,
+        focused: bool,
+        now_ms: f64,
+    ) -> Result<(), String> {
+        let activated = !self.focused && focused;
+        self.focused = focused;
+        self.previous_click = None;
+        if !focused {
+            self.finish_ime_events(presenter);
+            presenter.pointer_lost(now_ms)?;
+            self.release_all();
+            self.session = None;
+            self.preedit = Preedit::Idle;
+            presenter.forget_pads();
+        }
+        if activated {
+            let occluded = self.occluded;
+            presenter.person_changed(now_ms, |p| {
+                p.set_window_active(true);
+                p.surface_lifecycle(occluded, false);
+            });
+        } else {
+            presenter.set_window_active(focused);
+            presenter.surface_lifecycle(self.occluded, !focused);
+        }
         Ok(())
     }
 
@@ -567,10 +625,11 @@ impl Input {
         bit: u32,
         down: bool,
         now_ms: f64,
+        event_time: Option<u32>,
     ) -> Result<(), String> {
         presenter.person(now_ms, |p| {
             let mapped = pointer_mapped(p, window);
-            self.button_in_act(p, mapped, bit, down, now_ms)
+            self.button_in_act(p, mapped, bit, down, now_ms, event_time)
         })
     }
 
@@ -581,6 +640,7 @@ impl Input {
         bit: u32,
         down: bool,
         now_ms: f64,
+        event_time: Option<u32>,
     ) -> Result<(), String> {
         let Some((x, y)) = self.pointer else {
             return Ok(());
@@ -606,7 +666,8 @@ impl Input {
             _ => 0,
         };
         let clicks = if bit == 1 && down {
-            self.clicks(now_ms, (x, y))
+            let at = event_time.map_or(ClickTime::Dispatch(now_ms), ClickTime::Native);
+            self.clicks(at, (x, y))
         } else {
             1
         };
@@ -634,17 +695,17 @@ impl Input {
         Ok(())
     }
 
-    fn clicks(&mut self, now_ms: f64, point: (f32, f32)) -> u32 {
-        // Match the standalone Linux input's GTK default interval and distance.
+    fn clicks(&mut self, at: ClickTime, point: (f32, f32)) -> u32 {
+        // Match the standalone Linux input's GTK default distance.
         let clicks = self
             .previous_click
-            .filter(|(then, origin, _)| {
-                now_ms - then <= 400.
+            .filter(|&(then, origin, _)| {
+                at.within_double_click(then)
                     && (point.0 - origin.0).abs() <= 5.
                     && (point.1 - origin.1).abs() <= 5.
             })
-            .map_or(1, |(_, _, clicks)| clicks % 3 + 1);
-        self.previous_click = Some((now_ms, point, clicks));
+            .map_or(1, |(_, _, clicks)| clicks.saturating_add(1));
+        self.previous_click = Some((at, point, clicks));
         clicks
     }
 }
@@ -738,6 +799,7 @@ mod tests {
     fn button(serial: u32, button: u32, pressed: bool) -> Pointed {
         Pointed::Button {
             serial,
+            time: 0,
             button,
             pressed,
         }
@@ -795,7 +857,7 @@ mod tests {
             !hear(&mut input, 2, button(10, LEFT, false)),
             "its press was not heard"
         );
-        input.previous_click = Some((0., (200., 200.), 1));
+        input.previous_click = Some((ClickTime::Native(0), (200., 200.), 1));
         assert_eq!(
             input.admit(2, &button(11, LEFT, true)),
             Some(true),
@@ -1001,7 +1063,7 @@ mod tests {
         let mut heard = |steps: &[(bool, u32, bool)]| {
             for &(mapped, bit, down) in steps {
                 input
-                    .button_in_act(&mut presenter, mapped, bit, down, 0.)
+                    .button_in_act(&mut presenter, mapped, bit, down, 0., None)
                     .unwrap();
             }
             let kernel = presenter.host().kernel();
@@ -1027,6 +1089,77 @@ mod tests {
         assert_eq!(lost.matches("menu").count(), 1, "the release is lost");
         let unheard = heard(&[(false, 2, true), (true, 2, false)]);
         assert_eq!(unheard.matches("menu").count(), 1, "the press was lost");
+    }
+
+    #[test]
+    fn button_timestamps_count_buffered_clicks_or_fall_back_to_dispatch_time() {
+        let plan = contract::compile(
+            r#"component App
+  state log = ""
+  action press(e: MouseEvent)
+    log = `${log}${e.detail},`
+  view
+    column width=200 height=120
+      button "Hit" press=press width=200 height=80
+"#,
+        )
+        .unwrap()
+        .encode();
+        let (mut presenter, warning) = Presenter::boot_with(
+            &plan,
+            (),
+            (200., 120.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(warning.is_none(), "{warning:?}");
+        presenter.frame();
+        let mut input = Input {
+            pointer: Some((50., 40.)),
+            ..Default::default()
+        };
+        let mut click = |dispatch_ms: f64, compositor_ms: Option<u32>| {
+            input
+                .button_in_act(&mut presenter, true, 1, true, dispatch_ms, compositor_ms)
+                .unwrap();
+            input
+                .button_in_act(
+                    &mut presenter,
+                    true,
+                    1,
+                    false,
+                    dispatch_ms,
+                    compositor_ms.map(|time| time.wrapping_add(10)),
+                )
+                .unwrap();
+        };
+        // Two clicks 600 ms apart by compositor time drained together at one dispatch clock -> 1, 1.
+        click(2_000., Some(1_000));
+        click(2_000., Some(1_600));
+        // Four consecutive clicks 100 ms apart report 1, 2, 3, 4 (no wrap at 3).
+        for time in [3_000, 3_100, 3_200, 3_300] {
+            click(4_000., Some(time));
+        }
+        // 32-bit compositor timestamp wraparound counts 1, 2; backward timestamp resets to 1.
+        for time in [u32::MAX - 100, 150, 100] {
+            click(5_000., Some(time));
+        }
+        // Winit's MouseInput omits the native time. Timestamp sources cannot share a sequence.
+        click(6_000., None);
+        click(6_100., None);
+        click(6_200., None);
+        click(6_601., None);
+        click(6_700., Some(6_650));
+        assert_eq!(
+            presenter
+                .host()
+                .runner()
+                .slot("log")
+                .and_then(|v| v.as_str()),
+            Some("1,1,1,2,3,4,1,2,1,1,2,3,1,1,")
+        );
     }
 
     #[test]
@@ -1132,5 +1265,124 @@ mod tests {
             .0
             .iter()
             .any(|node| node.view == submitted && node.name == "你好"));
+    }
+
+    #[test]
+    fn wayland_ime_delivers_compositionstart_and_compositionend_for_commit_cancel_and_direct_commit(
+    ) {
+        let plan = contract::compile(
+            r#"component App
+  state text = ""
+  state log = ""
+  action s(v: string)
+    log = `${log}[s:${v}]`
+  action i(v: string, e: InputEvent)
+    text = v
+    log = `${log}[i:${v}:${e.isComposing}]`
+  action e(v: string)
+    log = `${log}[e:${v}]`
+  action c(v: string)
+    log = `${log}[c:${v}]`
+  action b
+    log = `${log}[b]`
+  view
+    column width=320 height=160
+      input testId="editor" value=text input=i change=c blur=b compositionstart=s compositionend=e width=240 height=32
+      input testId="other" value="" width=240 height=32
+      text log testId="log"
+"#,
+        )
+        .unwrap();
+        let (mut presenter, error) = Presenter::boot_with(
+            &plan.encode(),
+            (),
+            (320., 160.),
+            1.,
+            Default::default(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        presenter.frame();
+        let editor = view(&presenter, "editor");
+        let other = view(&presenter, "other");
+        let log_view = view(&presenter, "log");
+        presenter.tap(editor).unwrap();
+        presenter.frame();
+        let mut input = Input {
+            allowed: presenter.ime_target(),
+            ..Default::default()
+        };
+        input.ime(&mut presenter, Ime::Enabled);
+        input.ime(&mut presenter, Ime::Preedit("n".into(), Some((1, 1))));
+        input.ime(&mut presenter, Ime::Preedit("に".into(), Some((3, 3))));
+        input.ime(&mut presenter, Ime::Preedit(String::new(), None));
+        input.ime(&mut presenter, Ime::Commit("日".into()));
+        input.ime(&mut presenter, Ime::Preedit(String::new(), None));
+        input.finish_ime_events(&mut presenter);
+        // Cancel after preedit.
+        input.ime(&mut presenter, Ime::Preedit("か".into(), Some((3, 3))));
+        input.ime(&mut presenter, Ime::Preedit(String::new(), None));
+        input.finish_ime_events(&mut presenter);
+        // Direct commit without preedit.
+        input.ime(&mut presenter, Ime::Commit("!".into()));
+        input.finish_ime_events(&mut presenter);
+        // A click on another field during preedit ends the composition, keeping
+        // the text composed, before the field's change and blur.
+        input.ime(&mut presenter, Ime::Preedit("あ".into(), Some((3, 3))));
+        let (ox, oy, ow, oh) = presenter.rect_of(other).unwrap();
+        input.pointer = Some((ox + ow / 2., oy + oh / 2.));
+        input
+            .button_in_act(&mut presenter, true, 1, true, 10.)
+            .unwrap();
+        input
+            .button_in_act(&mut presenter, true, 1, false, 11.)
+            .unwrap();
+        let heard = presenter
+            .access_tree()
+            .0
+            .into_iter()
+            .find(|node| node.view == log_view)
+            .map(|node| node.name)
+            .unwrap_or_default();
+        assert_eq!(
+            heard,
+            "[s:][i:n:true][i:に:true][i:日:false][e:日][s:日][i:日か:true][i:日:true][e:日][s:日][i:日!:false][e:日!][s:日!][i:日!あ:true][e:日!あ][c:日!あ][b]"
+        );
+        // The window losing the focus during preedit commits what is composed
+        // before the field's change and blur.
+        presenter.tap(editor).unwrap();
+        input.allowed = presenter.ime_target();
+        input.ime(&mut presenter, Ime::Enabled);
+        input.ime(&mut presenter, Ime::Preedit("い".into(), Some((3, 3))));
+        input.window_focused(&mut presenter, false, 12.).unwrap();
+        let tree = presenter.access_tree().0;
+        let named = |view| tree.iter().find(|node| node.view == view).unwrap();
+        let heard = &named(log_view).name;
+        assert!(
+            heard.ends_with("[b][s:日!あ][i:日!あい:true][e:日!あい][c:日!あい][b]"),
+            "{heard}"
+        );
+        assert_eq!(named(editor).value, "日!あい");
+        // Focus loss arriving in the same turn as an empty preedit (`Clearing`)
+        // resolves the pending cancellation rather than committing the cleared text.
+        input.window_focused(&mut presenter, true, 12.5).unwrap();
+        presenter.tap(editor).unwrap();
+        input.allowed = presenter.ime_target();
+        input.ime(&mut presenter, Ime::Enabled);
+        input.ime(&mut presenter, Ime::Preedit("う".into(), Some((3, 3))));
+        input.ime(&mut presenter, Ime::Preedit(String::new(), None));
+        assert_eq!(input.preedit, Preedit::Clearing);
+        input.window_focused(&mut presenter, false, 13.).unwrap();
+        let tree = presenter.access_tree().0;
+        let named = |view| tree.iter().find(|node| node.view == view).unwrap();
+        let heard = &named(log_view).name;
+        assert!(
+            heard.ends_with(
+                "[b][s:日!あい][i:日!あいう:true][i:日!あい:true][e:日!あい][c:日!あい][b]"
+            ),
+            "{heard}"
+        );
+        assert_eq!(named(editor).value, "日!あい");
     }
 }

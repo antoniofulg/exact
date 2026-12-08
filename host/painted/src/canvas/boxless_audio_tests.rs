@@ -211,7 +211,7 @@ fn paint(p: &Presenter<()>, painter: &mut Painter, hidden: &dyn Fn(u32) -> bool)
         roots: &kernel.roots(),
         hidden,
         presented: &|id| p.host().presented(id),
-        scaled_presented: &Default::default(),
+        transformed_presented: &Default::default(),
         paths: &|_| None,
         filters: &|_| None,
         clips: &|_| None,

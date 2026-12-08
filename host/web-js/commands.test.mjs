@@ -2,12 +2,15 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { webCompiler } from './module.mjs';
-import { hostFixtureFile, glueCase, glueNode, glueDeclarations } from '../web/tests/glue-fixture.mjs';
+import { hostFixtureFile, glueNode, glueDeclarations } from '../web/tests/glue-fixture.mjs';
 import { test, expect } from 'bun:test';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
+import { drivable, engineTests } from '../../scripts/coverage.mjs';
 import { builtFile } from './content-names.mjs';
 import { engagement, whenRendered } from '../web/engagement.js';
 import { agentParameters, editQuery } from '../web/agent-parameters.js';
+
+const engineTest = await engineTests(['chromium']);
 
 test('relaunch reloads the browser document and keeps committed storage', async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
@@ -126,6 +129,8 @@ test('openURL opens a declared scheme, refuses the rest, and journals under the 
     return new Response(`<script type="module">
         import { openURL } from '/commands.js';
         globalThis.exact = { openSchemes: ['vscode', 'javascript'] };
+        // Inside a press: outside one, an answered new tab is not opened (tested below).
+        Object.defineProperty(navigator, 'userActivation', { value: { isActive: true }, configurable: true });
         const opened = [], said = [];
         window.open = (url) => { opened.push(url); };
         const page = openURL(line => said.push(line), () => false), agent = openURL(line => said.push(line), () => true);
@@ -232,6 +237,59 @@ test('openURL target="_self" navigates via assign, refuses non-http(s), journals
   }
 }, 30000);
 
+// With `noopener` the browser does not say whether it opened a new tab, and its pop-up blocker opens one only inside a
+// press's transient activation, so `openURL` hands an answered one to the browser only inside a press, an unanswered one always.
+test('openURL answers failed for a new tab outside a press, and opens none', async () => {
+  const server = Bun.serve({ port: 0, fetch(request) {
+    const path = new URL(request.url).pathname;
+    if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = null; export const statePrefix = () => "exact.state.";', { headers: { 'content-type': 'text/javascript' } });
+    for (const [name, file] of [['commands.js', './commands.js'], ['frame-messages.js', '../web/frame-messages.js'], ['navigation.js', '../web/navigation.js'], ['prompt-glue.js', '../web/prompt-glue.js'], ['alert-message.js', '../web/alert-message.js'], ['menu-rows.js', '../web/menu-rows.js']]) {
+      if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
+    }
+    return new Response(`<button id="go">Go</button><script type="module">
+        import { openURL } from '/commands.js';
+        const go = document.getElementById('go'), opened = globalThis.opened = [], said = globalThis.said = [];
+        window.open = (...args) => { opened.push(args); return null; };
+        const open = openURL(line => said.push(line), () => false);
+        const heard = () => new Promise(resolve => go.addEventListener('change', e => resolve(e.detail), { once: true }));
+        go.onclick = () => { globalThis.inside = heard(); open('https://example.com/pay', 'go'); };
+        globalThis.outside = (async () => {
+          const outside = heard();
+          open('https://example.com/pay?token=private', 'go');
+          open('mailto:a@example.com');
+          const answers = [await outside];
+          // A browser without \`navigator.userActivation\` is asked: nothing says the press is over.
+          Object.defineProperty(navigator, 'userActivation', { value: undefined, configurable: true });
+          const older = heard();
+          open('https://example.com/older', 'go');
+          answers.push(await older);
+          delete navigator.userActivation;
+          return answers;
+        })();
+      </script>`, { headers: { 'content-type': 'text/html' } });
+  } });
+  let browser;
+  try {
+    browser = await suiteBrowser();
+    const page = await browser.newPage();
+    await page.goto(server.url.href);
+    expect(await page.evaluate(() => globalThis.outside)).toEqual(['failed', 'opened']);
+    // The journal names the scheme alone: a query can carry a token.
+    expect(await page.evaluate(() => globalThis.said)).toEqual(['openURL refused: https: outside a press; a browser\'s pop-up blocker opens no window there, and a noopener open cannot say whether it did']);
+    await page.click('#go');
+    expect(await page.evaluate(() => globalThis.inside)).toBe('opened');
+    // Unanswered, the browser decides, and its pop-up blocker can offer the person the tab it blocked.
+    expect(await page.evaluate(() => globalThis.opened)).toEqual([
+      ['mailto:a@example.com', '_blank', 'noopener,noreferrer'],
+      ['https://example.com/older', '_blank', 'noopener,noreferrer'],
+      ['https://example.com/pay', '_blank', 'noopener,noreferrer'],
+    ]);
+  } finally {
+    await browser?.close();
+    server.stop(true);
+  }
+}, 30000);
+
 // A page cannot open the browser's developer tools (LLP 1020.002 D11): `openDevTools(id)` is refused in the journal.
 test('openDevTools is refused on the web', async () => {
   const server = Bun.serve({ port: 0, fetch(request) {
@@ -296,7 +354,7 @@ test('the trace commands are refused in the journal', async () => {
 test.each([false, true])('a saved scheme waits beneath a grid copy pin (wasm: %s)', async wasm => {
   const source = path => readFileSync(new URL(path, import.meta.url), 'utf8');
   const scheme = source('../web/scheme.js');
-  const command = glueCase(source('../web/wasm/commit.js'), 'command');
+  const command = glueDeclarations(source('../web/wasm/commit.js'), ['runCommand']);
   const boot = glueDeclarations(source('../web/wasm/boot.js'), ['restoreStore', 'bootNow', 'reportColors']);
   const client = glueNode(source('./dev.mjs'), n => n.type === 'VariableDeclarator' && n.id.name === 'client' && n.init);
   const boundary = glueNode(source('./dev.mjs'), n => n.type === 'FunctionDeclaration' && n.id.name === 'replacementBoundary' && n);
@@ -343,7 +401,7 @@ test.each([false, true])('a saved scheme waits beneath a grid copy pin (wasm: %s
           appRootFontSize: noop, startClock: noop, afterPaint: noop, loadGpuIfNeeded: noop,
         };
         services.host = services;
-        const dispatch = new Function('host', 'AGENT_ADMITTED', `return batch=>{for(const op of batch.ops){switch(op.op){${command}}}}`)(services, true);
+        const dispatch = new Function('host', 'AGENT_ADMITTED', `${command}\nreturn batch=>{for(const op of batch.ops) runCommand(op);}`)(services, true);
         services.applyBatch = dispatch;
         const bootNow = new Function(...Object.keys(services), `${boot}; return bootNow;`)(...Object.values(services));
         await bootNow(new Uint8Array([1]), null, () => true, null, true);
@@ -463,7 +521,7 @@ component App
     const dark = client ? 'rgb(16, 17, 18)' : 'rgb(0, 0, 0)', light = client ? 'rgb(241, 242, 243)' : 'rgb(255, 255, 255)';
     expect(await painted()).toBe(dark);
     expect(await page.locator('meta[name=exact-scheme]').getAttribute('content')).toBe(key);
-    expect(await page.locator('script').evaluateAll(nodes => nodes.filter(node => node.textContent.includes('meta[name=\"exact-scheme\"]')).length)).toBe(1);
+    expect(await page.locator('script').evaluateAll(nodes => nodes.filter(node => !node.src && node.textContent.includes('exact-scheme')).length)).toBe(1);
     if (interaction) expect(loaded).toBe(false);
     const shot = await page.screenshot();
     expect(await page.evaluate(async bytes => {
@@ -487,7 +545,7 @@ component App
 }, 600000);
 
 test.each([false, true])('named windows restore normally outside a development grid (wasm: %s)', async wasm => {
-  const command = glueCase(readFileSync(new URL('../web/wasm/commit.js', import.meta.url), 'utf8'), 'command');
+  const command = glueDeclarations(readFileSync(new URL('../web/wasm/commit.js', import.meta.url), 'utf8'), ['runCommand']);
   const scheme = readFileSync(new URL('../web/scheme.js', import.meta.url), 'utf8');
   const server = Bun.serve({ port: 0, fetch(request) {
     const url = new URL(request.url);
@@ -506,7 +564,7 @@ test.each([false, true])('named windows restore normally outside a development g
       globalThis.exact = {};
       document.documentElement.style.colorScheme = '';
       if (wasm) {
-        const choose = new Function('value', 'restoring = false', `const host={restoringScheme:restoring};const AGENT_ADMITTED=false;for(const op of [{op:'command',name:'setScheme',args:[value]}]){switch(op.op){${command}}}`);
+        const choose = new Function('value', 'restoring = false', `${command}\nconst host={restoringScheme:restoring};const AGENT_ADMITTED=false;runCommand({name:'setScheme',args:[value]});`);
         choose('dark', true);
         const restored = document.documentElement.style.colorScheme;
         choose('light');
@@ -558,3 +616,110 @@ test('the development error shell restores the app scheme before its client', as
     expect(await page.evaluate(() => document.documentElement.style.colorScheme)).toBe('dark');
   } finally { await browser.close(); server.stop(true); }
 });
+
+// A field below the page's fold inside a scroller, with the JS target's
+// commands and the wasm target's focus commands to drive it.
+const focusPage = () => Bun.serve({ port: 0, fetch(request) {
+  const path = new URL(request.url).pathname;
+  if (path === '/rt.js') return new Response('export const Hosts = {}, KeyEvent = null, Propagating = null, clock = {}; export const DEVELOPMENT_STORE = null; export const statePrefix = () => "exact.state.";', { headers: { 'content-type': 'text/javascript' } });
+  for (const [name, file] of [['commands.js', './commands.js'], ['navigation.js', '../web/navigation.js']]) {
+    if (path === `/${name}`) return new Response(hostFixtureFile(new URL(file, import.meta.url)), { headers: { 'content-type': 'text/javascript' } });
+  }
+  return new Response(`<!doctype html><style>body{margin:0}#page-spacer{height:2400px}#scroller{height:200px;overflow:auto}#inner-spacer{height:3000px}</style>
+    <div id="exact-root">
+      <button id="top">Top</button>
+      <div id="page-spacer"></div>
+      <div id="scroller"><div id="inner-spacer"></div><input id="field" value=""></div>
+    </div>`, { headers: { 'content-type': 'text/html' } });
+} });
+
+engineTest.chromium.each([false, true])('focus(id, preventScroll=true) focuses without scrolling ancestor scroller or page (wasm: %s)', async wasm => {
+  const server = focusPage();
+  const browser = await suiteBrowser();
+  try {
+    const page = await browser.newPage({ viewport: { width: 420, height: 600 } });
+    await page.goto(server.url.href);
+    const result = await page.evaluate(async wasm => {
+      const root = document.getElementById('exact-root');
+      const scroller = document.getElementById('scroller');
+      const field = document.getElementById('field');
+      const run = wasm
+        ? async (...args) => {
+            const { runFocusCommands } = await import('/navigation.js');
+            runFocusCommands([{ name: 'focus', args }], { root, ready: true, inertAncestor: () => false, log: () => {} });
+          }
+        : async (...args) => {
+            const { focus } = await import('/commands.js');
+            focus(() => {}, () => true)(...args);
+          };
+      const observe = async fn => {
+        const samples = [];
+        const record = () => samples.push([scroller.scrollTop, window.scrollY]);
+        scroller.addEventListener('scroll', record);
+        window.addEventListener('scroll', record);
+        record();
+        await fn();
+        record();
+        for (let i = 0; i < 3; i++) {
+          await new Promise(r => requestAnimationFrame(r));
+          record();
+        }
+        scroller.removeEventListener('scroll', record);
+        window.removeEventListener('scroll', record);
+        return { active: document.activeElement?.id ?? null, samples, scrollerTop: scroller.scrollTop, pageY: window.scrollY };
+      };
+      const prevented = await observe(() => run('field', true));
+      const alreadyFocused = await observe(async () => {
+        await run('field');
+        await run('field', false);
+      });
+      field.blur();
+      const explicitFalse = await observe(() => run('field', false));
+      field.blur();
+      scroller.scrollTop = 0;
+      window.scrollTo(0, 0);
+      const omitted = await observe(() => run('field'));
+      return { prevented, alreadyFocused, explicitFalse, omitted };
+    }, wasm);
+    expect(result.prevented.active).toBe('field');
+    expect(result.prevented.samples.every(([s, p]) => s === 0 && p === 0)).toBe(true);
+    expect(result.alreadyFocused.active).toBe('field');
+    expect(result.alreadyFocused.samples.every(([s, p]) => s === 0 && p === 0)).toBe(true);
+    expect(result.explicitFalse.active).toBe('field');
+    expect(result.explicitFalse.scrollerTop).toBeGreaterThan(2000);
+    expect(result.explicitFalse.pageY).toBeGreaterThan(1500);
+    expect(result.omitted.active).toBe('field');
+    expect(result.omitted.scrollerTop).toBeGreaterThan(2000);
+    expect(result.omitted.pageY).toBeGreaterThan(1500);
+  } finally { await browser.close(); server.stop(true); }
+}, 30000);
+
+// Firefox and WebKit fire no `blur` when the focused element is removed; the
+// record of a `preventScroll` focus must not keep that element alive.
+test.each([false, true])('a removed preventScroll focus target can be collected (wasm: %s)', async wasm => {
+  const server = focusPage();
+  try {
+    for (const engine of await drivable(['chromium', 'firefox', 'webkit'])) {
+      const browser = await suiteBrowser(engine);
+      try {
+        const page = await browser.newPage();
+        await page.goto(server.url.href);
+        expect(await page.evaluate(async wasm => {
+          const field = document.getElementById('field');
+          if (wasm) {
+            const { runFocusCommands } = await import('/navigation.js');
+            runFocusCommands([{ name: 'focus', args: ['field', true] }], { root: document.getElementById('exact-root'), ready: true, inertAncestor: () => false, log: () => {} });
+          } else {
+            (await import('/commands.js')).focus(() => {}, () => true)('field', true);
+          }
+          const focused = document.activeElement === field;
+          window.removed = new WeakRef(field);
+          field.remove();
+          return focused;
+        }, wasm), engine).toBe(true);
+        for (let i = 0; i < 5; i++) await page.requestGC();
+        expect(await page.evaluate(() => window.removed.deref() === undefined), engine).toBe(true);
+      } finally { await browser.close(); }
+    }
+  } finally { server.stop(true); }
+}, 60000);

@@ -82,6 +82,8 @@ impl<D: DataSource> Presenter<D> {
             || self.host.content_region().is_some()
             || !self.brush.canvases.is_empty()
             || !self.brush.placements.is_empty()
+            || !self.alerts.is_empty()
+            || self.images.has_held_part()
         {
             return None;
         }

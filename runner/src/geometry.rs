@@ -118,7 +118,7 @@ pub trait InlineGeometry: std::fmt::Debug {
     /// a viewport answer (`Viewport`), or `Unavailable`.
     fn answer(&self, kernel: &Kernel, owner: NodeKey, view: ViewId) -> InlineAnswer;
 
-    /// A textarea’s CSSOM offsets, scroll size and client size, in CSS pixels.
+    /// CSSOM offsets, scroll size and client size for a scrollport the host can measure.
     fn scroll_metrics(
         &self,
         _kernel: &Kernel,
@@ -957,6 +957,22 @@ fn data_matches(
     out
 }
 
+pub(super) fn in_closed_top_layer(kernel: &Kernel, scrolled: &Scrolled, view: ViewId) -> bool {
+    let arena = kernel.arena();
+    let mut at = arena.key_of(view).map(|key| key.index);
+    while let Some(slot) = at {
+        let props = arena.props(slot);
+        if (props.str(PropId::Popover).is_some()
+            || props.str(PropId::SemanticTag) == Some("dialog"))
+            && !scrolled.is_open(arena.key(slot))
+        {
+            return true;
+        }
+        at = arena.parent(slot);
+    }
+    false
+}
+
 fn kernel_shown(kernel: &Kernel, scrolled: &Scrolled, view: ViewId, _: bool) -> bool {
     if crate::head::inactive(kernel, view) {
         return false;
@@ -968,16 +984,8 @@ fn kernel_shown(kernel: &Kernel, scrolled: &Scrolled, view: ViewId, _: bool) -> 
     {
         return false;
     }
-    let mut at = arena.key_of(view).map(|key| key.index);
-    while let Some(slot) = at {
-        let props = arena.props(slot);
-        if (props.str(PropId::Popover).is_some()
-            || props.str(PropId::SemanticTag) == Some("dialog"))
-            && !scrolled.is_open(arena.key(slot))
-        {
-            return false;
-        }
-        at = arena.parent(slot);
+    if in_closed_top_layer(kernel, scrolled, view) {
+        return false;
     }
     let Some(mut slot) = arena.slot_of(view) else {
         return false;

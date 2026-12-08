@@ -214,11 +214,12 @@ fn has_explicit_locator(plan: Option<&str>, dev_plan: Option<&str>) -> bool {
     plan.is_some() || dev_plan.is_some()
 }
 
-/// Native services the shell links for its data modules and pictures.
+/// Native services the shell links for its data modules, pictures and capabilities.
 #[derive(Clone, Copy)]
 pub struct Services {
     pub(crate) start_executor: crate::executor::Start,
     pub(crate) open_images: fn(crate::image::Assets) -> crate::image::Images,
+    pub(crate) fold_accents: Option<exact_runner::AccentFold>,
     /// The shell marks the person's acts in its window ([`Presenter::person`]), so the session
     /// keeps the budget of geometry corrections from its boot (LLP 1123 D6).
     pub(crate) marked: bool,
@@ -231,6 +232,7 @@ impl Services {
         Self {
             start_executor,
             open_images: crate::image::Images::with_assets,
+            fold_accents: None,
             marked: false,
             shell: false,
         }
@@ -242,6 +244,19 @@ impl Services {
             open_images: crate::image::Images::local,
             ..Self::with_image_downloads(start_executor)
         }
+    }
+
+    /// Link `foldAccents` when this binary's compatibility inputs include it.
+    pub const fn with_fold_accents(mut self) -> Self {
+        self.fold_accents = Some(crate::fold_accents_bounded);
+        self
+    }
+
+    pub(crate) fn for_compat(mut self, compat: &str) -> Self {
+        if !crate::delivery::compat_links_fold_accents(compat) {
+            self.fold_accents = None;
+        }
+        self
     }
 
     /// These services, for a shell that runs each input the person makes in its window as their
@@ -323,6 +338,8 @@ pub struct Config {
     pub entry: Option<String>,
     /// The selected generation's complete, lazily verified asset roster.
     pub selected_assets: Option<AssetResolver>,
+    /// Every name in the selected generation's signed asset index.
+    pub selected_names: Vec<String>,
     /// The selected generation's verified asset directory ([`crate::delivery::Selection::dir`]).
     pub selected_dir: Option<(std::path::PathBuf, crate::delivery::CopyAsset)>,
     /// Explicit development logic paired with the selected plan.
@@ -453,8 +470,8 @@ impl Config {
     /// [`Config::from_env`] of a plan linked into the binary: booting it
     /// copies none of it (its data pool, a baked app's largest part, is
     /// read in place).
-    pub fn from_env_static(baked: &'static [u8], compat: &str) -> Config {
-        Self::from_env_lent::<true>(baked, Some(baked), compat, Services::default())
+    pub fn from_env_static(baked: &'static [u8], compat: &str, services: Services) -> Config {
+        Self::from_env_lent::<true>(baked, Some(baked), compat, services)
     }
 
     fn from_env_lent<const DEVELOPMENT: bool>(
@@ -578,6 +595,7 @@ impl Config {
             explicit,
             entry: None,
             selected_assets: None,
+            selected_names: Vec::new(),
             selected_dir: None,
             module: exact_plan
                 .as_deref()
@@ -609,6 +627,7 @@ impl Config {
                     &self.compat,
                 );
                 self.selected_assets = Some(prepared.assets);
+                self.selected_names = prepared.names;
                 self.selected_dir = prepared.dir;
             }
         }
@@ -834,7 +853,8 @@ pub(crate) fn boot_presenter_with_roster<D: DataSource + Default>(
         }),
         place: Some(place.clone()),
         external_launch: config.launch_external && cold_share.is_none(),
-        module_target,
+        module_target: Some(module_target),
+        boot_roster: true,
         bound_extensions,
         agent_extensions,
         ..cold_share.map_or(exact_runner::time::Launch::NONE, |(_, launch)| launch)
@@ -881,6 +901,10 @@ pub(crate) fn boot_presenter_with_roster<D: DataSource + Default>(
         (Some(_), Ok(module)) => crate::delivery::within_linked(
             &config.plan,
             module.as_ref().map(|m| m.receipt.as_str()),
+            config
+                .selected_assets
+                .as_ref()
+                .map(|assets| (assets, config.selected_names.as_slice())),
             &compat,
         )
         .map_err(crate::host::HostError::Unlinked),
@@ -962,6 +986,7 @@ pub(crate) fn boot_presenter_with_roster<D: DataSource + Default>(
             }
             config.entry = None;
             config.selected_assets = None;
+            config.selected_names.clear();
             config.selected_dir = None;
             let launch = exact_runner::time::Launch {
                 clock: clock(),

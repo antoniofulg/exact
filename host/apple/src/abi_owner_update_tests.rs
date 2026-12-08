@@ -528,6 +528,7 @@ fn a_session_update_encodes_to_the_hosts_golden_bytes() {
         }]),
         // Every edge's band is the view's here, so the session's margins are 0 (D13)
         margins: [0.0; 4],
+        ..Default::default()
     };
     let bytes = update.encode();
     let hex: String = bytes.iter().map(|b| format!("{b:02x}")).collect();

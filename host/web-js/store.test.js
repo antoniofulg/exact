@@ -944,7 +944,7 @@ component App
   }
 }, 120000);
 
-test('a render resolves data against its own URL and holds only its named network grants', async () => {
+test('a render resolves data against the shell base on its own origin and holds only its named network grants', async () => {
   const { renderer, pageServer } = await import('./render.mjs');
   const { renderedPages } = await import('./rendered-pages.mjs');
   const hits = [];
@@ -974,12 +974,12 @@ component App
       await expect(render('about:blank')).rejects.toThrow('absolute HTTP(S) URL');
       const locations = [one, two, one].map(origin => origin + '/articles/entry');
       const pages = await Promise.all(locations.map(location => render(location)));
-      for (const [i, page] of pages.entries()) expect(page.html).toContain(new URL('data.json', locations[i]).href);
-      expect(new Set(hits)).toEqual(new Set([one + '/articles/data.json', two + '/articles/data.json']));
+      for (const [i, page] of pages.entries()) expect(page.html).toContain(new URL('/data.json', locations[i]).href);
+      expect(new Set(hits)).toEqual(new Set([one + '/data.json', two + '/data.json']));
       const before = hits.length;
-      expect((await render(locations[0])).html).toContain(one + '/articles/data.json');
+      expect((await render(locations[0])).html).toContain(one + '/data.json');
       expect(hits).toHaveLength(before);
-      expect((await render(one + '/articles/redirect')).html).toContain(one + '/articles/final.json cloned redirect');
+      expect((await render(one + '/articles/redirect')).html).toContain(one + '/final.json cloned redirect');
       for (const [id, text] of [['post303', 'GET:'], ['post307', 'POST:sample'], ['empty', 'status 302']]) {
         expect((await render(one + '/articles/' + id)).html).toContain(text);
       }
@@ -988,8 +988,8 @@ component App
       expect(denied.html).toContain('redirected to https://ungranted.invalid');
       const stream = await render(two + '/articles/stream');
       expect(stream.html).toContain('from-stream');
-      expect(stream.html).toContain(JSON.stringify([[two + '/articles/events']]));
-      expect(hits).toContain(two + '/articles/events');
+      expect(stream.html).toContain(JSON.stringify([[two + '/events']]));
+      expect(hits).toContain(two + '/events');
       const header = name => ({ host: 'unused.example', 'x-forwarded-host': 'unused.example' })[name];
       const missing = await pageServer(dist, render, () => {})('/articles/entry', header);
       expect(missing.body).toContain('relative fetch has no page origin');
@@ -1035,7 +1035,7 @@ component App
     text label
 `, async (_, html) => {
         expect(html('guides/one')).toContain(configured ? 'published' : 'relative fetch has no page origin: set app.origin');
-        expect(hits).toEqual(configured ? [site.url.origin + '/guides/data.json'] : []);
+        expect(hits).toEqual(configured ? [site.url.origin + '/data.json'] : []);
       }, { 'app.ts': `export const grants = 'net.fetch ${grant}';
 export const answer = async () => {
   try { return await (await fetch('data.json', {credentials: 'omit'})).text(); }
@@ -1051,7 +1051,7 @@ test('one build with net.fetch self resolves data against each trusted render UR
   const hits = [];
   const sites = Array.from({ length: 3 }, () => Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
     hits.push(request.url);
-    if (new URL(request.url).pathname === '/guides/redirect') return Response.redirect(sites[2].url.origin + '/api');
+    if (new URL(request.url).pathname === '/redirect') return Response.redirect(sites[2].url.origin + '/api');
     return new Response(request.url);
   }}));
   const [named, tenant, api] = sites.map(site => site.url.origin);
@@ -1070,12 +1070,12 @@ component App
         const render = renderer(dist);
         for (const origin of [named, tenant]) {
           const page = await render(origin + '/guides/one');
-          expect(page.html).toContain(origin + '/guides/data.json');
+          expect(page.html).toContain(origin + '/data.json');
         }
         if (grants === 'net.fetch self') {
           expect((await render(tenant + '/guides/redirect')).html).toContain("outside the app's grants");
           expect((await render('/guides/one')).html).toContain('needs a trusted HTTP(S) page URL');
-          expect(hits).toEqual([named + '/guides/data.json', tenant + '/guides/data.json', tenant + '/guides/redirect']);
+          expect(hits).toEqual([named + '/data.json', tenant + '/data.json', tenant + '/redirect']);
           return;
         }
         expect((await render(named + '/guides/redirect')).html).toContain(api + '/api');
@@ -1086,7 +1086,7 @@ component App
         expect((await render(tenant + '/guides/authority')).html).toContain('host predicate is private');
         const withoutPage = await render('/guides/one');
         expect(withoutPage.refused).toEqual([['label', "fetch() outside the render server's grants"]]);
-        expect(hits).toEqual([named + '/guides/data.json', tenant + '/guides/data.json', named + '/guides/redirect', api + '/api', named + '/guides/redirect', tenant + '/guides/redirect', tenant + '/guides/redirect']);
+        expect(hits).toEqual([named + '/data.json', tenant + '/data.json', named + '/redirect', api + '/api', named + '/redirect', tenant + '/redirect', tenant + '/redirect']);
       }, { 'app.ts': `export const grants = ${JSON.stringify(grants)};
 export const answer = async (_: string, [id]: string[]) => {
   try {

@@ -160,6 +160,10 @@ struct CompatDelivery {
     inputs: Option<CompatInputs>,
 }
 
+const MAX_WIDGET_DECLARATIONS: usize = 256;
+const MAX_WIDGETS_JSON_BYTES: usize = 1 << 20;
+const MAX_WIDGET_PLAN_BYTES: usize = 64 << 20;
+
 #[derive(Default, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CompatInputs {
@@ -168,7 +172,18 @@ struct CompatInputs {
     #[serde(default)]
     rust_mode: Option<String>,
     #[serde(default)]
+    linked: Option<Vec<String>>,
+    #[serde(default)]
     android_linked: Option<AndroidLinked>,
+    #[serde(default)]
+    widgets: Option<Vec<WidgetDecl>>,
+}
+
+#[derive(serde::Deserialize)]
+struct WidgetDecl {
+    kind: String,
+    #[serde(default)]
+    families: Vec<String>,
 }
 
 #[derive(serde::Deserialize)]
@@ -377,19 +392,36 @@ pub fn within_ceiling(plan: &exact_plan::Plan, compat: &str) -> Result<(), Strin
 /// Refuse a delivered generation that needs more than the binary was
 /// composed from (LLP 1030.006 D4a): an Android binary's `androidLinked`
 /// names the capabilities, package extensions and permissions its APK
-/// links; the plan's own are recomputed from it, and the permissions only
+/// links; the plan's own are recomputed from it, declared Android (`system*`)
+/// widget plans are checked through `assets`, and the permissions only
 /// the module's source shows are in its signed receipt. A binary that
 /// records no composition refuses nothing here.
-pub fn within_linked(plan: &[u8], receipt: Option<&str>, compat: &str) -> Result<(), String> {
+pub fn within_linked(
+    plan: &[u8],
+    receipt: Option<&str>,
+    assets: Option<(&AssetResolver, &[String])>,
+    compat: &str,
+) -> Result<(), String> {
     if compat.trim().is_empty() {
         return Ok(());
     }
     let compat: CompatDelivery =
         serde_json::from_str(compat).map_err(|e| format!("the binary's compat.json: {e}"))?;
-    let Some(linked) = compat.inputs.and_then(|inputs| inputs.android_linked) else {
+    let Some(inputs) = compat.inputs else {
         return Ok(());
     };
+    let missing = |m: &str| format!("the generation needs {m}, which this binary does not link");
+    if inputs.android_linked.is_none() && links_fold(&inputs) {
+        return Ok(());
+    }
     let plan = exact_plan::Plan::decode(plan).map_err(|e| format!("{e}"))?;
+    let Some(linked) = inputs.android_linked else {
+        return if exact_runner::uses(&plan).has(exact_runner::Capability::FoldAccents) {
+            Err(missing("fold_accents"))
+        } else {
+            Ok(())
+        };
+    };
     let uses: Vec<String> = exact_runner::uses(&plan)
         .iter()
         .map(|c| c.name().to_string())
@@ -414,16 +446,97 @@ pub fn within_linked(plan: &[u8], receipt: Option<&str>, compat: &str) -> Result
         (linked.extensions.as_deref(), extensions),
         (linked.permissions.as_deref(), permissions),
     ] {
-        if let Some(missing) = needs
+        if let Some(need) = needs
             .iter()
             .find(|need| !have.is_some_and(|have| have.iter().any(|h| h == need.as_str())))
         {
-            return Err(format!(
-                "the generation needs {missing}, which this binary does not link"
-            ));
+            return Err(missing(need));
+        }
+    }
+    check_android_widgets(
+        inputs.widgets.as_deref(),
+        linked.uses.as_deref(),
+        assets,
+        &missing,
+    )
+}
+
+fn check_android_widgets(
+    compat_widgets: Option<&[WidgetDecl]>,
+    linked_uses: Option<&[String]>,
+    assets: Option<(&AssetResolver, &[String])>,
+    missing: &impl Fn(&str) -> String,
+) -> Result<(), String> {
+    let mut kinds = std::collections::BTreeSet::new();
+    let mut collect = |widgets: &[WidgetDecl]| -> Result<(), String> {
+        if widgets.len() > MAX_WIDGET_DECLARATIONS {
+            return Err("widget registry exceeds 256 entries".into());
+        }
+        for widget in widgets {
+            if !widget.families.iter().any(|f| f.starts_with("system")) {
+                continue;
+            }
+            if !exact_plan::entry_identifier(&widget.kind) {
+                return Err(format!("invalid widget kind `{}`", widget.kind));
+            }
+            kinds.insert(widget.kind.clone());
+            if kinds.len() > MAX_WIDGET_DECLARATIONS {
+                return Err("widget registry exceeds 256 entries".into());
+            }
+        }
+        Ok(())
+    };
+    if let Some(widgets) = compat_widgets {
+        collect(widgets)?;
+    }
+    if let Some((assets, names)) = assets {
+        if names.iter().any(|name| name == "plans/widgets.json") {
+            let bytes = assets("plans/widgets.json")?
+                .ok_or_else(|| "missing plans/widgets.json".to_string())?;
+            if bytes.len() > MAX_WIDGETS_JSON_BYTES {
+                return Err("plans/widgets.json exceeds 1 MiB".into());
+            }
+            let declared: Vec<WidgetDecl> =
+                serde_json::from_slice(&bytes).map_err(|e| format!("plans/widgets.json: {e}"))?;
+            collect(&declared)?;
+        }
+    }
+    if kinds.is_empty() {
+        return Ok(());
+    }
+    let Some((assets, _)) = assets else {
+        return Err("missing asset resolver for declared Android widgets".into());
+    };
+    let has_fold = linked_uses.is_some_and(|have| have.iter().any(|h| h == "fold_accents"));
+    for kind in &kinds {
+        let path = format!("plans/{kind}.plan");
+        let bytes = assets(&path)?.ok_or_else(|| format!("missing widget plan `{path}`"))?;
+        if bytes.len() > MAX_WIDGET_PLAN_BYTES {
+            return Err(format!("widget plan `{path}` exceeds 64 MiB"));
+        }
+        let widget_plan = exact_plan::Plan::decode_snapshot(&bytes, kind)
+            .map_err(|e| format!("widget `{kind}`: {e:?}"))?;
+        if !has_fold && exact_runner::uses(&widget_plan).has(exact_runner::Capability::FoldAccents)
+        {
+            return Err(missing("fold_accents"));
         }
     }
     Ok(())
+}
+
+fn links_fold(inputs: &CompatInputs) -> bool {
+    let has = |names: &[String]| names.iter().any(|n| n == "fold_accents");
+    match &inputs.android_linked {
+        Some(l) => l.uses.as_deref().is_some_and(has),
+        None => inputs.linked.as_deref().is_none_or(has),
+    }
+}
+
+/// Whether `compat.json` links `fold_accents`: checks `inputs.androidLinked.uses`
+/// before `inputs.linked`, defaulting to true when neither is present.
+pub(crate) fn compat_links_fold_accents(compat: &str) -> bool {
+    let parsed: Option<CompatDelivery> = serde_json::from_str(compat).ok();
+    parsed.and_then(|c| c.inputs).is_none_or(|i| links_fold(&i))
 }
 
 #[cfg(test)]
@@ -594,27 +707,32 @@ mod tests {
             bytes: Vec::new(),
         };
         let calendar = "android.permission.WRITE_CALENDAR";
-        assert_eq!(within_linked(&plan, None, &compat(&uses, &[])), Ok(()));
+        assert_eq!(
+            within_linked(&plan, None, None, &compat(&uses, &[])),
+            Ok(())
+        );
         assert_eq!(
             within_linked(
                 &plan,
                 Some(&module(&[calendar]).receipt),
+                None,
                 &compat(&uses, &[calendar])
             ),
             Ok(())
         );
-        let error = within_linked(&plan, None, &compat(&uses[1..], &[])).unwrap_err();
+        let error = within_linked(&plan, None, None, &compat(&uses[1..], &[])).unwrap_err();
         assert!(error.contains(uses[0]), "{error}");
         let error = within_linked(
             &plan,
             Some(&module(&[calendar]).receipt),
+            None,
             &compat(&uses, &[]),
         )
         .unwrap_err();
         assert!(error.contains("WRITE_CALENDAR"), "{error}");
         // A binary that records no composition refuses nothing here.
         assert_eq!(
-            within_linked(&plan, Some(&module(&[calendar]).receipt), "{}"),
+            within_linked(&plan, Some(&module(&[calendar]).receipt), None, "{}"),
             Ok(())
         );
         // A literal `$serde_json::private::RawValue` key ID must not disable `androidLinked`
@@ -630,7 +748,7 @@ mod tests {
             }
         })
         .to_string();
-        let error = within_linked(&plan, None, &raw_key_compat).unwrap_err();
+        let error = within_linked(&plan, None, None, &raw_key_compat).unwrap_err();
         assert!(error.contains(uses[0]), "{error}");
         let ts = resolve(
             &[
@@ -642,8 +760,8 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(ts.bytes, b"bytecode");
-        assert!(within_linked(&plan, None, "{not json").is_err());
-        assert!(within_linked(&plan, Some("{not json"), &compat(&uses, &[])).is_err());
+        assert!(within_linked(&plan, None, None, "{not json").is_err());
+        assert!(within_linked(&plan, Some("{not json"), None, &compat(&uses, &[])).is_err());
     }
 
     #[test]
@@ -667,5 +785,224 @@ mod tests {
         assert_eq!(within_ceiling(plan, prod_allowed), Ok(()));
         assert!(within_ceiling(plan, prod_denied).is_err());
         assert_eq!(within_ceiling(plan, dev_denied), Ok(()));
+    }
+
+    #[test]
+    fn within_linked_enforces_fold_accents_on_desktop_and_android() {
+        let fold = contract::compile("component App\n  view\n    text foldAccents(\"CALÉ\")\n")
+            .unwrap()
+            .encode();
+        let plain = contract::compile("component App\n  view\n    text \"plain\"\n")
+            .unwrap()
+            .encode();
+        let desktop_without = r#"{"inputs":{"platform":"linux","linked":["format"]}}"#;
+        let desktop_with = r#"{"inputs":{"platform":"linux","linked":["format","fold_accents"]}}"#;
+        let err = within_linked(&fold, None, None, desktop_without).unwrap_err();
+        assert!(err.contains("fold_accents"), "{err}");
+        assert_eq!(within_linked(&plain, None, None, desktop_without), Ok(()));
+        assert_eq!(within_linked(&fold, None, None, desktop_with), Ok(()));
+
+        let android_without =
+            r#"{"inputs":{"androidLinked":{"uses":["format"],"extensions":[],"permissions":[]}}}"#;
+        let android_with = r#"{"inputs":{"androidLinked":{"uses":["format","fold_accents"],"extensions":[],"permissions":[]}}}"#;
+        let android_dev_without = r#"{"inputs":{"platform":"android","linked":["format","fold_accents"],"androidLinked":{"uses":["format"],"extensions":[],"permissions":[]}}}"#;
+        let err = within_linked(&fold, None, None, android_without).unwrap_err();
+        assert!(err.contains("fold_accents"), "{err}");
+        assert_eq!(within_linked(&fold, None, None, android_with), Ok(()));
+        assert!(!compat_links_fold_accents(desktop_without));
+        assert!(compat_links_fold_accents(desktop_with));
+        assert!(!compat_links_fold_accents(android_without));
+        assert!(!compat_links_fold_accents(android_dev_without));
+        assert!(compat_links_fold_accents(android_with));
+    }
+
+    #[test]
+    fn within_linked_checks_declared_android_widget_plans() {
+        let plain = contract::compile("component App\n  view\n    text \"plain\"\n")
+            .unwrap()
+            .encode();
+        let compile_widget = |kind: &str, family: &str, expr: &str| {
+            let manifest = contract::Manifest {
+                json: serde_json::json!({
+                    "widgets": [{
+                        "kind": kind,
+                        "component": "W",
+                        "props": "WProps",
+                        "refresh": "refreshW",
+                        "families": [family],
+                        "title": kind,
+                        "description": kind,
+                        "preview": { "label": "CALÉ" }
+                    }]
+                }),
+                id: "test.delivery.widget".into(),
+                name: "Widget".into(),
+                declared: true,
+            };
+            let decl = manifest.widgets().unwrap().remove(0);
+            let src = format!(
+                "shape WProps\n  label: string\n\ncomponent W\n  props\n    label: string\n  view\n    text {expr}\n"
+            );
+            contract::snapshot::compile(&src, &decl).unwrap().encode()
+        };
+        let home_fold = compile_widget("home", "systemSmall", "foldAccents(label.toLowerCase())");
+        let summary_lower = compile_widget("summary", "systemSmall", "label.toLowerCase()");
+        let accessory_fold = compile_widget("accessory", "accessoryCircular", "foldAccents(label)");
+        let reg = |kind: &str, family: &str| {
+            serde_json::json!([{ "kind": kind, "families": [family] }])
+                .to_string()
+                .into_bytes()
+        };
+        let compat = |uses: &[&str], widgets: Option<serde_json::Value>| {
+            let mut inputs = serde_json::json!({
+                "androidLinked": { "uses": uses, "extensions": [], "permissions": [] }
+            });
+            if let Some(widgets) = widgets {
+                inputs["widgets"] = widgets;
+            }
+            serde_json::json!({ "inputs": inputs }).to_string()
+        };
+        let home_reg = reg("home", "systemSmall");
+        let summary_reg = reg("summary", "systemSmall");
+        let accessory_reg = reg("accessory", "accessoryCircular");
+        let home_decl = serde_json::json!([{ "kind": "home", "families": ["systemSmall"] }]);
+
+        // Refused without fold_accents whether declared in compat, plans/widgets.json, or both.
+        for (files, compat_json) in [
+            (
+                vec![
+                    ("plans/widgets.json", home_reg.as_slice()),
+                    ("plans/home.plan", home_fold.as_slice()),
+                ],
+                compat(&["documents"], Some(home_decl.clone())),
+            ),
+            (
+                vec![("plans/home.plan", home_fold.as_slice())],
+                compat(&["documents"], Some(home_decl.clone())),
+            ),
+            (
+                vec![
+                    ("plans/widgets.json", home_reg.as_slice()),
+                    ("plans/home.plan", home_fold.as_slice()),
+                ],
+                compat(&["documents"], None),
+            ),
+        ] {
+            let (assets, names) = roster(&files);
+            let err =
+                within_linked(&plain, None, Some((&assets, &names)), &compat_json).unwrap_err();
+            assert!(err.contains("fold_accents"), "{err}");
+        }
+
+        // Admitted when fold_accents is linked.
+        let (assets, names) = roster(&[
+            ("plans/widgets.json", home_reg.as_slice()),
+            ("plans/home.plan", home_fold.as_slice()),
+        ]);
+        assert_eq!(
+            within_linked(
+                &plain,
+                None,
+                Some((&assets, &names)),
+                &compat(&["documents", "fold_accents"], Some(home_decl.clone()))
+            ),
+            Ok(())
+        );
+
+        // Non-folding systemSmall widget using text_transform is admitted without text_transform.
+        let (assets, names) = roster(&[
+            ("plans/widgets.json", summary_reg.as_slice()),
+            ("plans/summary.plan", summary_lower.as_slice()),
+        ]);
+        assert_eq!(
+            within_linked(
+                &plain,
+                None,
+                Some((&assets, &names)),
+                &compat(
+                    &["documents"],
+                    Some(serde_json::json!([{ "kind": "summary", "families": ["systemSmall"] }]))
+                )
+            ),
+            Ok(())
+        );
+
+        // iOS-only accessory widget calling foldAccents is admitted on Android.
+        let (assets, names) = roster(&[
+            ("plans/widgets.json", accessory_reg.as_slice()),
+            ("plans/accessory.plan", accessory_fold.as_slice()),
+        ]);
+        assert_eq!(
+            within_linked(
+                &plain,
+                None,
+                Some((&assets, &names)),
+                &compat(
+                    &["documents"],
+                    Some(
+                        serde_json::json!([{ "kind": "accessory", "families": ["accessoryCircular"] }])
+                    )
+                )
+            ),
+            Ok(())
+        );
+
+        // Desktop cohorts ignore Android widget plans.
+        let (assets, names) = roster(&[
+            ("plans/widgets.json", home_reg.as_slice()),
+            ("plans/home.plan", home_fold.as_slice()),
+        ]);
+        assert_eq!(
+            within_linked(
+                &plain,
+                None,
+                Some((&assets, &names)),
+                r#"{"inputs":{"platform":"linux","linked":["format"]}}"#
+            ),
+            Ok(())
+        );
+
+        // Missing, wrong-entry, corrupt, invalid-kind, and missing-resolver cases are refused.
+        let (empty_assets, empty_names) = roster(&[]);
+        assert!(within_linked(
+            &plain,
+            None,
+            Some((&empty_assets, &empty_names)),
+            &compat(&["documents"], Some(home_decl.clone()))
+        )
+        .unwrap_err()
+        .contains("plans/home.plan"));
+        assert!(within_linked(
+            &plain,
+            None,
+            None,
+            &compat(&["documents"], Some(home_decl.clone()))
+        )
+        .is_err());
+        let (wrong_assets, wrong_names) = roster(&[("plans/home.plan", plain.as_slice())]);
+        assert!(within_linked(
+            &plain,
+            None,
+            Some((&wrong_assets, &wrong_names)),
+            &compat(&["documents", "fold_accents"], Some(home_decl))
+        )
+        .is_err());
+        let (corrupt_reg, corrupt_names) = roster(&[("plans/widgets.json", b"{not json")]);
+        assert!(within_linked(
+            &plain,
+            None,
+            Some((&corrupt_reg, &corrupt_names)),
+            &compat(&["documents"], None)
+        )
+        .is_err());
+        let bad_kind = serde_json::json!([{ "kind": "../home", "families": ["systemSmall"] }]);
+        assert!(within_linked(
+            &plain,
+            None,
+            Some((&empty_assets, &empty_names)),
+            &compat(&["documents"], Some(bad_kind))
+        )
+        .unwrap_err()
+        .contains("invalid widget kind"));
     }
 }

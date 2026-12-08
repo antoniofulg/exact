@@ -125,21 +125,21 @@ final class NavigationBarIOSTests: XCTestCase {
         let view = try XCTUnwrap(session.view)
         let nav = try XCTUnwrap(p.navigationHost.primaryNavigation)
         let returning = try XCTUnwrap(nav.topViewController as? RouteController)
-        let returningSize = returning.node.bounds.size
+        let returningSize = returning.node.laidOutBox.size
         let full = p.documentHost.frame
         p.press(try node(session, "open-focused-plain").id)
         let field = try XCTUnwrap(try node(session, "plain-first").field)
         until("the pushed field has the system keyboard") {
             field.isFirstResponder && p.keyboardInset > 0 && view.keyboardLayoutGuide.layoutFrame.height > 0 && nav.transitionCoordinator == nil
         }
-        XCTAssertLessThan(try XCTUnwrap(nav.topViewController as? RouteController).node.bounds.height, full.height)
+        XCTAssertLessThan(try XCTUnwrap(nav.topViewController as? RouteController).node.laidOutBox.height, full.height)
         XCTAssertEqual(p.viewportSize, full.size, "avoiding one route's keyboard must not resize its application root")
         XCTAssertEqual(p.documentHost.frame, full, "native navigation retains its physical area while the document avoids the keyboard")
         nav.popViewController(animated: true)
         until("both routes are in the transition") { returning.view.window != nil && nav.transitionCoordinator != nil }
         XCTAssertTrue(field.isFirstResponder, "UIKit keeps the outgoing editor focused while its keyboard travels")
         XCTAssertEqual(p.documentHost.frame, view.bounds, "the viewport must not clip the returning route below the moving keyboard")
-        XCTAssertEqual(returning.node.bounds.size, returningSize, "the returning route fills the area exposed beside the moving keyboard")
+        XCTAssertEqual(returning.node.laidOutBox.size, returningSize, "the returning route fills the area exposed beside the moving keyboard")
         until("the pop and keyboard hide finish") {
             nav.viewControllers.count == 1 && nav.transitionCoordinator == nil &&
                 !p.hasKeyboardEditor && p.keyboardGuideTop(in: view) == nil && p.keyboardInset == 0
@@ -319,6 +319,7 @@ final class NavigationBarIOSTests: XCTestCase {
         settle("the first screen to release its keyboard") { p.keyboardInset == 0 }
         destination.keyboardType = .numberPad
         let full = returning.view.bounds.size
+        let returningSize = returning.node.laidOutBox.size
         let sourceShown = awaiting(UIResponder.keyboardDidShowNotification)
         p.press(try node(session, "plain-push").id)
         let source = try pushed(nav, 3, "the second screen")
@@ -329,7 +330,7 @@ final class NavigationBarIOSTests: XCTestCase {
         p.focusNode(outgoingNode)
         settle("the second screen's keyboard to show") { sourceShown.fired }
         settle("the outgoing editor to have its keyboard") { outgoing.isFirstResponder && p.keyboardInset > 0 }
-        let occupiedSize = source.node.bounds.size
+        let occupiedSize = source.node.laidOutBox.size
         let app = Transitions()
         app.usesLegacyAnimator = legacy
         app.onWillShow = { controller in
@@ -350,11 +351,11 @@ final class NavigationBarIOSTests: XCTestCase {
         app.interaction.update(0.35)
         if decision == "retain" {
             XCTAssertTrue(outgoing.isFirstResponder)
-            XCTAssertEqual(source.node.bounds.size, occupiedSize, "the outgoing editor keeps its keyboard allocation during the swipe")
+            XCTAssertEqual(source.node.laidOutBox.size, occupiedSize, "the outgoing editor keeps its keyboard allocation during the swipe")
             XCTAssertLessThan(occupiedSize.height, full.height)
-            settle("the returning route to fill what the outgoing keyboard exposes") { returning.node.bounds.size == full }
+            settle("the returning route to fill what the outgoing keyboard exposes") { returning.node.laidOutBox.size == returningSize }
         } else if decision == "dismiss" {
-            settle("the screen's explicit resignation to clear avoidance") { p.keyboardInset == 0 && returning.node.bounds.size == full }
+            settle("the screen's explicit resignation to clear avoidance") { p.keyboardInset == 0 && returning.node.laidOutBox.size == returningSize }
             XCTAssertFalse(p.hasKeyboardEditor)
         } else {
             let view = try XCTUnwrap(session.view)
@@ -1111,7 +1112,7 @@ final class NavigationBarIOSTests: XCTestCase {
             clipped.addSubview(duplicate)
             bar.addSubview(clipped)
             try assertBarLayout(agent, title, bar, region: titleFrame)
-            let drawn = try XCTUnwrap(bar.drawnTitleLabel("Detail"))
+            let drawn = try XCTUnwrap(bar.drawnTitleLabel("Detail")).get()
             drawn.isHidden = true
             control.isUserInteractionEnabled = false
             XCTAssertNil(bar.drawnTitleLabel("Detail"), "a disabled Back still owns its caption")

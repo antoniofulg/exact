@@ -22,6 +22,15 @@ pub struct Carried {
     pub fresh_state: bool,
     /// Picked paths survive reloads, including copies still being imported.
     pub picked_count: u64,
+    /// The last live device registration's number (LLP 1133.002 D14): a
+    /// replacement numbers after it, so an event naming one the session
+    /// gave before names none of the replacement's.
+    pub registrations: u64,
+    /// The registrations open, or owed a release, when it was carried. A
+    /// host may keep their installations, so a replacement hears an event
+    /// naming one as no registration's; one naming another the session
+    /// gave is dropped.
+    pub live_registrations: Vec<u64>,
     /// Shared-target tokens survive reloads so pending claims remain readable.
     pub shared_tokens: Vec<(String, Value)>,
     /// Visit identities `(token, visit_id)` bound to live acknowledged share claims across reloads.
@@ -67,6 +76,8 @@ pub struct Carried {
     /// external storage is not asked again by a secret change after reload
     /// (LLP 1069.005 D2, LLP 1146).
     pub read_contents: Vec<(String, String, crate::StoreReadSet)>,
+    /// Declared `(resource, source)` pairs that evaluated a device fact in this runner.
+    pub fact_readers: Vec<(String, String)>,
     /// (Resource name, source name) pairs whose answer read the ambient clock
     /// (LLP 1195.000 D2.2): excluded from carry across a launch whose epoch changed.
     pub clock_readers: Vec<(String, String)>,
@@ -88,10 +99,14 @@ pub struct Carried {
     /// said once the new runner boots (LLP 1092 D4).
     pub forgot_waiting: Vec<(String, usize)>,
     /// The driver's fetch faults as they are (LLP 1103 D3, `Faults::spec`),
-    /// so a replacement neither revives a spent fault nor loses an armed one.
+    /// including an empty table so a reload never revives its launch table.
     /// A native host's replacement then shares the live table at its commit
     /// (`Runner::share_faults`).
     pub faults: Option<String>,
+    /// Live arming ids parallel to `faults` when captured by [`Runner::carry`],
+    /// so [`Runner::share_faults`] and [`Runner::share_faults_spent`] never
+    /// charge a rule re-armed before commit.
+    pub fault_arms: Vec<u64>,
     /// The window's app modes, (axis, value) (LLP 1121 D5): an app's
     /// `setMode` or the agent's `prefer mode` outlives a reload.
     pub modes: Vec<(String, String)>,
@@ -102,6 +117,15 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// Snapshot of the carried fault table and its live arming ids, if carried.
+    pub fn fault_snapshot(&self) -> Option<super::FaultSnapshot> {
+        let spec = self.faults.clone()?;
+        Some(super::FaultSnapshot::from_parts(
+            spec,
+            self.fault_arms.clone(),
+        ))
+    }
+
     /// Take a disposable validation runner's answers, keeping the live session's
     /// sequence, state and router for the committed replacement.
     pub fn with_validated_answers(mut self, validated: Self) -> Self {
@@ -110,9 +134,12 @@ impl Carried {
         self.resources = validated.resources;
         self.waiting = validated.waiting;
         self.streams = validated.streams;
+        self.streams
+            .extend(validated.fact_readers.into_iter().map(|(n, _)| n));
         self.store_readers = validated.store_readers;
         self.keepers = validated.keepers;
         self.read_contents = validated.read_contents;
+        self.fact_readers = Vec::new();
         self.clock_readers = validated.clock_readers;
         self.epoch_at_zero = validated.epoch_at_zero;
         self
@@ -174,12 +201,15 @@ impl<D: super::DataSource> super::Runner<D> {
             last_view_id: self.ids.last_issued(),
             epoch: self.kernel.epoch(),
             fresh_state: true,
+            registrations: self.registrations.last,
+            live_registrations: self.registrations_live(),
             ..Carried::default()
         }
     }
 
     /// Everything a reload keeps.
     pub fn carry(&self) -> Carried {
+        let (fault_spec, fault_arms) = self.faults.snapshot().into_parts();
         Carried {
             generation: self.generation,
             last_view_id: self.ids.last_issued(),
@@ -196,6 +226,8 @@ impl<D: super::DataSource> super::Runner<D> {
                 .map(|tree| tree.carried_lists(&self.plan, &self.kernel))
                 .unwrap_or_default(),
             picked_count: self.picked_count,
+            registrations: self.registrations.last,
+            live_registrations: self.registrations_live(),
             shared_tokens: self
                 .router
                 .as_deref()
@@ -291,6 +323,7 @@ impl<D: super::DataSource> super::Runner<D> {
                     )
                 })
                 .collect(),
+            fact_readers: self.declared_where(|i| self.resources[i].fact_reader),
             clock_readers: self.declared_where(|i| self.resource_ambient_taint(i).0),
             epoch_at_zero: self.time.epoch_at_zero,
             now_ms: self.now_ms,
@@ -299,7 +332,8 @@ impl<D: super::DataSource> super::Runner<D> {
             persist_rest: self.carried_persisted(|i| self.persist_rest.get(&i)),
             peer_refused: self.peer_refused.clone(),
             forgot_waiting: self.forgot_waiting(),
-            faults: (!self.faults.is_empty()).then(|| self.faults.spec()),
+            faults: Some(fault_spec),
+            fault_arms,
             modes: self.modes(),
             uploads: self.carried_uploads(),
         }

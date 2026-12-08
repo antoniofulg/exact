@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
 import android.os.Looper
+import android.view.MotionEvent
 import android.view.View
 import android.widget.FrameLayout
 import org.junit.Assert.*
@@ -28,6 +29,7 @@ class ExactViewReadinessTest {
         companion object {
             var page: IntArray? = null
             var barStatement: IntArray? = null
+            val holds = ArrayList<Boolean>()
             @JvmStatic @Implementation fun __staticInitializer__() {}
             @JvmStatic @Implementation fun frame(vsync: Boolean): IntArray? = page.also { page = null }
             @JvmStatic @Implementation fun streamScale() = 1f
@@ -40,6 +42,11 @@ class ExactViewReadinessTest {
             @JvmStatic @Implementation fun animating(vsyncOnly: Boolean) = false
             @JvmStatic @Implementation fun owed() = false
             @JvmStatic @Implementation fun nextDue() = -1.0
+            @JvmStatic @Implementation fun touching(on: Boolean, tool: Int): Boolean {
+                holds.add(on)
+                return false
+            }
+            @JvmStatic @Implementation fun pointerIcon() = Hover.UNCHANGED
         }
     }
 
@@ -55,6 +62,25 @@ class ExactViewReadinessTest {
     }
 
     @Test fun ordinaryPagePaintReportsReadyOnce() = presented(rect(Color.GREEN), null)
+
+    @Test fun bootCompletionDoesNotRestoreAStoppedTouch() {
+        Host.holds.clear()
+        val activity = Robolectric.buildActivity(ExactActivity::class.java).get()
+        activity.intent.putExtra("warm", "0")
+        val view = ExactView(activity, false) {}
+        val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 10f, 10f, 0)
+        try {
+            assertTrue(view.dispatchTouchEvent(down))
+            assertTrue(view.touchDown)
+            view.running(false)
+            assertTrue(view.dispatchTouchEvent(down))
+            view.ownerStarted(true)
+            assertFalse(view.touchDown)
+            assertTrue(Host.holds.isEmpty())
+        } finally {
+            down.recycle()
+        }
+    }
 
     private fun presented(page: IntArray?, bars: IntArray?) {
         Host.page = page

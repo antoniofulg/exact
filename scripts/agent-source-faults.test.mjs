@@ -88,4 +88,72 @@ test('unarranged treats arranged resource and mutation source faults as arranged
     mutationFailures: { save: { code: 'error', message: 'read only' } },
   });
   expect(unarranged(before, afterUnfired)).toEqual(['send save failed (error: read only)']);
+  const ops = [], hold = { prefix: 'feed', hits: 1, failureHits: 0 };
+  const spent = { family: '•••', prefix: 'feed', hits: 1, failureHits: 1 };
+  const faults = [{ prefix: 'feed', hits: 1, failureHits: 1 }, { ...hold, family: 'holdSource' }, spent, { ...hold, family: '•••' }];
+  const mark = await failureMark({ state: async () => ({ faults, failed: { items: 'net' }, mutationFailures: {} }), op: async (r) => (ops.push(r.op), { next: 0 }) });
+  const released = await markOf({ faults: [spent], failures: { items: { count: 1 } }, failed: {}, mutationFailures: {} });
+  expect([unarranged(before, mark), ops, unarranged(mark, released)]).toEqual([[], ['logs'], ['resource items was refused once']]);
+  const proto = await markOf({ faults: [{ prefix: 'toString', hits: 1, failureHits: 1 }], failures: { items: { count: 1 } }, failed: { items: 'net' }, mutationFailures: {} });
+  expect(unarranged(before, proto)).toEqual([]);
+  const namedToString = await markOf({ faults: [], failures: { toString: { count: 1 } }, failed: { toString: 'boom' }, mutationFailures: {} });
+  expect(unarranged(before, namedToString)).toEqual(['resource toString was refused once (boom)']);
+  // A holdSource entry without `failureHits` still counts 0 failures, so it never masks an unrelated refusal.
+  const holdOnly = await markOf({ faults: [{ family: 'holdSource', prefix: 'feed', hits: 2, armed: true }], failures: { other: { count: 1 } }, failed: { other: 'net' }, mutationFailures: {} });
+  expect(unarranged(before, holdOnly)).toEqual(['resource other was refused once (net)']);
+});
+
+test('native runTests reload carries an armed holdSource entry and its hit count', async () => {
+  const { spawnSync } = await import('node:child_process');
+  const { mkdtempSync, rmSync, writeFileSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { resolve } = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-native-reload-hold-'));
+  const script = resolve(dir, 'check.mjs');
+  writeFileSync(resolve(dir, 'app.contract'), 'component App\n  view\n    text "hi"\n');
+  writeFileSync(resolve(dir, 'app.test.contract'), 'test "reload keeps holdSource"\n  reload\n');
+  writeFileSync(
+    script,
+    `
+    import assert from 'node:assert/strict';
+    import { mock } from 'bun:test';
+    import * as agent from ${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))};
+    import { launchFacts } from ${JSON.stringify(fileURLToPath(new URL('./agent-launch-facts.mjs', import.meta.url)))};
+    const opened = [];
+    const held = { prefix: 'feedWindow', family: 'holdSource', times: null, left: null, hits: 3, armed: true, failureHits: 0 };
+    mock.module(${JSON.stringify(fileURLToPath(new URL('./agent.mjs', import.meta.url)))}, () => ({
+      ...agent,
+      open: async (opts) => {
+        const validated = launchFacts({ failFetch: opts.failFetch }, opts.host);
+        opened.push({ host: opts.host, failFetch: validated.failFetch });
+        return {
+          host: opts.host,
+          session: 'main',
+          now: 0,
+          op: async () => ({ clock: 0, lines: [] }),
+          clock: async () => ({ clock: 0, settled: true }),
+          state: async () => ({ mutationRequests: 0, slots: {}, pending: [], failed: {}, faults: [held] }),
+          logs: async () => ({ lines: [] }),
+          close: async () => {},
+        };
+      },
+    }));
+    const { runTests } = await import(${JSON.stringify(fileURLToPath(new URL('./agent-test.mjs', import.meta.url)))});
+    const r = await runTests({ host: 'linux', app: ${JSON.stringify(dir)}, file: ${JSON.stringify(resolve(dir, 'app.test.contract'))} });
+    assert.equal(r.failed, 0, JSON.stringify(r));
+    assert.deepEqual(opened, [
+      { host: 'linux', failFetch: undefined },
+      { host: 'linux', failFetch: 'feedWindow\\t-\\t-\\t3\\t1\\t{"holdSource":true}\\t0' },
+    ]);
+    console.log('ok');
+  `,
+  );
+  try {
+    const r = spawnSync(process.execPath, [script], { encoding: 'utf8', timeout: 30000 });
+    expect(r.status, r.stdout + r.stderr).toBe(0);
+    expect(r.stdout).toContain('ok');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

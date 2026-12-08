@@ -1235,7 +1235,10 @@ impl crate::arena::NodeArena {
                     if self.props(*tab).str(PropId::AccessibilityRole) != Some("tab") {
                         return None;
                     }
-                    let name = self.props(*tab).str(PropId::AccessibilityControls)?;
+                    let name = self
+                        .props(*tab)
+                        .str(PropId::AccessibilityControls)
+                        .filter(|name| !name.is_empty())?;
                     let panel = panels
                         .iter()
                         .find(|p| self.props(**p).str(PropId::Id) == Some(name))?;

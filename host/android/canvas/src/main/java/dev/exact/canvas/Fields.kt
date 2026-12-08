@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.res.Configuration
 import android.graphics.Canvas
+import android.graphics.Rect
 import android.graphics.RenderNode
 import android.graphics.Typeface
 import android.os.Looper
@@ -19,12 +20,14 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.ViewTreeObserver
 import android.view.WindowInsets
 import android.view.inputmethod.BaseInputConnection
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputConnection
 import android.view.inputmethod.InputConnectionWrapper
 import android.view.inputmethod.InputMethodManager
+import android.view.inputmethod.TextAttribute
 import android.widget.EditText
 import android.widget.FrameLayout
 import java.io.File
@@ -41,6 +44,43 @@ import kotlin.math.roundToInt
 internal class FieldText(context: Context) : EditText(unadjusted(context)) {
     var selected: ((Int, Int) -> Unit)? = null
     var scrolled: ((Int, Int) -> Unit)? = null
+    private var preventFocusScroll = false
+    // TextView's own pre-draw callback is only registered when it needs to move its caret.
+    private val finishFocusScroll = ViewTreeObserver.OnPreDrawListener {
+        stopPreventingFocusScroll()
+        true
+    }
+
+    private fun stopPreventingFocusScroll() {
+        if (!preventFocusScroll) return
+        viewTreeObserver.removeOnPreDrawListener(finishFocusScroll)
+        preventFocusScroll = false
+    }
+
+    fun takeFocus(preventScroll: Boolean): Boolean {
+        stopPreventingFocusScroll()
+        preventFocusScroll = preventScroll
+        val took = requestFocus()
+        if (preventFocusScroll && took && isAttachedToWindow) {
+            viewTreeObserver.addOnPreDrawListener(finishFocusScroll)
+        } else {
+            stopPreventingFocusScroll()
+        }
+        return took
+    }
+
+    override fun requestRectangleOnScreen(rectangle: Rect, immediate: Boolean): Boolean =
+        !preventFocusScroll && super.requestRectangleOnScreen(rectangle, immediate)
+
+    override fun onFocusChanged(focused: Boolean, direction: Int, previouslyFocusedRect: Rect?) {
+        if (!focused) stopPreventingFocusScroll()
+        super.onFocusChanged(focused, direction, previouslyFocusedRect)
+    }
+
+    override fun onDetachedFromWindow() {
+        stopPreventingFocusScroll()
+        super.onDetachedFromWindow()
+    }
 
     /** The node the field is ([Fields.make]). */
     var node = 0
@@ -70,6 +110,9 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
      * change of text or selection (the keyboard marking a word the caret entered, or finishing what is marked as it
      * stands), which no listener of the class tells. */
     var asked: (() -> Unit)? = null
+    /** The keyboard is about to change the field through its input connection: true when it marks text to compose
+     * (`setComposingText`, `setComposingRegion`). */
+    var editing: ((Boolean) -> Unit)? = null
     /** Where the field stands in the accessibility tree the reader answers with ([Access], LLP 1115.001 D13), and
      * what its author named it; null while that tree does not have it. The field reports itself, as any `EditText`
      * does: this only says where, and by what name. */
@@ -126,13 +169,26 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
         imeInputType?.let { info.inputType = it }
         val say = { what: String -> heard?.invoke(what) }
         val done = { did: Boolean -> asked?.invoke(); did }
+        val edit = { marks: Boolean -> editing?.invoke(marks) }
+        // The wrapper hands each overload to the same overload of `own`: API 33's `TextAttribute` ones and API 34's
+        // `replaceText` would reach the field without these.
         return object : InputConnectionWrapper(own, false) {
-            override fun setComposingText(text: CharSequence?, at: Int): Boolean { say("setComposingText \"$text\""); return done(super.setComposingText(text, at)) }
-            override fun setComposingRegion(start: Int, end: Int): Boolean { say("setComposingRegion $start..$end"); return done(super.setComposingRegion(start, end)) }
-            override fun commitText(text: CharSequence?, at: Int): Boolean { say("commitText \"$text\""); return done(super.commitText(text, at)) }
-            override fun finishComposingText(): Boolean { say("finishComposingText"); return done(super.finishComposingText()) }
-            override fun deleteSurroundingText(before: Int, after: Int): Boolean { say("deleteSurroundingText $before, $after"); return done(super.deleteSurroundingText(before, after)) }
-            override fun deleteSurroundingTextInCodePoints(before: Int, after: Int): Boolean { say("deleteSurroundingTextInCodePoints $before, $after"); return done(super.deleteSurroundingTextInCodePoints(before, after)) }
+            override fun setComposingText(text: CharSequence?, at: Int): Boolean { say("setComposingText \"$text\""); edit(true); return done(super.setComposingText(text, at)) }
+            @android.annotation.TargetApi(33)
+            override fun setComposingText(text: CharSequence, at: Int, attribute: TextAttribute?): Boolean { say("setComposingText \"$text\""); edit(true); return done(super.setComposingText(text, at, attribute)) }
+            override fun setComposingRegion(start: Int, end: Int): Boolean { say("setComposingRegion $start..$end"); edit(true); return done(super.setComposingRegion(start, end)) }
+            @android.annotation.TargetApi(33)
+            override fun setComposingRegion(start: Int, end: Int, attribute: TextAttribute?): Boolean { say("setComposingRegion $start..$end"); edit(true); return done(super.setComposingRegion(start, end, attribute)) }
+            override fun commitText(text: CharSequence?, at: Int): Boolean { say("commitText \"$text\""); edit(false); return done(super.commitText(text, at)) }
+            @android.annotation.TargetApi(33)
+            override fun commitText(text: CharSequence, at: Int, attribute: TextAttribute?): Boolean { say("commitText \"$text\""); edit(false); return done(super.commitText(text, at, attribute)) }
+            @android.annotation.TargetApi(34)
+            override fun replaceText(start: Int, end: Int, text: CharSequence, at: Int, attribute: TextAttribute?): Boolean {
+                say("replaceText $start..$end \"$text\""); edit(false); return done(super.replaceText(start, end, text, at, attribute))
+            }
+            override fun finishComposingText(): Boolean { say("finishComposingText"); edit(false); return done(super.finishComposingText()) }
+            override fun deleteSurroundingText(before: Int, after: Int): Boolean { say("deleteSurroundingText $before, $after"); edit(false); return done(super.deleteSurroundingText(before, after)) }
+            override fun deleteSurroundingTextInCodePoints(before: Int, after: Int): Boolean { say("deleteSurroundingTextInCodePoints $before, $after"); edit(false); return done(super.deleteSurroundingTextInCodePoints(before, after)) }
         }
     }
 }
@@ -165,11 +221,14 @@ internal class FieldText(context: Context) : EditText(unadjusted(context)) {
  * place, and the keyboard starts over. A value that is the field's own changes nothing, so a composition stands.
  *
  * **The app's value never ends a composition** (LLP 1115.000 §5, ruling 6; LLP 1115.001 D8 as corrected). The field
- * says when its text begins to compose and when that ends ([flush], [Native.fieldComposing]), before the edit that
- * began or ended it. While it composes exact2 holds a value the app writes and tells the field its own text, so
- * nothing here is replaced; when the composition ends, committed or cancelled, exact2 tells the value it held, the
- * last one, after the app has heard the text. The action key commits what is composing first, as a person means by
- * it. Not seen on a phone (`QUEUE.md`): the rule is held at exact2's side (`presenter/hosted_tests.rs`).
+ * says when its text begins to compose ([flush], [Native.fieldComposing], before the edit that began it) and when
+ * that ends (after any edit that ended it, so `compositionend` follows the committing `input`), each at the input
+ * connection's call that made it; each edit says whether the text composes after it. While it composes exact2 holds
+ * a value the app writes and tells the field its own text, so nothing here is replaced; when the composition ends,
+ * committed or cancelled, exact2 tells the value it held, the last one, after the app has heard the text and
+ * `compositionend`. The action key commits what is composing first, as a person means by it, and a field that
+ * loses the focus ([finish]) or is made read-only or disabled ([style]) ends its composition where it stands. Not
+ * seen on a phone (`QUEUE.md`): the rule is held at exact2's side (`presenter/hosted_tests.rs`).
  */
 internal class Fields(context: Context) : FrameLayout(context) {
     /** What a field shows through: its box within its clip, in the reader's view. A drawing-less layout of that size,
@@ -233,6 +292,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
     private var focused: Field? = null
     private var wanted = 0
     private var wantedKeyboard = true
+    private var wantedPreventScroll = false
     private var scheduled = false
     private var flushing = false
     /** `x_log_fields=1` (exact2's EXACT_LOG_FIELDS): each edit told to exact2, with the composing region, to the log. */
@@ -374,7 +434,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
         }
         if (fields.size > seen.size) for (f in fields.values.filter { !seen.contains(it.id) }) release(f)
         view?.nativeOrigins?.tracksFields = fields.isNotEmpty()
-        if (wanted != 0) fields[wanted]?.let { focus(it.id, wantedKeyboard) }
+        if (wanted != 0) fields[wanted]?.let { focus(it.id, wantedKeyboard, wantedPreventScroll) }
         if (log && fields.size != had) Log.i(TAG, "fields: ${w[0]} told, $had held before, ${(System.nanoTime() - began) / 1000} us")
     }
 
@@ -412,19 +472,32 @@ internal class Fields(context: Context) : FrameLayout(context) {
         })
         text.selected = { _, _ -> if (!quiet) { f.moved = true; later() } }
         // Any IME call is real input (a backspace in an empty field included, which changes nothing it reports):
-        // a held state lets go (LLP 1122 D8).
-        text.asked = { Exact.fieldInput(f.id, f.generation, 0); later() }
+        // a held state lets go (LLP 1122 D8). A call that began or ended a composition is told at once, so two in one
+        // turn of the loop are two (a word committed and the next begun).
+        text.asked = { Exact.fieldInput(f.id, f.generation, 0); if (composes(f) != f.composing) flush() else later() }
+        // Before the call: edits before a composition begins are told before it, and so is the end of one exact2 has
+        // not heard yet ([finish] and [style] tell it once the turn is over), which the call is not part of.
+        text.editing = { marks -> if (f.composing != composes(f) || marks && !f.composing && (f.edited || f.moved)) flush() }
         text.setOnFocusChangeListener { _, has ->
             if (has) {
+                // What the person did in the field before is told before the focus moves; a move exact2 made ([quiet])
+                // is told nothing, and its edits wait for the turn.
+                if (flushing && !quiet) flush()
                 focused = f
                 tint(f)
                 if (!quiet && !away) Exact.fieldFocused(f.id, f.generation, true)
-            } else if (focused === f) {
+                return@setOnFocusChangeListener
+            }
+            if (!away) finish(f)
+            if (focused === f) {
                 focused = null
                 // Told once the turn is over, and only when no other field took the focus: a tap from one field to
                 // the next is one move of the focus to exact2, not a loss and then a gain (which would put the
                 // keyboard away between them).
-                if (!quiet && !away) post { if (focused == null && !away && fields[f.id] === f) Exact.fieldFocused(f.id, f.generation, false) }
+                if (!quiet && !away) post {
+                    if (flushing) flush()
+                    if (focused == null && !away && fields[f.id] === f) Exact.fieldFocused(f.id, f.generation, false)
+                }
             }
         }
         text.setOnEditorActionListener { _, id, event ->
@@ -484,27 +557,45 @@ internal class Fields(context: Context) : FrameLayout(context) {
         post { flush() }
     }
 
-    /** Tell exact2 each field's edit, or its selection where only that moved, as they stand now; and first, that
-     * its text began to compose or stopped, so that exact2 holds the app's value while it composes and tells it
-     * once that ends (an edit that ended it is heard by the app before). */
+    /** Whether [f]'s text has a composing span. */
+    private fun composes(f: Field) = BaseInputConnection.getComposingSpanStart(f.text.text) >= 0
+
+    /** Tell exact2 each field's edit, or its selection where only that moved, as they stand now: composition start
+     * before the edit that began it (so exact2 holds the app's value while it composes), and composition end after
+     * any edit that ended it (so `compositionend` follows the committing `input` and precedes held-value write-back). */
     private fun flush() {
         flushing = false
         for (f in fields.values) {
             val e = f.text.text
-            val composing = BaseInputConnection.getComposingSpanStart(e) >= 0
-            if (composing != f.composing) {
-                f.composing = composing
-                Exact.fieldComposing(f.id, f.generation, composing, e.toString())
+            val composing = composes(f)
+            if (composing && !f.composing) {
+                f.composing = true
+                Exact.fieldComposing(f.id, f.generation, true, e.toString())
             }
-            if (!f.edited && !f.moved) continue
-            val (start, end) = ordered(f.text.selectionStart, f.text.selectionEnd)
-            if (f.edited) {
-                if (log) Log.i(TAG, "field ${f.id} edit ${f.edits}: ${e.length} units, selection $start..$end, composing " +
-                    "${BaseInputConnection.getComposingSpanStart(e)}..${BaseInputConnection.getComposingSpanEnd(e)}")
-                Exact.fieldEdited(f.id, f.generation, f.edits, e.toString(), start, end)
-            } else Exact.fieldSelected(f.id, f.generation, start, end)
-            f.edited = false; f.moved = false
+            if (f.edited || f.moved) {
+                val (start, end) = ordered(f.text.selectionStart, f.text.selectionEnd)
+                if (f.edited) {
+                    if (log) Log.i(TAG, "field ${f.id} edit ${f.edits}: ${e.length} units, selection $start..$end, composing " +
+                        "${BaseInputConnection.getComposingSpanStart(e)}..${BaseInputConnection.getComposingSpanEnd(e)}")
+                    Exact.fieldEdited(f.id, f.generation, f.edits, e.toString(), start, end, composing)
+                } else Exact.fieldSelected(f.id, f.generation, start, end)
+                f.edited = false; f.moved = false
+            }
+            if (!composing && f.composing) {
+                f.composing = false
+                Exact.fieldComposing(f.id, f.generation, false, e.toString())
+            }
         }
+    }
+
+    /** [f] lost the focus and composes no more, its text kept as it stands, as the input method manager finishes the
+     * composition of a connection it stops serving: exact2 hears its edits so far and then the end, at once when the
+     * person moved the focus, and once the turn is over when exact2 did ([quiet]: a statement or a blur is being
+     * applied, and a call into exact2 now could apply another inside it). */
+    private fun finish(f: Field) {
+        BaseInputConnection.removeComposingSpans(f.text.editableText ?: return)
+        if (!f.composing) return
+        if (quiet) later() else flush()
     }
 
     /** A value of the app's that is not the field's: the text is replaced where it stands, so the field keeps its
@@ -696,6 +787,13 @@ internal class Fields(context: Context) : FrameLayout(context) {
         if (text.hint?.toString() != placeholder) text.hint = placeholder
         val off = what and DISABLED != 0
         if (text.isEnabled == off) text.isEnabled = !off
+        // A field made read-only or disabled composes no more: its composition ends where it stands, and exact2 hears
+        // the end once this statement is taken. Its span may be gone already: making the field selectable sets its
+        // text again, which keeps no composing span.
+        if ((fixed || off) && f.composing) {
+            BaseInputConnection.removeComposingSpans(text.editableText)
+            later()
+        }
         text.showSoftInputOnFocus = !f.noKeyboard
         val hints = hints(autocomplete)
         text.importantForAutofill = if (autocomplete == "off") View.IMPORTANT_FOR_AUTOFILL_NO else View.IMPORTANT_FOR_AUTOFILL_AUTO
@@ -796,13 +894,15 @@ internal class Fields(context: Context) : FrameLayout(context) {
     /** exact2 asks focus for field [id] ([Requests], kind 6): the field takes the focus and shows its keyboard when
      * [keyboard] is true and the field accepts one; otherwise any open keyboard is hidden without blurring the field.
      * A field the reader has not been told of yet takes it when it is. */
-    fun focus(id: Int, keyboard: Boolean = true) {
-        val f = fields[id] ?: run { wanted = id; wantedKeyboard = keyboard; return }
+    fun focus(id: Int, keyboard: Boolean = true, preventScroll: Boolean = false) {
+        wanted = id
+        wantedKeyboard = keyboard
+        wantedPreventScroll = preventScroll
+        val f = fields[id] ?: return
         if (!f.text.isFocused) {
             quiet = true
-            val took = try { f.text.requestFocus() } finally { quiet = false }
+            val took = try { f.text.takeFocus(preventScroll) } finally { quiet = false }
             if (!took) {
-                wanted = id; wantedKeyboard = keyboard
                 if (!keyboard || f.noKeyboard) hide()
                 return
             }
@@ -863,7 +963,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
 
     private var state = NONE
     private var target: Field? = null
-    private val held = ArrayList<MotionEvent>()
+    private val held = ArrayList<Pair<MotionEvent, Boolean?>>()
     /** The touch being held or routed, counted: an answer for one that ended is not taken for the next. */
     var serial = 0
         private set
@@ -887,7 +987,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
      * A touch event of the reader's view: whether it is a field's to have, so that exact2 does not hear it. A down in
      * a field's box is held, with what follows it, until exact2 says what is under it ([under]).
      */
-    fun touch(e: MotionEvent): Boolean {
+    fun touch(e: MotionEvent, primary: Boolean? = null): Boolean {
         if (e.actionMasked == MotionEvent.ACTION_DOWN) {
             drop()
             val f = at(e.x, e.y) ?: return false
@@ -895,11 +995,11 @@ internal class Fields(context: Context) : FrameLayout(context) {
             keeps = false
             target = f
             state = HOLDING
-            held.add(MotionEvent.obtain(e))
+            held.add(MotionEvent.obtain(e) to primary)
             return true
         }
         when (state) {
-            HOLDING -> held.add(MotionEvent.obtain(e))
+            HOLDING -> held.add(MotionEvent.obtain(e) to primary)
             OWNED -> {
                 send(e)
                 if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) { state = NONE; target = null }
@@ -927,13 +1027,14 @@ internal class Fields(context: Context) : FrameLayout(context) {
             Exact.fieldInput(f.id, f.generation, 1)
         } else { state = NONE; target = null }
         var scrolled = false
-        for ((k, e) in events.withIndex()) {
+        for ((k, item) in events.withIndex()) {
+            val (e, primary) = item
             scrolled = scrolled || (k > 0 && scrolls())
             if (scrolled) { e.recycle(); continue }
             if (own) {
                 send(e)
                 if (e.actionMasked == MotionEvent.ACTION_UP || e.actionMasked == MotionEvent.ACTION_CANCEL) { state = NONE; target = null }
-            } else view?.fingers?.relay(e)
+            } else view?.fingers?.relay(e, primary)
             e.recycle()
         }
         return own
@@ -956,7 +1057,7 @@ internal class Fields(context: Context) : FrameLayout(context) {
     }
 
     private fun drop() {
-        for (e in held) e.recycle()
+        for ((e, _) in held) e.recycle()
         held.clear()
         state = NONE; target = null
     }

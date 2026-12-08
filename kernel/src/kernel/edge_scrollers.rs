@@ -65,18 +65,20 @@ impl Kernel {
                 continue;
             };
             let id = arena.local_id(slot);
-            if fallback[1].is_none() {
-                fallback[1] = Some(id);
-            }
-            if fallback[0].is_none()
-                && crate::scroll_extent::scroll_max(arena, slot, false) > f64::from(tolerance)
-            {
-                fallback[0] = Some(id);
-            }
             let edges = space.placed_edges(arena, slot);
             for (i, &e) in EDGES.iter().enumerate() {
                 if found[i].is_none() && edges[e] <= band[e] + tolerance {
                     found[i] = Some(id);
+                }
+            }
+            if found[1].is_none() {
+                if fallback[1].is_none() {
+                    fallback[1] = Some(id);
+                }
+                if fallback[0].is_none()
+                    && arena.observations.scroll_max(self, slot, false) > f64::from(tolerance)
+                {
+                    fallback[0] = Some(id);
                 }
             }
             if found.iter().all(Option::is_some) {

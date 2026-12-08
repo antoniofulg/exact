@@ -7,6 +7,7 @@
 //! presenter recognizes no scroll; a wheel, a scrollbar's thumb, a key or the
 //! app's own scroll sends neither.
 use super::*;
+use exact_kernel::NodeKey;
 use exact_runner::runner::ScrollDrag;
 
 impl<D: DataSource> Presenter<D> {
@@ -65,15 +66,23 @@ impl<D: DataSource> Presenter<D> {
         let named = self.scroller(target, &limits);
         // An explicit scroller receives its own samples. Content in a sheet
         // follows the sheet first when this direction can move its detent.
-        let sheet = named.is_none()
-            && if dy < 0. {
-                under.sheet_directions.0
-            } else {
-                under.sheet_directions.1
-            };
-        let claims = (under.claims.0, (under.claims.1 && !under.sheet) || sheet);
+        let mut claims = if under.sheet {
+            under.claims.without(PanSet::Y)
+        } else {
+            under.claims
+        };
+        if named.is_none() {
+            if under.sheet_directions.0 {
+                claims = claims.union(PanSet::DOWN);
+            }
+            if under.sheet_directions.1 {
+                claims = claims.union(PanSet::UP);
+            }
+        }
         let across = dx.abs() > dy.abs();
-        let primary_claimed = if across { claims.0 } else { claims.1 };
+        let dir_x = PanSet::from_delta(true, dx as f64, dy as f64);
+        let dir_y = PanSet::from_delta(false, dx as f64, dy as f64);
+        let primary_claimed = claims.intersects(if across { dir_x } else { dir_y });
         // Scrolling.decide gives the other axis a turn if the primary one has
         // no scroller and the movement on the other has crossed the touch slop.
         let available = |under: &Under, horizontal| {
@@ -85,11 +94,12 @@ impl<D: DataSource> Presenter<D> {
         };
         let slop = self.slop as f32;
         let other_allowed = if across {
-            dy.abs() > slop && !claims.1
+            dy.abs() > slop && !claims.intersects(dir_y)
         } else {
-            dx.abs() > slop && !claims.0
+            dx.abs() > slop && !claims.intersects(dir_x)
         };
-        let horizontal = across ^ (available(&under, across).is_none() && other_allowed);
+        let horizontal =
+            across ^ (!primary_claimed && available(&under, across).is_none() && other_allowed);
         let owner = named
             .filter(|s| if horizontal { s.axes.0 } else { s.axes.1 })
             .or_else(|| available(&under, horizontal))
@@ -143,7 +153,12 @@ impl<D: DataSource> Presenter<D> {
         {
             return Ok(serde_json::json!({"scrollDrag": "presenter"}).to_string());
         }
-        if (dx != 0. && claims.0) || (dy != 0. && claims.1) {
+        let claimed = claims.intersects(if horizontal { dir_x } else { dir_y });
+        // A named two-axis scroller also receives deliberate diagonal travel.
+        let diagonal_claimed = named.is_some_and(|s| s.axes.0 && s.axes.1)
+            && dx.abs().min(dy.abs()) > slop
+            && claims.intersects(if horizontal { dir_y } else { dir_x });
+        if claimed || diagonal_claimed {
             return Err("scroll drag: a gesture owns this axis; use native input".into());
         }
         if under.field.is_some() {
@@ -361,6 +376,51 @@ impl<D: DataSource> Presenter<D> {
         }
         let error = self.host.dispatch_at(id, event, self.host.now());
         error.or(self.after_commit())
+    }
+
+    /// Record a raw touch point's sample for pan velocity without emitting a
+    /// move. Returns `false` when the full move must still be dispatched —
+    /// before a pan is recognized or when a canvas, pinch, hold, group, or drag
+    /// surface wants every raw point.
+    #[cfg(any(target_os = "android", test))]
+    pub(crate) fn record_pan_sample(&mut self, x: f32, y: f32, at_ms: f64) -> bool {
+        if self.field_drag.is_some()
+            || self.range_drag.is_some()
+            || self.mouse_selection.anchor_held()
+            || self.stage_contact().is_some()
+        {
+            return false;
+        }
+        let Some(c) = self.contact.as_mut() else {
+            return true;
+        };
+        c.record_pan_sample(x, y, at_ms)
+    }
+
+    pub(super) fn input_allowed(&self, key: NodeKey) -> bool {
+        let Some(node) = self.host.kernel().node_by_key(key) else {
+            return false;
+        };
+        self.alert_allows(node.id)
+            && !self.host.route_visibility(node.id).1
+            && !self.brush.region_blocks_action(node.id)
+    }
+
+    pub(super) fn input_live(&self, key: NodeKey) -> bool {
+        if !self.input_allowed(key) {
+            return false;
+        }
+        let mut at = self.host.kernel().node_by_key(key).map(|n| n.id);
+        while let Some(id) = at {
+            let Some(node) = self.host.kernel().node(id) else {
+                return false;
+            };
+            if node.props.bool(PropId::Disabled) == Some(true) {
+                return false;
+            }
+            at = node.parent;
+        }
+        true
     }
 }
 

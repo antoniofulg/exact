@@ -102,7 +102,7 @@ final class FieldInkMacTests: XCTestCase {
         cache.configure(NSAppearance(named: .aqua)!, scale: scale)
         let font = cache.body
         func chrome(_ kind: UInt8) -> ExactFieldChrome {
-            cache.measure(FieldChromeCache.Key(kind: kind, family: 0, name: font.fontName, size: font.pointSize, weight: 400,
+            cache.measure(FieldChromeCache.Key(kind: kind, controlSize: 2, family: 0, name: font.fontName, size: font.pointSize, weight: 400,
                                                italic: false, traits: .init(appearance: NSAppearance.Name.aqua.rawValue, scale: scale)), font: font)
         }
         let bezel = chrome(0), row = chrome(4)

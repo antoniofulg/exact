@@ -1,0 +1,110 @@
+// @ref LLP 1123 D15 — SplitControlsIOSTests fixture exercising all 11 split controls on a split
+// route and all 3 sidebar controls on the root tablist.
+routes nav
+  tab library "/"
+    book "/book/:id"
+  tab browse "/browse"
+
+component App
+  state primaryW = ""
+  state suppW = ""
+  state inspW = ""
+  state primaryMin = ""
+  state primaryMax = ""
+  state suppMin = ""
+  state suppMax = ""
+  state inspMin = ""
+  state inspMax = ""
+  state mode = ""
+  state behavior = ""
+  state sidebarHidden = ""
+  state sidebarPlacement = ""
+  state sidebarLayout = ""
+  state tick = 0
+
+  action pick(name: string)
+    nav = select(nav, name)
+  action follow(url: string)
+    nav = go(nav, url)
+  action back
+    nav = back(nav)
+  action bump
+    tick = tick + 1
+  action applyLengths
+    primaryW = "320px"
+    suppW = "260"
+    inspW = "300px"
+    primaryMin = "200px"
+    primaryMax = "420"
+    suppMin = "180"
+    suppMax = "360px"
+    inspMin = "240px"
+    inspMax = "400"
+    mode = "one-over-secondary"
+    behavior = "overlay"
+  action applyFractions
+    primaryW = "30%"
+    suppW = "25%"
+    inspW = "20%"
+    mode = "two-displace-secondary"
+    behavior = "displace"
+  action clearSplit
+    primaryW = "auto"
+    suppW = ""
+    inspW = ""
+    primaryMin = "auto"
+    primaryMax = ""
+    suppMin = ""
+    suppMax = "auto"
+    inspMin = ""
+    inspMax = ""
+    mode = ""
+    behavior = ""
+  action setSidebarA
+    sidebarHidden = "true"
+    sidebarPlacement = "sidebar"
+    sidebarLayout = "tile"
+  action setSidebarB
+    sidebarHidden = "false"
+    sidebarPlacement = "tab-bar"
+    sidebarLayout = "overlap"
+  action clearSidebar
+    sidebarHidden = ""
+    sidebarPlacement = ""
+    sidebarLayout = ""
+
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%" display="flex" flex-direction="column"
+      column flex=1 min-height=0 position="relative"
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              if e.name == "library"
+                column navigationKey=`${e.id}` navigationSplit="split" navigationPrimaryColumnWidth=primaryW navigationSupplementaryColumnWidth=suppW navigationInspectorWidth=inspW navigationPrimaryColumnMinWidth=primaryMin navigationPrimaryColumnMaxWidth=primaryMax navigationSupplementaryColumnMinWidth=suppMin navigationSupplementaryColumnMaxWidth=suppMax navigationInspectorMinWidth=inspMin navigationInspectorMaxWidth=inspMax navigationSplitDisplayMode=mode navigationSplitBehavior=behavior position="absolute" inset=0
+                  header
+                    text "Library" role="heading" aria-level=1
+                  button press=applyLengths testId="apply-lengths"
+                    text "Lengths"
+                  button press=applyFractions testId="apply-fractions"
+                    text "Fractions"
+                  button press=clearSplit testId="clear-split"
+                    text "Clear Split"
+                  button press=setSidebarA testId="sidebar-a"
+                    text "Sidebar A"
+                  button press=setSidebarB testId="sidebar-b"
+                    text "Sidebar B"
+                  button press=clearSidebar testId="clear-sidebar"
+                    text "Clear Sidebar"
+                  button press=bump testId="bump"
+                    text "Bump"
+                  text `Tick ${tick}` testId="tick"
+              else
+                column navigationKey=`${e.id}` position="absolute" inset=0
+                  header
+                    text e.name role="heading" aria-level=1
+                  text "Other"
+      row role="tablist" testId="tabs" navigationSidebarHidden=sidebarHidden navigationSidebarPlacement=sidebarPlacement navigationSidebarLayout=sidebarLayout
+        button role="tab" aria-controls="panel-library" aria-selected=(nav.tab == "library") press=pick("library") testId="tab-library"
+          text "Library"
+        button role="tab" aria-controls="panel-browse" aria-selected=(nav.tab == "browse") press=pick("browse") testId="tab-browse"
+          text "Browse"

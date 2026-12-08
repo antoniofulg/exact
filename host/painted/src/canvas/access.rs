@@ -30,7 +30,7 @@ impl<D: DataSource + Default> CanvasHost<D> {
     /// paints with it.
     pub fn access_act(&mut self, id: i32, action: i32, value: f32) -> bool {
         let now = self.now();
-        let done = self.p.access_act(id, action, value, now);
+        let done = self.p.person(now, |p| p.access_act(id, action, value, now));
         self.force |= done;
         done
     }
@@ -38,7 +38,9 @@ impl<D: DataSource + Default> CanvasHost<D> {
     /// A service chooses the custom press for this target on its owner.
     pub fn access_custom_action(&mut self, owner: i32, target: u32) -> bool {
         let now = self.now();
-        let done = self.p.access_custom_action(owner, target, now);
+        let done = self
+            .p
+            .person(now, |p| p.access_custom_action(owner, target, now));
         self.force |= done;
         done
     }

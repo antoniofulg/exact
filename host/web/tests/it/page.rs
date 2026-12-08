@@ -986,3 +986,6 @@ fn production_checkpoints_omit_backend_request_urls() {
         assert_eq!(page.contains("\"urls\""), !production, "{page}");
     }
 }
+
+#[path = "page_faults.rs"]
+mod faults;

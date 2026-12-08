@@ -88,23 +88,37 @@ final class AtomPictureTests: XCTestCase {
 
     /// A text area's Markdown is measured as its editor lays it out: an
     /// atom is its pill (its padding and its icon's room), with the editor's
-    /// padding, so a line the reader keeps whole wraps; a link's
-    /// destination takes no room.
+    /// padding, so a line the reader keeps whole wraps; unfocused, a link's
+    /// syntax takes no room.
     func testATextAreasMarkdownMeasuresItsPills() throws {
         let session = ExactApp.shared.makeSession(label: "atom-measure")
         defer { session.destroy() }
         let engine = session.text
         let text = "Fix the flaky test in " + cite + " now", icon = face("symbol:sf/circle.fill")
-        let reader = measured(engine, text, markup: 1, width: -1, faces: icon)
-        let editor = measured(engine, text, markup: 2, width: -1, faces: icon)
-        XCTAssertGreaterThan(editor.width, reader.width, "the editor's wider padding; both reserve the icon")
-        XCTAssertEqual(editor.height, reader.height, "a pill keeps its line's height")
-        let width = reader.width + 2
-        XCTAssertEqual(measured(engine, text, markup: 1, width: width, faces: icon).height, reader.height, "the reader's one line")
-        XCTAssertEqual(measured(engine, text, markup: 2, width: width, faces: icon).height, 2 * reader.height, accuracy: 1, "the field's two")
-        let link = measured(engine, "Fix [the docs](https://example.com/a/long/path) now", markup: 2, width: -1, faces: "[]")
-        let shown = measured(engine, "Fix [the docs now", markup: 2, width: -1, faces: "[]")
-        XCTAssertEqual(link.width, shown.width, accuracy: 0.5, "the destination is hidden, its `[` shown")
+        let plainText = "Fix the flaky test in now"
+        #if os(macOS)
+        let scales: [CGFloat] = [1, 2]
+        #else
+        let scales: [CGFloat] = [1]
+        #endif
+        for scale in scales {
+            #if os(macOS)
+            _ = engine.setLineScale(scale)
+            #endif
+            let plainReader = measured(engine, plainText, markup: 1, width: -1, faces: "[]")
+            let plainEditor = measured(engine, plainText, markup: 2, width: -1, faces: "[]")
+            let reader = measured(engine, text, markup: 1, width: -1, faces: icon)
+            let editor = measured(engine, text, markup: 2, width: -1, faces: icon)
+            XCTAssertGreaterThan(editor.width, reader.width, "scale \(scale): the editor's wider padding; both reserve the icon")
+            XCTAssertEqual(reader.height, plainReader.height, "scale \(scale): a reader pill keeps its line's height")
+            XCTAssertEqual(editor.height, plainEditor.height, "scale \(scale): an editor pill keeps its line's height")
+            let width = reader.width + 2
+            XCTAssertEqual(measured(engine, text, markup: 1, width: width, faces: icon).height, reader.height, "scale \(scale): the reader's one line")
+            XCTAssertEqual(measured(engine, text, markup: 2, width: width, faces: icon).height, 2 * editor.height, accuracy: 1, "scale \(scale): the field's two")
+            let link = measured(engine, "Fix [the docs](https://example.com/a/long/path) now", markup: 2, width: -1, faces: "[]")
+            let shown = measured(engine, "Fix the docs now", markup: 2, width: -1, faces: "[]")
+            XCTAssertEqual(link.width, shown.width, accuracy: 0.5, "scale \(scale): unfocused, both the destination and its `[` are hidden")
+        }
     }
 }
 

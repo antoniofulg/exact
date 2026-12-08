@@ -646,7 +646,7 @@ fn a_covered_sheet_under_a_translucent_route_is_staged_with_its_bar() {
     );
     // Covered sheet bar takes no taps or bar_tap targets.
     assert!(p.bar_target(id(&p, "sheet-action")).is_none());
-    assert!(p.bar_tap(id(&p, "sheet-action")).is_none());
+    assert!(p.bar_tap(id(&p, "sheet-action"), true).is_none());
     let _ = p.pointer_down(action_at.0, action_at.1, 0.0);
     let _ = p.pointer_up(action_at.0, action_at.1, 0.0);
     assert_eq!(pressed(&p), "0", "covered sheet bar button must stay inert");

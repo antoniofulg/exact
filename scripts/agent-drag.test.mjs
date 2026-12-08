@@ -859,6 +859,98 @@ test('a real clock step stops advancing as soon as its held touch ends', async (
   expect(s.held).toBe(null);
 });
 
+test('real-time and held-touch clock steps opt out of image and motion waits, while ordinary seeks keep them', async () => {
+  const session = async (touches) => {
+    const requests = [];
+    let clock = 0;
+    const carrier = {
+      host: 'ios', state: { session: null }, hostLines: [], close: async () => {},
+      ...(touches ? { touches: {} } : {}),
+      async ask(req) {
+        requests.push(req);
+        if (req.op === 'clock' && req.take) return { clock };
+        if (req.op === 'clock' && req.settle) return { clock, settled: true };
+        if (req.op === 'clock') return { clock: (clock = req.to) };
+        if (req.op === 'state') return { pending: [], tasks: [] };
+        return { clock };
+      },
+    };
+    const s = await open({ host: 'ios', device: true }, { openDevice: async () => carrier });
+    const clocks = () => requests.filter(r => r.op === 'clock' && !r.take);
+    return { s, requests, clocks };
+  };
+
+  // Real-touch carrier (`carrier.touches`): heldTick real-time slices and catch-ups (single and split), standalone
+  // `+N real`, and `during` clock advances mark `step: true, images: false`; `clock settle` and ordinary seeks do not.
+  const real = await session(true);
+  await heldTick(real.s, 500, 'picture')(Date.now() + 10_000, async () => real.clocks().length === 0);
+  expect(real.clocks()).toEqual([{ op: 'clock', to: expect.any(Number), step: true, images: false }]);
+  expect(real.s.held).toBe(null);
+
+  real.requests.length = 0;
+  await heldTick(real.s, 500, 'picture')(Date.now() - 1, async () => true);
+  expect(real.clocks()).toEqual([{ op: 'clock', to: 500, step: true, images: false }]);
+  expect(real.s.now).toBe(500);
+  expect(real.s.held).toBe(null);
+
+  real.requests.length = 0;
+  await heldTick(real.s, 2000, 'picture')(Date.now() - 1, async () => true);
+  expect(real.clocks()).toEqual([
+    { op: 'clock', to: 1500, step: true, images: false },
+    { op: 'clock', to: 2000, step: true, images: false },
+  ]);
+
+  real.requests.length = 0;
+  real.s.held = 'picture';
+  try {
+    await real.s.clock('+200');
+    await real.s.clock('+1500');
+    await real.s.clock('settle');
+  } finally { real.s.held = null; }
+  await real.s.clock('+100');
+  await real.s.clock('+0 real');
+  expect(real.clocks()).toEqual([
+    { op: 'clock', to: 2200, step: true, images: false },
+    { op: 'clock', to: 3200, step: true, images: false },
+    { op: 'clock', to: 3700, step: true, images: false },
+    { op: 'clock', settle: true },
+    { op: 'clock', to: 3800 },
+    { op: 'clock', to: 3800, step: true, images: false },
+  ]);
+
+  // Unheld split seeks keep the pre-advance image wait on every chunk (no `images: false`), while `step: true` on
+  // intermediate chunks suppresses wall-motion waits until the final `jump` chunk.
+  real.requests.length = 0;
+  await real.s.clock('+1500');
+  expect(real.clocks()).toEqual([
+    { op: 'clock', to: 4800, step: true },
+    { op: 'clock', to: 5300, jump: 1500 },
+  ]);
+
+  real.requests.length = 0;
+  await real.s.clock('+6000');
+  const multi = real.clocks();
+  expect(multi.length).toBeGreaterThanOrEqual(3);
+  for (const part of multi.slice(0, -1)) {
+    expect(part).toEqual({ op: 'clock', to: expect.any(Number), step: true });
+    expect('images' in part).toBe(false);
+  }
+  expect(multi.at(-1)).toEqual({ op: 'clock', to: 11300, jump: 6000 });
+
+  // Recognized drag carrier (no `carrier.touches`): `s.held` keeps normal image and native-motion waits.
+  const recognized = await session(false);
+  recognized.s.held = 'pan';
+  try {
+    await recognized.s.clock('+200');
+    await recognized.s.clock('+1500');
+  } finally { recognized.s.held = null; }
+  expect(recognized.clocks()).toEqual([
+    { op: 'clock', to: 200 },
+    { op: 'clock', to: 1200, step: true },
+    { op: 'clock', to: 1700, jump: 1500 },
+  ]);
+});
+
 // Under `interactive-widget="resizes-content"` the viewport stops at the keyboard's top. Only `into keyboard` lets
 // a real drag end below it, down to the screen minus its bottom safe area, to dismiss the keyboard (LLP 1080.000 §11).
 test('into keyboard is explicit and bounds the end above the screen bottom safe area', () => {

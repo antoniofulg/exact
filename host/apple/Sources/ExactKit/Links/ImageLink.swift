@@ -62,6 +62,9 @@ package protocol ImageLoader: AnyObject {
     func readmitPictures()
     /// A bar started drawing an image in a hidden header.
     func visibilityChanged()
+    /// A view left the window or was hidden (a route a push covered, once
+    /// its transition ends): pictures it held are off screen.
+    func leftScreen()
     /// The session ends.
     func shutdown()
     /// Frame health's sample of blank images on screen.

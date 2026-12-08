@@ -933,5 +933,33 @@ final class AlertMacTests: XCTestCase {
                               props: [10: ["disabled": "true"], 11: ["disabled": "true"]], cancel: false, field: true)
         XCTAssertNil(trapped.alerts.plan(of: try XCTUnwrap(trapped.views[3]), popover: false))
     }
+
+    /// LLP 1069.011.001 D8 (#3641): an alert prompt's lent field honours
+    /// `-exact-control-size` on lending, on style changes, across relending
+    /// (e.g. toggling `type="password"`), and restores pristine size/font on clear.
+    func testAlertPromptFieldHonoursControlSizeOnLendUpdateRelendAndClear() throws {
+        let p = fixture(field: true)
+        defer { p.alerts.reset() }
+        p.apply(wireBatch([["op": "style", "id": 51, "style": ["control_size": "mini", "written": ["control_size"]]]]))
+        p.press(2)
+        let lent = try XCTUnwrap(p.views[51]?.field)
+        XCTAssertEqual(lent.controlSize, .mini)
+        XCTAssertEqual(lent.font?.pointSize, NSFont.systemFontSize(for: .mini))
+        XCTAssertEqual(p.views[51]?.fieldControlSizeObservation, "mini")
+
+        p.apply(wireBatch([["op": "style", "id": 51, "style": ["control_size": "large", "written": ["control_size"]]]]))
+        XCTAssertEqual(lent.controlSize, .large)
+        XCTAssertEqual(lent.font?.pointSize, NSFont.systemFontSize(for: .large))
+
+        // Changing type to password relends a SecureField in the accessory view, keeping controlSize.
+        p.apply(wireBatch([["op": "props", "id": 51, "set": ["type": "password"]]]))
+        let secure = try XCTUnwrap(p.views[51]?.field as? NSSecureTextField)
+        XCTAssertEqual(secure.controlSize, .large)
+        XCTAssertEqual(secure.font?.pointSize, NSFont.systemFontSize(for: .large))
+
+        p.apply(wireBatch([["op": "style", "id": 51, "style": [:]]]))
+        XCTAssertEqual(secure.controlSize, .regular)
+        XCTAssertEqual(secure.font?.pointSize, NSFont.systemFontSize(for: .regular))
+    }
 }
 #endif

@@ -18,13 +18,30 @@
 //!   the list's event with a person's origin, as the press would, and keeps
 //!   the entry (`"keep": true`). **`"check"`** on a send answers whether
 //!   `keys` could be registered, listing nothing.
+//! - On every route, a registration is open, numbered, from its first
+//!   reader's read that is answered or sent on until no reader asks with
+//!   its `id` and `keys`, a reader refused other keys included; a refused
+//!   commit takes back what its readers joined (LLP 1133.002 D14). The
+//!   host's dispatch of a read hands it to the implementation at once, so
+//!   no release the runner decides later reaches it first, and refuses
+//!   one its reader withdrew. A press of it, by reference or by the host
+//!   with its number, runs under the causes it keeps ([`Registrar`], LLP
+//!   1133.023 D7a). Once it has closed, or a read of it installed nothing,
+//!   no press of it is heard; each press heard is owed one release, which
+//!   is heard even after it closed ([`Owed`]).
 
 use super::super::super::provenance::Cause;
-use super::super::super::{DataSource, Runner};
-use super::super::{Json, ModulesRow};
+use super::super::super::{DataSource, Runner, Target};
+use super::super::samples::Reader;
+use super::super::{error_code, Decision, Json, ModulesRow};
 use super::Listed;
 use crate::CallOrigin;
 use serde_json::json;
+use std::any::Any;
+
+/// The registrations open at once, at most: as many as a host's adapter
+/// holds (`host/painted/src/presenter/requests/packages.rs`).
+const REGISTRATIONS_MAX: usize = 64;
 
 /// ARIA's modifier names (`aria-keyshortcuts`).
 const MODIFIERS: &[&str] = &["Alt", "Control", "Shift", "Meta"];
@@ -60,13 +77,84 @@ pub fn chord_refusal(keys: &str) -> Option<&'static str> {
     None
 }
 
-/// An untagged callback may predate a reader's release or rebind. Keep
-/// only the fields that have agreed at this site throughout the session.
-pub(super) struct Registration {
-    source: Option<u32>,
-    id: Option<String>,
-    keys: Option<String>,
-    cause: Option<Cause>,
+/// What a press of a registration brings (LLP 1133.023 D7a).
+#[derive(Clone, Copy)]
+pub(in crate::runner) struct Registrar {
+    /// The registration it is a press or release of; `None` for an event
+    /// that names none, which carries no input.
+    pub(in crate::runner) number: Option<u64>,
+    /// Whether it is a press; else a release.
+    pub(in crate::runner) press: bool,
+    /// The join of every cause admitted to that registration since it
+    /// opened.
+    pub(in crate::runner) cause: Cause,
+    /// The input kinds it carries: those named by the grant lines that
+    /// admitted its registration, none where two admissions disagree, and
+    /// none for a release.
+    pub(in crate::runner) kinds: u8,
+}
+
+/// A registration open since its first reader was admitted (LLP 1133.002
+/// D14): a registration source's `id` and `keys`, which its events name.
+#[derive(Clone)]
+pub(super) struct Open {
+    /// Given when it opens, never again in the session.
+    number: u64,
+    /// Its source, by index in the plan.
+    source: u32,
+    id: String,
+    keys: String,
+    /// The join of every cause admitted to it since it opened.
+    cause: Cause,
+    /// The input kinds its press carries ([`Registrar::kinds`]).
+    kinds: u8,
+    /// Whether the last answer to a read of it that the runner saw says it
+    /// is installed; `None` until one lands, as for data code's read, whose
+    /// answer goes to data code.
+    installed: Option<bool>,
+}
+
+/// A press heard whose release is owed: its registration's, raised on this
+/// target, heard once even after the registration closed (LLP 1133.002
+/// D14).
+pub(super) struct Owed {
+    number: u64,
+    /// Its registration's source, by index in the plan.
+    source: u32,
+    /// The press's registration's cause, which its release runs under.
+    cause: Cause,
+}
+
+/// The registration numbers a session gives (LLP 1133.002 D14): from 1,
+/// never twice, the count carried across reloads.
+#[derive(Clone)]
+pub(in crate::runner) struct Numbers {
+    /// Those the runner this one replaced held open, or owed a release,
+    /// at most [`REGISTRATIONS_MAX`] of each. A host may keep their
+    /// installations, so an event naming one names none of this runner's.
+    before: Vec<u64>,
+    /// The last given.
+    pub(in crate::runner) last: u64,
+}
+
+impl Numbers {
+    /// A runner's numbers, after the last the runner it replaces gave,
+    /// whose registrations open or owed a release then `carried` names.
+    pub(in crate::runner) fn carried(carried: Option<&crate::runner::Carried>) -> Self {
+        let Some(carried) = carried else {
+            return Self {
+                before: Vec::new(),
+                last: 0,
+            };
+        };
+        let (last, live) = (carried.registrations, &carried.live_registrations);
+        assert!(live.len() <= 2 * REGISTRATIONS_MAX, "{} live", live.len());
+        debug_assert!(live.iter().all(|n| (1..=last).contains(n)));
+        Self {
+            before: live.clone(),
+            last,
+        }
+    }
 }
 
 impl<D: DataSource> Runner<D> {
@@ -110,16 +198,11 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// A call of a desktop form: its answer, and what it changes.
-    pub(in crate::runner) fn desktop_answer(
-        &mut self,
-        row: &ModulesRow,
-        args: &Json,
-        cause: Cause,
-    ) -> Json {
+    pub(in crate::runner) fn desktop_answer(&mut self, row: &ModulesRow, args: &Json) -> Json {
         let sub = self.substitute(row);
         match (sub["login"].as_str(), sub["shortcut"].as_str()) {
             (Some(op), _) => self.login_change(row, op == "register", args),
-            (_, Some("register")) => self.shortcut_register(row, args, cause),
+            (_, Some("register")) => self.shortcut_register(row, args),
             _ => self.shortcut_check(row, args),
         }
     }
@@ -187,8 +270,7 @@ impl<D: DataSource> Runner<D> {
         }
         let register = (self.plan.modules.iter())
             .find(|m| {
-                self.plan.str(m.extension) == self.plan.str(row.extension)
-                    && self.substitute(m)["shortcut"] == "register"
+                self.plan.str(m.extension) == self.plan.str(row.extension) && self.registers(m)
             })
             .cloned();
         let preferred = register.and_then(|r| self.preferred(&r));
@@ -222,7 +304,7 @@ impl<D: DataSource> Runner<D> {
     /// A read of a registration: listed (replacing the entry of its `id`
     /// with other `keys` only once that reader's old keys are released) and
     /// answered as the entry.
-    fn shortcut_register(&mut self, row: &ModulesRow, args: &Json, cause: Cause) -> Json {
+    fn shortcut_register(&mut self, row: &ModulesRow, args: &Json) -> Json {
         let id = args["id"].as_str().unwrap_or_default().to_owned();
         let keys = args["keys"].as_str().unwrap_or_default().to_owned();
         let (registered, reason) = self.chord_answer(row, &keys);
@@ -253,13 +335,7 @@ impl<D: DataSource> Runner<D> {
                 self.end_shortcut_hold(row, old);
             }
         }
-        let previous = listed.as_ref().and_then(|e| e.registered_by);
-        let registered_by = registered.then(|| previous.unwrap_or_else(|| cause.unowned()));
-        if registered && previous.is_none() {
-            self.note_shortcut_site(row, args, cause);
-        }
         let entry = Listed {
-            registered_by,
             reference,
             source,
             fields: fields.as_object().cloned().unwrap_or_default(),
@@ -283,126 +359,441 @@ impl<D: DataSource> Runner<D> {
         fields
     }
 
-    pub(in crate::runner::modules) fn note_shortcut_site(
+    /// Whether `row` is a registration source, whose reads hold
+    /// registrations (`"shortcut": "register"`).
+    pub(in crate::runner) fn registers(&self, row: &ModulesRow) -> bool {
+        !row.send && self.substitute(row)["shortcut"] == "register"
+    }
+
+    /// Why a read of `row` with `args` names no registration: one is its
+    /// `id` and `keys`, both strings (LLP 1133.002 D14). Data code's
+    /// arguments reach here unshaped.
+    pub(in crate::runner::modules) fn registration_malformed(
+        &self,
+        row: &ModulesRow,
+        args: &Json,
+    ) -> Option<&'static str> {
+        let named = args["id"].is_string() && args["keys"].is_string();
+        (self.registers(row) && !named).then_some("a registration's id and keys are strings")
+    }
+
+    /// The refusal of the host's dispatch of the runner's read of `row`,
+    /// `native`, which its reader withdrew after it left the runner: it
+    /// installs nothing (LLP 1133.002 D14). A read the runner issued
+    /// carries its ticket (`listed.rs`), which no data code's does.
+    pub(in crate::runner::modules) fn registration_withdrawn(
+        &mut self,
+        row: &ModulesRow,
+        native: &crate::Request,
+    ) -> Option<Json> {
+        let ticket = native.mutation_ticket.filter(|_| self.registers(row))?;
+        if self.pending.iter().any(|p| p.ticket == ticket) {
+            return None;
+        }
+        self.log(format!(
+            "{}: refused, request {ticket} was withdrawn",
+            self.key(row)
+        ));
+        Some(json!({ "error": "AbortError", "message": "the read was withdrawn" }))
+    }
+
+    /// Whether a reader of `row` with `args` can join its registration:
+    /// one is open, or one more fits under [`REGISTRATIONS_MAX`].
+    pub(in crate::runner::modules) fn registration_room(
+        &self,
+        row: &ModulesRow,
+        args: &Json,
+    ) -> bool {
+        let open = &self.extensions.declared.registrations;
+        open.len() < REGISTRATIONS_MAX || self.open_at(row.source.0, args).is_some()
+    }
+
+    fn open_at(&self, source: u32, args: &Json) -> Option<usize> {
+        let (id, keys) = (args["id"].as_str(), args["keys"].as_str());
+        (self.extensions.declared.registrations.iter()).position(|o| {
+            o.source == source && Some(o.id.as_str()) == id && Some(o.keys.as_str()) == keys
+        })
+    }
+
+    /// A read of registration source `row` with `args`, by the reader
+    /// asking now, was decided (LLP 1133.002 D14). One answered, or sent on
+    /// to be, joins the registration of its `id` and `keys`. One refused
+    /// leaves its reader holding nothing of other keys, so the registration
+    /// it read before closes once no other reader asks with them
+    /// (`release_idle`).
+    pub(in crate::runner::modules) fn registration_decided(
         &mut self,
         row: &ModulesRow,
         args: &Json,
-        by: Cause,
+        cause: Cause,
+        decision: &Decision,
     ) {
-        let reader = match &self.extensions.samples.asking {
-            Some((super::super::samples::Reader::Resource(i), _)) => self.resource_site(*i),
-            _ => self.plan.resources.len(),
-        };
-        let by = by.unowned();
-        let sites = &mut self.extensions.declared.shortcut_sites;
-        if sites.is_empty() {
-            sites.resize_with(self.plan.resources.len() + 1, || None);
-        }
-        let site = sites[reader].get_or_insert_with(|| {
-            Box::new(Registration {
-                source: Some(row.source.0),
-                id: args["id"].as_str().map(str::to_owned),
-                keys: args["keys"].as_str().map(str::to_owned),
-                cause: Some(by),
-            })
-        });
-        if site.source != Some(row.source.0) {
-            site.source = None;
-        }
-        if site.id.as_deref() != args["id"].as_str() {
-            site.id = None;
-        }
-        if site.keys.as_deref() != args["keys"].as_str() {
-            site.keys = None;
-        }
-        if site.cause != Some(by) {
-            site.cause = None;
+        match decision {
+            Decision::Now(answer) if error_code(answer).is_some() => {
+                self.leave_registration(row, args)
+            }
+            Decision::Now(answer) => {
+                let installed = answer["registered"] == true;
+                self.join_registration(row, args, cause, Some(installed));
+            }
+            Decision::Forward | Decision::Hold(_) => self.join_registration(row, args, cause, None),
         }
     }
 
-    /// The wire carries an app-chosen id and chord. A currently successful
-    /// registration must match, and every site that could have emitted this
-    /// payload, including a former reader, must agree on its cause.
-    pub(in crate::runner::modules) fn native_shortcut_cause(
+    /// The Contract reader asking `row` now, refused its read with `args`,
+    /// has left the registration it read before where that was of another
+    /// `id` or other `keys`.
+    fn leave_registration(&mut self, row: &ModulesRow, args: &Json) {
+        let Some((Reader::Resource(i), _)) = self.extensions.samples.asking else {
+            return;
+        };
+        let key = self.key(row);
+        let Some(readers) = self.extensions.readers.get_mut(&key) else {
+            return;
+        };
+        let kept = readers.get(&i).is_some_and(|group| {
+            let group: Json = serde_json::from_str(group).unwrap_or_default();
+            group["id"] == args["id"] && group["keys"] == args["keys"]
+        });
+        if !kept {
+            readers.remove(&i);
+        }
+    }
+
+    /// A reader of `row` admitted under `cause` joins the registration of
+    /// its `id` and `keys`, which opens with it, numbered, when none is
+    /// open; `installed` is what its answer said, where it has one.
+    fn join_registration(
+        &mut self,
+        row: &ModulesRow,
+        args: &Json,
+        cause: Cause,
+        installed: Option<bool>,
+    ) {
+        assert!(
+            self.registration_room(row, args),
+            "no room for {}",
+            self.key(row)
+        );
+        // Input evidence is no authority: what a press carries is `kinds`.
+        let cause = cause.unowned().without_input();
+        let kinds = self.admitted_kinds(row, args);
+        match self.open_at(row.source.0, args) {
+            Some(at) => {
+                let joined =
+                    self.join_causes(self.extensions.declared.registrations[at].cause, cause);
+                let open = &mut self.extensions.declared.registrations[at];
+                open.cause = joined;
+                if open.kinds != kinds {
+                    open.kinds = 0;
+                }
+                open.installed = installed.or(open.installed);
+            }
+            None => {
+                self.registrations.last += 1;
+                let number = self.registrations.last;
+                // The hosts take a number from 1 through 2^53 - 1.
+                assert!(number < 1 << 53, "registration {number}");
+                let (Some(id), Some(keys)) = (args["id"].as_str(), args["keys"].as_str()) else {
+                    unreachable!("admission refuses a registration with no id or keys");
+                };
+                self.extensions.declared.registrations.push(Open {
+                    number,
+                    source: row.source.0,
+                    id: id.to_owned(),
+                    keys: keys.to_owned(),
+                    cause,
+                    kinds,
+                    installed,
+                });
+            }
+        }
+        debug_assert!(self.extensions.declared.registrations.len() <= REGISTRATIONS_MAX);
+    }
+
+    /// A read of `row` for `target` settled with `answer`, `None` for a
+    /// read that failed: what it says, for a Contract reader, of the
+    /// registration it read (LLP 1133.002 D14). A refusal or a failure
+    /// installed nothing.
+    pub(in crate::runner::modules) fn registration_answered(
+        &mut self,
+        row: &ModulesRow,
+        target: Target,
+        answer: Option<&Json>,
+    ) {
+        let Target::Resource(reader) = target else {
+            return;
+        };
+        if !self.registers(row) {
+            return;
+        }
+        let readers = self.extensions.readers.get(&self.key(row));
+        let Some(group) = readers.and_then(|r| r.get(&reader)) else {
+            return;
+        };
+        let group: Json = serde_json::from_str(group).unwrap_or_default();
+        if let Some(at) = self.open_at(row.source.0, &group) {
+            let installed =
+                answer.is_some_and(|a| error_code(a).is_none() && a["registered"] == true);
+            self.extensions.declared.registrations[at].installed = Some(installed);
+        }
+    }
+
+    /// The number of `row`'s open registration of `args`, which a read of
+    /// it names to the implementation, and the implementation names on
+    /// each of its events.
+    pub(in crate::runner) fn registration_number(
+        &self,
+        row: &ModulesRow,
+        args: &Json,
+    ) -> Option<u64> {
+        let at = self.open_at(row.source.0, args)?;
+        Some(self.extensions.declared.registrations[at].number)
+    }
+
+    /// The input kinds a press of `row`'s registration carries (LLP 1133.023
+    /// D7a): those the grant rows name of the lines a read with `args` needs
+    /// and its admission holds.
+    fn admitted_kinds(&self, row: &ModulesRow, args: &Json) -> u8 {
+        let held: Vec<&str> = (self.module_grants().lines())
+            .filter_map(|l| l.split_whitespace().next())
+            .collect();
+        let sub = self.substitute(row);
+        let mut kinds = 0;
+        for (_, line) in self.named_grants(row, &sub, args) {
+            let lines: Vec<&str> = match line {
+                Json::Array(any) => any.iter().filter_map(Json::as_str).collect(),
+                Json::String(one) => vec![one.as_str()],
+                spec => spec["line"].as_str().into_iter().collect(),
+            };
+            for line in lines.into_iter().filter(|line| held.contains(line)) {
+                kinds |= crate::device::heard_input(line).map_or(0, |input| input.bit());
+            }
+        }
+        kinds
+    }
+
+    /// `row`'s registration of `args`' `id` and `keys`, or each of its
+    /// registrations (`None`), closes: no reader asks with them any longer.
+    /// What closed, by number, with the arguments that name it.
+    pub(in crate::runner) fn registrations_closed(
+        &mut self,
+        row: &ModulesRow,
+        args: Option<&Json>,
+    ) -> Vec<(u64, Json)> {
+        let source = row.source.0;
+        let closes = |o: &mut Open| {
+            o.source == source
+                && args.is_none_or(|a| a["id"] == o.id.as_str() && a["keys"] == o.keys.as_str())
+        };
+        let open = &mut self.extensions.declared.registrations;
+        let named = |o: Open| (o.number, json!({ "id": o.id, "keys": o.keys }));
+        open.extract_if(.., closes).map(named).collect()
+    }
+
+    /// The registrations open, for a commit's checkpoint; `None` for none.
+    pub(in crate::runner::modules) fn registrations_saved(&self) -> Option<Box<dyn Any>> {
+        let open = &self.extensions.declared.registrations;
+        (!open.is_empty()).then(|| Box::new(open.clone()) as Box<dyn Any>)
+    }
+
+    /// A refused commit's: the registrations open as it found them, with
+    /// the joins its readers made taken back (LLP 1133.023 D7a). A number
+    /// it gave stays given, and what an answer said of an installation
+    /// stands, since the host made it: a read's refusal is itself a
+    /// refused commit.
+    pub(in crate::runner::modules) fn registrations_restore(
+        &mut self,
+        saved: Option<Box<dyn Any>>,
+    ) {
+        let mut open = saved.map_or_else(Vec::new, |saved| {
+            *saved
+                .downcast::<Vec<Open>>()
+                .expect("a checkpoint saves the open registrations")
+        });
+        let now = &self.extensions.declared.registrations;
+        for o in &mut open {
+            if let Some(answered) = now.iter().find(|n| n.number == o.number) {
+                o.installed = answered.installed;
+            }
+        }
+        self.extensions.declared.registrations = open;
+    }
+
+    /// What a press of `open` brings; its release carries none of its
+    /// kinds.
+    fn registrar_of(open: &Open, press: bool) -> Registrar {
+        Registrar {
+            number: Some(open.number),
+            press,
+            cause: open.cause,
+            kinds: if press { open.kinds } else { 0 },
+        }
+    }
+
+    /// What a press of `row`'s open registration of `id` and `keys` brings.
+    fn registrar(&self, row: &ModulesRow, id: &str, keys: &str, press: bool) -> Option<Registrar> {
+        let at = self.open_at(row.source.0, &json!({ "id": id, "keys": keys }))?;
+        Some(Self::registrar_of(
+            &self.extensions.declared.registrations[at],
+            press,
+        ))
+    }
+
+    /// What a host's event of `extension` brings from a registration (LLP
+    /// 1133.023 D7a). One that names its registration's `number` runs under
+    /// it, and a release owed to a press heard runs under that press's
+    /// registration's cause after it closed ([`Owed`]). One naming a
+    /// registration not open or not `extension`'s, or one whose read
+    /// answered that it installed nothing, is refused, for the caller to
+    /// drop. One that names none, or one the runner this one replaced held
+    /// ([`Numbers`]), runs under the join of each open registration of its
+    /// `id` and chord, of every source whose press or release it is, since
+    /// any of them could have raised it, and carries no input.
+    pub(in crate::runner::modules) fn native_registrar(
         &self,
         extension: &str,
         event: &str,
         args: &[Json],
-    ) -> Option<Cause> {
+        number: Option<u64>,
+    ) -> Result<Option<Registrar>, String> {
+        let Some(number) = number.filter(|n| !self.registrations.before.contains(n)) else {
+            return Ok(self.unnumbered_registrar(extension, event, args));
+        };
+        let declared = &self.extensions.declared;
+        let open = declared.registrations.iter().find(|o| o.number == number);
+        let owed = declared.owed.iter().find(|o| o.number == number);
+        let source = (open.map(|o| o.source))
+            .or(owed.map(|o| o.source))
+            .ok_or_else(|| format!("registration {number} is not open"))?;
+        let row = (self.plan.modules.iter())
+            .find(|m| m.source.0 == source && self.plan.str(m.extension) == extension)
+            .ok_or_else(|| format!("registration {number} is not {extension}'s"))?;
+        let tap = &self.substitute(row)["list"]["tap"];
+        let press = tap["event"] == event;
+        if !press && tap["releaseEvent"] != event {
+            return Err(format!("registration {number} raises no {event}"));
+        }
+        match (open, owed) {
+            (_, Some(owed)) if !press => Ok(Some(Registrar {
+                number: Some(number),
+                press,
+                cause: owed.cause,
+                kinds: 0,
+            })),
+            (Some(open), _) if open.installed == Some(false) => {
+                Err(format!("registration {number} installed nothing"))
+            }
+            (Some(open), _) => Ok(Some(Self::registrar_of(open, press))),
+            (None, _) => Err(format!("registration {number} is not open")),
+        }
+    }
+
+    /// Whether a registration's event, queued with `registrar`, is heard now
+    /// (LLP 1133.002 D14), and if so whether a press of it may carry the
+    /// input it was queued with: only once its read's answer said it is
+    /// installed. A press is heard while its registration is open and no
+    /// answer said it installed nothing, and is owed its release where its
+    /// source raises one here; a release is heard once for each press heard,
+    /// whether its registration is open or not.
+    pub(in crate::runner::modules) fn registration_hears(
+        &mut self,
+        registrar: &Registrar,
+    ) -> Result<bool, String> {
+        let Some(number) = registrar.number else {
+            return Ok(true);
+        };
+        let declared = &mut self.extensions.declared;
+        if !registrar.press {
+            let at = (declared.owed.iter().position(|o| o.number == number))
+                .ok_or_else(|| format!("registration {number} has no press heard"))?;
+            declared.owed.remove(at);
+            return Ok(true);
+        }
+        let open = (declared.registrations.iter().find(|o| o.number == number))
+            .ok_or_else(|| format!("registration {number} is not open"))?;
+        if open.installed == Some(false) {
+            return Err(format!("registration {number} installed nothing"));
+        }
+        let (installed, source) = (open.installed == Some(true), open.source);
+        let row = (self.plan.modules.iter()).find(|m| m.source.0 == source);
+        let releases = row.is_some_and(|row| {
+            let tap = &self.substitute(row)["list"]["tap"];
+            tap["releaseEvent"].is_string()
+                && (tap["releaseTargets"].as_array())
+                    .is_some_and(|ts| ts.iter().any(|t| t == self.host_target()))
+        });
+        if releases {
+            let cause = registrar.cause;
+            self.owe_release(Owed {
+                number,
+                source,
+                cause,
+            });
+        }
+        Ok(installed)
+    }
+
+    /// A press heard is owed its release, once. Past [`REGISTRATIONS_MAX`]
+    /// owed, the oldest is owed no longer: a release that never came.
+    fn owe_release(&mut self, owed: Owed) {
+        let all = &mut self.extensions.declared.owed;
+        if all.iter().any(|o| o.number == owed.number) {
+            return;
+        }
+        if all.len() == REGISTRATIONS_MAX {
+            let oldest = all.remove(0).number;
+            self.log(format!(
+                "registration {oldest}: its release is no longer owed"
+            ));
+        }
+        self.extensions.declared.owed.push(owed);
+        debug_assert!(self.extensions.declared.owed.len() <= REGISTRATIONS_MAX);
+    }
+
+    /// The numbers whose installations a host may keep past this runner,
+    /// for the one that replaces it ([`Numbers`]): the registrations open,
+    /// and those owed a release.
+    pub(in crate::runner) fn registrations_live_linked(&self) -> Vec<u64> {
+        let declared = &self.extensions.declared;
+        let open = declared.registrations.iter().map(|o| o.number);
+        open.chain(declared.owed.iter().map(|o| o.number)).collect()
+    }
+
+    fn unnumbered_registrar(
+        &self,
+        extension: &str,
+        event: &str,
+        args: &[Json],
+    ) -> Option<Registrar> {
         let [id, shortcut] = args else { return None };
         let keys = shortcut.get("keys")?.as_str()?;
         let id = id.as_str()?;
         if shortcut["id"] != id {
             return None;
         }
-        let mut confirmed = false;
-        let mut registrar = None;
-        for row in self
-            .plan
-            .modules
-            .iter()
-            .filter(|m| self.plan.str(m.extension) == extension)
-        {
-            let sub = self.substitute(row);
-            let tap = &sub["list"]["tap"];
-            if sub["shortcut"] != "register"
-                || (tap["event"] != event && tap["releaseEvent"] != event)
-            {
+        let (mut installed, mut press) = (false, false);
+        let mut heard: Option<Cause> = None;
+        for row in (self.plan.modules.iter()).filter(|m| self.plan.str(m.extension) == extension) {
+            let tap = &self.substitute(row)["list"]["tap"];
+            if !self.registers(row) || tap["event"] != event && tap["releaseEvent"] != event {
                 continue;
             }
-            if let Some(state) = sub["list"]["state"].as_str() {
-                confirmed |= self.entries(extension, state).iter().any(|e| {
-                    e.fields.get("id").and_then(Json::as_str) == Some(id)
-                        && e.fields.get("keys").and_then(Json::as_str) == Some(keys)
-                        && e.fields.get("registered").and_then(Json::as_bool) == Some(true)
-                });
-            }
-            for reader in self
-                .extensions
-                .readers
-                .get(&self.key(row))
-                .into_iter()
-                .flat_map(|r| r.keys())
-            {
-                confirmed |= self.shortcut_registered(*reader, id, keys);
-            }
-            for site in self.extensions.declared.shortcut_sites.iter().flatten() {
-                if site.source.is_some_and(|source| source != row.source.0) {
-                    continue;
-                }
-                if site.id.as_deref().is_some_and(|s| s != id)
-                    || site.keys.as_deref().is_some_and(|s| s != keys)
-                {
-                    continue;
-                }
-                let by = site.cause?;
-                if registrar.is_some_and(|r| r != by) {
-                    return None;
-                }
-                registrar = Some(by);
-            }
+            let Some(at) = self.open_at(row.source.0, &json!({ "id": id, "keys": keys })) else {
+                continue;
+            };
+            let open = &self.extensions.declared.registrations[at];
+            installed |= open.installed == Some(true);
+            press |= tap["event"] == event;
+            heard = Some(heard.map_or(open.cause, |h| self.join_causes(h, open.cause)));
         }
-        registrar.filter(|_| confirmed)
-    }
-
-    fn shortcut_registered(&self, reader: usize, id: &str, keys: &str) -> bool {
-        let Some(state) = self.resources.get(reader).and_then(|r| r.state.as_ref()) else {
-            return false;
-        };
-        let crate::Value::Record(values) = state.value.get(&self.plan) else {
-            return false;
-        };
-        let fields = self.plan.type_(self.resource_row(reader).ty).fields;
-        let field = |name: &str| {
-            fields
-                .iter()
-                .position(|f| self.plan.str(self.plan.field(f).name) == name)
-                .and_then(|i| values.get(i))
-        };
-        !state.asleep
-            && field("registered") == Some(&crate::Value::Bool(true))
-            && field("id").and_then(crate::Value::as_str) == Some(id)
-            && field("keys").and_then(crate::Value::as_str) == Some(keys)
+        let cause = heard.filter(|_| installed)?;
+        Some(Registrar {
+            number: None,
+            press,
+            cause,
+            kinds: 0,
+        })
     }
 
     /// `checkGlobalShortcut`: whether `keys` could be registered now.
@@ -422,30 +813,31 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// A registration source's readers no longer ask with `args`, or none
-    /// is left (`None`): its entries go from the list.
+    /// is left (`None`): its entries go from the list, a held one released
+    /// first, and its registrations close.
     pub(in crate::runner) fn shortcut_released(&mut self, row: &ModulesRow, args: Option<&Json>) {
         let extension = self.plan.str(row.extension).to_owned();
-        let Some(state) = self.substitute(row)["list"]["state"]
+        let state = self.substitute(row)["list"]["state"]
             .as_str()
-            .map(str::to_owned)
-        else {
-            return;
-        };
+            .map(str::to_owned);
         let gone = |e: &Listed| {
             args.is_none_or(|a| {
                 e.fields.get("id") == Some(&a["id"]) && e.fields.get("keys") == Some(&a["keys"])
             })
         };
-        let removed = self.with_list(&extension, &state, |entries| {
-            let removed: Vec<_> = entries.extract_if(.., |entry| gone(entry)).collect();
-            let changed = !removed.is_empty();
-            (removed, changed)
+        let removed = state.map_or_else(Vec::new, |state| {
+            self.with_list(&extension, &state, |entries| {
+                let removed: Vec<_> = entries.extract_if(.., |entry| gone(entry)).collect();
+                let changed = !removed.is_empty();
+                (removed, changed)
+            })
         });
         for entry in removed {
             let reference = entry.reference;
             self.end_shortcut_hold(row, &entry);
             self.log(format!("{}: unregistered @{reference}", self.key(row)));
         }
+        self.registrations_closed(row, args);
     }
 
     fn end_shortcut_hold(&mut self, row: &ModulesRow, entry: &Listed) {
@@ -499,10 +891,16 @@ impl<D: DataSource> Runner<D> {
             None | Some("down" | "up") => (),
             Some(_) => return Err("a shortcut tap takes down, up, or no choice".into()),
         }
+        let field = |name: &str| entry.fields.get(name).and_then(Json::as_str);
+        let (id, keys) = (
+            field("id").unwrap_or_default(),
+            field("keys").unwrap_or_default(),
+        );
+        let press = self.registrar(row, id, keys, true);
         let fields = Json::Object(entry.fields.clone());
         let mut result = String::new();
         if edge != Some("up") {
-            result = self.activate_entry(row, &fields, reference, entry.registered_by)?;
+            result = self.activate_entry(row, &fields, reference, press)?;
             if edge == Some("down") {
                 self.extensions.declared.held_shortcuts.insert(reference);
                 return Ok(result);
@@ -514,9 +912,13 @@ impl<D: DataSource> Runner<D> {
                 &extension,
                 up,
                 super::entry_args(tap, &fields),
-                CallOrigin::App,
+                (CallOrigin::App, None),
                 false,
-                entry.registered_by,
+                press.map(|r| Registrar {
+                    press: false,
+                    kinds: 0,
+                    ..r
+                }),
             )?;
             if edge == Some("up") {
                 self.extensions.declared.held_shortcuts.remove(&reference);

@@ -105,6 +105,7 @@ package protocol Canvases: AnyObject {
     func ownsControl(_ node: UInt32) -> Bool
     func cancelControls(of node: UInt32)
     func control(_ node: NodeView, _ phase: String, id contact: Int, point: CGPoint, timestamp: Double?) -> Bool
+    func reconcileFocus(focused node: NodeView?)
     func refreshLifecycle()
     func lifecycleFrame()
     var lifecycleNeedsRetry: Bool { get }
@@ -192,7 +193,7 @@ package protocol CanvasInput: AnyObject {
     #if os(macOS)
     func pointer(_ event: NSEvent, phase: String) -> Bool
     func key(_ event: NSEvent, down: Bool, source: NodeView) -> Bool
-    func flags(_ event: NSEvent) -> Bool
+    func flags(_ event: NSEvent, source: NodeView) -> Bool
     func wheel(_ event: NSEvent) -> Bool
     #else
     func touches(_ values: Set<UITouch>, phase: String, source: NodeView, event: UIEvent?) -> Bool
@@ -251,6 +252,7 @@ final class NoCanvases: Canvases {
     func ownsControl(_ node: UInt32) -> Bool { false }
     func cancelControls(of node: UInt32) {}
     func control(_ node: NodeView, _ phase: String, id contact: Int, point: CGPoint, timestamp: Double?) -> Bool { false }
+    func reconcileFocus(focused node: NodeView?) {}
     func refreshLifecycle() {}
     func lifecycleFrame() {}
     var lifecycleNeedsRetry: Bool { false }

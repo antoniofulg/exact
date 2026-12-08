@@ -11,25 +11,44 @@ import android.view.ViewTreeObserver
  * draws a picture ingested before it or may ingest one while drawing ([mayIngest]); a picture ingested while drawing
  * with no callback registered asks for one more frame and is reported with that one, a frame late, never early. A
  * window's first picture on Android 12 and later shows no earlier than the starting window's removal
- * ([StartingWindow]). [report] gets the token and the present (`System.nanoTime`). All on the main thread. */
+ * ([StartingWindow]). [report] gets the token and the present (`System.nanoTime`). A stream's visit ([Native.visit])
+ * goes the same way to [visit]. All on the main thread. */
 internal class Presents(
     private val view: View,
     private val mayIngest: () -> Boolean,
     private val report: (Long, Long) -> Unit,
 ) {
-    /** A frame being drawn, and the newest picture it draws (0: none). */
-    private class Frame(var token: Long = 0L)
+    /** A frame being drawn, the newest picture it draws (0: none), and the visit of the newest stream it draws (null:
+     * the last frame's). */
+    private class Frame(var token: Long = 0L, var visit: String? = null)
 
     /** The newest ingested picture no frame has taken. */
     private var latest = 0L
+    /** The visit of the newest ingested stream no frame has taken, null when it is the last frame's. */
+    private var latestVisit: String? = null
     private var current: Frame? = null
+    /** Between [attach] and [detach]: a frame committed after that shows nothing of this view. */
+    private var attached = false
 
-    fun ingested(picture: Long) { if (picture != 0L) latest = picture }
+    /** The location of the visit in the frame handed to the compositor last, which shows from the next vsync and which
+     * a push's tap is compared with (LLP 1133.004 §9 P5): "" before the first, with no router, or once the view leaves
+     * its window. Only a reader that asks each stream's visit (`quiet_push_when_shown`) learns one. */
+    var visit = ""
+        private set
 
-    private fun take(frame: Frame) { if (latest != 0L) { frame.token = latest; latest = 0L } }
+    /** A stream was ingested: [picture] its token, [visit] where it is a new one. */
+    fun ingested(picture: Long, visit: String?) {
+        if (picture != 0L) latest = picture
+        if (visit != null) latestVisit = visit
+    }
+
+    private fun take(frame: Frame) {
+        if (latest != 0L) { frame.token = latest; latest = 0L }
+        if (latestVisit != null) { frame.visit = latestVisit; latestVisit = null }
+    }
 
     private val preDraw = ViewTreeObserver.OnPreDrawListener {
-        if (latest != 0L || mayIngest()) {
+        if (latest != 0L || latestVisit != null || mayIngest()) {
             val frame = Frame()
             take(frame)
             current = frame
@@ -38,21 +57,28 @@ internal class Presents(
         true
     }
 
-    /** The view drew: the pictures it ingested are in this frame, or in the next where no callback waits. */
+    /** The view drew: the streams it ingested are in this frame, or in the next where no callback waits. */
     fun drew() {
         val frame = current
-        if (frame != null) take(frame) else if (latest != 0L) view.invalidate()
+        if (frame != null) take(frame) else if (latest != 0L || latestVisit != null) view.invalidate()
     }
 
-    fun attach() { view.viewTreeObserver.addOnPreDrawListener(preDraw) }
-    fun detach() { view.viewTreeObserver.removeOnPreDrawListener(preDraw); latest = 0L; current = null }
+    fun attach() { view.viewTreeObserver.addOnPreDrawListener(preDraw); attached = true }
+    fun detach() {
+        view.viewTreeObserver.removeOnPreDrawListener(preDraw)
+        latest = 0L; latestVisit = null; current = null; visit = ""; attached = false
+    }
 
     private fun committed(frame: Frame) {
         if (current === frame) current = null
-        val t = frame.token
-        if (t == 0L) return
-        if (StartingWindow.showing) { StartingWindow.after { report(t, onGrid(System.nanoTime())) }; return }
-        report(t, onGrid(System.nanoTime()))
+        if (frame.token == 0L && frame.visit == null) return
+        if (StartingWindow.showing) { StartingWindow.after { shown(frame) }; return }
+        shown(frame)
+    }
+
+    private fun shown(frame: Frame) {
+        if (attached) frame.visit?.let { visit = it }
+        if (frame.token != 0L) report(frame.token, onGrid(System.nanoTime()))
     }
 
     /** The first vsync at or after [at] on the grid through the latest frame's (`View.getDrawingTime`: Choreographer's

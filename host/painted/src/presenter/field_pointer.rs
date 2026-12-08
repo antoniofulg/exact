@@ -6,7 +6,7 @@ use exact_runner::{FieldSelection, SelectionDirection};
 use field::{byte_at, utf16_len};
 use unicode_segmentation::UnicodeSegmentation;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Unit {
     Character,
     Word,
@@ -16,9 +16,12 @@ pub(super) enum Unit {
 
 impl Unit {
     pub(super) fn for_clicks(clicks: u32) -> Self {
-        match clicks {
-            0 | 1 => Self::Character,
-            2 => Self::Word,
+        if clicks == 0 {
+            return Self::Character;
+        }
+        match (clicks - 1) % 3 {
+            0 => Self::Character,
+            1 => Self::Word,
             _ => Self::Paragraph,
         }
     }
@@ -128,10 +131,11 @@ impl<D: DataSource> Presenter<D> {
             return;
         };
         let id = node.id;
-        let unit = if clicks > 1 && node.props.str(PropId::Type) == Some("password") {
-            Unit::Password
-        } else {
-            Unit::for_clicks(clicks)
+        let unit = match Unit::for_clicks(clicks) {
+            Unit::Word | Unit::Paragraph if node.props.str(PropId::Type) == Some("password") => {
+                Unit::Password
+            }
+            unit => unit,
         };
         let value = self.field_text(id);
         let Some(cursor) = self.field_pointer_hit(id, &value, point, unit, None) else {

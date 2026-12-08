@@ -427,7 +427,7 @@ component App
                     text "Updates"
                 else
                   if e.name == "commanded"
-                    button commandfor="sheet" command="show-modal"
+                    button commandfor=\`sheet-\${e.id}\` command="show-modal"
                       text "Updates" role="heading" aria-level=1
                   else
                     if e.name == "popfirst"
@@ -445,7 +445,7 @@ component App
             button id="back" press=back testId="back" aria-label="Back" width=44 height=44 visibility=(e.name == "contentHidden" ? "hidden" : "visible") display=(e.name == "contentNone" ? "none" : "flex") aria-keyshortcuts="Alt+B"
               image "symbol:back" font-size=17 width=20 height=20
           if e.name == "commanded"
-            dialog id="sheet"
+            dialog id=\`sheet-\${e.id}\`
               text "Sheet"
           if e.name == "home"
             button press=open testId="open"

@@ -516,5 +516,48 @@ final class KeyboardNavigationMacTests: XCTestCase {
         XCTAssertTrue(dialog.window?.firstResponder === p.views[21], "on, the button comes first")
         p.dialogs.close(dialog)
     }
+
+    /// `focus(id, preventScroll=true)` focuses an offscreen field while leaving both
+    /// ancestor scroller and page offsets at zero; `false` and omitted behave identically
+    /// (expo/exact#2782).
+    func testFocusPreventScrollKeepsScrollerAndPageStill() throws {
+        let p = page([
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 400, "h": 1500],
+            ["op": "create", "id": 2, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "frame", "id": 2, "x": 0, "y": 700, "w": 360, "h": 120],
+            ["op": "content", "id": 2, "w": 360, "h": 1000],
+            ["op": "create", "id": 3, "kind": "input", "props": ["id": "field", "value": ""]],
+            ["op": "frame", "id": 3, "x": 10, "y": 800, "w": 200, "h": 30],
+            ["op": "children", "id": 2, "ids": [3]],
+            ["op": "children", "id": 1, "ids": [2]],
+        ])
+        let scroll = try XCTUnwrap(p.views[2]?.scroll)
+        let field = try XCTUnwrap(p.views[3]?.field)
+        scroll.contentView.postsBoundsChangedNotifications = true
+        p.viewport.contentView.postsBoundsChangedNotifications = true
+        var scrollMoves = 0
+        let obs1 = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: scroll.contentView, queue: nil) { _ in scrollMoves += 1 }
+        let obs2 = NotificationCenter.default.addObserver(forName: NSView.boundsDidChangeNotification, object: p.viewport.contentView, queue: nil) { _ in scrollMoves += 1 }
+        defer { NotificationCenter.default.removeObserver(obs1); NotificationCenter.default.removeObserver(obs2) }
+
+        p.focusElement(["field", true])
+        XCTAssertNotNil(field.currentEditor(), "preventScroll=true still focuses the field")
+        XCTAssertTrue(window.firstResponder === field.currentEditor())
+        XCTAssertEqual(scroll.contentView.bounds.origin, .zero)
+        XCTAssertEqual(p.viewport.contentView.bounds.origin, .zero)
+        XCTAssertEqual(scrollMoves, 0, "neither ancestor scroller nor page moved")
+
+        // `preventScroll=false` and omitted `preventScroll` behave identically.
+        p.blurElement([])
+        p.focusElement(["field", false])
+        XCTAssertNotNil(field.currentEditor())
+        let falseOrigins = (scroll.contentView.bounds.origin, p.viewport.contentView.bounds.origin)
+
+        p.blurElement([])
+        p.focusElement(["field"])
+        XCTAssertNotNil(field.currentEditor())
+        XCTAssertEqual(scroll.contentView.bounds.origin, falseOrigins.0)
+        XCTAssertEqual(p.viewport.contentView.bounds.origin, falseOrigins.1)
+    }
 }
 #endif

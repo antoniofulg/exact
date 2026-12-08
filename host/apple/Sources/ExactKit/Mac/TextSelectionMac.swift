@@ -160,12 +160,14 @@ package final class TextSelection {
     /// detail pane, a sheet, a popover), then the dialogs and popovers
     /// presented. A walk of the root alone misses a pane's text, which the
     /// pump then never paints again: a rasterized heading there kept the
-    /// ink of the appearance it was first painted in.
+    /// ink of the appearance it was first painted in. A popover drawn
+    /// nowhere, its layer hidden (`MenuHost.rendersNothing`), has no text
+    /// to select or paint.
     private var tops: [NSView] {
         guard let presenter else { return [] }
         let presented = presenter.dialogs.presented + presenter.menus.presented
         let moved = presenter.blocks.shown.filter { node in !presented.contains { $0 === node } }
-        return [presenter.root] + moved + presented
+        return [presenter.root] + moved + presented.filter { ($0.superview as? PopoverLayer)?.isHidden != true }
     }
 
     var paragraphs: [NodeView] {
@@ -775,11 +777,10 @@ package final class TextSelection {
             // Mount the data's edge before choosing the edge paragraph. A
             // textless trail can fill the port and retire every data row.
             // Fixed paragraphs stay mounted on either side of this window.
-            let clip = scroll.contentView
-            let maximum = max(0, (clip.documentView?.frame.height ?? 0) - clip.bounds.height)
+            let clip = scroll.contentView, r = scroll.scrollRange
             let snapshot = presenter?.collections.snapshot(list.id)
             let dataEnd = snapshot.map { $0.extent - ($0.fixed.last?.size ?? 0) }
-            let offset = toStart ? 0 : dataEnd.map { min(maximum, max(0, list.contentBox().minY + CGFloat($0) - clip.bounds.height)) } ?? maximum
+            let offset = toStart ? r.minY : dataEnd.map { min(r.maxY, max(r.minY, list.laidOutContentBox().minY + CGFloat($0) - clip.bounds.height)) } ?? r.maxY
             clip.scroll(to: CGPoint(x: clip.bounds.minX, y: offset))
             scroll.reflectScrolledClipView(clip)
             presenter?.collections.changed(list.id, user: true)
@@ -945,7 +946,7 @@ package final class TextSelection {
     }
 
     private func length(_ node: NodeView) -> Int {
-        if let source = node.readerParagraph?.accepted?.metadata.source { return source.utf16Count }
+        if let source = node.readerParagraph?.settled?.metadata.source { return source.utf16Count }
         return node.paragraphSpec().runs.reduce(0) { $0 + ($1.text as NSString).length }
     }
 

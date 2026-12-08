@@ -1,0 +1,35 @@
+# Captured reply survives clearing the slot in the sending commit.
+tap clear-first
+expect slots.first == null
+expect slots.log == " S3/1"
+# A second mutation of the same shape shares the same handler.
+tap send-second
+expect slots.log == " S3/1 S5/2"
+# Sending 1 and calling focus("field") whose focus handler sends 2 delivers 1 then 2.
+tap send-focus
+expect slots.log == " S3/1 S5/2 S1/0 S2/0"
+# A queue of three delivers each reply in send order (and blurs field before type).
+tap queue-three
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13"
+# `type field 12` exercises focus then input in order.
+type field 12
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0"
+# Async later reply and failed send both hit the launch failFetch fixture deterministically; failed send runs no `then`.
+tap later
+clock data
+expect slots.later == {"message":"Transport Network","received":0,"issued":0,"held":0}
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0 L:Transport Network:0"
+tap fail-send
+clock data
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0 L:Transport Network:0"
+# An owned child passes its captured prop, state and reply even after clearing, and drops it on removal.
+tap child-clear
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0 L:Transport Network:0 c/p:4.2"
+tap child-hide
+expect slots.showChild == false
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0 L:Transport Network:0 c/p:4.2"
+# A refused `then` leaves its answer standing; disarm then runs and the next send succeeds.
+clock +1000
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0 L:Transport Network:0 c/p:4.2 R D"
+tap send-second
+expect slots.log == " S3/1 S5/2 S1/0 S2/0 Q11 Q12 Q13 S2/0 S12/0 L:Transport Network:0 c/p:4.2 R D S5/2"

@@ -148,10 +148,34 @@ impl<D: DataSource> Runner<D> {
         &self.device_holds
     }
 
+    /// Live device holds visible to the agent, excluding request-backed holds
+    /// whose tickets have been superseded by a queued source answer.
+    pub(crate) fn live_device_holds(&self) -> impl Iterator<Item = &Hold> {
+        self.device_holds
+            .iter()
+            .filter(|h| !(h.request && self.is_superseded(h.ticket)))
+    }
+
+    /// Retire every request-backed device hold whose ticket has been superseded.
+    fn retire_superseded_holds(&mut self) {
+        let announced = &self.announced;
+        let (gone, live): (Vec<_>, Vec<_>) = std::mem::take(&mut self.device_holds)
+            .into_iter()
+            .partition(|h| h.request && announced.is_superseded(h.ticket));
+        self.device_holds = live;
+        for hold in gone {
+            self.log(format!(
+                "device {} {} retired",
+                hold.capability, hold.ticket
+            ));
+        }
+    }
+
     /// End hold `ticket` with the agent's answer, validated against what
     /// the hold accepts, in one step: the hold is gone before the host
     /// delivers the answer. Refused by name when no such hold is live.
     pub fn answer_hold(&mut self, ticket: u64, answer: &HoldAnswer) -> Result<Hold, String> {
+        self.retire_superseded_holds();
         let Some(pos) = self.device_holds.iter().position(|h| h.ticket == ticket) else {
             return Err(format!("not pending: @{ticket}"));
         };
@@ -318,11 +342,14 @@ impl<D: DataSource> Runner<D> {
         self.views_committed();
         let kernel = &self.kernel;
         let pending = &self.pending;
+        let announced = &self.announced;
         let (live, gone): (Vec<_>, Vec<_>) = std::mem::take(&mut self.device_holds)
             .into_iter()
             .partition(|h| {
                 h.node.is_none_or(|id| kernel.node(id).is_some())
-                    && (!h.request || pending.iter().any(|p| p.ticket == h.ticket))
+                    && (!h.request
+                        || (!announced.is_superseded(h.ticket)
+                            && pending.contains_ticket(h.ticket)))
             });
         self.device_holds = live;
         for hold in gone {

@@ -6,12 +6,12 @@ import { join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { classifyArtifacts } from './app.mjs';
 import { need } from './coverage.mjs';
-import { authenticatedReleaseFloor, inspectHead, readCohortReceiptBlob } from './deploy-heads.mjs';
+import { inspectHead, originFloor, readCohortReceiptBlob } from './deploy-heads.mjs';
 import { needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
 import { Refusal, canonicalBytes, canonicalJson, loadSigner } from './deploy-signing.mjs';
 import { AppDropOrigin, DirectoryOrigin, MAX_FILE_BYTES, OriginUnavailable, appdropOrigin, blobPath, channelOf, channelOrigin, checkAppdropSigning, openOrigin, sha256, streamPath, validateChannel } from './origin.mjs';
 import { EXE } from './paths.mjs';
-import { binaryCommand, headChanges, publishStream, streams, sunsetFor } from './publisher.mjs';
+import { binaryCommand, headChanges, publishStream, streamHeadValidator, streams, sunsetFor, validateCohort } from './publisher.mjs';
 import { verifyRetiredHead } from './verify-heads.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -87,9 +87,9 @@ function makePusher({ app, resolveApp: getApp = () => app, origin, builds = [], 
     spawnSync: () => ({ status: 0, stdout: '0'.repeat(40) }),
     ROOT, existsSync, realpathSync, watch, homedir, resolve, relative,
     Refusal, refuse: (m) => { throw new Refusal(m); },
-    authenticatedReleaseFloor, needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable,
+    originFloor, needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable,
     loadSigner: getSigner, binaryCommand, defaultRelease: nextRelease,
-    headChanges, publishStream, publishTools: makeTools,
+    headChanges, publishStream, streamHeadValidator, validateCohort, publishTools: makeTools,
     streamCandidates: async (_app, _origin, found) => found.map((entry) => {
       expect(entry.cohort, 'retired streams must be removed before streamCandidates').toBeDefined();
       const targetKeys = getApp().manifest.deploy?.signing?.keys ?? {};
@@ -130,9 +130,10 @@ function makeSentinel(dir) {
 }
 
 async function assertDeployDifferential(origin, app, builds, sentinel) {
-  const withoutTool = await streams(origin, app, 'prod', { deploying: true, platforms: ['ios'], builds });
-  const withTool = await streams(origin, app, 'prod', { deploying: true, platforms: ['ios'], builds, bakeTool: sentinel.script });
-  expect(withTool).toEqual(withoutTool);
+  // An origin that fails while a stream's history is read refuses deploy too: the outcome, value or refusal, is compared.
+  const outcome = (opts) => streams(origin, app, 'prod', { deploying: true, platforms: ['ios'], builds, ...opts })
+    .then((value) => ({ value }), (error) => ({ error: error.message }));
+  expect(await outcome({ bakeTool: sentinel.script })).toEqual(await outcome({}));
   expect(existsSync(sentinel.marker), 'deploying: true must never spawn exact-bake').toBe(false);
 }
 

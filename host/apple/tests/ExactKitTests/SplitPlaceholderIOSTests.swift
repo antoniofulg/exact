@@ -109,6 +109,27 @@ final class SplitPlaceholderIOSTests: XCTestCase {
         }
     }
 
+    /// UIKit mounts the placeholder out of its route, whose own child it is, which the projection reads for what it
+    /// is and nothing below (#3290): a text in the mounted placeholder changes nothing the projection reads, and
+    /// hiding the placeholder does.
+    func testTheMountedPlaceholderIsReadAsItsRoutesOwnChild() throws {
+        guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
+            throw missing("scene", "a split view needs a scene window")
+        }
+        let session = try boot(in: scene, size: CGSize(width: 951, height: 669), width: .regular)
+        let p = session.presenter, nav = p.navigationHost, agent = Agent(session: session)
+        let placeholder = try node(session, "placeholder"), message = try node(session, "placeholder-message")
+        until("the placeholder mounts in the empty detail column") {
+            nav.split?.empty.shown == true && nav.split?.empty.root === placeholder && !agent.nativeInFlight()
+        }
+        let projects = { (ops: [[String: Any]]) -> Bool in
+            defer { p.listRowDependencies = nil }
+            return !p.onlyListRows(wireBatch(ops))
+        }
+        XCTAssertFalse(projects([["op": "props", "id": message.id, "set": ["text": "Searching"]]]), "a text in the placeholder")
+        XCTAssertTrue(projects([["op": "style", "id": placeholder.id, "style": ["display": "none"]]]), "the placeholder")
+    }
+
     func testSemanticDisclosuresHideInSidebarAndReturnOnCollapse() throws {
         guard let scene = UIApplication.shared.connectedScenes.first as? UIWindowScene else {
             throw missing("scene", "a split view needs a scene window")

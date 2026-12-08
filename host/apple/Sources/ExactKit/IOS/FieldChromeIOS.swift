@@ -216,7 +216,9 @@ extension TextEngine {
         return weight >= UIFont.Weight.bold.rawValue ? 700 : weight >= UIFont.Weight.semibold.rawValue ? 600 : 400
     }
     static let controlText: ExactControlTextFn = { ctx, kind, family in
-        guard let ctx else { return ExactControlFont() }
+        // Kinds 6–9 ask for per-size single-line field fonts; UIKit UITextField
+        // keeps Dynamic Type .body across every control size (LLP 1069.011.001 D8).
+        guard let ctx, kind <= 5 else { return ExactControlFont() }
         let engine = Unmanaged<TextEngine>.fromOpaque(ctx).takeUnretainedValue()
         guard let cache = engine.fieldChrome else { return ExactControlFont() }
         // The body and bar item fonts are the cache's; a button's is read from UIKit's button, on main

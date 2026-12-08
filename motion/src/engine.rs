@@ -747,7 +747,12 @@ impl Engine {
                     self.dirty.insert(key);
                     return Ok(());
                 };
-                let (adjusted, factor) = running.reversal(&declaration, current.value, after, now);
+                let (adjusted, factor) = match declaration.timing {
+                    crate::TimingFunction::Easing(_) => {
+                        running.reversal(current.value, after, || running.easing_progress(now))
+                    }
+                    crate::TimingFunction::Spring(_) => (current.value, 1.0),
+                };
                 let mut next = Running::start(
                     &declaration,
                     change.property,

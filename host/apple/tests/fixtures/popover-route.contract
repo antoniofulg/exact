@@ -25,9 +25,11 @@ component App
       for e in stack(nav) key=e.id
         column navigationKey=`${e.id}` navigationPresentation=(e.name == "pop" ? "popover" : "") navigationPopoverAnchor=(far ? "far-anchor" : "anchor") navigationPopoverAdaptation=(adaptation) navigationPopoverArrows=(arrows) navigationPopoverMargins="12 20" navigationEdgeAttachedInCompactHeight="true" navigationWidthFollowsPreferredContentSize="true" width=(e.name == "pop" ? 240 : 402) height=(e.name == "pop" ? 180 : 874) testId=e.name
           if e.name == "home"
-            if shown
-              button id="anchor" testId="anchor" press=open() margin-top=300
-                text "Open"
+            // Below the route's own children, where the projection reads only what it watches (#3290)
+            column flex-shrink=0
+              if shown
+                button id="anchor" testId="anchor" press=open() margin-top=300
+                  text "Open"
             button testId="open" press=open()
               text "Open without its anchor"
             button testId="hide" press=hide()

@@ -1066,21 +1066,21 @@ component App
       for e in stack(nav) key=e.id
         column navigationKey=`${{e.id}}`
           header testId="header"
-            button commandfor="{target}" command="{command}" aria-label="Clear"
+            button commandfor={target} command="{command}" aria-label="Clear"
               text "Clear"
           view id="more" popover="auto"
             text "More"
-          dialog id="clear" role="alertdialog" aria-label="Clear History?"
+          dialog id=`clear-${{e.id}}` role="alertdialog" aria-label="Clear History?"
             text "Every conversation will be deleted."
-            button commandfor="clear" command="close"
+            button commandfor=`clear-${{e.id}}` command="close"
               text "Cancel"
 "#
         )
     };
     for (command, target, bar) in [
-        ("show-modal", "clear", true),
-        ("close", "clear", true),
-        ("hide-popover", "more", false),
+        ("show-modal", "`clear-${e.id}`", true),
+        ("close", "`clear-${e.id}`", true),
+        ("hide-popover", "\"more\"", false),
     ] {
         let doc = host(&src(command, target), Says(""), "/")
             .document()

@@ -8,11 +8,12 @@ use super::super::*;
 use crate::failure::Failure;
 use crate::held::Held;
 
-/// What a held resource's ask ended with: a shape-checked value or a failure.
+/// What a held resource's ask ended with: a shape-checked value (with any
+/// staged sampled-source cursor) or a failure.
 #[derive(Clone)]
 #[cfg_attr(test, derive(Debug))]
 pub(in crate::runner) enum Kept {
-    Value(Held),
+    Value(Held, Option<f64>),
     Failure(Failure),
 }
 
@@ -26,6 +27,24 @@ impl<D: DataSource> Runner<D> {
             && self.faults.source_held(&p.source)
     }
 
+    fn push_kept(&mut self, label: &str, mut req: PendingReq, end: Kept) {
+        let what = match end {
+            Kept::Value(..) => "answer",
+            Kept::Failure(_) => "failure",
+        };
+        self.log(format!(
+            "{label}: its {what} is kept while {} is held (ticket {})",
+            req.source, req.ticket
+        ));
+        let target = req.target;
+        req.module_again = Some(self.store.revision());
+        req.kept = Some(end);
+        self.pending.push(req);
+        if let Target::Resource(i) = target {
+            self.mark_member_dirty(i);
+        }
+    }
+
     /// Keeps `end`, the end of ask `p`, which has left `pending` with its
     /// target's other tickets, on a kept ask under a fresh ticket that takes
     /// `p`'s cause, owned by no invocation; returns that ticket. Tickets
@@ -35,47 +54,21 @@ impl<D: DataSource> Runner<D> {
     pub(in crate::runner) fn keep_end(&mut self, p: PendingReq, end: Kept) -> u64 {
         debug_assert!(self.should_keep(&p) && p.kept.is_none());
         debug_assert!(p.reask_at.is_none() || matches!(end, Kept::Failure(_)));
+        debug_assert!(
+            p.write.is_none()
+                && p.stream_meta.is_none()
+                && p.stream_url.is_none()
+                && p.asked_args.is_none()
+        );
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.restamp_kept(p.ticket, ticket);
-        let what = match end {
-            Kept::Value(_) => "answer",
-            Kept::Failure(_) => "failure",
-        };
-        self.log(format!(
-            "request {} ({}): its {what} is kept while {} is held (ticket {ticket})",
-            p.ticket,
-            self.target_name(p.target),
-            p.source
-        ));
-        self.pending.push(PendingReq {
-            ticket,
-            kept: Some(end),
-            // What its own turn wrote does not ask it again, as it does not
-            // ask a landed answer again.
-            module_again: Some(self.store.revision()),
-            // Its streak of re-asks is over, as a landed answer's is.
-            reask_at: None,
-            reasks: 0,
-            // Never sent: no transport, turn or effects of its own.
-            completion: None,
-            module: None,
-            refusal: None,
-            refused: false,
-            continuation: None,
-            fetch: None,
-            call: None,
-            keepable: None,
-            sent: false,
-            grant: None,
-            effects: false,
-            replay_unsafe: false,
-            held: false,
-            long_poll: false,
-            replied: false,
-            fixture_opened: false,
-            ..p
-        });
+        let label = format!("request {} ({})", p.ticket, self.target_name(p.target));
+        let replay_unsafe = p.is_replay_unsafe();
+        let mut req = PendingReq::new(ticket, p.target, p.source, p.args, p.origin, p.launch);
+        (req.inspection_generation, req.ask_again) = (p.inspection_generation, p.ask_again);
+        req.replay_unsafe = replay_unsafe;
+        self.push_kept(&label, req, end);
         self.sync_pending_flags();
         ticket
     }
@@ -109,16 +102,58 @@ impl<D: DataSource> Runner<D> {
         let pending = &self.pending;
         let (gone, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.kept_handles)
             .into_iter()
-            .partition(|(t, _)| !pending.iter().any(|p| p.ticket == *t));
+            .partition(|(t, _)| !pending.contains_ticket(*t));
         self.kept_handles = kept;
         for (_, handles) in gone {
             self.dispose(handles, "its kept result was let go");
         }
     }
 
-    /// Refuses the ask of resource `i` that its settlement answered, when
-    /// its source is held: this runner keeps only a result that a reply
-    /// brings.
+    /// Keeps settlement's at-once results on fresh tickets in answer order (LLP 1103 D5a).
+    pub(in crate::runner) fn keep_settled_asks(
+        &mut self,
+        mut kept: Vec<(usize, usize, Vec<Value>, Kept)>,
+    ) {
+        kept.sort_by_key(|(order, ..)| *order);
+        debug_assert!(kept.windows(2).all(|w| w[0].0 < w[1].0));
+        for (_, i, args, end) in kept {
+            let source = self.plan.str(self.resource_row(i).source).to_string();
+            debug_assert!(
+                self.faults.source_held(&source)
+                    && !exact_plan::runner_owned_source(&source)
+                    && !crate::native_geometry::is_geometry(&source)
+            );
+            let target = Target::Resource(i);
+            if !self.forget_ticket(target) {
+                continue;
+            }
+            let ticket = self.next_ticket;
+            self.next_ticket += 1;
+            self.note_kept_asked(i, ticket);
+            self.finish_activation_wait(i);
+            let label = format!("resource {} ({source})", self.target_name(target));
+            self.kept_settled.push(source.clone());
+            let mut req = PendingReq::new(
+                ticket,
+                target,
+                source,
+                args,
+                self.writes.tick(),
+                self.launch.contains(&i),
+            );
+            req.inspection_generation = self.inspected_request(i);
+            self.push_kept(&label, req, end);
+        }
+    }
+
+    /// Counts the kept asks settlement created in a standing commit.
+    pub(in crate::runner) fn kept_settled_stood(&mut self) {
+        for source in std::mem::take(&mut self.kept_settled) {
+            self.faults.count_hold_source_hit(&source);
+        }
+    }
+
+    /// Refuses a held at-once ask that cannot stay pending (`else` row, no stand-in).
     pub(in crate::runner) fn refuse_held_at_once(&self, i: usize) -> Result<(), RunnerError> {
         let source = self.plan.str(self.resource_row(i).source);
         if !self.faults.source_held(source) {
@@ -140,18 +175,15 @@ impl<D: DataSource> Runner<D> {
     /// ask's cause. A refused publication fails its resource, as a refused
     /// reply does, and the rest are still published; one that poisons the
     /// runner ends the release, and the rest go with every pending ask.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the agent wire calls it (#3073)")
-    )]
     pub(crate) fn release_source(&mut self, source: &str) -> Result<Advanced, String> {
+        self.take_fault_logs();
         if !self.faults.release_source_hold(source) {
             return Err(format!(
                 "release source {source}: no hold is armed for {source}"
             ));
         }
         let mut cohort: Vec<u64> = (self.pending.iter())
-            .filter(|p| p.kept.is_some() && p.source == source)
+            .filter(|p| p.kept.is_some() && p.source == source && !self.is_superseded(p.ticket))
             .map(|p| p.ticket)
             .collect();
         cohort.sort_unstable();
@@ -167,6 +199,10 @@ impl<D: DataSource> Runner<D> {
                 }),
                 Ok(None) => {}
                 Err(e) => {
+                    if self.poisoned {
+                        error = Some(e);
+                        break;
+                    }
                     error.get_or_insert(e);
                 }
             }
@@ -185,24 +221,29 @@ impl<D: DataSource> Runner<D> {
     /// through `release_failed`.
     fn publish_kept(&mut self, ticket: u64) -> Result<Option<CommitReceipt>, RunnerError> {
         // An earlier publication retired it (new arguments, an unmount).
-        let Some(pos) = self.pending.iter().position(|p| p.ticket == ticket) else {
+        let Some(p) = self.pending.get(ticket) else {
             return Ok(None);
         };
-        let target = self.pending[pos].target;
-        let kept = self.pending[pos].kept.clone().expect("a kept ask");
+        let target = p.target;
+        let kept = p.kept.clone().expect("a kept ask");
         let handles = (self.kept_handles.iter().position(|(t, _)| *t == ticket))
             .map(|at| self.kept_handles.remove(at).1);
-        debug_assert!(handles.is_none() || matches!(kept, Kept::Value(_)));
+        debug_assert!(handles.is_none() || matches!(kept, Kept::Value(..)));
         let answering = std::mem::replace(&mut self.churn.answering, true);
         let out = self.arrived(|r| match kept {
             Kept::Failure(why) => r.release_failed_as_asked(ticket, target, why),
-            Kept::Value(value) => r.land_reply(pos, "its kept answer", handles, |r, p| {
-                let Target::Resource(i) = target else {
-                    unreachable!("only a resource's result is kept")
-                };
-                let named = (r.target_name(target), r.resource_row(i).ty);
-                r.land_answer(p, value.read(&r.plan), named, false, false, 1)
-            }),
+            Kept::Value(value, cursor) => {
+                r.land_reply(ticket, "its kept answer", handles, |r, p| {
+                    let Target::Resource(i) = target else {
+                        unreachable!("only a resource's result is kept")
+                    };
+                    if let Some(seq) = cursor {
+                        r.sample_cursor(i, Some(seq));
+                    }
+                    let named = (r.target_name(target), r.resource_row(i).ty);
+                    r.land_answer(p, value.read(&r.plan), named, false, false, 1)
+                })
+            }
         });
         self.churn.answering = answering;
         out
@@ -225,3 +266,7 @@ impl<D: DataSource> Drop for Runner<D> {
 #[cfg(test)]
 #[path = "kept_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "kept_wire_tests.rs"]
+mod wire_tests;

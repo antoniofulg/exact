@@ -30,15 +30,20 @@ class ZoomTouchTest {
     class Thread {
         /** Each touch exact2 heard: 0 down, 1 up, 2 move, 3 cancel. */
         val touches = ArrayList<Int>()
+        var liftCrossing = 0
         /** How far the reader moved each scroller, by id, along each axis. */
         val moved = HashMap<Int, FloatArray>()
         val waits = ArrayList<Long>()
         val answers = ArrayDeque<(IntArray) -> Unit>()
         @Implementation fun __constructor__(hwbuf: Boolean, fast: Boolean, priority: Int, intent: (String) -> String?) {}
-        @Implementation fun under(x: Float, y: Float, done: (IntArray, Long) -> Unit) { answers.addLast { done(it, 0L) } }
-        @Implementation fun touch(action: Int, x: Float, y: Float, tool: Int, waitMs: Long, at: Long, history: MotionEvent?, released: ((IntArray) -> Unit)?, paired: Paired?): Boolean { touches.add(action); return false }
+        @Implementation fun under(x: Float, y: Float, tool: Int, done: (IntArray, Long) -> Unit) { answers.addLast { done(it, 0L) } }
+        @Implementation fun touch(action: Int, x: Float, y: Float, tool: Int, waitMs: Long, at: Long, history: MotionEvent?, released: ((IntArray) -> Unit)?, paired: Paired?, crossing: Int, crossingSample: Int): Boolean {
+            touches.add(action)
+            if (action == MotionEvent.ACTION_UP) liftCrossing = crossing
+            return false
+        }
         @Implementation fun finger(action: Int, id: Int, x: Float, y: Float, tool: Int, at: Long, peer: Int, peerX: Float, peerY: Float, waitMs: Long, paired: Paired?) = false
-        @Implementation fun touching(on: Boolean) {}
+        @Implementation fun touching(on: Boolean, tool: Int) {}
         @Implementation fun scrolled(id: Int, dx: Float, dy: Float, rev: Int, seq: Int): Int {
             val m = moved.getOrPut(id) { FloatArray(2) }
             m[0] += dx; m[1] += dy
@@ -102,17 +107,28 @@ class ZoomTouchTest {
 
     private fun answer(words: IntArray) = thread.answers.removeFirst()(words)
 
-    private fun touch(action: Int, vararg fingers: Pair<Float, Float>, index: Int = 0, step: Long = 10) {
+    private fun touch(action: Int, vararg fingers: Pair<Float, Float>, index: Int = 0, step: Long = 10,
+        then: Pair<Float, Float>? = null) {
         val props = Array(fingers.size) { k -> MotionEvent.PointerProperties().apply { id = k; toolType = MotionEvent.TOOL_TYPE_FINGER } }
         val coords = Array(fingers.size) { k -> MotionEvent.PointerCoords().apply { x = fingers[k].first; y = fingers[k].second } }
         val e = MotionEvent.obtain(0, time, action or (index shl MotionEvent.ACTION_POINTER_INDEX_SHIFT), fingers.size,
             props, coords, 0, 0, 1f, 1f, 0, 0, android.view.InputDevice.SOURCE_TOUCHSCREEN, 0)
-        time += step
+        then?.let { e.addBatch(time + 10, it.first, it.second, 1f, 1f, 0) }
+        time = e.eventTime + step
         view.dispatchTouchEvent(e)
         e.recycle()
     }
 
     private val zoomable = scroller(1, Scrolling.ZOOM_FLAG or Scrolling.DOUBLE_TAP_FLAG, 0f)
+
+    @Test fun theLiftSampleCanCrossSlopWithoutStartingAScroll() {
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        touch(MotionEvent.ACTION_UP, 200f to 300f)
+        answer(reply(scroller(1, 0, 500f)))
+        assertEquals(listOf(0, 1), thread.touches)
+        assertEquals(TouchPolicy.DOWN, thread.liftCrossing)
+        assertTrue(thread.moved.isEmpty())
+    }
 
     @Test fun aPinchIsTheZoomsAndExact2LetsGoOfTheTouch() {
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
@@ -182,6 +198,18 @@ class ZoomTouchTest {
         assertEquals("exact2 hears the move within the slop, then is cancelled", listOf(0, 2, 3), thread.touches)
     }
 
+    @Test fun aDirectionalZoomPanKeepsBothAxesAfterItsFirstCrossing() {
+        touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+        answer(reply(scroller(1, Scrolling.ZOOM_FLAG, 500f)).also { it[0] = TouchPolicy.LEFT })
+        touch(MotionEvent.ACTION_MOVE, 150f to 375f)
+        touch(MotionEvent.ACTION_MOVE, 100f to 350f)
+        assertArrayEquals(floatArrayOf(50f, 25f), thread.moved.getValue(1), 0.01f)
+        touch(MotionEvent.ACTION_MOVE, 220f to 390f)
+        assertArrayEquals(floatArrayOf(0f, 0f), thread.moved.getValue(1), 0.01f)
+        touch(MotionEvent.ACTION_UP, 220f to 390f)
+        assertEquals(listOf(0, 3), thread.touches)
+    }
+
     @Test fun aDragOfAScrollerThatCannotMoveScrollsTheOneOutside() {
         // The photo at its fit: the page outside it scrolls, as it would over anything else.
         val page = intArrayOf(2, 2, 0, 0, 0, 0, 900f.toBits(), 0, 0, 400f.toBits(), 800f.toBits())
@@ -225,10 +253,10 @@ class ZoomTouchTest {
     }
 
     @Test fun aDragOfAZoomedScrollerThatBecomesAPinchEndsAfterThePinchBegins() {
-        // Horizontal claim (claims = 1) leaves vertical drag to Scrolling instead of Zooming's own pan.
+        // Horizontal claim (TouchPolicy.X) leaves vertical drag to Scrolling instead of Zooming's own pan.
         val zoomed = scroller(1, Scrolling.ZOOM_FLAG, 500f)
         touch(MotionEvent.ACTION_DOWN, 200f to 400f)
-        answer(reply(zoomed).also { it[0] = 1 })
+        answer(reply(zoomed).also { it[0] = TouchPolicy.X })
         touch(MotionEvent.ACTION_MOVE, 200f to 400f - slop - 30f)
         touch(MotionEvent.ACTION_MOVE, 200f to 400f - slop - 70f)
         assertEquals(listOf("start 1"), Host.told)
@@ -245,7 +273,7 @@ class ZoomTouchTest {
         val zoomed = scroller(1, Scrolling.ZOOM_FLAG, 20f)
         val page = intArrayOf(2, 2, 0, 0, 0, 0, 900f.toBits(), 0, 0, 400f.toBits(), 800f.toBits())
         touch(MotionEvent.ACTION_DOWN, 200f to 400f)
-        answer(reply(zoomed, page).also { it[0] = 1 })
+        answer(reply(zoomed, page).also { it[0] = TouchPolicy.X })
         touch(MotionEvent.ACTION_MOVE, 200f to 400f - slop - 30f)
         touch(MotionEvent.ACTION_MOVE, 200f to 400f - slop - 70f)
         assertEquals(listOf("start 1", "start 2"), Host.told)
@@ -255,6 +283,38 @@ class ZoomTouchTest {
         touch(MotionEvent.ACTION_POINTER_UP, 128f to y0, 412f to y0, index = 1)
         touch(MotionEvent.ACTION_UP, 128f to y0)
         assertEquals(listOf("start 1", "start 2", "pinch 1", "end 1", "end 2", "pinched 1"), Host.told)
+    }
+
+    @Test fun aZoomableScrollerWithoutHorizontalTravelLeavesThatCrossingUnowned() {
+        for (batched in listOf(false, true)) {
+            setUp()
+            val zoomed = scroller(1, Scrolling.ZOOM_FLAG, 500f, axes = 2).also { it[5] = 0 }
+            touch(MotionEvent.ACTION_DOWN, 200f to 400f)
+            answer(reply(zoomed).also { it[0] = TouchPolicy.LEFT })
+            if (batched) {
+                touch(MotionEvent.ACTION_MOVE, 140f to 400f, then = 140f to 300f)
+            } else {
+                touch(MotionEvent.ACTION_MOVE, 140f to 400f)
+                assertEquals(listOf(0, 2), thread.touches)
+                assertTrue(Host.told.isEmpty())
+                touch(MotionEvent.ACTION_MOVE, 140f to 300f)
+            }
+            touch(MotionEvent.ACTION_MOVE, 140f to 270f)
+            assertEquals(listOf(0, 2, 3), thread.touches)
+            assertEquals(listOf("start 1"), Host.told)
+            assertArrayEquals(floatArrayOf(0f, 30f), thread.moved.getValue(1), 0.01f)
+            touch(MotionEvent.ACTION_CANCEL, 140f to 270f)
+        }
+    }
+
+    @Test fun aFittedZoomableScrollerCanPullToRefresh() {
+        val fitted = scroller(1, Scrolling.ZOOM_FLAG or 16, 0f, axes = 2)
+        touch(MotionEvent.ACTION_DOWN, 200f to 200f)
+        answer(reply(fitted))
+        for (k in 1..5) touch(MotionEvent.ACTION_MOVE, 200f to 200f + 100f * k)
+        touch(MotionEvent.ACTION_UP, 200f to 700f)
+        assertNull(thread.moved[1])
+        assertEquals("refresh 1", Host.told.last())
     }
 
     @Test fun aFingerAddedToAPinchAndLiftedLeavesItOnePinch() {

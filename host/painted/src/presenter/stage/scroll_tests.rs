@@ -52,7 +52,7 @@ fn a_list_drag_raises_its_sheet_before_the_list_scrolls() {
     let y = STATUS + SHEET_HANDLE + 60.;
     p.reader_under(200., y, 1.);
     assert!(
-        !p.scrollers_at(200., y).claims.1,
+        !p.scrollers_at(200., y).claims.intersects(PanSet::Y),
         "scrolling stays the reader's"
     );
     p.reader_wheel(rows, 0., 10000.).unwrap();
@@ -72,12 +72,17 @@ fn a_nested_lists_downward_drag_lowers_the_sheet_only_at_the_lists_start() {
     let rows = id(&p, "rows");
     let (_, sheet) = p.top_sheet().unwrap();
     let y = sheet.1 + SHEET_HANDLE + 60.;
-    assert_eq!(p.reader_under(200., y, 1.)[0] & 31, 0b110);
+    use crate::presenter::scrollers::{UNDER_SHEET, UNDER_SHEET_DOWN, UNDER_SHEET_UP};
+    let mask = i32::from(PanSet::ALL.bits()) | UNDER_SHEET | UNDER_SHEET_UP | UNDER_SHEET_DOWN;
+    assert_eq!(
+        p.reader_under(200., y, 1.)[0] & mask,
+        i32::from(PanSet::Y.bits()) | UNDER_SHEET
+    );
     p.reader_wheel(rows, 0., 100.).unwrap();
     p.frame();
     assert_eq!(
-        p.reader_under(200., y, 1.)[0] & 31,
-        0b1000,
+        p.reader_under(200., y, 1.)[0] & mask,
+        UNDER_SHEET_UP,
         "only up raises the sheet"
     );
     let t = p.host().now();
@@ -100,8 +105,8 @@ fn a_nested_lists_downward_drag_lowers_the_sheet_only_at_the_lists_start() {
     assert!(near(tall.1, STATUS));
     let y = tall.1 + SHEET_HANDLE + 60.;
     assert_eq!(
-        p.reader_under(200., y, 1.)[0] & 31,
-        0b10000,
+        p.reader_under(200., y, 1.)[0] & mask,
+        UNDER_SHEET_DOWN,
         "only down lowers a tall sheet"
     );
     // Upward movement is left to the reader; no sheet gesture survives it.
@@ -134,7 +139,7 @@ fn a_nested_lists_downward_drag_lowers_the_sheet_only_at_the_lists_start() {
     tap(&mut p, "open");
     after(&mut p, 1000.);
     assert_eq!(
-        p.reader_under(200., y, 1.)[0] & 31,
+        p.reader_under(200., y, 1.)[0] & mask,
         0,
         "a single-detent sheet leaves its list alone"
     );
@@ -157,7 +162,7 @@ fn an_authored_vertical_gesture_in_the_list_keeps_its_drag() {
     let (_, sheet) = p.top_sheet().unwrap();
     let y = sheet.1 + SHEET_HANDLE + 60.;
     let under = p.scrollers_at(200., y);
-    assert!(under.claims.1);
+    assert!(under.claims.contains(PanSet::Y));
     assert!(!under.sheet);
     let t = p.host().now();
     p.pointer_down(200., y, t).unwrap();
@@ -186,7 +191,7 @@ fn a_horizontal_pan_keeps_its_contact_after_vertical_drift() {
     let (_, sheet) = p.top_sheet().unwrap();
     let y = sheet.1 + SHEET_HANDLE + 60.;
     let under = p.scrollers_at(100., y);
-    assert!(under.claims.0 && under.sheet);
+    assert!(under.claims.contains(PanSet::X) && under.sheet);
     let t = p.host().now();
     p.pointer_down(100., y, t).unwrap();
     p.pointer_move(200., y, t + 30.).unwrap();
@@ -248,13 +253,16 @@ fn refreshing_lists_keep_pulls(counts: &[usize]) {
             let list = under.chain.iter().find(|s| s.id == rows).unwrap();
             assert!(list.axes.1);
             assert_eq!(list.max.1 > 0., count == 40);
+            use crate::presenter::scrollers::{UNDER_SHEET, UNDER_SHEET_DOWN, UNDER_SHEET_UP};
+            let mask =
+                i32::from(PanSet::ALL.bits()) | UNDER_SHEET | UNDER_SHEET_UP | UNDER_SHEET_DOWN;
             let expected = if detents == "50% large" && count == 40 {
-                8
+                UNDER_SHEET_UP
             } else {
                 0
             };
             assert_eq!(
-                p.reader_under(200., y, 1.)[0] & 31,
+                p.reader_under(200., y, 1.)[0] & mask,
                 expected,
                 "{detents}, {count} rows"
             );
@@ -307,7 +315,10 @@ fn reader_shares_a_sheet_only_with_the_route_hit_on_down() {
     after(&mut p, 1000.);
     let (_, bounds) = p.top_sheet().unwrap();
     let words = p.reader_under(200., bounds.1 + SHEET_HANDLE + 55., 1.);
-    assert_ne!(words[0] & 32, 0);
+    assert_ne!(
+        words[0] & crate::presenter::scrollers::UNDER_NESTED_SHEET,
+        0
+    );
     let at = 3 + 11 * words[1] as usize;
     let modal = exact_kernel::NodeKey {
         index: words[at] as u32,
@@ -349,4 +360,54 @@ fn nan_y_move_on_pending_nested_sheet_preserves_sheet_drag() {
     assert_eq!(p.pointer_move(200., y + 40., t + 32.), Ok(true));
     assert!(near(p.top_sheet().unwrap().1 .1, before.1 + 32.));
     p.pointer_cancel(t + 48.).unwrap();
+}
+
+#[test]
+fn an_unowned_reader_crossing_leaves_the_sheet_drag_pending() {
+    let mut p = phone_source(LIST);
+    tap(&mut p, "open");
+    after(&mut p, 1000.);
+    let (_, bounds) = p.top_sheet().unwrap();
+    let y = bounds.1 + SHEET_HANDLE + 60.;
+    let t = p.host().now();
+    p.pointer_down(200., y, t).unwrap();
+    assert!(p.stage_drag_pending());
+    p.reader_move(140., y, t + 16., t + 16., Some(32)).unwrap();
+    assert!(p.stage_drag_pending());
+}
+
+#[test]
+fn directional_vertical_touch_action_in_sheet_claims_only_its_forbidden_direction() {
+    use crate::presenter::scrollers::{UNDER_SHEET, UNDER_SHEET_DOWN, UNDER_SHEET_UP};
+
+    // `touch-action="pan-up"` gives downward finger movement (physical UP) to the sheet/list
+    // and keeps upward finger movement (physical DOWN) for Exact.
+    let source = LIST.replace("scroll flex=1", "scroll touch-action=\"pan-up\" flex=1");
+    let mut p = phone_source(&source);
+    tap(&mut p, "open");
+    after(&mut p, 1000.);
+    let (_, sheet) = p.top_sheet().unwrap();
+    let y = sheet.1 + SHEET_HANDLE + 60.;
+    let under = p.scrollers_at(200., y);
+    assert_eq!(under.claims, PanSet::X.union(PanSet::DOWN));
+    assert!(!under.sheet);
+    assert_eq!(under.sheet_directions, (false, true));
+    let w0 = p.reader_under(200., y, 1.)[0];
+    assert_eq!(w0 & UNDER_SHEET, 0);
+    assert_eq!(w0 & UNDER_SHEET_UP, 0);
+    assert_ne!(w0 & UNDER_SHEET_DOWN, 0);
+
+    // Upward finger drag (dy < 0, physical DOWN) is kept by Exact, not the sheet.
+    let t = p.host().now();
+    p.pointer_down(200., y, t).unwrap();
+    p.pointer_move(200., y - 60., t + 30.).unwrap();
+    assert!(!p.stage_follows_finger());
+    p.pointer_cancel(t + 40.).unwrap();
+
+    // Downward finger drag (dy > 0, physical UP) is permitted and moves the sheet.
+    let t = p.host().now();
+    p.pointer_down(200., y, t).unwrap();
+    p.pointer_move(200., y + 60., t + 30.).unwrap();
+    assert!(p.stage_follows_finger());
+    p.pointer_cancel(t + 40.).unwrap();
 }

@@ -837,7 +837,7 @@ final class AtomReaderIconTests: XCTestCase {
         XCTAssertTrue(reader.diagnostics["failure"] is NSNull, "two arrivals must not exhaust the profile account")
         RegionTextExecutor.queue.isSuspended = false
         if reader.diagnostics["failure"] is NSNull {
-            waitFor("reader repaints while old raster is retained") { reader.hasPixels }
+            waitFor("reader repaints while old raster is retained") { reader.settled != nil }
             XCTAssertTrue(reader.raster?.request.profile === active.request.profile)
         }
         withExtendedLifetime(active) {}
@@ -861,17 +861,17 @@ final class AtomReaderIconTests: XCTestCase {
             reader.update(node)
         }
         try change(p3)
-        waitFor("P3 raster arrives beside the retained sRGB raster") { reader.raster != nil }
+        waitFor("P3 raster arrives beside the retained sRGB raster") { reader.settled != nil }
         let second = try XCTUnwrap(reader.raster?.request.profile)
         XCTAssertFalse(first?.request.profile === second)
         try change(deep)
-        XCTAssertNil(reader.raster)
+        XCTAssertTrue(reader.raster?.request.profile === second, "the P3 pixels stay up until their replacement's")
         XCTAssertTrue(reader.diagnostics["failure"] is NSNull, "capacity is temporary")
         XCTAssertTrue(reader.waitingForPixels, "retry on a later frame while both owners are retained")
         first = nil
         reader.update(node, afterFrame: true)
         if reader.diagnostics["failure"] is NSNull {
-            waitFor("deep raster arrives after one profile owner is released") { reader.hasPixels }
+            waitFor("deep raster arrives after one profile owner is released") { reader.settled != nil }
             XCTAssertEqual(reader.raster?.request.bitsPerComponent, 16)
             XCTAssertEqual(reader.raster?.request.profile.makeSpace()?.name, CGColorSpace.extendedSRGB)
         }

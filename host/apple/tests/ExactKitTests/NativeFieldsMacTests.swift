@@ -170,7 +170,7 @@ final class NativeFieldsMacTests: XCTestCase {
         for size in [11, 13, 26, 34] {
             for family in [Int(id), 4] {
                 for kind in UInt8(0)...UInt8(3) {
-                    let request = ExactFieldChromeRequest(kind: kind, family_id: UInt16(family), size: Float(size), weight: 400, italic: 0)
+                    let request = ExactFieldChromeRequest(kind: kind, control_size: 2, family_id: UInt16(family), size: Float(size), weight: 400, italic: 0)
                     let font = engine.font(size: CGFloat(size), weight: 400, family: family, italic: false)
                     _ = cache.answer(request, font: font)
                     let exact = cache.answer(request, font: font)
@@ -203,7 +203,7 @@ final class NativeFieldsMacTests: XCTestCase {
                 }
             }
         }
-        let request = ExactFieldChromeRequest(kind: 0, family_id: id, size: 13, weight: 400, italic: 0)
+        let request = ExactFieldChromeRequest(kind: 0, control_size: 2, family_id: id, size: 13, weight: 400, italic: 0)
         let font = engine.font(size: 13, weight: 400, family: Int(id), italic: false)
         for (appearance, scale) in [(NSAppearance.Name.aqua, CGFloat(1)), (.darkAqua, CGFloat(1)), (.accessibilityHighContrastDarkAqua, CGFloat(2))] {
             cache.configure(NSAppearance(named: appearance)!, scale: scale)
@@ -230,7 +230,7 @@ final class NativeFieldsMacTests: XCTestCase {
         XCTAssertEqual(engine.font(size: CGFloat(answer.size), weight: Int(answer.weight), family: Int(id), italic: answer.italic != 0), standard)
         XCTAssertEqual(engine.platformControlFont, standard)
         XCTAssertEqual(Owner.shared.sync { engine.measuring.platformControlFont }, standard)
-        let request = ExactFieldChromeRequest(kind: 0, family_id: id, size: answer.size, weight: answer.weight, italic: answer.italic)
+        let request = ExactFieldChromeRequest(kind: 0, control_size: 2, family_id: id, size: answer.size, weight: answer.weight, italic: answer.italic)
         XCTAssertEqual(cache.answer(request, font: standard).provisional, 0, "default kinds prefilled before layout")
     }
     func testD3MappingsAndEditingUseThePublishedContentRect() throws {

@@ -10,8 +10,9 @@
 //! The wire is one UTF-8 line every host writes the same way:
 //! `offsetX,offsetY,button,buttons,pressure,pointerType,pointerId,clientX,clientY`
 //! (the viewport point last, LLP 1094 D11); a wheel's is
-//! `offsetX,offsetY,deltaX,deltaY,deltaMode`; a drop's is `offsetX,offsetY`
-//! and then one `doc:` handle per line; a press's is `clientX,clientY`, or
+//! `offsetX,offsetY,deltaX,deltaY,deltaMode`; a drop's is
+//! `offsetX,offsetY,clientX,clientY` and then one JSON line (`DropEvent`);
+//! a press's is `clientX,clientY`, or
 //! nothing where there was no pointer. The modifiers follow the point. A
 //! pointer line can append `isPrimary`, and a press `detail,pointerType`.
 
@@ -232,9 +233,9 @@ impl DragDataItem {
 }
 
 /// What a drag drops on a node (DOM's `drop` with its `DataTransfer`): its
-/// files, each a `doc:` handle the host minted, as a picker's choice is
-/// (LLP 1069.010 D1), its plain text and its link (LLP 1094.001 D1), and
-/// its session `types` and custom `items` (LLP 1094.002 D1).
+/// files, each a `Picked` record whose `path` is a `doc:` handle the host
+/// minted (LLP 1069.010 D1, LLP 1094.001 D1), its plain text and its link,
+/// and its session `types` and custom `items` (LLP 1094.002 D1).
 #[derive(Debug, Clone, PartialEq)]
 pub struct DropEvent {
     /// From the left of the node's content box, CSS px.
@@ -333,13 +334,26 @@ impl WheelEvent {
 }
 
 impl DropEvent {
-    /// Decode kind 38 (`drop`): point line (`offsetX,offsetY,clientX,clientY[,modifiers]`),
-    /// then one JSON line `[files, text, url, types, items]` (LLP 1094.002 D7).
-    /// Enforces `doc:/` prefixes on `files`, array-of-strings `types`, and
-    /// strict custom `items` bounds (`len <= 256`, integer index in `0..=255`,
-    /// strictly increasing indices, valid `x-exact/<name>` types, `<= 64 KiB`
-    /// per item, `<= 1 MiB` aggregate, no trailing lines).
+    /// Decode kind 38 (`drop`) from the wasm web target: point line, then one JSON
+    /// line `[files, text, url, types, items]` with `[path, name, type, size]` files.
     pub fn parse(payload: &str) -> Option<DropEvent> {
+        Self::parse_inner(payload, super::Picked::from_wire_list).flatten()
+    }
+
+    /// Decode kind 38 (`drop`) from a native host whose `files` are `doc:` handles,
+    /// resolving each via `resolve`; `Ok(None)` when every file failed and nothing else arrived.
+    pub fn parse_handles(
+        payload: &str,
+        resolve: impl FnMut(&str) -> Option<super::Picked>,
+    ) -> Result<Option<DropEvent>, &'static str> {
+        Self::parse_inner(payload, |raw| super::Picked::resolve_handles(raw, resolve))
+            .ok_or("invalid drop event")
+    }
+
+    fn parse_inner(
+        payload: &str,
+        parse_files: impl FnOnce(&[serde_json::Value]) -> Option<Vec<super::Picked>>,
+    ) -> Option<Option<DropEvent>> {
         let (point, data) = payload.split_once('\n')?;
         if data.contains('\n') || data.contains('\r') {
             return None;
@@ -351,7 +365,6 @@ impl DropEvent {
         if tuple.len() != 5 {
             return None;
         }
-        let raw_files: Vec<String> = serde_json::from_value(tuple[0].clone()).ok()?;
         let text: String = serde_json::from_value(tuple[1].clone()).ok()?;
         let url: String = serde_json::from_value(tuple[2].clone()).ok()?;
         let types: Vec<String> = serde_json::from_value(tuple[3].clone()).ok()?;
@@ -398,15 +411,16 @@ impl DropEvent {
                 data: val.to_owned(),
             });
         }
-        let carries =
-            !raw_files.is_empty() || !text.is_empty() || !url.is_empty() || !items.is_empty();
-        (carries && raw_files.iter().all(|f| f.starts_with("doc:/"))).then(|| DropEvent {
+        let raw_files = tuple[0].as_array()?;
+        let files = parse_files(raw_files)?;
+        if !(!raw_files.is_empty() || !text.is_empty() || !url.is_empty() || !items.is_empty()) {
+            return None;
+        }
+        let carries = !files.is_empty() || !text.is_empty() || !url.is_empty() || !items.is_empty();
+        Some(carries.then_some(DropEvent {
             offset_x,
             offset_y,
-            files: raw_files
-                .into_iter()
-                .map(super::Picked::from_document)
-                .collect(),
+            files,
             text,
             url,
             drop_effect: DropEffect::Copy,
@@ -415,7 +429,7 @@ impl DropEvent {
             client_y,
             types,
             items,
-        })
+        }))
     }
 
     /// A source's `dragstart` (kind 69): strict point line alone, `types = []`,
@@ -492,7 +506,7 @@ impl DropEvent {
         Value::record(vec![
             Value::Number(self.offset_x),
             Value::Number(self.offset_y),
-            Value::list(self.files.iter().map(|f| Value::str(&f.path)).collect()),
+            Value::list(self.files.iter().map(super::Picked::value).collect()),
             Value::str(&self.text),
             Value::str(&self.url),
             Value::str(self.drop_effect.as_str()),
@@ -592,11 +606,13 @@ mod tests {
             assert!(WheelEvent::parse(bad).is_none(), "{bad}");
         }
         let d = DropEvent::parse(
-            "5,6,105,206,Shift\n[[\"doc:/1/a.board\",\"doc:/2/b, c\\n.board\"],\"\",\"\",[\"files\"],[]]",
+            "5,6,105,206,Shift\n[[[\"doc:/1/a.board\",\"a.board\",\"application/octet-stream\",12],[\"doc:/2/b, c\\n.board\",\"b, c\\n.board\",\"application/octet-stream\",34]],\"\",\"\",[\"files\"],[]]",
         )
         .unwrap();
         let paths: Vec<&str> = d.files.iter().map(|f| f.path.as_str()).collect();
         assert_eq!(paths, ["doc:/1/a.board", "doc:/2/b, c\n.board"]);
+        assert_eq!(d.files[0].size, 12.0);
+        assert_eq!(d.files[1].size, 34.0);
         assert!(d.held.shift && d.text.is_empty() && d.url.is_empty());
         assert_eq!(d.types, ["files"]);
         assert!(d.items.is_empty());
@@ -628,7 +644,26 @@ mod tests {
             "5,6,7,8",
             "5,6,7,8\n[[],\"\",\"\"]",
             "5,6,7,8\n[[],\"\",\"\",[],[]]",
-            "5,6,7,8\n[[\"/tmp/a.board\"],\"\",\"\",[\"files\"],[]]",
+            // Bare handle strings are refused on kind 38's web wire.
+            "5,6,7,8\n[[\"doc:/1/a.board\"],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"/tmp/a.board\",\"a.board\",\"text/plain\",4]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/a.board\",\"a.board\",\"text/plain\",-1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/a.board\",\"a.board\",\"text/plain\",1.5]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/a.board\",\"a.board\",\"text/plain\"]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/real.txt\",\"other.txt\",\"\",7]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/real.txt\",\"other.txt\",\"text/plain\",7]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/real.txt\",\"real.txt\",\"\",7]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/\",\"\",\"\",0]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/real.txt\",\"real.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/oops/a.txt\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/0/a.txt\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/+1/a.txt\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/../a.txt\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/./a.txt\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1//a.txt\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/a.txt//\",\"a.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/a\\u0000b.txt\",\"a\\u0000b.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
+            "5,6,7,8\n[[[\"doc:/1/sub/a\\\\b.txt\",\"a\\\\b.txt\",\"text/plain\",1]],\"\",\"\",[\"files\"],[]]",
             "x\n[[],\"a\",\"\",[\"text/plain\"],[]]",
             "5,6,7,8\ndoc:/1/a",
             "5,6,7,8\n[[],\"a\"]",
@@ -738,69 +773,29 @@ mod tests {
     }
 
     #[test]
-    fn kind_38_parses_files_as_picked_and_delivers_origin_main_record() {
-        let payload = "5,6,105,206,Shift\n[[\"doc:/1/photo.png\",\"doc:/2/b, c\\t\\n.txt\",\"doc:/3/blob.unknown\",\"doc:/4/photos/\",\"doc:/5/dir/sub/shot.PNG\"],\"hi\",\"https://example.com\",[\"files\"],[]]";
-        let Event::Drop(mut drop) = Event::of_host_kind(38, payload).unwrap() else {
+    fn kind_38_delivers_picked_records_and_parse_handles_omits_unreadable_files() {
+        let payload = "5,6,105,206,Shift\n[[[\"doc:/1/photo.png\",\"photo.png\",\"image/png\",128],[\"doc:/2/photos\",\"photos\",\"\",0]],\"hi\",\"https://example.com\",[\"files\"],[]]";
+        let Event::Drop(drop) = Event::of_host_kind(38, payload).unwrap() else {
             panic!("drop event")
         };
-        assert_eq!(drop.files.len(), 5);
-        assert_eq!(
-            (
-                drop.files[0].path.as_str(),
-                drop.files[0].name.as_str(),
-                drop.files[0].mime.as_str(),
-                drop.files[0].size_unread(),
-                drop.files[0].width,
-                drop.files[0].height,
-                drop.files[0].duration,
-            ),
-            (
-                "doc:/1/photo.png",
-                "photo.png",
-                "image/png",
-                true,
-                None,
-                None,
-                None
-            )
-        );
-        assert_eq!(
-            (
-                drop.files[1].path.as_str(),
-                drop.files[1].name.as_str(),
-                drop.files[1].mime.as_str(),
-                drop.files[1].size_unread(),
-            ),
-            ("doc:/2/b, c\t\n.txt", "b, c\t\n.txt", "text/plain", true)
-        );
-        assert_eq!(
-            (
-                drop.files[2].name.as_str(),
-                drop.files[2].mime.as_str(),
-                drop.files[3].name.as_str(),
-                drop.files[3].mime.as_str(),
-                drop.files[4].name.as_str(),
-                drop.files[4].mime.as_str(),
-            ),
-            (
-                "blob.unknown",
-                "application/octet-stream",
-                "photos",
-                "application/octet-stream",
-                "shot.PNG",
-                "image/png",
-            )
-        );
-
+        assert_eq!(drop.files.len(), 2);
+        let picked_record = |path: &str, name: &str, mime: &str, size: f64| {
+            Value::record(vec![
+                Value::str(path),
+                Value::str(name),
+                Value::str(mime),
+                Value::Number(size),
+                Value::NONE,
+                Value::NONE,
+                Value::NONE,
+            ])
+        };
         let expected = Value::record(vec![
             Value::Number(5.0),
             Value::Number(6.0),
             Value::list(vec![
-                Value::str("doc:/1/photo.png"),
-                Value::str("doc:/2/b, c\t\n.txt"),
-                Value::str("doc:/3/blob.unknown"),
-                Value::str("doc:/4/photos/"),
-                Value::str("doc:/5/dir/sub/shot.PNG"),
+                picked_record("doc:/1/photo.png", "photo.png", "image/png", 128.0),
+                picked_record("doc:/2/photos", "photos", "", 0.0),
             ]),
             Value::str("hi"),
             Value::str("https://example.com"),
@@ -815,22 +810,77 @@ mod tests {
             Value::list(Vec::new()),
         ]);
         assert_eq!(drop.value(), expected);
+        assert_eq!(Event::Drop(drop).record(), Some(expected));
 
-        drop.files[0].apply_document_size(128, false);
-        drop.files[1].apply_document_size(0, true);
+        // Native handle wire resolves each handle and drops unreadable ones;
+        // if every file fails and nothing else arrived, Ok(None) stops dispatch.
+        let native = "5,6,105,206,Shift\n[[\"doc:/1/photo.png\",\"doc:/2/gone.txt\",\"doc:/3/photos/\"],\"\",\"\",[\"files\"],[]]";
+        let resolved = DropEvent::parse_handles(native, |path| match path {
+            "doc:/1/photo.png" => {
+                Some(super::super::Picked::from_document(path.into(), 128, false))
+            }
+            "doc:/3/photos/" => Some(super::super::Picked::from_document(path.into(), 0, true)),
+            _ => None,
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(resolved.files.len(), 2);
         assert_eq!(
-            (drop.files[0].size, drop.files[0].size_unread()),
-            (128.0, false)
+            (
+                resolved.files[0].name.as_str(),
+                resolved.files[0].mime.as_str(),
+                resolved.files[0].size
+            ),
+            ("photo.png", "image/png", 128.0)
         );
         assert_eq!(
             (
-                drop.files[1].mime.as_str(),
-                drop.files[1].size,
-                drop.files[1].size_unread()
+                resolved.files[1].name.as_str(),
+                resolved.files[1].mime.as_str(),
+                resolved.files[1].size
             ),
-            ("", 0.0, false)
+            ("photos", "", 0.0)
         );
-        assert_eq!(Event::Drop(drop).record(), Some(expected));
+        let all_gone = "5,6,105,206\n[[\"doc:/2/gone.txt\"],\"\",\"\",[\"files\"],[]]";
+        assert_eq!(DropEvent::parse_handles(all_gone, |_| None), Ok(None));
+        let empty_wire = "5,6,105,206\n[[],\"\",\"\",[],[]]";
+        assert_eq!(
+            DropEvent::parse_handles(empty_wire, |_| None),
+            Err("invalid drop event")
+        );
+        assert_eq!(
+            DropEvent::parse_handles(
+                "5,6,105,206\n[[\"doc:/1/real.txt\"],\"\",\"\",[\"files\"],[]]",
+                |_| Some(super::super::Picked {
+                    path: "doc:/1/real.txt".into(),
+                    name: "other.txt".into(),
+                    mime: String::new(),
+                    size: 7.0,
+                    width: None,
+                    height: None,
+                    duration: None,
+                }),
+            ),
+            Err("invalid drop event")
+        );
+        // Malformed wire fields and document handle paths fail before invoking the handle resolver.
+        for bad in [
+            "5,6,105,206\n[[\"doc:/1/a.txt\"],123,\"\",[\"files\"],[]]",
+            "5,6,105,206\n[[\"doc:/oops/a.txt\"],\"\",\"\",[\"files\"],[]]",
+            "5,6,105,206\n[[\"doc:/1/../a.txt\"],\"\",\"\",[\"files\"],[]]",
+            "5,6,105,206\n[[\"doc:/1/\"],\"\",\"\",[\"files\"],[]]",
+        ] {
+            let mut called = false;
+            assert_eq!(
+                DropEvent::parse_handles(bad, |_| {
+                    called = true;
+                    None
+                }),
+                Err("invalid drop event"),
+                "{bad}"
+            );
+            assert!(!called, "{bad}");
+        }
     }
 }
 

@@ -12,7 +12,7 @@ final class CanvasInputHost {
     private var inactive: NSObjectProtocol?
     private var touches: [ObjectIdentifier: Int] = [:]
     private var samples: [ObjectIdentifier: (sequence: CanvasTouchSamples, buttons: Int)] = [:]
-    private var keys: Set<String> = []
+    private var keys: [String: String] = [:]
     private var nextTouch = 1
     private let multiple: Bool
 
@@ -31,18 +31,33 @@ final class CanvasInputHost {
     }
     /// Whether this canvas hears the pads: once its world reads them.
     private(set) var padsOpened = false
+    var blurPending = false
     func openPads() {
         guard !padsOpened else { return }
         padsOpened = true
         CanvasPads.open().add(self)
     }
-    /// The pads follow the focus here (`CanvasPads.resync`).
-    func focused() { CanvasPads.opened?.resync() }
-    /// And away from here, wherever it went: an editor outside every canvas
-    /// says nothing as it takes the focus.
-    func focusLeft() { CanvasPads.opened?.reconcile() }
     /// Pads go to the canvas holding the focus, as keys do.
-    var padFocus: Bool { view.map(CanvasInputHost.hasFocus) ?? false }
+    var padFocus: Bool { hasCanvasFocus }
+    var hasCanvasFocus: Bool {
+        guard let view else { return false }
+        return view.canvasFocusOwner()?.inputCanvas === view
+    }
+    private var hasEditableChildFocus: Bool {
+        guard let view, view.window != nil, let responder = NodeView.firstResponder(in: view) else { return false }
+        if let focused = NodeView.innermost(responder), focused.isFormEditor {
+            return focused.inputCanvas === view
+        }
+        return (responder is UITextField || responder is UITextView) && NodeView.innermost(responder)?.inputCanvas === view
+    }
+    var shouldBlur: Bool {
+        guard let view else { return false }
+        #if os(iOS)
+        if view.presenter?.keyboardPrompt?.isFirstResponder == true { return true }
+        #endif
+        if view.window == nil || hasEditableChildFocus { return true }
+        return !hasCanvasFocus && !hasPointerControls
+    }
     private func focusIfUnheld() {
         guard let v = view, let window = v.window, !CanvasInputHost.hasFocus(window) else { return }
         _ = v.focusCanvas()
@@ -121,25 +136,47 @@ final class CanvasInputHost {
         let p = CGPoint(x: view.bounds.midX, y: view.bounds.midY)
         view.canvases?.input(view, ["t": "pointer", "phase": phase, "id": 1, "x": p.x, "y": p.y, "dx": dx, "dy": dy, "kind": "mouse", "buttons": mouseButtons])
     }
-    private static func hasFocus(_ view: UIView) -> Bool { view.isFirstResponder || view.subviews.contains(where: hasFocus) }
+    private static func hasFocus(_ view: UIView) -> Bool { NodeView.firstResponder(in: view) != nil }
+    func releaseKeyboard() {
+        guard let view else { return }
+        unlock()
+        let held = keys.sorted { $0.key < $1.key }
+        keys.removeAll()
+        (view.canvases as? CanvasesHost)?.releaseKeyboard(of: view, keys: held)
+    }
     func blur() {
+        blurPending = false
         unlock()
         touches.removeAll(); samples.removeAll(); keys.removeAll()
-        if let view {
-            if let c=view.canvases as? CanvasesHost, let e=c.entries[view.id] {c.cancelControls(e)}
-            view.canvases?.input(view, ["t": "blur"])
-        }
+        if let view { (view.canvases as? CanvasesHost)?.blurSurface(of: view) }
         CanvasPads.opened?.blurred(self)
     }
     func touches(_ values: Set<UITouch>, phase: String, source: NodeView, event: UIEvent? = nil) -> Bool {
         guard let view, phase != "down" || (!view.disabled && !view.inert) else { return false }
+        if phase == "down" {
+            reconcileBlurIfPending()
+            guard self.view === view, view.canvasInput === self, !view.disabled, !view.inert else { return false }
+        }
         var sent = false
         for touch in values where touch.view === source || source.isSurfaceControl {
             let token = ObjectIdentifier(touch)
             if phase == "down" {
-                _ = (source.isSurfaceControl ? source : view).focusSurfacePointer()
-                touches[token] = nextTouch
+                guard self.view === view, view.canvasInput === self, !view.disabled, !view.inert else { return sent }
+                let id = nextTouch
                 nextTouch += 1
+                if source.isSurfaceControl || source.ownsSurfaceControl {
+                    let p = source.local(touch.location(in: nil))
+                    let ok = source.control(phase, id: id, point: p, timestamp: touch.timestamp)
+                    if ok, self.view === view, view.canvasInput === self,
+                       (view.canvases as? CanvasesHost)?.entries[view.id]?.controls[id] != nil {
+                        touches[token] = id
+                    }
+                    sent = ok || sent; continue
+                }
+                guard source === view else { continue }
+                _ = view.focusSurfacePointer()
+                guard self.view === view, view.canvasInput === self, !view.disabled, !view.inert else { return sent }
+                touches[token] = id
             }
             guard let id = touches[token] else { continue }
             let p = source.local(touch.location(in: nil))
@@ -149,6 +186,12 @@ final class CanvasInputHost {
                     touches.removeValue(forKey: token); samples.removeValue(forKey: token)
                 }
                 sent = ok || sent; continue
+            }
+            guard source === view else {
+                if phase == "up" || phase == "cancel" {
+                    touches.removeValue(forKey: token); samples.removeValue(forKey: token)
+                }
+                continue
             }
             if phase == "down" { lock() }
             if sceneLocked { cancelTouches(); continue } // the locked mouse speaks through GCMouse
@@ -203,10 +246,11 @@ final class CanvasInputHost {
             if down {
                 guard source.isFirstResponder, source.forwardsCanvasKey(code,
                     command: !key.modifierFlags.intersection([.command, .control]).isEmpty) else { continue }
-            } else if !keys.contains(code) { continue }
-            let repeated = down && keys.contains(code)
-            if down { keys.insert(code) } else { keys.remove(code) }
-            view.canvases?.input(view, ["t": "key", "code": code, "key": key.characters.isEmpty ? KeyCodes.key(code) : key.characters, "down": down, "repeat": repeated], timestamp: press.timestamp)
+            } else if keys[code] == nil { continue }
+            let repeated = down && keys[code] != nil
+            let name = key.characters.isEmpty ? KeyCodes.key(code) : key.characters
+            if down { keys[code] = name } else { keys.removeValue(forKey: code) }
+            view.canvases?.input(view, ["t": "key", "code": code, "key": name, "down": down, "repeat": repeated], timestamp: press.timestamp)
             handled = true
         }
         return handled && !presses.contains { $0.key?.modifierFlags.contains(.command) == true }

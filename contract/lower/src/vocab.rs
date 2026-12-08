@@ -14,17 +14,102 @@ pub use crate::handlers::swipe::{
 use crate::tags::{self, AttrTarget, Tag};
 use contract_syntax::{Attr, Expr, Span};
 use exact_kernel::{PropId, StyleCodec, StyleId};
+use std::borrow::Cow;
+
+/// A prop's authored type for `contract vocab`, reading `admits_option_bool`
+/// so optional boolean ARIA attributes advertise `option<bool>` too.
+pub fn prop_type_name(prop: PropId) -> &'static str {
+    if prop.admits_option_bool() {
+        return match tags::prop_ty(prop) {
+            tags::PropTy::Bool => "bool | option<bool>",
+            tags::PropTy::Str => "str | bool | option<bool>",
+            other => unreachable!("admits_option_bool prop has unexpected type {other:?}"),
+        };
+    }
+    match tags::prop_ty(prop) {
+        tags::PropTy::Str => "str",
+        tags::PropTy::Bool => "bool",
+        tags::PropTy::Int => "int",
+        tags::PropTy::Float => "float",
+    }
+}
+
+/// The type phrase a `lower-attr-type` diagnostic names for `prop`.
+pub(crate) fn prop_expected_type(prop: PropId) -> &'static str {
+    if prop.admits_option_bool() {
+        return match tags::prop_ty(prop) {
+            tags::PropTy::Bool => "a bool or `option<bool>` (`none` leaves the attribute out)",
+            tags::PropTy::Str => {
+                "a string, a bool or `option<bool>` (`none` leaves the attribute out)"
+            }
+            other => unreachable!("admits_option_bool prop has unexpected type {other:?}"),
+        };
+    }
+    match tags::prop_ty(prop) {
+        tags::PropTy::Str => "a string",
+        tags::PropTy::Bool => "a bool",
+        tags::PropTy::Int => "a whole number",
+        tags::PropTy::Float => "a number",
+    }
+}
+
+/// The `lower-attr-value` refusal for a word-valued ARIA attribute.
+pub(crate) fn aria_word_refusal(
+    attr: &str,
+    prop: PropId,
+    words: &[&str],
+    takes_bool: bool,
+) -> String {
+    let (last, rest) = words.split_last().unwrap();
+    let rest: Vec<String> = rest.iter().map(|w| format!("\"{w}\"")).collect();
+    let bool = if takes_bool { "a bool or " } else { "" };
+    let opt = if prop.admits_option_bool() {
+        " (or `option<bool>`, where `none` leaves the attribute out)"
+    } else {
+        ""
+    };
+    format!(
+        "`{attr}` takes {bool}{} or \"{last}\"{opt}",
+        rest.join(", ")
+    )
+}
 
 /// A prop's literal value grammar, shared by its refusal and `contract vocab`.
-pub fn accepts(prop: PropId) -> Option<&'static str> {
+pub fn accepts(prop: PropId) -> Option<Cow<'static, str>> {
+    if prop.admits_option_bool() {
+        if let Some((_, words)) = crate::values::aria_words(prop) {
+            let listed = words
+                .iter()
+                .map(|w| format!("\"{w}\""))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Some(Cow::Owned(
+                if prop.omits_empty(exact_kernel::NodeType::View) {
+                    format!(
+                    "a bool, {listed}, \"\", or `option<bool>` (`none` or `\"\"` leaves the attribute out, `some(b)` writes \"true\" or \"false\")"
+                )
+                } else {
+                    format!(
+                    "a bool, {listed}, or `option<bool>` (`none` leaves the attribute out, `some(b)` writes \"true\" or \"false\")"
+                )
+                },
+            ));
+        }
+        debug_assert_eq!(tags::prop_ty(prop), tags::PropTy::Bool);
+        return Some(Cow::Borrowed(
+            "a bool, \"true\"/\"false\", or `option<bool>` (`none` leaves the attribute out, `some(b)` writes `b`)",
+        ));
+    }
     match prop {
-        PropId::AccessibilityPosInSet => Some("a one-based whole number through 2147483647 on an element with literal `role=\"option\"` outside a `list virtualized=true`; web only (native, terminal and watchOS builds refuse it by name)"),
-        PropId::AccessibilitySetSize => Some("a whole number from 0 through 2147483647, or -1 for an unknown size, on an element with literal `role=\"option\"` outside a `list virtualized=true`; web only (native, terminal and watchOS builds refuse it by name)"),
+        PropId::AccessibilityPosInSet => Some("a one-based whole number through 2147483647 on an element whose role takes it: a literal `role` of `article`, `comment`, `listitem`, `menuitem`, `menuitemcheckbox`, `menuitemradio`, `option`, `radio`, `row`, `tab` or `treeitem`, an `li`, `article`, `option`, `tr` or `input type=\"radio\"` that writes none, or a `button` without an `href` that writes none inside a literal `role=\"menu\"` (a `link` there, or an item a `portal` moves, writes `role=\"menuitem\"`); not where a `list virtualized=true` numbers a row: its root, or the element its `swipeContent` may name, wherever a `portal` may leave it, when the list's role numbers the role written on that element (or a radio `input`'s, an `article`'s or a menu button's) and not every role the root's `role` may give; web only (native, terminal and watchOS builds refuse it by name)"),
+        PropId::AccessibilitySetSize => Some("a whole number from 0 through 2147483647, or -1 for an unknown size, on the elements `aria-posinset` takes; web only (native, terminal and watchOS builds refuse it by name)"),
+        PropId::AccessibilityRowCount => Some("a whole number from 0 through 2147483647 (ARIA's unknown count, -1, is refused) on a `table` or an element with a literal `role` of `table`, `grid` or `treegrid`; web only (native, terminal and watchOS builds refuse it by name)"),
+        PropId::AccessibilityRowIndex => Some("a one-based whole number through 2147483647 on a `tr` or an element with literal `role=\"row\"`; web only (native, terminal and watchOS builds refuse it by name)"),
         PropId::ToolbarPlacement => Some("window (Mac window toolbar), keyboard (keyboard accessory), navigation (Mac item group), or bottom. A row role=\"toolbar\" toolbarPlacement=\"bottom\" must be a direct child of the route's column. Put a scroller with flex=1 and min-height=0 before the row. The compiler refuses two unconditional bottom toolbar rows and warns when an unconditional sibling follows a toolbar. On iOS and iPadOS the source row leaves the page. The route owns its buttons and flexible spaces in the native toolbar, which UIKit includes in the safe area. If several rows are live, UIKit uses the first in document order, omits all source rows and journals one line naming the route. Every other host lays out each live row as written"),
         PropId::NavigationDetent => Some("space-separated large, medium, finite positive point heights, or percentages of the sheet's maximum height above 0% and at most 100%; fit-content alone, as fit-content large, or last after ascending stops below large as a content-height ceiling; otherwise ascending, point heights and percentages (or medium) not mixed, large last"),
         PropId::Target => Some("empty, _blank, _self, _parent or _top (HTML's keywords, in any case), or a window's name, which does not start with _ and is not window-<n> (the agent's label for a window without a name)"),
-        PropId::Popover => Some("\"\" (same as \"auto\"), \"auto\" (light dismiss, Escape closes; hides other open auto popovers and open hints except its ancestors, leaving manual popovers open), \"hint\" (a tooltip: on the web, light dismiss and Escape close, and showing it hides other open hints except its ancestors and any auto popovers opened from inside a dismissed hint while leaving independent auto popovers open; a browser without \"hint\" shows it as \"manual\", and native hosts currently read \"hint\" as \"auto\"), or \"manual\" (closed only by its own controls or hidePopover)"),
-        PropId::Portal => Some("the `id` of the element it is shown in, after that element's own children (LLP 1013.002): the first element with that id in the app root, which must be a plain box (box, view, column, row, main, section, article, aside, nav or footer with no role, navigationKey or popover) that its parent lays out; empty, it stays where it is written. With no such element it is alive and not shown. The same element moves, keeping its state; its press, pointer-button and key events bubble through where it is written"),
+        PropId::Popover => Some("\"\" (same as \"auto\"), \"auto\" (light dismiss, Escape closes; hides other open auto popovers and open hints except its ancestors, leaving manual popovers open), \"hint\" (a tooltip: on the web, macOS and painted hosts (Linux, Windows, Android), light dismiss and Escape close, and showing it hides other open hints except its ancestors and any auto popovers opened from inside a dismissed hint while leaving independent auto popovers open; a browser without \"hint\" shows it as \"manual\", and iOS currently reads \"hint\" as \"auto\"), or \"manual\" (closed only by its own controls or hidePopover)"),
+        PropId::Portal => Some("the `id` of the element it is shown in, after that element's own children (LLP 1013.002): the first element with that id in the app root, which must be a plain box (box, view, column, row, spacer, main, section, article, aside, nav or footer with no role, navigationKey or popover) that its parent lays out; empty, it stays where it is written. With no such element it is alive and not shown. The same element moves, keeping its state; its press, pointer-button and key events bubble through where it is written"),
         PropId::ParagraphDirs => Some("ltr, rtl or auto, HTML's dir words: written, one word for every line; bound, one per source line in order, separated by white space, a line past the last word taking the last"),
         PropId::TransformDragAxis => Some("both (default: free two-axis pan and pinch), x, or y, on a transformDragFor target; on x or y, pinch is disabled, perpendicular pans yield before recognition, and transformgeometry is optional"),
         PropId::TransformDragBounds => Some("two CSS length-percentages `\"<min> <max>\"` (e.g. `\"0px 320px\"`, `\"-100% 0\"`, `\"0 calc(100% - 64px)\"`) on a transformDragFor target with transformDragAxis \"x\" or \"y\"; percentages resolve against the target's border box along the axis at hold begin"),
@@ -34,6 +119,7 @@ pub fn accepts(prop: PropId) -> Option<&'static str> {
         PropId::Springload => Some("bool on `link`, `button`, or `tab` (`role=\"tab\"`) enabling native UIKit/AppKit spring loading under a hovering drag (LLP 1094.002 D5)"),
         _ => None,
     }
+    .map(Cow::Borrowed)
 }
 
 /// Whether `word` is one of a `navigationDetent`'s heights: `large`,
@@ -251,6 +337,10 @@ pub const CONTEXTUAL: &[(&str, &str)] = &[
     ("apple.allowsMagnification", "`iframe`"),
     ("apple.magnification", "`iframe`"),
     ("apple.inactiveSchedulingPolicy", "`iframe`"),
+    (
+        "-exact-control-size",
+        "a native `button`, a native `select` or single-line `input` (directly or in a `control` part; refused by terminal and watchOS targets, on `input type=\"file\"` by Apple hosts, and on `input type=\"color\"` by all native hosts), or a segmented control (`role=\"tablist\"` or `role=\"radiogroup\"`); `textarea` and `appearance=\"none\"` controls refuse it. On macOS it maps to `NSControl.controlSize`, on iOS and tvOS to `UIButton.Configuration.buttonSize` on `select` (`UITextField` stays at Dynamic Type `.body` as a declared stand-in), and on the web and painted hosts it scales control typography and metrics",
+    ),
 ];
 
 /// The compiler and target emitters share the collection-edge refusal.

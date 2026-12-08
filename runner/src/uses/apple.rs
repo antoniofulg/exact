@@ -10,8 +10,8 @@
 //! artifact) it adds to the set itself (`exact_bake`'s `production_uses`).
 
 use super::{
-    code_uses, constant_str, declares_sounds, decoration_rows, hears_midi, plan_uses, reads_midi,
-    str_can_be, Capability, Uses, DOCUMENT_PICKERS, MIDI_COMMANDS, PICTURE_IN_PICTURE,
+    code_uses, command_name, constant_str, declares_sounds, decoration_rows, hears_midi, plan_uses,
+    reads_midi, str_can_be, Capability, Uses, DOCUMENT_PICKERS, MIDI_COMMANDS, PICTURE_IN_PICTURE,
     SOUND_COMMANDS,
 };
 use exact_kernel::{NodeType, PropId, StyleId};
@@ -203,6 +203,7 @@ pub fn apple_uses(plan: &Plan) -> Uses {
                 PropId::NavigationPresentation,
                 PropId::NavigationDetent,
                 PropId::NavigationInitialDetent,
+                PropId::NavigationSizing,
                 PropId::NavigationGrabber,
                 PropId::NavigationBar,
                 PropId::NavigationSplit,
@@ -399,6 +400,18 @@ fn uses_controls(plan: &Plan) -> bool {
                 && b.id == PropId::AccessibilityRole as u16
                 && can_be(plan, &b, |v| matches!(v, "tablist" | "radiogroup"))
         })
+}
+
+/// Whether any action passes `preventScroll=` to `focus(id, …)`.
+pub fn uses_focus_prevent_scroll(plan: &Plan) -> bool {
+    let mut uses = false;
+    plan.each_code(&mut |code| {
+        uses = uses
+            || crate::vm::instructions(plan.read_code(plan.code(code)).0)
+                .flatten()
+                .any(|i| command_name(plan, &i) == Some("focus") && i.args[1] >= 2);
+    });
+    uses
 }
 
 /// Whether a binding's value can be one `used` accepts: follows literal

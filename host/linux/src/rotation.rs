@@ -122,9 +122,9 @@ pub(crate) fn input(
 ) -> crate::input::InputEvent {
     use crate::input::InputEvent;
     match event {
-        InputEvent::Absolute(x, y) => {
+        InputEvent::Absolute(x, y, dev) => {
             let (x, y) = rotation.input(x, y);
-            InputEvent::Absolute(x, y)
+            InputEvent::Absolute(x, y, dev)
         }
         // Relative devices follow the user's axes regardless of panel mounting.
         _ => event,
@@ -148,17 +148,26 @@ mod tests {
             assert_eq!(r, Rotation::parse(angle).unwrap());
             for (x, y) in [(10., 0.), (0., 40.), (-12., 24.)] {
                 assert_eq!(input(r, E::Motion(x, y)), E::Motion(x, y));
-                assert_eq!(input(r, E::Wheel(x, y)), E::Wheel(x, y));
+                assert_eq!(input(r, E::Wheel(x, y, Some(2))), E::Wheel(x, y, Some(2)));
             }
             for (x, y) in [(Some(0.25), None), (None, Some(0.75)), (Some(0.), Some(1.))] {
                 let (x2, y2) = r.input(x, y);
-                assert_eq!(input(r, E::Absolute(x, y)), E::Absolute(x2, y2));
+                assert_eq!(input(r, E::Absolute(x, y, None)), E::Absolute(x2, y2, None));
+                assert_eq!(
+                    input(r, E::Absolute(x, y, Some((2, None)))),
+                    E::Absolute(x2, y2, Some((2, None)))
+                );
             }
             for event in [
-                E::MouseDown(std::time::UNIX_EPOCH),
-                E::TouchDown,
-                E::ButtonUp,
-                E::Aux(8, true),
+                E::MouseDown(std::time::UNIX_EPOCH, None),
+                E::MouseDown(std::time::UNIX_EPOCH, Some(2)),
+                E::TouchDown(1, Some(exact_painted::presenter::PointerKind::Touch)),
+                E::TouchDown(2, Some(exact_painted::presenter::PointerKind::Pen)),
+                E::TouchDown(3, None),
+                E::ButtonUp(None),
+                E::ButtonUp(Some(2)),
+                E::TouchUp(1),
+                E::Aux(8, true, Some(2)),
                 E::Cancel,
                 E::Key {
                     code: 30,

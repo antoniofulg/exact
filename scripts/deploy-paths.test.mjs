@@ -4,14 +4,14 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import { spawnSync } from 'node:child_process';
 import { createHash, generateKeyPairSync, sign as cryptoSign } from 'node:crypto';
 import { DirectoryOrigin, sha256 } from './origin.mjs';
-import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve, sep, toNamespacedPath } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { assertCapturedContractSources, assertCapturedPackageDependencies, bake, buildFor, canonicalBytes, classify, classifyArtifacts, cohortReceipt, contractCompiler, copyBake, disposeSnapshot, installedContractPackage, materializeSnapshot, namesNative, nativePlatforms, publishRoot, snapshotOf, sourcePaths, unrelocatableContractDependency } from './deploy.mjs';
 import { BESIDE_APP_MARKER } from './app-shells.mjs';
 import { unitDepInfo } from './cargo-dep-info.mjs';
-import { streamHead } from './publisher.mjs';
+import { planGraph, streamHead } from './publisher.mjs';
 import { bakeOutput, bakeTarget, buildBake } from './app.mjs';
 import * as asyncLane from './async.mjs';
 import { gameAppleLeg } from './affected.mjs';
@@ -222,7 +222,7 @@ test('the Swappable executor rename moves the cohort and refuses the old executo
       graph: { version: 1, artifacts: [{ name: 'app.plan', sha256: bundle.plan.sha256, bytes: bundle.plan.bytes.length }] },
       binary: { sha256: '0'.repeat(64) } };
     previous.compat.inputs = { app: app.id, platform: 'linux', store: { L: 'A', acceptedKinds: ['plan', 'assets', 'wasm'] },
-      executors: ['native', 'wasmtime'], keys: { test: key } };
+      executors: ['native', 'wasmtime'], trust: 'production', keys: { test: key } };
     previous.graph.sources = { count: { params: [], result: 'Int' } };
     previous.graph.artifacts[0].requires = { sources: previous.graph.sources, executors: previous.compat.inputs.executors };
     const compatibilityId = inputs => createHash('sha256').update('exact2 compatibility id v1\n')
@@ -1287,5 +1287,136 @@ test('unitDepInfo uses hard-link identity when two Cargo units produce identical
     expect(unitDepInfo(message, dir, metadata)).toBe(secondDep);
     utimesSync(first, sharedTime + 1, sharedTime + 1);
     expect(() => unitDepInfo(message, dir, metadata)).toThrow(/ambiguous rustc unit dep-info for bin-pkg/);
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('classifyArtifacts enforces linkedUses against a Linux cohort linked set', () => {
+  const cohort = linked => ({
+    binary: '0'.repeat(64),
+    compat: { id: 'c'.repeat(32), inputs: { platform: 'linux', store: { L: 'A' }, linked } },
+    sources: {},
+  });
+  const candidate = {
+    binary: { sha256: '1'.repeat(64) },
+    compat: { inputs: { dataCrate: null } },
+    graph: {
+      sources: {},
+      artifacts: [{ name: 'app.plan', requires: { linkedUses: ['fold_accents'] } }],
+    },
+  };
+  const refused = classifyArtifacts(candidate, cohort(['format']));
+  expect(refused.bundle).toBe(false);
+  expect(refused.missing).toContain('app.plan: linkedUses.fold_accents (not linked into the installed binary; that needs a new binary)');
+  const admitted = classifyArtifacts(candidate, cohort(['format', 'fold_accents']));
+  expect(admitted.bundle).toBe(true);
+
+  const androidCandidate = {
+    binary: { sha256: '1'.repeat(64) },
+    compat: { inputs: { dataCrate: null } },
+    graph: {
+      sources: {},
+      artifacts: [{ name: 'app.plan', requires: { androidUses: ['fold_accents'] } }],
+    },
+  };
+  const androidCohort = uses => ({
+    binary: '0'.repeat(64),
+    compat: { id: 'c'.repeat(32), inputs: { platform: 'android', store: { L: 'A' }, androidLinked: { uses, extensions: [], permissions: [] } } },
+    sources: {},
+  });
+  expect(classifyArtifacts(androidCandidate, androidCohort(['format'])).bundle).toBe(false);
+  expect(classifyArtifacts(androidCandidate, androidCohort(['format', 'fold_accents'])).bundle).toBe(true);
+
+  // A widget-only foldAccents call (e.g. an iOS accessory widget) must not attach
+  // desktop linkedUses onto plans/<kind>.plan for Linux or Windows cohorts, while
+  // Android home-screen (system*) widgets carry only fold_accents in androidUses
+  // (other capabilities like text_transform are in the APK core and must not block updates).
+  const dir = mkdtempSync(join(tmpdir(), 'exact-plan-graph-'));
+  try {
+    const tool = join(dir, 'fake-bake.mjs');
+    writeFileSync(tool, `#!/usr/bin/env bun
+import { readFileSync } from 'node:fs';
+const [,, , planPath, compatPath] = process.argv;
+const plan = readFileSync(planPath, 'utf8');
+const compat = JSON.parse(readFileSync(compatPath, 'utf8'));
+const usesFold = plan.includes('fold');
+const usesLower = plan.includes('lower');
+const requires = {};
+if (compat.inputs.androidLinked) {
+  requires.androidUses = [
+    ...(usesLower ? ['text_transform'] : []),
+    ...(usesFold ? ['fold_accents'] : []),
+  ];
+} else if (['linux', 'windows'].includes(compat.inputs.platform) && usesFold) requires.linkedUses = ['fold_accents'];
+else if (['ios', 'macos'].includes(compat.inputs.platform) && usesFold) requires.appleUses = ['fold_accents'];
+process.stdout.write(JSON.stringify({ sources: {}, artifacts: [{ name: 'app.plan', requires }] }));
+`);
+    chmodSync(tool, 0o755);
+    const app = {
+      dir,
+      target: dir,
+      manifest: {
+        widgets: [
+          { kind: 'accessory', families: ['accessoryCircular'] },
+          { kind: 'summary', families: ['systemSmall'] },
+          { kind: 'home', families: ['systemSmall'] },
+        ],
+      },
+    };
+    const entries = new Map([
+      ['plans/accessory.plan', Buffer.from('fold')],
+      ['plans/summary.plan', Buffer.from('lower')],
+      ['plans/home.plan', Buffer.from('lower fold')],
+    ]);
+    for (const [platform, target] of [['linux', 'x86_64-unknown-linux-gnu'], ['windows', 'x86_64-pc-windows-msvc']]) {
+      const compat = { id: 'c'.repeat(32), target, inputs: { platform, store: { L: 'A' }, linked: ['format'] } };
+      const graph = planGraph(tool, app, Buffer.from('plain'), compat, process.env, entries);
+      const byName = Object.fromEntries(graph.artifacts.map(a => [a.name, a.requires]));
+      expect(byName['app.plan'].linkedUses).toBeUndefined();
+      expect(byName['plans/accessory.plan'].linkedUses).toBeUndefined();
+      expect(byName['plans/summary.plan'].linkedUses).toBeUndefined();
+      expect(byName['plans/home.plan'].linkedUses).toBeUndefined();
+      expect(classifyArtifacts(
+        { binary: { sha256: '1'.repeat(64) }, compat: { inputs: { dataCrate: null } }, graph },
+        { binary: '0'.repeat(64), compat, sources: {} },
+      ).bundle).toBe(true);
+      const mainFold = planGraph(tool, app, Buffer.from('fold'), compat, process.env, entries);
+      expect(mainFold.artifacts[0].requires.linkedUses).toEqual(['fold_accents']);
+    }
+    const androidCompat = {
+      id: 'c'.repeat(32),
+      target: 'aarch64-linux-android',
+      inputs: { platform: 'android', store: { L: 'A' }, androidLinked: { uses: ['documents', 'drag_out', 'drag_in'], extensions: [], permissions: [] } },
+    };
+    const lowerOnlyGraph = planGraph(
+      tool,
+      app,
+      Buffer.from('plain'),
+      androidCompat,
+      process.env,
+      new Map([['plans/summary.plan', Buffer.from('lower')]]),
+    );
+    const lowerByName = Object.fromEntries(lowerOnlyGraph.artifacts.map(a => [a.name, a.requires]));
+    expect(lowerByName['plans/summary.plan'].androidUses).toBeUndefined();
+    expect(classifyArtifacts(
+      { binary: { sha256: '1'.repeat(64) }, compat: { inputs: { dataCrate: null } }, graph: lowerOnlyGraph },
+      { binary: '0'.repeat(64), compat: androidCompat, sources: {} },
+    ).bundle).toBe(true);
+
+    const androidGraph = planGraph(tool, app, Buffer.from('plain'), androidCompat, process.env, entries);
+    const androidByName = Object.fromEntries(androidGraph.artifacts.map(a => [a.name, a.requires]));
+    expect(androidByName['plans/accessory.plan'].androidUses).toBeUndefined();
+    expect(androidByName['plans/summary.plan'].androidUses).toBeUndefined();
+    expect(androidByName['plans/home.plan'].androidUses).toEqual(['fold_accents']);
+    const refusedFold = classifyArtifacts(
+      { binary: { sha256: '1'.repeat(64) }, compat: { inputs: { dataCrate: null } }, graph: androidGraph },
+      { binary: '0'.repeat(64), compat: androidCompat, sources: {} },
+    );
+    expect(refusedFold.bundle).toBe(false);
+    expect(refusedFold.missing).toEqual(['plans/home.plan: androidUses.fold_accents (not in the installed APK; that needs a new APK)']);
+    const admittedFold = classifyArtifacts(
+      { binary: { sha256: '1'.repeat(64) }, compat: { inputs: { dataCrate: null } }, graph: androidGraph },
+      androidCohort(['documents', 'drag_out', 'drag_in', 'fold_accents']),
+    );
+    expect(admittedFold.bundle).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

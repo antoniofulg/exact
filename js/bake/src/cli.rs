@@ -2,6 +2,9 @@
 //! `--serve`, or `--cargo <platform> <target> <out-dir>` (an Apple build's
 //! bake, made before Cargo runs: `crate::build`). The binary and
 //! `exact-js-bake-tool`'s build script both run it.
+#[path = "web_ts.rs"]
+mod web_ts;
+
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::ExitCode;
@@ -30,8 +33,13 @@ pub fn main(args: &[String]) -> ExitCode {
             return cargo(Path::new(app), platform, target, out);
         }
     }
+    if let [flag, script, plan] = args {
+        if flag == "--web-ts" {
+            return web_ts::run(Path::new(script), Path::new(plan));
+        }
+    }
     let [app, flag, output] = args else {
-        eprintln!("usage: exact-js-bake <app-dir> --out <new-generation-dir> | --serve | --cargo <platform> <target> <out-dir>");
+        eprintln!("usage: exact-js-bake <app-dir> --out <new-generation-dir> | --serve | --cargo <platform> <target> <out-dir> | --web-ts <script.js> <app.plan>");
         return ExitCode::from(2);
     };
     if flag != "--out" {

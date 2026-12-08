@@ -506,9 +506,12 @@ test('picker admission and delivery agree on every filename MIME type', async ()
   const bodyJS = glueDeclarations(source, ['typeFor']);
   const typeFor = new Function(bodyJS + '; return typeFor;')();
   const delivered = Object.fromEntries([...bodyJS.matchAll(/\b(\w+): '/g)].map(([, ext]) => [ext, typeFor('file.' + ext)]));
+  const sharedSource = readFileSync(new URL('../web/load-once.js', import.meta.url), 'utf8');
+  const sharedTable = new Function(glueDeclarations(sharedSource, ['PICKED_MIME']) + '; return PICKED_MIME;')();
   expect(Object.keys(native).length).toBeGreaterThan(30);
   expect(table).toEqual(native);
   expect(delivered).toEqual(native);
+  expect(sharedTable).toEqual(native);
   globalThis.exact ??= {};
   await import('../web/picker-glue.js');
   const sent = [];
@@ -533,6 +536,279 @@ test('agent TIFF and Markdown picks deliver the type admitted by their names', a
     dispatch: (id, kind, payload) => sent.push(payload), log() {}});
   await picker.answer(1, ['scan.tiff', 'scan.TIF', 'notes.markdown'].map(name => ({name, bytes: btoa('fixture')})));
   expect(sent[0].split('\n').map(line => line.split('\t')[2])).toEqual(['image/tiff', 'image/tiff', 'text/markdown']);
+});
+
+// A pasted transfer whose file items each give their own File, as a browser's do.
+const pasteTransfer = (...files) => ({ files, items: files.map((file) => ({ kind: 'file', getAsFile: () => file })) });
+// A dropped file item: its own File, none for a folder in some browsers, and its entry.
+const dropItem = (file, entry = null) => ({ kind: 'file', type: '', getAsFile: () => file, webkitGetAsEntry: () => entry, getAsFileSystemHandle: () => Promise.resolve(null) });
+const folderEntry = (name) => ({ isDirectory: true, name, createReader: () => ({ readEntries: cb => cb([]) }) });
+// The wasm target's one kind 38 for a drop of `transfer` on a zone: its kind, point line, `[path, name, type, size]` files and types.
+async function droppedOnZone(docs, transfer) {
+  const { dragEvent } = await import('../web/drag-in.js');
+  const fired = [], zone = { isConnected: true, getAttribute: () => null, closest: () => null, contains: () => true };
+  let pending;
+  const ev = { target: zone, clientX: 10, clientY: 20, preventDefault() {}, stopPropagation() {}, dataTransfer: { types: ['Files'], getData: () => '', ...transfer } };
+  dragEvent('drop', zone, ev, { fire: (kind, line) => fired.push([kind, line]), line: () => '1,2,10,20', live: () => true, track: p => { pending = p; }, glue: () => docs, say: () => {} });
+  await pending;
+  expect(fired.length).toBe(1);
+  const [pointLine, jsonLine] = fired[0][1].split('\n');
+  const [files, , , types] = JSON.parse(jsonLine);
+  return [fired[0][0], pointLine, files, types];
+}
+// The same drop as the wasm target's first, before its input glue loads (`wasm/early-drag.js`): its files and types.
+async function droppedEarly(docs, transfer) {
+  const vm = await import('node:vm');
+  const src = readFileSync(new URL('../web/wasm/early-drag.js', import.meta.url), 'utf8')
+    .replace(/\bexport\s+(?=(?:async\s+)?(?:function|const|let|var|class)\b)/g, '');
+  const body = src.slice(src.indexOf('const PRE_INPUT_GUARD'), src.indexOf('const earlyStateOf ='));
+  const ctx = vm.createContext({ encoder: new TextEncoder(), log() {}, File, Promise, Set, Map, Symbol, URL, JSON, String, Boolean, Array, Error, Object });
+  ctx.globalThis = ctx;
+  const fired = [];
+  let pending;
+  const ev = { preventDefault() {}, stopPropagation() {}, dataTransfer: { types: ['Files'], getData: () => '', ...transfer } };
+  vm.runInContext(`${body}\nearlyDeliverDrop;`, ctx)(null, ev, { line: '1,2,10,20', rule: { kind: 'omitted', tokens: [] }, reject: [], lift: null },
+    { fire: (kind, line) => fired.push([kind, line]), live: () => true, track: p => { pending = p; }, glue: () => docs, say: () => {} });
+  await pending;
+  expect(fired.map(([kind]) => kind)).toEqual([38]);
+  const [files, , , types] = JSON.parse(fired[0][1].split('\n')[1]);
+  return [files, types];
+}
+
+test('dropped and pasted files carry Picked metadata, fallback types, folders, and omit unreadable sizes', async () => {
+  globalThis.exact ??= {};
+  await import('../web/documents-glue.js');
+  const logs = [];
+  const docs = exact.documents.install({ dispatch() {}, log: line => logs.push(line), openFile: () => false });
+  const browserTyped = new File(['hello'], 'raw.bin', { type: 'text/csv;charset=utf-8' });
+  const knownEmpty = new File(['# title'], 'notes.MD', { type: '' });
+  const unknownEmpty = new File(['opaque'], 'blob.xyz', { type: '' });
+  const unnamed = new File(['x'], '', { type: 'text/plain' });
+  const badLeaf = new File(['x'], '../escape.txt', { type: 'text/plain' });
+  const unreadable = { name: 'broken.txt', type: 'text/plain', size: -1 };
+  const folderHandle = { kind: 'directory', name: 'photos.png', async queryPermission() { return 'granted'; } };
+  const dropped = await docs.dropped(
+    [null, null, null, folderHandle, null, null, null],
+    [browserTyped, knownEmpty, unknownEmpty, new File(['ignored'], 'photos.png', { type: 'image/png' }), unreadable, unnamed, badLeaf],
+  );
+  // Nonempty browser File.type (including parameters) is preserved in Picked; empty type falls back to the table.
+  expect(dropped.map(r => r.slice(1))).toEqual([
+    ['raw.bin', 'text/csv;charset=utf-8', 5],
+    ['notes.MD', 'text/markdown', 7],
+    ['blob.xyz', 'application/octet-stream', 6],
+    ['photos.png', '', 0],
+  ]);
+  for (const r of dropped) expect(r[0]).toMatch(/^doc:\/\d+\/[^/]+$/);
+  expect(logs.some(l => l.includes('broken.txt') && l.includes('file size could not be read'))).toBe(true);
+  expect(logs.some(l => l.startsWith('drop:') && l.includes('file has no valid name'))).toBe(true);
+
+  // A dropped file's size and type are read once, so the record carries what was checked;
+  // a name with a lone surrogate, which no wire carries whole, is left out.
+  let sizeReads = 0, typeReads = 0;
+  const shifting = new File(['a'], 'shifting.txt', { type: '' });
+  Object.defineProperty(shifting, 'size', { get: () => [1, 1, -1][sizeReads++] });
+  Object.defineProperty(shifting, 'type', { get: () => (typeReads++ ? 'x/changed' : '') });
+  const lone = new File(['x'], 'a\uD800b.txt', { type: 'text/plain' });
+  expect((await docs.dropped([null, null], [shifting, lone])).map(r => r.slice(1))).toEqual([['shifting.txt', 'text/plain', 1]]);
+  expect([sizeReads, typeReads]).toEqual([1, 1]);
+  expect(logs.some(l => l.startsWith('drop: a\uD800b.txt') && l.includes('file has no valid name'))).toBe(true);
+
+  const pasted = exact.documents.pasted(pasteTransfer(unnamed, browserTyped, knownEmpty, unknownEmpty, unreadable, badLeaf), null);
+  expect(pasted.map(r => r.slice(1))).toEqual(dropped.slice(0, 3).map(r => r.slice(1)));
+  expect(logs.some(l => l.startsWith('paste:') && l.includes('broken.txt'))).toBe(true);
+  expect(logs.some(l => l.startsWith('paste:') && l.includes('file has no valid name'))).toBe(true);
+  expect(exact.documents.mint({ kind: 'file', name: '' })).toBeNull();
+
+  // dropAccept matching keeps normalizing MIME parameters separately from Picked.type.
+  const { mimeOfFile } = await import('../web/drag-in.js');
+  expect(mimeOfFile(browserTyped)).toBe('text/csv');
+
+  // JS target OnHooks.pasted appends the three `none` (null) media fields for Picked.
+  const jsPasted = rt.OnHooks.pasted({
+    clipboardData: pasteTransfer(browserTyped, knownEmpty),
+  }, '');
+  expect(jsPasted.length).toBe(2);
+  expect(jsPasted[0][0]).toMatch(/^doc:\/\d+\/raw\.bin$/);
+  expect(jsPasted[0].slice(1)).toEqual(['raw.bin', 'text/csv;charset=utf-8', 5, null, null, null]);
+  expect(jsPasted[1][0]).toMatch(/^doc:\/\d+\/notes\.MD$/);
+  expect(jsPasted[1].slice(1)).toEqual(['notes.MD', 'text/markdown', 7, null, null, null]);
+  // Unreadable-only paste skips dispatch (`false`); with plain text alongside, text still delivers (`[]`).
+  expect(rt.OnHooks.pasted({ clipboardData: pasteTransfer(unreadable) }, '')).toBe(false);
+  expect(rt.OnHooks.pasted({ clipboardData: pasteTransfer(unreadable) }, 'keep text')).toEqual([]);
+
+  // Wasm target dragEvent (kind 38) carries `[path, name, type, size]` tuples in JSON.
+  const folderFile = new File([], 'folder');
+  const [kind, pointLine, wireFiles] = await droppedOnZone(docs, {
+    items: [dropItem(knownEmpty), dropItem(folderFile, folderEntry('folder'))],
+    files: [knownEmpty, folderFile],
+  });
+  expect([kind, pointLine]).toEqual([38, '1,2,10,20']);
+  expect(wireFiles.map(r => r.slice(1))).toEqual([
+    ['notes.MD', 'text/markdown', 7],
+    ['folder', '', 0],
+  ]);
+  for (const r of wireFiles) expect(r[0]).toMatch(/^doc:\/\d+\//);
+});
+
+test("each dropped or pasted file is its own item's File, and one that fails leaves its siblings", async () => {
+  globalThis.exact ??= {};
+  await import('../web/documents-glue.js');
+  const logs = [];
+  const docs = exact.documents.install({ dispatch() {}, log: line => logs.push(line), openFile: () => false });
+  // A folder item with no File: `files` then holds one File fewer than there are items
+  const a = new File(['abc'], 'a.txt', { type: 'text/plain' }), b = new File(['x'.repeat(19)], 'b.png', { type: 'image/png' });
+  const transfer = { items: [dropItem(null, folderEntry('folder')), dropItem(a), dropItem(b)], files: [a, b] };
+  const expected = [['folder', '', 0], ['a.txt', a.type, 3], ['b.png', 'image/png', 19]];
+  const [, , files, types] = await droppedOnZone(docs, transfer);
+  expect([files.map(r => r.slice(1)), types]).toEqual([expected, ['files', 'image/png', 'text/plain']]);
+  const [early, earlyTypes] = await droppedEarly(docs, transfer);
+  expect([early.map(r => r.slice(1)), earlyTypes]).toEqual([expected, types]);
+  expect(exact.documents.pasted(transfer, null).map(r => r.slice(1))).toEqual(expected);
+  expect(logs.filter(l => l.includes('could not be read'))).toEqual([]);
+
+  // A file that fails is journaled by the name read before it failed, or as "a file" when it has none to read
+  let nameReads = 0;
+  const fragile = { get name() { if (nameReads++) throw new Error('name read again'); return 'fragile.txt'; }, size: -1, type: '' };
+  const nameless = { get name() { throw new Error('no name'); }, size: 1, type: '' };
+  const ok = new File(['ok'], 'ok.txt', { type: 'text/plain' });
+  expect((await docs.dropped([null, null, null], [fragile, nameless, ok])).map(r => r.slice(1))).toEqual([['ok.txt', ok.type, 2]]);
+  expect(logs).toContain('drop: fragile.txt could not be read: file size could not be read');
+  expect(logs).toContain('drop: a file could not be read: no name');
+});
+
+test('early paste before documents-glue loads mints synchronously, adopts handles, and applies refusal parity on JS and wasm', async () => {
+  const { pasteFiles, EARLY_DOCS } = await import('../web/load-once.js');
+  const savedDocs = globalThis.exact?.documents;
+  const savedEarly = globalThis[EARLY_DOCS];
+  globalThis.exact ??= {};
+  delete globalThis.exact.documents;
+  delete globalThis[EARLY_DOCS];
+  const logs = [];
+  const log = line => logs.push(line);
+  try {
+    const csv = new File(['a,b\n1,2'], 'early.csv', { type: 'text/csv;charset=utf-8' });
+    const note = new File(['hello'], 'note.md', { type: '' });
+    const unnamed = new File(['x'], '', { type: 'text/plain' });
+    const unreadable = { name: 'bad.txt', type: 'text/plain', size: -1 };
+    const dt = pasteTransfer(unnamed, csv, note);
+
+    // Wasm path (pasteFiles without documents-glue loaded): omits unnamed file with a log, preserves siblings.
+    const wasmEarly = pasteFiles(dt, null, 'caption', undefined, log, null);
+    expect(wasmEarly).toEqual([
+      ['doc:/1/early.csv', 'early.csv', 'text/csv;charset=utf-8', 7],
+      ['doc:/2/note.md', 'note.md', 'text/markdown', 5],
+    ]);
+    expect(logs.some(l => l.includes('file has no valid name'))).toBe(true);
+
+    // JS path (OnHooks.pasted without documents-glue loaded): omits unnamed file and mints the next valid handle.
+    const jsEarly = rt.OnHooks.pasted({
+      clipboardData: pasteTransfer(unnamed, new File(['js'], 'from-js.txt', { type: '' })),
+    }, 'caption');
+    expect(jsEarly).toEqual([
+      ['doc:/3/from-js.txt', 'from-js.txt', 'text/plain', 2, null, null, null],
+    ]);
+
+    // Unnamed-only paste suppresses dispatch without caption and preserves caption when present.
+    const unnamedOnly = pasteTransfer(unnamed);
+    logs.length = 0;
+    expect(pasteFiles(unnamedOnly, null, '', undefined, log, null)).toBeNull();
+    expect(logs.some(l => l.includes('file has no valid name'))).toBe(true);
+    expect(logs).toContain('paste: no file could be opened');
+    expect(pasteFiles(unnamedOnly, null, 'caption', undefined, log, null)).toEqual([]);
+    expect(rt.OnHooks.pasted({ clipboardData: unnamedOnly }, '')).toBe(false);
+    expect(rt.OnHooks.pasted({ clipboardData: unnamedOnly }, 'caption')).toEqual([]);
+
+    // Unreadable-only early paste logs refusal and suppresses dispatch on both wasm (null) and JS (false).
+    const badDt = pasteTransfer(unreadable);
+    logs.length = 0;
+    expect(pasteFiles(badDt, null, '', undefined, log, null)).toBeNull();
+    expect(logs.some(l => l.includes('bad.txt') && l.includes('file size could not be read'))).toBe(true);
+    expect(logs).toContain('paste: no file could be opened');
+    expect(pasteFiles(badDt, null, 'keep text', undefined, log, null)).toEqual([]);
+
+    const beforeJournal = rt.journal.length;
+    expect(rt.OnHooks.pasted({ clipboardData: badDt }, '')).toBe(false);
+    expect(rt.journal.slice(beforeJournal).some(l => l.includes('paste: no file could be opened'))).toBe(true);
+    expect(rt.OnHooks.pasted({ clipboardData: badDt }, 'keep text')).toEqual([]);
+
+    // doc.keep apps refuse early file-only paste before IndexedDB counter block loads, while keeping plain text.
+    const keepGrant = { entries: [[1, 'doc.keep', null, null]] };
+    logs.length = 0;
+    expect(pasteFiles(dt, null, '', undefined, log, keepGrant)).toBeNull();
+    expect(logs).toContain('paste: its files came before the page could hold them');
+    expect(logs).toContain('paste: no file could be opened');
+    expect(pasteFiles(dt, null, 'plain text', undefined, log, keepGrant)).toEqual([]);
+
+    // The name read at the paste is the one the glue adopts: it reads no pasted File's name again.
+    let nameReads = 0;
+    const fickle = new File(['fickle'], 'fickle.txt', { type: '' });
+    Object.defineProperty(fickle, 'name', { get() { if (nameReads++) throw new Error('second name read'); return 'fickle.txt'; } });
+    expect(pasteFiles(pasteTransfer(fickle), null, '', undefined, log, null)).toEqual([
+      ['doc:/4/fickle.txt', 'fickle.txt', 'text/plain', 6],
+    ]);
+
+    // Loading a fresh documents-glue adopts the early handles so reads succeed and numbering continues without collision.
+    await import(`../web/documents-glue.js?early=${Date.now()}`);
+    expect(globalThis[EARLY_DOCS]).toBeUndefined();
+    const docReadBody = '{"version":1,"entries":[[1,"fs.read doc:/",["fs-read","doc:"],null]],"error":null}';
+    const docReadSeal = new TextEncoder().encode(docReadBody)
+      .reduce((h, b) => BigInt.asUintN(64, (h ^ BigInt(b)) * 1099511628211n), 14695981039346656037n)
+      .toString(16).padStart(16, '0');
+    const docReadScope = createGrantSet({ ...JSON.parse(docReadBody), seal: docReadSeal });
+    expect(grantError(docReadScope)).toBeNull();
+    const fs = globalThis.exact.documents.files(docReadScope);
+    expect(new TextDecoder().decode(await fs.readFile('doc:/1/early.csv'))).toBe('a,b\n1,2');
+    expect(new TextDecoder().decode(await fs.readFile('doc:/3/from-js.txt'))).toBe('js');
+    expect(new TextDecoder().decode(await fs.readFile('doc:/4/fickle.txt'))).toBe('fickle');
+    const afterLoad = pasteFiles(pasteTransfer(new File(['next'], 'after.txt', { type: '' })), null, '', globalThis.exact.documents, log, null);
+    expect(afterLoad).toEqual([['doc:/5/after.txt', 'after.txt', 'text/plain', 4]]);
+
+    // A file whose metadata getter throws is logged and omitted without aborting siblings or caption,
+    // and each surviving file's size/type getters are read at most once (both early and loaded paths).
+    const makeThrowing = (prop) => {
+      const f = new File(['x'], `throw-${prop}.txt`, { type: 'text/plain' });
+      Object.defineProperty(f, prop, { get() { throw new DOMException(`bad ${prop}`, 'NotReadableError'); } });
+      return f;
+    };
+    const onceFile = (name, size, type) => {
+      let sizeReads = 0, typeReads = 0;
+      const f = new File(['abcd'], name, { type });
+      Object.defineProperty(f, 'size', { get() { if (++sizeReads > 1) throw new Error('second size read'); return size; } });
+      Object.defineProperty(f, 'type', { get() { if (++typeReads > 1) throw new Error('second type read'); return type; } });
+      return f;
+    };
+    const throwingDt = pasteTransfer(makeThrowing('size'), makeThrowing('type'), onceFile('once.txt', 4, 'text/plain'));
+    // Loaded paste (wasm + JS):
+    logs.length = 0;
+    expect(pasteFiles(throwingDt, null, 'caption', globalThis.exact.documents, log, null)).toEqual([
+      ['doc:/6/once.txt', 'once.txt', 'text/plain', 4],
+    ]);
+    expect(logs.some(l => l.includes('throw-size.txt') && l.includes('bad size'))).toBe(true);
+    expect(logs.some(l => l.includes('throw-type.txt') && l.includes('bad type'))).toBe(true);
+    const jsBefore = rt.journal.length;
+    expect(rt.OnHooks.pasted({ clipboardData: pasteTransfer(makeThrowing('size'), onceFile('js-once.png', 9, '')) }, 'cap')).toEqual([
+      ['doc:/7/js-once.png', 'js-once.png', 'image/png', 9, null, null, null],
+    ]);
+    expect(rt.journal.slice(jsBefore).some(l => l.includes('throw-size.txt') && l.includes('bad size'))).toBe(true);
+    // Throwing-only paste with empty text suppresses dispatch; with caption preserves caption.
+    const onlyThrow = pasteTransfer(makeThrowing('size'));
+    logs.length = 0;
+    expect(pasteFiles(onlyThrow, null, '', globalThis.exact.documents, log, null)).toBeNull();
+    expect(logs.some(l => l.includes('throw-size.txt') && l.includes('bad size'))).toBe(true);
+    expect(logs).toContain('paste: no file could be opened');
+    expect(pasteFiles(onlyThrow, null, 'caption', globalThis.exact.documents, log, null)).toEqual([]);
+    // Early paste (without documents-glue loaded) also isolates throwing getters and reads metadata once.
+    const earlyLogs = [];
+    expect(pasteFiles(pasteTransfer(makeThrowing('size'), onceFile('early-once.txt', 4, '')), null, 'caption', undefined, l => earlyLogs.push(l), null)).toEqual([
+      ['doc:/1/early-once.txt', 'early-once.txt', 'text/plain', 4],
+    ]);
+    expect(earlyLogs.some(l => l.includes('throw-size.txt') && l.includes('bad size'))).toBe(true);
+  } finally {
+    if (savedDocs !== undefined) globalThis.exact.documents = savedDocs;
+    else delete globalThis.exact.documents;
+    if (savedEarly !== undefined) globalThis[EARLY_DOCS] = savedEarly;
+    else delete globalThis[EARLY_DOCS];
+  }
 });
 
 // LLP 1069.012: `showFile(path, title=)` holds under the agent (`tap @t closed|cancel`),

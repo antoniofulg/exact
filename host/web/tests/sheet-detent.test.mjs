@@ -353,3 +353,17 @@ check('a content-high wide sheet keeps its heading and actions visible while its
     expect(await evaluate(`shown('home') && !shown('sheet')`)).toBe(true);
   }
 }), 60000);
+
+check('navigationSizing="fitted" sizes a narrow sheet to fit-content', () => inChrome(async (evaluate, size) => {
+  await size(390, 844);
+  await evaluate(`{
+    const sheet = document.getElementById('sheet');
+    sheet.removeAttribute('data-navigationdetent');
+    sheet.setAttribute('data-navigationsizing', 'fitted');
+    select('2');
+  }`);
+  const [attr, [, height]] = await evaluate(`[document.getElementById('sheet').getAttribute('data-exact-detent'), box('sheet')]`);
+  expect(attr).toBe('fit-content');
+  expect(height).toBeLessThan(350);
+  await evaluate(`document.getElementById('sheet').removeAttribute('data-navigationsizing'); select('1')`);
+}), 60000);

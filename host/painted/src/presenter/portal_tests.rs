@@ -2,6 +2,7 @@
 //! is shown in, and a focused node in a mover that hides loses the focus
 //! once (LLP 1013.002 D1, D5).
 use super::*;
+use crate::surfaces::controls::PressTarget;
 use exact_runner::{DataError, Value};
 
 struct NoData;
@@ -77,7 +78,7 @@ fn a_mouse_click_on_a_moved_button_presses_its_declaration() {
     let mut p = presenter();
     // A mouse's press resolves through kernel ancestry (`mouse_press_target`).
     let inner = named(&p, "inner");
-    p.press_hit_after_down(inner, (0., 0.), 0., Some(None), true);
+    p.press_hit_after_down(inner, (0., 0.), 0., Some(None), PressTarget::Clicked);
     assert!(p.after_commit().is_none());
     assert_eq!(log(&p), "P");
 }
@@ -128,7 +129,7 @@ fn a_portal_press_reaches_its_declaration_and_follows_the_link_where_shown() {
             let (x, y) = p.box_of(moved).unwrap().center();
             if mouse {
                 let hit = p.hit(x, y).unwrap();
-                p.press_hit_after_down(hit, (x, y), 0., Some(None), true);
+                p.press_hit_after_down(hit, (x, y), 0., Some(None), PressTarget::Clicked);
             } else {
                 p.press_at(x, y, 0.);
             }

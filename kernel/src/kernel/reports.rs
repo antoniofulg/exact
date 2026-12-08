@@ -99,8 +99,9 @@ fn owner_measured_eq(a: &OwnerUpdate, b: &OwnerUpdate) -> bool {
         && a.bounds == b.bounds
 }
 
-/// Whether `a` and `b` agree on every field that a layout measures (all fields except `window_map`
-/// and `regions`), compared directly without cloning either update.
+/// Whether `a` and `b` agree on every field that a layout measures (all fields except `window_map`,
+/// `regions`, `chrome`, `keyboard_tracking`, and `scroll_facts`), compared directly without cloning
+/// either update.
 fn session_measured_eq(a: &SessionUpdate, b: &SessionUpdate) -> bool {
     a.band == b.band
         && a.targets == b.targets
@@ -108,4 +109,5 @@ fn session_measured_eq(a: &SessionUpdate, b: &SessionUpdate) -> bool {
         && a.keyboard_policy == b.keyboard_policy
         && a.configuration == b.configuration
         && a.margins == b.margins
+        && a.owner_margins == b.owner_margins
 }

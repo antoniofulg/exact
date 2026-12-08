@@ -26,12 +26,14 @@ addEventListener("scroll", e => {
   kept.get(at).set(reference(el), [el.scrollTop, el.scrollLeft]);
 }, { capture: true, passive: true });
 
-/** The route of `visit`: the element keyed by it that is not a navigation root, whose key is its top's. */
+/** The route of `visit`: the element keyed by it that is not a navigation root, whose key is its top's. A page with no
+ * navigation root is the route of the visit on top, the only one its runtime asks for, as a website's page is the
+ * route of its location. */
 function route(root, visit) {
   for (const el of root?.querySelectorAll("[navigationKey]") ?? []) {
     if (el.getAttribute("navigationKey") === String(visit) && !el.hasAttribute("navigationBack") && !el.hasAttribute("data-exiting")) return el;
   }
-  return null;
+  return root?.querySelector("[navigationBack]") ? null : root;
 }
 const scrolls = el => el && (el.scrollTop || el.scrollLeft || el.scrollHeight > el.clientHeight || el.scrollWidth > el.clientWidth);
 /** Every element in the route that scrolls or is scrolled. */
@@ -125,7 +127,11 @@ export function scroll(root, visit, fragment, log, activation) {
         const el = ref.deref();
         // Skip the page's own place where the JS target's runtime puts it back (document-scroll.js `Places`)
         if (el === document.scrollingElement && was.person?.places?.owns()) continue;
-        if (el?.isConnected && (el === document.scrollingElement || r.contains(el) || el.contains(r))) el.scrollTo({ top, left, behavior: "instant" });
+        if (el?.isConnected && (el === document.scrollingElement || r.contains(el) || el.contains(r))) {
+          if (Math.abs(el.scrollTop - top) > 0.5 || Math.abs(el.scrollLeft - left) > 0.5) {
+            el.scrollTo({ top, left, behavior: "instant" });
+          }
+        }
       }
       return true;
     };
@@ -157,7 +163,9 @@ export function scroll(root, visit, fragment, log, activation) {
   }
   if (fragment && id?.toLowerCase() !== "top") log(`fragment #${fragment}: no element in the route of visit ${visit} has that id; the route goes to its top`);
   if (!fragment) return arrive(r);
-  for (const el of inside(r)) el.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  for (const el of inside(r)) {
+    if (Math.abs(el.scrollTop) > 0.5 || Math.abs(el.scrollLeft) > 0.5) el.scrollTo({ top: 0, left: 0, behavior: "instant" });
+  }
   r.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
   keep(r);
 }
@@ -172,12 +180,23 @@ function arrive(r) {
   const atEnd = el => (el.$list ? el.$list.opensAtEnd : el.dataset?.scrollstart === "end");
   for (const el of inside(r)) {
     if (manual(el)) continue;
-    if (atEnd(el)) el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
-    else el.scrollTo({ top: el.$scrollTop ?? 0, left: el.$scrollLeft ?? 0, behavior: "instant" });
+    if (atEnd(el)) {
+      const target = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (Math.abs(el.scrollTop - target) > 0.5) el.scrollTo({ top: el.scrollHeight, behavior: "instant" });
+    } else {
+      const top = el.$scrollTop ?? 0, left = el.$scrollLeft ?? 0;
+      if (Math.abs(el.scrollTop - top) > 0.5 || Math.abs(el.scrollLeft - left) > 0.5) el.scrollTo({ top, left, behavior: "instant" });
+    }
   }
-  const page = r.matches("[data-scrolldocument=\"true\"], [data-exact-page-scroller]") ? r : r.querySelector("[data-scrolldocument=\"true\"], [data-exact-page-scroller]");
+  const shown = "[data-scrolldocument=\"true\"]:not([data-exact-offpage]), [data-exact-page-scroller]";
+  const page = r.matches(shown) ? r : r.querySelector(shown);
   if (!page) r.scrollIntoView({ block: "start", inline: "nearest", behavior: "instant" });
-  else if (!manual(page)) document.scrollingElement?.scrollTo({ top: page.$scrollTop ?? 0, left: page.$scrollLeft ?? 0, behavior: "instant" });
+  else if (!manual(page)) {
+    const doc = document.scrollingElement, top = page.$scrollTop ?? 0, left = page.$scrollLeft ?? 0;
+    if (doc && (Math.abs(doc.scrollTop - top) > 0.5 || Math.abs(doc.scrollLeft - left) > 0.5)) {
+      doc.scrollTo({ top, left, behavior: "instant" });
+    }
+  }
   keep(r);
 }
 

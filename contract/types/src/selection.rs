@@ -323,15 +323,18 @@ pub(super) fn declare(shapes: &mut Shapes) {
         ],
     );
     // DOM's `ClipboardEvent`, its data as plain text (`getData("text/plain")`)
-    // and its `clipboardData.files` as the `doc:` handles the host minted for
-    // them (LLP 1069.010 D1), image data with no file among them as a PNG:
+    // and its `clipboardData.files` as `Picked` records (`path` is the `doc:`
+    // handle, LLP 1069.010 D1), image data with no file among them as a PNG:
     // what a paste carries; empty on copy and cut, as the DOM's is until a
     // listener sets it — the action writes the clipboard with `copyText`.
     shapes.map.insert(
         "ClipboardEvent".into(),
         vec![
             ("text".into(), Ty::String),
-            ("files".into(), Ty::List(Box::new(Ty::String))),
+            (
+                "files".into(),
+                Ty::List(Box::new(Ty::Record("Picked".into()))),
+            ),
         ],
     );
     // The part of the reader's selection inside one `text` (the reader
@@ -426,8 +429,8 @@ pub(super) fn declare(shapes: &mut Shapes) {
         ],
     );
     // DOM's `DragEvent` at a `drop`, its
-    // `dataTransfer.files` as the `doc:` handles the host minted for them
-    // (LLP 1069.010 D1, as a picker's), then its plain text and its link
+    // `dataTransfer.files` as `Picked` records (`path` is the `doc:` handle,
+    // LLP 1094.001 D1, LLP 1069.010 D1), then its plain text and its link
     // (LLP 1094.001 D1), and its `dataTransfer.dropEffect` (LLP 1094.000
     // D16), then the modifiers and the point from the viewport (LLP 1094.000
     // D18), then `types` and `items` (LLP 1094.002 D1), in
@@ -439,7 +442,10 @@ pub(super) fn declare(shapes: &mut Shapes) {
         [
             ("offsetX".into(), Ty::Number),
             ("offsetY".into(), Ty::Number),
-            ("files".into(), Ty::List(Box::new(Ty::String))),
+            (
+                "files".into(),
+                Ty::List(Box::new(Ty::Record("Picked".into()))),
+            ),
             ("text".into(), Ty::String),
             ("url".into(), Ty::String),
             ("dropEffect".into(), Ty::String),
@@ -518,9 +524,9 @@ pub(super) fn declare(shapes: &mut Shapes) {
         ],
     );
     // One picked file, in the order `exact_runner::Picked` writes it: the
-    // `app:/tmp/picked/…` path, the original name, the MIME type and size
-    // of what is at the path, and for media the pixel size (orientation
-    // applied) and a video's duration in seconds, `none` when unread.
+    // `app:/tmp/picked/…` (or dropped/pasted `doc:`) path, the name, MIME type
+    // and byte size, and for media the pixel size (orientation applied) and a
+    // video's duration in seconds, `none` when unread (always `none` on a drop or paste).
     let maybe = || Ty::Option(Box::new(Ty::Number));
     shapes.map.insert(
         "Picked".into(),
@@ -593,4 +599,34 @@ impl EventRecordFields {
         }
         fields
     }
+}
+
+/// `focus()` (window), `focus(id)` or `focus(id, preventScroll=bool)` (element).
+pub(super) fn focus_args(
+    args: &[Expr],
+    scope: &Scope,
+    shapes: &Shapes,
+    span: Span,
+) -> Result<(), TypeError> {
+    let valid = match args {
+        [] => true,
+        [id] if !matches!(id, Expr::NamedArg(..)) => {
+            Ty::String.unify(&infer(id, scope, shapes)?).is_some()
+        }
+        [id, Expr::NamedArg(option, flag, _)]
+            if !matches!(id, Expr::NamedArg(..)) && option == "preventScroll" =>
+        {
+            Ty::String.unify(&infer(id, scope, shapes)?).is_some()
+                && Ty::Bool.unify(&infer(flag, scope, shapes)?).is_some()
+        }
+        _ => false,
+    };
+    if valid {
+        return Ok(());
+    }
+    err(
+        "type-focus",
+        "`focus()` brings the window forward; `focus(id)` or `focus(id, preventScroll=true)` focuses an element (`id` is a string and `preventScroll` is a boolean)",
+        span,
+    )
 }

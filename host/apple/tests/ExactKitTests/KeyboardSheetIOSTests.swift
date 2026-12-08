@@ -252,6 +252,44 @@ final class KeyboardSheetIOSTests: XCTestCase {
         XCTAssertEqual(scroller.keyboardDismissMode, UIScrollView.KeyboardDismissMode.none, "given back: UIKit's")
         XCTAssertFalse(dialog.pageScroller === scroller, "it no longer scrolls for the dialog")
     }
+
+    /// Swiping down a route sheet or a dialog sheet dismisses the keyboard when the swipe starts, rather than leaving
+    /// it over the page after the sheet has gone.
+    func testASheetSwipedDownTakesTheKeyboardWithIt() throws {
+        guard let scene = hostedWindowScene() else {
+            throw missing("scene", "a sheet and the system keyboard need the hosted app's window scene")
+        }
+        let session = try fixture(scene)
+        let p = session.presenter
+        p.press(try XCTUnwrap(named("open")).id)
+        until("the sheet is presented") { self.named("name")?.field?.window != nil && p.modalHost.coordinateView != nil }
+        let route = try XCTUnwrap(p.modalHost.owner?.presentationController)
+        try swipeTakesTheKeyboard(try XCTUnwrap(named("name")?.field)) { p.modalHost.presentationControllerWillDismiss(route) }
+        // The swipe finishes: UIKit dismisses the sheet, then tells its delegate.
+        route.presentingViewController.dismiss(animated: false)
+        p.modalHost.presentationControllerDidDismiss(route)
+        until("the sheet has gone") { p.modalHost.owner == nil && self.named("open-note")?.window != nil }
+
+        p.press(try XCTUnwrap(named("open-note")).id)
+        until("the dialog sheet is presented") { self.named("note")?.field?.window != nil && p.dialogHost.top != nil }
+        var presented: UIViewController = try XCTUnwrap(p.dialogHost.top)
+        while let parent = presented.parent { presented = parent }
+        let dialog = try XCTUnwrap(presented.presentationController), sheets = try XCTUnwrap(p.dialogHost as? DialogSheets)
+        try swipeTakesTheKeyboard(try XCTUnwrap(named("note")?.field)) { sheets.presentationControllerWillDismiss(dialog) }
+    }
+
+    /// `begin` makes the delegate call UIKit makes as the swipe starts: the field resigns at once, while the sheet is
+    /// still on screen.
+    private func swipeTakesTheKeyboard(_ field: UIView, file: StaticString = #filePath, line: UInt = #line, _ begin: () -> Void) {
+        let shown = expectation(forNotification: UIResponder.keyboardDidShowNotification, object: nil)
+        field.becomeFirstResponder()
+        wait(for: [shown], timeout: 10)
+        let hidden = expectation(forNotification: UIResponder.keyboardDidHideNotification, object: nil)
+        begin()
+        XCTAssertFalse(field.isFirstResponder, "the field let go of the keyboard as the swipe began", file: file, line: line)
+        wait(for: [hidden], timeout: 10)
+        until("the app reads no overlap", file: file, line: line) { (try? self.viewport()["keyboardHeight"] as? Double) == 0 }
+    }
 }
 /// A display link's target, which a run of the run loop calls each frame.
 private final class EachFrame: NSObject {

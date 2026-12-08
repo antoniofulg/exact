@@ -64,7 +64,7 @@ test('fileDrag probe accepts mixed image/png + text drop over an editable field 
     constructor() {
       this.items.add = (f) => {
         this.files.push(f);
-        this.items.push({ kind: 'file', type: f.type });
+        this.items.push({ kind: 'file', type: f.type, getAsFile: () => f });
         if (!this.types.includes('Files')) this.types.push('Files');
       };
     }
@@ -88,8 +88,9 @@ test('fileDrag probe accepts mixed image/png + text drop over an editable field 
       const name = f.split('/').pop();
       const mime = fileMimes[name] ?? '';
       if (mime === '__dir__') {
-        dt.files.push(new File([], name, { type: '' }));
-        dt.items.push({ kind: 'file', type: '', webkitGetAsEntry: () => ({ isDirectory: true }) });
+        const folder = new File([], name, { type: '' });
+        dt.files.push(folder);
+        dt.items.push({ kind: 'file', type: '', getAsFile: () => folder, webkitGetAsEntry: () => ({ isDirectory: true }) });
         if (!dt.types.includes('Files')) dt.types.push('Files');
       } else {
         dt.items.add(new File([], name, { type: mime }));

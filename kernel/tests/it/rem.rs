@@ -741,3 +741,266 @@ fn line_height_equal_pixel_math_replacements_and_infinite_viewport_censor() {
     kernel.apply(0, 9, &[]).unwrap();
     assert_eq!(lh(&kernel, 1), LineHeight::Length(20.0));
 }
+
+#[test]
+fn rem_and_calc_in_translate_and_press_translate_follow_root_font_size() {
+    use exact_kernel::Vec2;
+
+    let mut kernel = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 2,
+            patch: style(&[
+                (StyleId::Translate, "calc(1rem - 4px) 0px"),
+                (StyleId::TranslatePercent, "calc(1rem - 4px) 0px"),
+                (StyleId::TranslateZ, "calc(1rem - 4px) 0px"),
+            ]),
+        },
+        Op::CreateView {
+            id: 3,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 3,
+            patch: style(&[
+                (
+                    StyleId::Translate,
+                    "calc(50% + 1rem - 4px) -0.5rem calc(2rem - 6px)",
+                ),
+                (
+                    StyleId::TranslatePercent,
+                    "calc(50% + 1rem - 4px) -0.5rem calc(2rem - 6px)",
+                ),
+                (
+                    StyleId::TranslateZ,
+                    "calc(50% + 1rem - 4px) -0.5rem calc(2rem - 6px)",
+                ),
+                (
+                    StyleId::PressTranslate,
+                    "calc(1rem - 4px) calc(25% + 0.5rem)",
+                ),
+                (
+                    StyleId::PressTranslatePercent,
+                    "calc(1rem - 4px) calc(25% + 0.5rem)",
+                ),
+            ]),
+        },
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 3],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    kernel.apply(0, 1, &ops).unwrap();
+    kernel
+        .compute_layout(1, Offer::definite(400.0, 200.0))
+        .unwrap();
+
+    // At 16px root: 1rem - 4px = 12px, -0.5rem = -8px, 2rem - 6px = 26px.
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 { x: 12.0, y: 0.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.translate,
+        Vec2 { x: 12.0, y: -8.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.translate_percent,
+        Vec2 { x: 50.0, y: 0.0 }
+    );
+    assert_eq!(kernel.node(3).unwrap().style.translate_z, 26.0);
+    assert_eq!(
+        kernel.node(3).unwrap().style.press_translate,
+        Vec2 { x: 12.0, y: 8.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.press_translate_percent,
+        Vec2 { x: 0.0, y: 25.0 }
+    );
+
+    // Viewport resize does not disturb rem-only translates.
+    assert!(!kernel.set_viewport_basis(800.0, 600.0).unwrap());
+    assert!(kernel.restated_is_empty());
+
+    // Root font size change to 24px re-resolves translate, translate_z, and press_translate.
+    assert!(kernel.set_root_font_size(24.0).unwrap());
+    let receipt = kernel.apply(1, 2, &[]).unwrap();
+    assert!(receipt.touched.contains(&kernel.node(2).unwrap().key));
+    assert!(receipt.touched.contains(&kernel.node(3).unwrap().key));
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 { x: 20.0, y: 0.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.translate,
+        Vec2 { x: 20.0, y: -12.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.translate_percent,
+        Vec2 { x: 50.0, y: 0.0 }
+    );
+    assert_eq!(kernel.node(3).unwrap().style.translate_z, 42.0);
+    assert_eq!(
+        kernel.node(3).unwrap().style.press_translate,
+        Vec2 { x: 20.0, y: 12.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.press_translate_percent,
+        Vec2 { x: 0.0, y: 25.0 }
+    );
+
+    // Equal-pixel replacement from rem calc to plain px at 24px root stops following root.
+    kernel
+        .apply(
+            2,
+            3,
+            &[Op::SetStyle {
+                id: 2,
+                patch: style(&[(StyleId::Translate, "20px 0px")]),
+            }],
+        )
+        .unwrap();
+    kernel.set_root_font_size(32.0).unwrap();
+    kernel.apply(3, 4, &[]).unwrap();
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 { x: 20.0, y: 0.0 }
+    );
+    assert_eq!(
+        kernel.node(3).unwrap().style.translate,
+        Vec2 { x: 28.0, y: -16.0 }
+    );
+
+    // Equal-pixel replacement from plain px (20px) to calc(1rem - 12px) at 32px root resumes following root.
+    kernel
+        .apply(
+            4,
+            5,
+            &[Op::SetStyle {
+                id: 2,
+                patch: style(&[(StyleId::Translate, "calc(1rem - 12px) 0px")]),
+            }],
+        )
+        .unwrap();
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 { x: 20.0, y: 0.0 }
+    );
+    kernel.set_root_font_size(16.0).unwrap();
+    kernel.apply(5, 6, &[]).unwrap();
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 { x: 4.0, y: 0.0 }
+    );
+}
+
+#[test]
+fn overflowing_rem_translate_axis_clamps_without_freezing_sibling_axis() {
+    use exact_kernel::Vec2;
+
+    let mut kernel = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        Op::SetStyle {
+            id: 2,
+            patch: style(&[
+                (StyleId::Translate, "2e37rem 1rem 2e37rem"),
+                (StyleId::TranslatePercent, "2e37rem 1rem 2e37rem"),
+                (StyleId::TranslateZ, "2e37rem 1rem 2e37rem"),
+                (StyleId::PressTranslate, "-2e37rem 1rem"),
+                (StyleId::PressTranslatePercent, "-2e37rem 1rem"),
+            ]),
+        },
+        Op::SetChildren {
+            id: 1,
+            children: vec![2],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    kernel.apply(0, 1, &ops).unwrap();
+    kernel
+        .compute_layout(1, Offer::definite(400.0, 200.0))
+        .unwrap();
+
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 {
+            x: (2e37_f64 * 16.0) as f32,
+            y: 16.0,
+        }
+    );
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate_z,
+        (2e37_f64 * 16.0) as f32
+    );
+    assert_eq!(
+        kernel.node(2).unwrap().style.press_translate,
+        Vec2 {
+            x: (-2e37_f64 * 16.0) as f32,
+            y: 16.0,
+        }
+    );
+
+    // Growing root to 24px overflows 2e37rem past f32::MAX; x/z clamp independently
+    // while y still updates from 16px to 24px.
+    assert!(kernel.set_root_font_size(24.0).unwrap());
+    kernel.apply(1, 2, &[]).unwrap();
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 {
+            x: f32::MAX,
+            y: 24.0,
+        }
+    );
+    assert_eq!(kernel.node(2).unwrap().style.translate_z, f32::MAX);
+    assert_eq!(
+        kernel.node(2).unwrap().style.press_translate,
+        Vec2 {
+            x: -f32::MAX,
+            y: 24.0,
+        }
+    );
+
+    // Shrinking back to 16px restores the exact resolved values.
+    assert!(kernel.set_root_font_size(16.0).unwrap());
+    kernel.apply(2, 3, &[]).unwrap();
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate,
+        Vec2 {
+            x: (2e37_f64 * 16.0) as f32,
+            y: 16.0,
+        }
+    );
+    assert_eq!(
+        kernel.node(2).unwrap().style.translate_z,
+        (2e37_f64 * 16.0) as f32
+    );
+    assert_eq!(
+        kernel.node(2).unwrap().style.press_translate,
+        Vec2 {
+            x: (-2e37_f64 * 16.0) as f32,
+            y: 16.0,
+        }
+    );
+
+    // 1e38rem overflows even at CSS's initial 16px root and stays refused.
+    assert!(StyleProps::default()
+        .set_dynamic(StyleId::Translate, &StyleValue::Text("1e38rem 0px".into()))
+        .is_err());
+}

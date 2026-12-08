@@ -212,16 +212,18 @@ fn top_and_bottom_vocab_list_anchor_rows_and_native_host_gaps() {
             [
                 ("ios", "none"),
                 ("macos", "none"),
-                ("linux", "none"),
-                ("windows", "none"),
-                ("android", "none"),
+                ("android", "best-effort"),
+                ("linux", "best-effort"),
+                ("windows", "best-effort"),
             ],
             "{one}"
         );
         let text = stdout(&vocab(&[attr]));
         assert!(
             text.contains(anchor_row)
-                && text.contains("ios, macos, linux, windows, android: not drawn:")
+                && text.contains("ios, macos: not drawn:")
+                && text.contains("android: differs:")
+                && text.contains("linux, windows: differs:")
                 && text.contains("no gap is recorded for the other hosts"),
             "{text}"
         );
@@ -255,6 +257,23 @@ fn cbrt_and_atan2_answer_in_vocab_and_on_the_card() {
 }
 
 #[test]
+fn fold_accents_answers_in_vocab_and_on_the_card() {
+    let text = stdout(&vocab(&["foldAccents"]));
+    for needle in [
+        "foldAccents: standard function",
+        "signature: foldAccents(string) -> string",
+        "NFD",
+        "Hangul syllables",
+        "fold_accents",
+        "`foldAccents(\"CALÉ\".toLowerCase())` is `\"cale\"`",
+    ] {
+        assert!(text.contains(needle), "missing {needle}:\n{text}");
+    }
+    let card = stdout(&vocab(&[]));
+    assert!(card.contains("foldAccents(text) -> string"), "{card}");
+}
+
+#[test]
 fn transform_vocab_names_the_box_refusal_and_individual_properties() {
     let text = stdout(&vocab(&["transform"]));
     let json: Value = serde_json::from_str(&stdout(&vocab(&["--json", "transform"]))).unwrap();
@@ -263,21 +282,23 @@ fn transform_vocab_names_the_box_refusal_and_individual_properties() {
         .as_str()
         .unwrap()
         .contains("SVG elements"));
-    for host in ["ios", "macos", "android", "expo/exact#3322"] {
+    for host in ["macos, on a box: differs", "android", "expo/exact#3322"] {
         assert!(text.contains(host), "{host}: {text}");
     }
-    for host in ["linux", "windows"] {
+    for host in ["ios", "linux", "windows"] {
         assert!(!text.contains(host), "unexpected {host}: {text}");
     }
     assert!(
         json["attribute"]["rows"][0]["hosts"]
             .as_array()
             .is_some_and(|hosts| {
-                hosts
+                hosts.iter().any(|h| {
+                    h["host"] == "macos" && h["on"] == "box" && h["fidelity"] == "best-effort"
+                }) && hosts
                     .iter()
                     .any(|h| h["host"] == "android" && h["on"] == "box" && h["fidelity"] == "none")
             }),
-        "expected android box none entry in {json}"
+        "expected macos best-effort and android none box entries in {json}"
     );
     for note in [text.as_str(), json["attribute"]["note"].as_str().unwrap()] {
         for expected in [
@@ -310,5 +331,85 @@ fn backdrop_and_motion_vocab_state_their_working_forms_and_host_limits() {
     assert!(!motion.contains("children jump"), "{motion}");
     for needle in ["children ride", "centre only"] {
         assert!(motion.contains(needle), "missing {needle}:\n{motion}");
+    }
+}
+
+#[test]
+fn optional_bool_aria_props_advertise_option_bool_and_absence_in_vocab() {
+    let listing = stdout(&vocab(&["--all"]));
+    for attr in [
+        "aria-checked",
+        "aria-selected",
+        "aria-expanded",
+        "aria-disabled",
+        "aria-busy",
+        "aria-hidden",
+        "aria-modal",
+        "aria-required",
+        "aria-atomic",
+    ] {
+        let doc: Value = serde_json::from_str(&stdout(&vocab(&["--json", attr]))).unwrap();
+        assert_eq!(
+            doc["attribute"]["type"], "bool | option<bool>",
+            "{attr}: {doc}"
+        );
+        let accepts = doc["attribute"]["accepts"].as_str().unwrap_or_default();
+        assert!(
+            accepts.contains("option<bool>") && accepts.contains("`none` leaves the attribute out"),
+            "{attr}: {accepts}"
+        );
+        let text = stdout(&vocab(&[attr]));
+        assert!(
+            text.contains("bool | option<bool>")
+                && text.contains("`none` leaves the attribute out"),
+            "{attr}: {text}"
+        );
+        assert!(
+            listing.contains(&format!("  {attr:<28} bool | option<bool>")),
+            "{attr} missing from listing"
+        );
+    }
+    for (attr, word, omits_empty) in [
+        ("aria-pressed", "\"mixed\"", true),
+        ("aria-invalid", "\"spelling\"", false),
+        ("aria-haspopup", "\"menu\"", true),
+        ("aria-current", "\"page\"", true),
+    ] {
+        let doc: Value = serde_json::from_str(&stdout(&vocab(&["--json", attr]))).unwrap();
+        assert_eq!(
+            doc["attribute"]["type"], "str | bool | option<bool>",
+            "{attr}: {doc}"
+        );
+        let accepts = doc["attribute"]["accepts"].as_str().unwrap_or_default();
+        assert!(
+            accepts.contains("option<bool>")
+                && accepts.contains(word)
+                && accepts.contains("leaves the attribute out"),
+            "{attr}: {accepts}"
+        );
+        assert_eq!(
+            accepts.contains("`none` or `\"\"`"),
+            omits_empty,
+            "{attr}: {accepts}"
+        );
+        let text = stdout(&vocab(&[attr]));
+        assert!(
+            text.contains("str | bool | option<bool>") && text.contains("leaves the attribute out"),
+            "{attr}: {text}"
+        );
+        assert!(
+            listing.contains(&format!("  {attr:<28} str | bool | option<bool>")),
+            "{attr} missing from listing"
+        );
+    }
+    for (attr, want_type) in [
+        ("aria-sort", "str"),
+        ("aria-live", "str"),
+        ("aria-label", "str"),
+        ("disabled", "bool"),
+    ] {
+        let doc: Value = serde_json::from_str(&stdout(&vocab(&["--json", attr]))).unwrap();
+        assert_eq!(doc["attribute"]["type"], want_type, "{attr}: {doc}");
+        assert!(doc["attribute"].get("accepts").is_none(), "{attr}: {doc}");
     }
 }

@@ -4,8 +4,9 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { resolve } from 'node:path';
-import { authoredWorkspace, claimTargetCrates, declaredWorkspace, linkedCrate, physicalPath, targetRustflags, writtenPath } from './cargo-check.mjs';
+import { authoredWorkspace, cargoDiagnosticsCommand, claimTargetCrates, declaredWorkspace, linkedCrate, physicalPath, targetRustflags, writtenPath } from './cargo-check.mjs';
 import { rustRemapFlags, wasmRemapFlags } from './app.mjs';
+import { pinned } from './test-workspace.mjs';
 
 // Cargo refuses to merge an array given with --config into a configured string ("expected string, but found array"),
 // so a target's added flags follow the form the app's configuration gives that target.
@@ -214,4 +215,26 @@ test('a linked source root is remapped by its physical path and as written', () 
     writeFileSync(resolve(cwd, '.cargo/config.toml'), '[target.wasm32-unknown-unknown]\nrustflags = ["--cfg", "a"]\n');
     assert.deepEqual(targetRustflags('wasm32-unknown-unknown', flags, { cwd, env }), ['--config', `target.wasm32-unknown-unknown.rustflags=${JSON.stringify(flags)}`]);
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('the Cargo diagnostic relay preserves exit status, stdout and the build environment', () => {
+  mkdirSync(resolve(import.meta.dir, '../target'), {recursive:true});
+  const dir = pinned(realpathSync(mkdtempSync(resolve(import.meta.dir, '../target/cargo-relay-'))));
+  const env = { ...process.env, RUSTUP_AUTO_INSTALL: '0' };
+  delete env.RUSTUP_TOOLCHAIN;
+  try {
+    writeFileSync(resolve(dir, '.env'), 'RUSTUP_TOOLCHAIN=exact-relay-must-not-load\n');
+    const options = { cwd: dir, env, stdio: ['ignore', 'pipe', 'inherit'], encoding: 'utf8' };
+    const args = ['--version'];
+    assert.deepEqual(cargoDiagnosticsCommand('rustc', args, options), ['rustc', args, options]);
+    const piped = { ...options, stdio: ['ignore', 'pipe', 'pipe'] };
+    assert.deepEqual(cargoDiagnosticsCommand('cargo', args, piped), ['cargo', args, piped]);
+    const run = args => spawnSync(...cargoDiagnosticsCommand('cargo', args, options));
+    const version = run(args);
+    assert.equal(version.status, 0);
+    assert.match(version.stdout, /^cargo \d+\./);
+    const refused = run(['--exact-invalid-option']);
+    assert.equal(refused.status, 1);
+    assert.equal(refused.stdout, '');
+  } finally { rmSync(dir, {recursive:true, force:true}); }
 });

@@ -156,7 +156,7 @@ impl Node {
                 attrs: Vec<Attr>,
                 span: Span,
                 instance: u32,
-                place: Option<u32>,
+                place: Option<(u32, Option<u32>)>,
                 panel: Option<u32>,
             },
             Use {

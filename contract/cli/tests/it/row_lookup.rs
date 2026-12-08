@@ -224,3 +224,36 @@ fn a_row_that_walks_its_own_list_is_named() {
     ))
     .is_empty());
 }
+
+/// A walk through `fn`s is followed four calls deep whichever row asks
+/// first, by the parameter it walks, and named at every site that makes it.
+#[test]
+fn a_walk_through_fns_is_named_at_each_site_within_four_calls() {
+    let own = |rows: &[&str]| -> Vec<u32> {
+        let rows: String = rows
+            .iter()
+            .map(|r| format!("        text `${{{r}}}`\n"))
+            .collect();
+        let src = format!("shape Token\n  id: string\nfn w1(ts: Token[]): number = ts.map(t => t.id).length\nfn w2(ts: Token[]): number = w1(ts)\nfn w3(ts: Token[]): number = w2(ts)\nfn w4(ts: Token[]): number = w3(ts)\nfn w5(ts: Token[]): number = w4(ts)\nfn first(xs: Token[], ys: Token[]): number = w1(xs) + ys.length\ncomponent App\n  state tokens = [Token(id=\"a\")]\n  state others = [Token(id=\"b\")]\n  view\n    column\n      for t in tokens key=t.id\n{rows}");
+        let (result, warnings) = contract::compile_warned(&src);
+        assert!(result.is_ok(), "a warning never fails a build: {src}");
+        warnings
+            .iter()
+            .filter(|w| w.id == "lower-row-own-list")
+            .map(|w| w.span.line)
+            .collect()
+    };
+    // `w4`'s walk is four calls from the row and `w5`'s is five, in either order.
+    assert_eq!(own(&["w4(tokens)", "w5(tokens)"]), [15]);
+    assert_eq!(own(&["w5(tokens)", "w4(tokens)"]), [16]);
+    // `first` walks its first parameter, not its second.
+    assert_eq!(
+        own(&["first(tokens, others)", "first(others, tokens)"]),
+        [15]
+    );
+    // Each site that makes the walk is named.
+    assert_eq!(
+        own(&["w2(tokens)", "w2(tokens)", "w3(tokens)"]),
+        [15, 16, 17]
+    );
+}

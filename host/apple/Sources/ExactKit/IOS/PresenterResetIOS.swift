@@ -79,14 +79,18 @@ extension Presenter {
             geometryApplied.removeAll(); placedAnew.removeAll(); gridMoved.removeAll(); awaitingFrame.removeAll()
             announcedModal = nil; modalViews.removeAllObjects()
             fieldsWaiting.removeAll(); regionsUntold.removeAll(); regionMeasures = PositionArea.MeasureCache()
-            hoveredInline = nil; hovered = nil; editing = nil; inputStarted = nil
+            hoverTransition &+= 1; inlineHoverTransition &+= 1
+            clearHoverTracking()
+            hoveredInline = nil; hovered = nil; hoveredNodes = []; hoveredSvg = []; hoveredSvgOwner = nil; hoverTrack = HoverTrack(); editing = nil; inputStarted = nil
             cancelPendingFocus(); focusAsked = nil; autofocusedThisTurn = nil; pressHandoff = nil
             defaultPrevented = false; propagationStopped = false; pressHeld = ""; pressPoint = nil; pressInput = nil
             scrollPump.reset(); textIndex.reset(); textClips = nil
-            textViews.removeAll(); owedText.removeAll(); movingText.removeAll(); presentedText.removeAll(); changedText.removeAll()
+            textViews.removeAll(); owedText.removeAll(); textNamespace = nil; movingText.removeAll(); presentedText.removeAll(); changedText.removeAll()
             drags.reset(); nativeGeometry.reset()
             videoVisibility?.reset()
             fixedGradients.removeAllObjects()
+            intersectNodes.removeAllObjects()
+            ScrollMembership.epoch &+= 1
             pageGeometryOwed = false; projectionSyncOwed = false
             for (_, _, dropped) in waiting { dropped() }
             waiting.removeAll()
@@ -162,10 +166,12 @@ extension Presenter {
             waiting = []
             for (id, f, dropped) in q { if id.map({ textHost($0) != nil }) ?? true { f() } else { dropped() } }
         }
+        reconcileTextNamespace()
         if spatial || !owedText.isEmpty { scrollPump.batchApplied(moved: spatial) }
         #if os(iOS)
         if spatial { textSelection.batchEnded() }
         #endif
+        if spatial { scheduleHoverReconcile() }
         return true
     }
 

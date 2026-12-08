@@ -113,9 +113,9 @@ component MoreTabs
                   if e.name == "editor"
                     column testId="editor-wrap"
                       textarea id="editor" testId="editor" blur=blurEditor change=changeEditor aria-label="Note" width="100%" min-height=96
-                    dialog id="editor-dialog" testId="editor-dialog"
+                    dialog id=`editor-dialog-${e.id}` testId="editor-dialog"
                       text "Note"
-                      button commandfor="editor-dialog" command="close"
+                      button commandfor=`editor-dialog-${e.id}` command="close"
                         text "Close"
                   if e.name == "barless"
                     text e.name testId=`text-${e.name}`

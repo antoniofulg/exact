@@ -55,19 +55,40 @@ final class StatusItemHost: NSObject {
     /// Whether any session's status item is placed.
     static var anyPlaced: Bool { hosts.contains { $0.host?.placed == true } }
 
+    /// Whether `node` is shown by the page (not `display: none` and no hidden ancestor,
+    /// ignoring the host's own hiding of a placed status button).
+    private func pageVisible(_ node: NodeView) -> Bool {
+        var at: NSView? = node
+        while let view = at {
+            if let n = view as? NodeView, n.style["display"]?.string == "none" { return false }
+            if view.isHidden, !(view === node && places(node)) { return false }
+            at = view.superview
+        }
+        return node.window != nil
+    }
+
+    /// Whether `node` is placed as a status item and still shown by the page.
+    func visible(_ node: NodeView) -> Bool { places(node) && pageVisible(node) }
+    /// The placed status bar button for `node`, while the page shows it.
+    func button(for node: NodeView) -> NSStatusBarButton? { visible(node) ? items[node.id]?.button : nil }
+    /// Where a painted popover opened from a placed status button anchors in `view`.
+    func anchor(of node: NodeView, in view: NSView) -> NSRect? {
+        guard let button = button(for: node) else { return nil }
+        if let statusWindow = button.window, statusWindow.frame.height > 0, let targetWindow = view.window {
+            let screen = statusWindow.convertToScreen(button.convert(button.bounds, to: nil))
+            return view.convert(targetWindow.convertFromScreen(screen), from: nil)
+        }
+        let bounds = view.convert(presenter.viewport.bounds, from: presenter.viewport)
+        return NSRect(x: bounds.maxX, y: bounds.minY, width: 0, height: 0)
+    }
+
     /// The status buttons the page shows now: an authored `display: none`
     /// or a hidden ancestor removes the item; the host's own hiding of a
     /// placed button does not.
     private func buttons() -> [NodeView] {
         presenter.chrome.ids("menuPlacement").sorted().compactMap { presenter.views[$0] }.filter { node in
-            guard node.isButton, node.props["menuPlacement"]?.split(whereSeparator: \.isWhitespace).contains("status") == true else { return false }
-            var at: NSView? = node
-            while let view = at {
-                if let n = view as? NodeView, n.style["display"]?.string == "none" { return false }
-                if view.isHidden, !(view === node && places(node)) { return false }
-                at = view.superview
-            }
-            return node.window != nil
+            node.isButton && node.props["menuPlacement"]?.split(whereSeparator: \.isWhitespace).contains("status") == true
+                && pageVisible(node)
         }
     }
 
@@ -184,8 +205,8 @@ final class StatusItemHost: NSObject {
             presenter.press(node.id, fromNativeMenu: true, outsideModal: true)
             return ["tapped": Int(node.id), "pressed": Int(node.id), "delivery": "host-activation", "native": "NSStatusItem"]
         }
-        presenter.menus.fill(menu)
-        agentMenu = menu
+        presenter.menus.fill(menu, activated: true)
+        agentMenu = menu.items.isEmpty ? nil : menu
         let rows = menu.items.map { $0.isSeparatorItem ? "—" : $0.title }
         return ["tapped": Int(node.id), "delivery": "host-activation", "native": "NSStatusItem", "menu": rows]
     }

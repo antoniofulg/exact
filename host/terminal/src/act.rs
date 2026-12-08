@@ -15,10 +15,38 @@ use std::sync::Arc;
 
 impl<D: DataSource> Host<D> {
     /// The loop marks the person's acts: the session keeps one budget of geometry corrections,
-    /// which only an identified independent input renews. The interactive boot calls it before
-    /// its first layout.
+    /// which only an identified independent input renews, and admits development alerts (LLP 1123
+    /// D6). The interactive boot calls it before its first layout.
     pub fn mark_inputs(&mut self) {
         self.runner.mark_inputs(true);
+        self.runner.admit_live(None);
+    }
+
+    /// Whether an act or terminal resize is about to renew a spent budget: defer geometry delivery
+    /// until `ActEnd` lands so no premature `geometry-feedback` alert fires before renewal.
+    pub(crate) fn renewal_due(&self) -> bool {
+        let held = (self.ending.as_ref()).is_some_and(|e| !e.load(Ordering::Relaxed));
+        (self.act || held) && self.runner.geometry_spent()
+    }
+
+    /// Deliver the geometry facts the last layout changed: whether a commit answered them.
+    pub(crate) fn refreshed_geometry(&mut self) -> bool {
+        if self.renewal_due() {
+            return false;
+        }
+        let delivered = match self.runner.refresh_geometry() {
+            Ok(receipt) => receipt.is_some(),
+            Err(error) => {
+                crate::term::diagnostic(format_args!(
+                    "terminal geometry: the commit that answered the geometry facts again failed, so they keep their last answers: {error:?}"
+                ));
+                false
+            }
+        };
+        for line in self.runner.take_alerts() {
+            crate::term::diagnostic(format_args!("{line}"));
+        }
+        delivered
     }
 
     /// Run `f`, the host's handling of one input the person made, as their act, then end it.
@@ -35,6 +63,10 @@ impl<D: DataSource> Host<D> {
     /// The terminal changed size, which only the person does: the change renews the budget
     /// once its layout has settled, and lends what it starts no lineage (LLP 1123 D6).
     pub fn resized(&mut self, cols: usize, rows: usize) {
+        if (cols, rows) == (self.cols, self.rows) {
+            return;
+        }
+        self.ending = Some(Arc::new(AtomicBool::new(false)));
         self.resize(cols, rows);
         self.end_act();
     }
@@ -68,6 +100,9 @@ impl<D: DataSource> Host<D> {
         // refusal among it included: apply each batch and advance to the same cutoff again,
         // admitting no presentation wait before the end
         loop {
+            if let Some(error) = &advanced.error {
+                crate::term::diagnostic(format_args!("terminal act: {error:?}"));
+            }
             if !advanced.receipts.is_empty() {
                 self.after_commit();
             }

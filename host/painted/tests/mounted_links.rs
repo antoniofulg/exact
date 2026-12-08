@@ -38,6 +38,7 @@ fn delivery(platform: &str) {
             explicit: false,
             entry: None,
             selected_assets: None,
+            selected_names: Vec::new(),
             selected_dir: None,
             module: Ok(None),
             updates: None,

@@ -965,10 +965,17 @@ fn check(
         paths
             .into_iter()
             .filter_map(|path| {
-                let checked = shares.resolve(&path).and_then(|real| Checked::of(&real));
-                if checked.is_none() {
+                let Some(real) = shares.resolve(&path) else {
                     journal(format!(
                         "drop: {} was left out: the sandbox does not share it with the host",
+                        path.display()
+                    ));
+                    return None;
+                };
+                let checked = Checked::of(&real);
+                if checked.is_none() {
+                    journal(format!(
+                        "drop: {} was left out: could not be opened or its size could not be read",
                         path.display()
                     ));
                 }

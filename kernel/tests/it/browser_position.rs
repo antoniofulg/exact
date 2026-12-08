@@ -110,6 +110,20 @@
 //! explicit root widths, item minima, overflow and both box-sizing modes,
 //! with block, grid, column and explicit-height controls.
 //!
+//! `Chrome 159 absolute ratio keyword` was measured on 2026-12-08 with
+//! Chromium 159.0.8154.6 in a root 400px by 600px. It covers absolute ratio
+//! boxes with a content keyword height, and with a keyword width or minimum
+//! or maximum width between block insets, with a definite width and a box
+//! without a ratio as controls, and with a content keyword minimum or maximum
+//! height around content or a definite height, beside a width limit or an
+//! opposite height limit. `Chrome 159 ratio padding floor` uses that version
+//! and date for a `border-box` minimum or maximum width below the padding,
+//! absolute and in flow. `Chrome 159 absolute ratio block insets` uses them
+//! for ratio boxes between block insets alone, with content past the ratio's
+//! height, a width limit, and a scroll container and a minimum height as
+//! controls. `Chrome 159 crossed insets` uses them for insets that cross, or
+//! one inset past the block's edge, with negative margins in either axis.
+//!
 //! A fixture line is `name`, the root's declarations, the nodes (`id>parent>
 //! declarations>text`, joined by ` & `) and Chrome's frames (`id=x,y,w,h`),
 //! separated by tabs.

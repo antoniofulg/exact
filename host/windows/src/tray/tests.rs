@@ -162,7 +162,11 @@ fn a_callback_names_its_event_its_icon_and_where_it_was_asked() {
 fn a_selection_presses_else_opens_the_menu_and_the_context_menu_never_presses() {
     let click = Event::Select { keyboard: false };
     let key = Event::Select { keyboard: true };
-    assert_eq!(does(click, true, true, false), Does::Press);
+    assert_eq!(
+        does(click, true, true, false),
+        Does::Press { keyboard: false }
+    );
+    assert_eq!(does(key, true, true, false), Does::Press { keyboard: true });
     assert_eq!(
         does(click, false, true, false),
         Does::Menu { keyboard: false }

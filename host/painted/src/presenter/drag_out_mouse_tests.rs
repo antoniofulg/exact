@@ -140,6 +140,25 @@ fn texts(lifts: &Lifts) -> Vec<String> {
 }
 
 #[test]
+fn a_reader_hit_uses_the_incoming_tool_for_mouse_lift_claims() {
+    let (mut p, _) = boot();
+    let id = view(&p, "card");
+    let (x, y, _, _) = p.box_of(id).unwrap().rect;
+    for (ambient, incoming, claims) in [
+        (PointerKind::Mouse, PointerKind::Touch, PanSet::NONE),
+        (PointerKind::Touch, PointerKind::Mouse, PanSet::ALL),
+    ] {
+        p.set_pointer_kind(ambient);
+        let hit = p.reader_under_and_module(x + 10., y + 10., 1., incoming);
+        assert_eq!(
+            hit[0] & i32::from(PanSet::ALL.bits()),
+            i32::from(claims.bits())
+        );
+        assert_eq!(p.pointer_kind(), ambient);
+    }
+}
+
+#[test]
 fn a_mouse_drag_past_the_slop_lifts_what_the_node_carries() {
     let (mut p, lifts) = boot();
     let frame = p.display_frame().unwrap();

@@ -721,9 +721,7 @@ fn coalesced_retirements_let_go_what_retiring_each_in_order_does() {
                         source: source.clone(),
                         args: args.clone(),
                         snapshot: Vec::new(),
-                        clock: 0.0,
-                        epoch: 0.0,
-                        call: None,
+                        facts: Default::default(),
                         guard: TurnGuard(Arc::new(TurnRecord::default())),
                         reply,
                     };
@@ -827,6 +825,59 @@ fn a_rust_socket_in_a_worker_is_refused_by_name() {
             )
         )
     );
+}
+
+/// Keepalive on a worker's own work or its socket: the rule refuses it before the worker would
+/// run or refuse it, as every host does.
+struct KeptAlive(Request);
+
+impl DataSource for KeptAlive {
+    fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+        Ok(Value::Number(0.0))
+    }
+
+    fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+        Ok(Answer::Later(self.0.clone()))
+    }
+}
+
+#[test]
+fn keepalive_on_a_worker_s_work_or_socket_reaches_parse_refused_on_its_own_lane() {
+    let work = || Request::continuation::<TestWork>(1);
+    for (asked, why) in [
+        (
+            work().independent(4096).keepalive(),
+            "keepalive: only HTTP takes keepalive",
+        ),
+        (
+            work().timeout(5_000).keepalive(),
+            "only HTTP takes a timeout",
+        ),
+        (
+            Request::socket("wss://stream.example/ws").keepalive(),
+            "keepalive: a stream cannot use keepalive",
+        ),
+    ] {
+        let ordered = asked.is_ordered();
+        let mut placed = Placed::new(KeptAlive(asked), Placement::Worker);
+        placed.activate().unwrap();
+        let mut store = Store::new("", []);
+        let token = match placed.answer(&mut store, "kept", &[]).unwrap() {
+            Answer::Later(request) => request.continuation.unwrap(),
+            _ => panic!("a worker answer"),
+        };
+        let outcome = send(placed.dispatch(token, &store))
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        let Answer::Later(crossed) =
+            crate::envelope::apply(outcome, &mut store, &mut Vec::new()).unwrap()
+        else {
+            panic!("a request for the host to refuse");
+        };
+        let refusal = crossed.timeout_refusal().or(crossed.keepalive_refusal());
+        assert_eq!(refusal, Some(why));
+        assert_eq!(crossed.is_ordered(), ordered, "{why}");
+    }
 }
 
 #[test]

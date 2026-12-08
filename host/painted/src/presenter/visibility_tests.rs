@@ -326,6 +326,7 @@ fn common_ancestor_clicks(attached: bool) {
             for (down, up, release, press) in [
                 ("fieldDisplay = \"none\"", "", (20., 20.), "parent"),
                 ("fieldVisibility = \"hidden\"", "", (20., 20.), "parent"),
+                ("fieldPointer = \"none\"", "", (20., 20.), "parent"),
                 ("parentDisplay = \"none\"", "", (20., 20.), "root"),
                 ("parentVisibility = \"hidden\"", "", (20., 20.), "root"),
                 ("fieldShown = false", "", (20., 20.), ""),
@@ -341,6 +342,7 @@ fn common_ancestor_clicks(attached: bool) {
                     r#"component App
   state fieldDisplay = "block"
   state fieldVisibility = "inherit"
+  state fieldPointer = "auto"
   state parentDisplay = "block"
   state parentVisibility = "visible"
   state fieldShown = true
@@ -357,7 +359,7 @@ fn common_ancestor_clicks(attached: bool) {
       if parentShown
         box width=220 height=100 display=parentDisplay visibility=parentVisibility press=pressed("parent")
           if fieldShown
-            input testId="field" width=100 height=60 display=fieldDisplay visibility=fieldVisibility pointerdown=down pointerup=up press=pressed("field") {feedback}
+            input testId="field" width=100 height=60 display=fieldDisplay visibility=fieldVisibility pointer-events=fieldPointer pointerdown=down pointerup=up press=pressed("field") {feedback}
           input testId="sibling" width=100 height=60 position="absolute" left=120 top=0 press=pressed("sibling")
       text seen testId="seen"
 "#,

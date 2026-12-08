@@ -26,13 +26,16 @@ const TYPES: &[&str] = &[
     "text", "email", "password", "search", "tel", "url", "number",
 ];
 
-fn typed(value: &Expr) -> bool {
-    match value {
-        Expr::Str(t, _) => TYPES.iter().any(|k| t.eq_ignore_ascii_case(k)),
-        Expr::Ternary(_, a, b, _) => typed(a) && typed(b),
-        Expr::Let { body, .. } => typed(body),
-        _ => false,
-    }
+/// Whether `kind` is one of HTML's single-line text-field input types.
+pub(crate) fn is_text_type(kind: &str) -> bool {
+    TYPES.iter().any(|k| kind.eq_ignore_ascii_case(k))
+}
+
+/// Whether an `input`'s merged attributes resolve to a native text-field type
+/// (absent `type`, a text-field literal, or a choice whose reachable arms are
+/// all text-field literals).
+pub(crate) fn is_text_input<'a>(attrs: impl IntoIterator<Item = &'a Attr>) -> bool {
+    crate::controls::resolve_input_type(attrs) == crate::controls::ResolvedInputType::TextField
 }
 
 fn field(tag: &str, attrs: &[Attr]) -> bool {
@@ -41,7 +44,7 @@ fn field(tag: &str, attrs: &[Attr]) -> bool {
         "textarea" => {
             last("markup").is_none_or(|a| matches!(&a.value, Expr::Str(m, _) if m == "none"))
         }
-        "input" => last("type").is_none_or(|a| typed(&a.value)),
+        "input" => is_text_input(attrs),
         _ => false,
     }
 }
@@ -135,24 +138,6 @@ pub(crate) fn disables(id: StyleId) -> bool {
             | BorderRadiusBottomRight
             | BorderRadiusBottomLeft
     )
-}
-
-/// `appearance: textfield` (LLP 1116.007 D4) is CSS UI 4's compat keyword on
-/// a text field: the platform's field without a number field's stepper. On
-/// any other element it would be a quiet `none` to the hosts that read
-/// `auto` as the platform's control (a checkbox, a select, a date), so it is
-/// refused there with the word that does what its author meant.
-pub(crate) fn textfield_elsewhere(attrs: &[Attr]) -> Option<&Attr> {
-    attrs
-        .iter()
-        .rev()
-        .find(|a| a.name == "appearance")
-        .filter(|a| {
-            matches!(&a.value, Expr::Str(v, _) if v == "textfield")
-                || matches!(&a.value, Expr::Ternary(_, x, y, _)
-                if matches!(&**x, Expr::Str(v, _) if v == "textfield")
-                    || matches!(&**y, Expr::Str(v, _) if v == "textfield"))
-        })
 }
 
 impl Lowerer<'_> {

@@ -59,6 +59,51 @@ pub struct OwnerUpdate {
     /// reports them (D2, D7): the bounds a keyboard's occupancy and an at-most block's cap are
     /// measured on.
     pub bounds: Option<(f32, f32)>,
+    /// UIKit's `UITrackingLayoutGuide` near/away edge state for this owner's keyboard (D6, D7).
+    pub keyboard_tracking: Option<KeyboardTracking>,
+    /// Native insets and guides of scrollers inside this owner, each in its scroller's native
+    /// coordinates (D6, D14).
+    pub scroll_facts: Vec<(ViewId, ScrollGeometry)>,
+    /// Side safe-area depth consumed by native list layouts inside this owner (D9, D14, D15).
+    pub consumed_bands: Vec<(ViewId, [f32; 4])>,
+}
+
+/// UIKit's `UITrackingLayoutGuide` near/away edge state for a keyboard (LLP 1123 D6, D7).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KeyboardTracking {
+    /// Whether the keyboard is near each edge, top right bottom left.
+    pub near: [bool; 4],
+    /// Whether the keyboard is away from each edge, top right bottom left.
+    pub away: [bool; 4],
+}
+
+/// Native insets and guides of a scroller, in its native coordinates (LLP 1123 D6, D14).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ScrollGeometry {
+    /// `UIScrollView.adjustedContentInset` (or equivalent), top right bottom left.
+    pub adjusted_content_inset: [f32; 4],
+    /// `UIScrollView.frameLayoutGuide.layoutFrame`, x y width height.
+    pub frame_layout_guide: [f32; 4],
+    /// `UIScrollView.contentLayoutGuide.layoutFrame`, x y width height.
+    pub content_layout_guide: [f32; 4],
+}
+
+impl ScrollGeometry {
+    pub(super) fn refusal(&self) -> Option<&'static str> {
+        let finite = self
+            .adjusted_content_inset
+            .iter()
+            .chain(&self.frame_layout_guide)
+            .chain(&self.content_layout_guide)
+            .all(|v| v.is_finite());
+        let sizes_ok = self.frame_layout_guide[2] >= 0.0
+            && self.frame_layout_guide[3] >= 0.0
+            && self.content_layout_guide[2] >= 0.0
+            && self.content_layout_guide[3] >= 0.0;
+        (!finite || !sizes_ok).then_some(
+            "a scroller's geometry fact holds a nonfinite number or a negative guide size",
+        )
+    }
 }
 
 /// What an owner's host reports of its chrome (D6's `chrome`, D4, D15), which no layout reads:
@@ -192,9 +237,30 @@ impl Kernel {
         owed |= self.set_owner_bar_regions(view, update.bar_regions)?;
         self.set_owner_chrome(view, update.chrome)?;
         let slot = self.arena.slot_of(view);
+        if let Some(s) = slot {
+            self.set_owner_tracking_and_scrollers(
+                s,
+                update.keyboard_tracking,
+                update.scroll_facts,
+                update.consumed_bands,
+            );
+        }
         let moved = slot.is_some_and(|s| {
             let obs = &self.arena.observations;
-            obs.margins.get(&s).is_some_and(|m| m.corners.is_some())
+            let has_occlusion = |rs: Option<&[ReservedRegion]>| {
+                rs.is_some_and(|list| {
+                    list.iter()
+                        .any(|r| r.active && r.kind == RegionKind::Occlusion)
+                })
+            };
+            let corner_active = obs
+                .margins
+                .get(&s)
+                .and_then(|m| m.corners)
+                .is_some_and(|c| c.radii.iter().any(|&r| r > 0.0))
+                || has_occlusion(obs.regions.get(&s).map(|r| &**r))
+                || has_occlusion(update.regions.as_deref());
+            corner_active
                 && (obs.window_maps.get(&s) != update.window_map.as_ref()
                     || obs.regions.get(&s).map(|r| &**r) != update.regions.as_deref())
         });
@@ -263,6 +329,12 @@ impl Kernel {
         if let Some(why) = super::regions::refusal(update.regions.as_deref()) {
             return Err(LayoutError::NativeTarget(why).into());
         }
+        if let Some(why) = check_scroll_facts(&update.scroll_facts) {
+            return Err(LayoutError::NativeTarget(why).into());
+        }
+        if let Some(why) = check_consumed_bands(&update.consumed_bands) {
+            return Err(LayoutError::NativeTarget(why).into());
+        }
         super::bar::check_regions(&update.bar_regions)
     }
 }
@@ -284,16 +356,99 @@ impl Kernel {
         Ok(())
     }
 
-    /// The chrome of the owner holding the box `view` (D6's `chrome`), as its host last
-    /// reported it; `None` outside every owner, which the session reports none of, and where the
-    /// owner's host reported none.
+    /// The chrome of the owner holding the box `view` (D6's `chrome`), or the session's where the
+    /// box lies outside every owner and the session host reported chrome (e.g. a single-column
+    /// macOS window).
     pub fn owner_chrome(&self, view: ViewId) -> Option<OwnerChrome> {
         let slot = self.arena.slot_of(view)?;
         match super::area::holder(&self.arena, slot) {
             super::area::Holder::Owner(owner) => {
                 self.arena.observations.chrome.get(&owner).copied()
             }
+            super::area::Holder::Session => self.arena.observations.session_chrome,
+            super::area::Holder::TopLayer(_) => None,
+        }
+    }
+
+    /// The keyboard tracking state (`near`/`away` edges) of the owner holding `view`, or the
+    /// session's outside every owner (D6, D7).
+    pub fn keyboard_tracking(&self, view: ViewId) -> Option<KeyboardTracking> {
+        let slot = self.arena.slot_of(view)?;
+        match super::area::holder(&self.arena, slot) {
+            super::area::Holder::Owner(owner) => self
+                .arena
+                .observations
+                .keyboard_tracking
+                .get(&owner)
+                .copied(),
+            super::area::Holder::Session => self.arena.observations.session_keyboard_tracking,
+            super::area::Holder::TopLayer(_) => None,
+        }
+    }
+
+    /// Native insets and guides last reported for scroller `view` (D6, D14).
+    pub fn scroll_geometry(&self, view: ViewId) -> Option<ScrollGeometry> {
+        let slot = self.arena.slot_of(view)?;
+        match super::area::holder(&self.arena, slot) {
+            super::area::Holder::Owner(owner) => self
+                .arena
+                .observations
+                .owner_scroll_facts
+                .get(&owner)
+                .and_then(|m| m.get(&view))
+                .copied(),
+            super::area::Holder::Session => self
+                .arena
+                .observations
+                .session_scroll_facts
+                .get(&view)
+                .copied(),
+            super::area::Holder::TopLayer(_) => None,
+        }
+    }
+
+    /// Safe-area depth last reported as consumed by native layout on `view` (D9, D14, D15).
+    pub fn consumed_band(&self, view: ViewId) -> Option<[f32; 4]> {
+        let slot = self.arena.slot_of(view)?;
+        match super::area::holder(&self.arena, slot) {
+            super::area::Holder::Owner(owner) => self
+                .arena
+                .observations
+                .owner_consumed_bands
+                .get(&owner)
+                .and_then(|m| m.get(&view))
+                .copied(),
             _ => None,
+        }
+    }
+
+    fn set_owner_tracking_and_scrollers(
+        &mut self,
+        owner: u32,
+        tracking: Option<KeyboardTracking>,
+        scroll_facts: Vec<(ViewId, ScrollGeometry)>,
+        consumed_bands: Vec<(ViewId, [f32; 4])>,
+    ) {
+        let obs = &mut self.arena.observations;
+        match tracking {
+            Some(t) => {
+                obs.keyboard_tracking.insert(owner, t);
+            }
+            None => {
+                obs.keyboard_tracking.remove(&owner);
+            }
+        }
+        if scroll_facts.is_empty() {
+            obs.owner_scroll_facts.remove(&owner);
+        } else {
+            obs.owner_scroll_facts
+                .insert(owner, scroll_facts.into_iter().collect());
+        }
+        if consumed_bands.is_empty() {
+            obs.owner_consumed_bands.remove(&owner);
+        } else {
+            obs.owner_consumed_bands
+                .insert(owner, consumed_bands.into_iter().collect());
         }
     }
 }
@@ -348,16 +503,7 @@ impl OwnerUpdate {
             floats(&mut w, &c.effect);
         }
         targets_out(&mut w, &self.targets);
-        optional(&mut w, self.margins.as_ref(), |w, m| {
-            floats(w, &m.root);
-            floats(w, &m.plain);
-            optional(w, m.minimum.as_ref(), |w, minimum| floats(w, minimum));
-            optional(w, m.readable_width.as_ref(), |w, width| w.f32(*width));
-            optional(w, m.corners.as_ref(), |w, c| {
-                floats(w, &c.size);
-                floats(w, &c.radii);
-            });
-        });
+        margins_out(&mut w, self.margins.as_ref());
         keyboard_out(&mut w, &self.keyboard);
         optional(&mut w, self.segments.as_ref(), |w, g| {
             w.u8(g.cols);
@@ -391,6 +537,14 @@ impl OwnerUpdate {
             w.f32(*bw);
             w.f32(*bh);
         });
+        if self.keyboard_tracking.is_some()
+            || !self.scroll_facts.is_empty()
+            || !self.consumed_bands.is_empty()
+        {
+            keyboard_tracking_out(&mut w, self.keyboard_tracking.as_ref());
+            scroll_facts_out(&mut w, &self.scroll_facts);
+            consumed_bands_out(&mut w, &self.consumed_bands);
+        }
         w.into_vec()
     }
 }
@@ -440,25 +594,7 @@ fn read(r: &mut Reader<'_>) -> Option<OwnerUpdate> {
         });
     }
     let targets = targets_in(r)?;
-    let margins = match present(r)? {
-        true => Some(OwnerMargins {
-            root: four(r)?,
-            plain: four(r)?,
-            minimum: optional_four(r)?,
-            readable_width: match present(r)? {
-                true => Some(r.f32().ok()?),
-                false => None,
-            },
-            corners: match present(r)? {
-                true => Some(WindowCorners {
-                    size: [r.f32().ok()?, r.f32().ok()?],
-                    radii: four(r)?,
-                }),
-                false => None,
-            },
-        }),
-        false => None,
-    };
+    let margins = margins_in(r)?;
     let keyboard = keyboard_in(r)?;
     let segments = match present(r)? {
         true => {
@@ -521,6 +657,15 @@ fn read(r: &mut Reader<'_>) -> Option<OwnerUpdate> {
         true => Some((r.f32().ok()?, r.f32().ok()?)),
         false => None,
     };
+    let (keyboard_tracking, scroll_facts, consumed_bands) = if r.is_empty() {
+        (None, Vec::new(), Vec::new())
+    } else {
+        (
+            keyboard_tracking_in(r)?,
+            scroll_facts_in(r)?,
+            consumed_bands_in(r)?,
+        )
+    };
     Some(OwnerUpdate {
         band,
         contributions,
@@ -536,7 +681,173 @@ fn read(r: &mut Reader<'_>) -> Option<OwnerUpdate> {
         paired,
         holds_editor,
         bounds,
+        keyboard_tracking,
+        scroll_facts,
+        consumed_bands,
     })
+}
+
+pub(super) fn check_scroll_facts(facts: &[(ViewId, ScrollGeometry)]) -> Option<&'static str> {
+    facts.iter().find_map(|(_, g)| g.refusal())
+}
+
+fn check_consumed_bands(bands: &[(ViewId, [f32; 4])]) -> Option<&'static str> {
+    let ok = bands
+        .iter()
+        .all(|(_, b)| b.iter().all(|v| v.is_finite() && *v >= 0.0));
+    (!ok).then_some("a consumed band holds a nonfinite or negative length")
+}
+
+pub(super) fn chrome_out(w: &mut Writer, chrome: Option<&OwnerChrome>) {
+    optional(w, chrome, |w, c| {
+        optional(w, c.vertical_bar_edge.as_ref(), |w, e| w.u8(*e as u8));
+        optional(w, c.sidebar_available.as_ref(), |w, a| w.u8(u8::from(*a)));
+        optional(w, c.auxiliary_top_left.as_ref(), |w, r| floats(w, r));
+        optional(w, c.auxiliary_top_right.as_ref(), |w, r| floats(w, r));
+        optional(w, c.overscan.as_ref(), |w, o| w.u8(*o as u8));
+    });
+}
+
+pub(super) fn chrome_in(r: &mut Reader<'_>) -> Option<Option<OwnerChrome>> {
+    Some(match present(r)? {
+        true => Some(OwnerChrome {
+            vertical_bar_edge: match present(r)? {
+                true => Some(*VerticalBarEdge::ALL.get(usize::from(r.u8().ok()?))?),
+                false => None,
+            },
+            sidebar_available: match present(r)? {
+                true => Some(present(r)?),
+                false => None,
+            },
+            auxiliary_top_left: optional_four(r)?,
+            auxiliary_top_right: optional_four(r)?,
+            overscan: match present(r)? {
+                true => Overscan::ALL.get(usize::from(r.u8().ok()?)).copied(),
+                false => None,
+            },
+        }),
+        false => None,
+    })
+}
+
+pub(super) fn margins_out(w: &mut Writer, margins: Option<&OwnerMargins>) {
+    optional(w, margins, |w, m| {
+        floats(w, &m.root);
+        floats(w, &m.plain);
+        optional(w, m.minimum.as_ref(), |w, minimum| floats(w, minimum));
+        optional(w, m.readable_width.as_ref(), |w, width| w.f32(*width));
+        match &m.corners {
+            None => w.u8(0),
+            Some(c) if c.origin == [0.0, 0.0] => {
+                w.u8(1);
+                floats(w, &c.size);
+                floats(w, &c.radii);
+            }
+            Some(c) => {
+                w.u8(2);
+                floats(w, &c.origin);
+                floats(w, &c.size);
+                floats(w, &c.radii);
+            }
+        }
+    });
+}
+
+pub(super) fn margins_in(r: &mut Reader<'_>) -> Option<Option<OwnerMargins>> {
+    Some(match present(r)? {
+        true => Some(OwnerMargins {
+            root: four(r)?,
+            plain: four(r)?,
+            minimum: optional_four(r)?,
+            readable_width: match present(r)? {
+                true => Some(r.f32().ok()?),
+                false => None,
+            },
+            corners: match r.u8().ok()? {
+                0 => None,
+                1 => Some(WindowCorners {
+                    origin: [0.0, 0.0],
+                    size: [r.f32().ok()?, r.f32().ok()?],
+                    radii: four(r)?,
+                }),
+                2 => Some(WindowCorners {
+                    origin: [r.f32().ok()?, r.f32().ok()?],
+                    size: [r.f32().ok()?, r.f32().ok()?],
+                    radii: four(r)?,
+                }),
+                _ => return None,
+            },
+        }),
+        false => None,
+    })
+}
+
+pub(super) fn keyboard_tracking_out(w: &mut Writer, tracking: Option<&KeyboardTracking>) {
+    optional(w, tracking, |w, t| {
+        for b in t.near {
+            w.u8(u8::from(b));
+        }
+        for b in t.away {
+            w.u8(u8::from(b));
+        }
+    });
+}
+
+pub(super) fn keyboard_tracking_in(r: &mut Reader<'_>) -> Option<Option<KeyboardTracking>> {
+    Some(match present(r)? {
+        true => Some(KeyboardTracking {
+            near: [present(r)?, present(r)?, present(r)?, present(r)?],
+            away: [present(r)?, present(r)?, present(r)?, present(r)?],
+        }),
+        false => None,
+    })
+}
+
+pub(super) fn scroll_facts_out(w: &mut Writer, facts: &[(ViewId, ScrollGeometry)]) {
+    w.u32(facts.len() as u32);
+    for (view, g) in facts {
+        w.u32(*view);
+        floats(w, &g.adjusted_content_inset);
+        floats(w, &g.frame_layout_guide);
+        floats(w, &g.content_layout_guide);
+    }
+}
+
+pub(super) fn scroll_facts_in(r: &mut Reader<'_>) -> Option<Vec<(ViewId, ScrollGeometry)>> {
+    let count = r.u32().ok()?;
+    let mut facts = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let view = r.u32().ok()?;
+        let adjusted_content_inset = four(r)?;
+        let frame_layout_guide = four(r)?;
+        let content_layout_guide = four(r)?;
+        facts.push((
+            view,
+            ScrollGeometry {
+                adjusted_content_inset,
+                frame_layout_guide,
+                content_layout_guide,
+            },
+        ));
+    }
+    Some(facts)
+}
+
+fn consumed_bands_out(w: &mut Writer, bands: &[(ViewId, [f32; 4])]) {
+    w.u32(bands.len() as u32);
+    for (view, band) in bands {
+        w.u32(*view);
+        floats(w, band);
+    }
+}
+
+fn consumed_bands_in(r: &mut Reader<'_>) -> Option<Vec<(ViewId, [f32; 4])>> {
+    let count = r.u32().ok()?;
+    let mut bands = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        bands.push((r.u32().ok()?, four(r)?));
+    }
+    Some(bands)
 }
 
 /// An owner's or the session's native targets: the chain after its count, each entry a target

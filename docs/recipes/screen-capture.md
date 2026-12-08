@@ -1,4 +1,4 @@
-# Capture a desktop guide step
+# Recipe: capture a desktop guide step
 
 Declare `device.screen-recording shot.purpose` and `fs.write app:/tmp`.
 Localize the usage string. Drawing a file also needs `fs.read app:/tmp`.

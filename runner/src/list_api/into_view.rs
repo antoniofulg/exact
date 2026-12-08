@@ -41,8 +41,7 @@ pub struct IntoView {
     pub inline: Align,
     /// For an inner list, its outer row's key.
     pub row: Option<Value>,
-    /// The list by its view instead of its `id`: the agent's `tap <list>
-    /// into <key>`, whose target is a mounted list.
+    /// The mounted list by view. With `row`, this is the outer list.
     pub view: Option<ViewId>,
     /// `behavior="smooth"` (LLP 1070.000 §6.2): the host animates to the
     /// destination; the window is built there at once, as for `auto`.
@@ -87,7 +86,7 @@ impl IntoView {
     /// The command's arguments as the compiler orders them: the list's id,
     /// the key, then `block`, `inline`, `behavior`, `row` and `offset`, each `none`
     /// where the author left the default.
-    pub(crate) fn from_command(args: &[Value]) -> Result<IntoView, String> {
+    pub fn from_command(args: &[Value]) -> Result<IntoView, String> {
         let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_string);
         let align = |v: Option<&Value>, default| match text(v) {
             None => Ok(default),

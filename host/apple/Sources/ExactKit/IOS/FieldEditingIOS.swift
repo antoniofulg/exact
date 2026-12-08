@@ -89,7 +89,7 @@ extension NodeView {
         // The keyboard is already up (another field had it): it will not
         // move, so this field is revealed here, as a browser scrolls a
         // newly focused field into view.
-        if let p = presenter, p.keyboardInset > 0 || p.keyboardShownForEditor {
+        if let p = presenter, p.keyboardInset > 0 || p.keyboardShownForEditor, !p.preventingFocusScroll {
             if ExactEnv.agentFreezes {
                 p.reveal(self)
             } else {

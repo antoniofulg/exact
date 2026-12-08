@@ -88,6 +88,7 @@ android {
         ndk { abiFilters += providers.gradleProperty("abis").orElse("arm64-v8a").get().split(',') }
         manifestPlaceholders["defaultMediaArtwork"] = (manifest["media_session"] as? Map<*, *>)?.get("default_artwork") as? String ?: ""
         manifestPlaceholders["audioSession"] = manifest["audio_session"] as String? ?: "ambient"
+        manifestPlaceholders["quietPushWhenShown"] = manifest["quiet_push_when_shown"] == true
         manifestPlaceholders["appName"] = providers.gradleProperty("appName").get()
         manifestPlaceholders["videoPictureInPicture"] = providers.gradleProperty("videoPictureInPicture").orNull == "1"
         manifestPlaceholders["screenOrientation"] = screenOrientation

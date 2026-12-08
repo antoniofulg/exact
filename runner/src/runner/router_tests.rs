@@ -260,3 +260,83 @@ fn host_tab_back_handles_rooted_launch_and_webview_root() {
         assert_eq!(runner.derive("depth"), Some(&Value::Number(1.0)));
     }
 }
+
+/// An external entry keeps its location only where the route table admits it
+/// unchanged, and each router change says so of its visit (LLP 1133.004 §9
+/// P5): a `notfound` visit included, which a navigation root's `navigate`
+/// opens again.
+#[test]
+fn an_external_entry_keeps_its_location_only_when_admitted_unchanged() {
+    use exact_route::{ExternalPolicy, Route};
+    let route = |name: &str, pattern: &str, external, external_fallback| Route {
+        name: name.into(),
+        pattern: pattern.into(),
+        external,
+        external_fallback,
+        ..Default::default()
+    };
+    let table = Table {
+        routes: vec![
+            route("home", "/", ExternalPolicy::Link, None),
+            route("chat", "/conversations/:id", ExternalPolicy::Link, None),
+            route("secret", "/secret", ExternalPolicy::None, None),
+            route("transfer", "/transfer", ExternalPolicy::None, Some(0)),
+            Route {
+                notfound: true,
+                ..route("notfound", "", ExternalPolicy::Link, None)
+            },
+        ],
+        external: ExternalPolicy::None,
+        external_fallback: Some(0),
+    };
+    let mut runner = Runner::boot(
+        test_fixture::plan(&table),
+        (),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/conversations/c1?tab=1#msg-1",
+    )
+    .unwrap();
+    // Each change a host presents says whether an external entry keeps its visit's location.
+    let published = |runner: &mut Runner<()>| runner.take_router_change().unwrap().external;
+    assert!(published(&mut runner));
+
+    // The canonical path and query, without the fragment; `_exact_share` is stripped as the tap strips it.
+    let c1 = Some("/conversations/c1?tab=1".to_owned());
+    assert_eq!(
+        runner.admitted_external("/conversations/c1?tab=1#msg-9"),
+        c1
+    );
+    assert_eq!(
+        runner.admitted_external("/conversations/x/../c1?tab=1&_exact_share=forged"),
+        c1
+    );
+    assert_eq!(
+        runner.admitted_external("conversations/c2"),
+        Some("/conversations/c2".to_owned())
+    );
+
+    // A route that refuses external entry, or redirects it to a fallback, keeps none.
+    assert_eq!(runner.admitted_external("/secret"), None);
+    assert_eq!(runner.admitted_external("/transfer"), None);
+    runner.act("push", vec![Value::str("/secret")]).unwrap();
+    assert!(!published(&mut runner));
+    runner.act("push", vec![Value::str("/transfer")]).unwrap();
+    assert!(!published(&mut runner));
+    runner.act("push", vec![Value::str("/")]).unwrap();
+    assert!(published(&mut runner));
+
+    // `notfound` admits the entry: whether its tap reaches the visit is where the host sends it.
+    assert_eq!(
+        runner.admitted_external("/bogus"),
+        Some("/bogus".to_owned())
+    );
+    runner.act("push", vec![Value::str("/bogus")]).unwrap();
+    assert!(published(&mut runner));
+
+    assert!(
+        !runner.journal().any(|line| line.contains("external entry")),
+        "{:?}",
+        runner.journal().collect::<Vec<_>>()
+    );
+}

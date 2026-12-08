@@ -29,6 +29,11 @@ pub struct Stream {
     /// and the recording's scale; `None` for a `SHIFT` stream, which keeps the last delivered
     /// paint's row basis.
     pub(super) painted_basis: Option<PaintedBasis>,
+    /// The canonical location of the visit this stream shows (`""` with no
+    /// router), labelled when it was recorded ([`label`]): a push's tap is
+    /// compared with it once the reader draws it (LLP 1133.004 §9 P5).
+    /// `None` for a recording no paint labelled.
+    pub(super) visit: Option<Arc<str>>,
 }
 
 /// Earlier frames kept by a driver, or by a stream the definition walker cannot split.
@@ -59,6 +64,26 @@ thread_local! {
     static FINISHED_GROUPS: RefCell<Option<GroupOffsets>> = const { RefCell::new(None) };
     /// The last finished paint recording's displaced scroll groups and scale, paired with [`FINISHED`].
     static FINISHED_DRAWN: RefCell<Option<PaintedBasis>> = const { RefCell::new(None) };
+    /// The visit of the stream this thread finished last ([`label`]): [`FINISHED`]'s, until a newer one replaces it.
+    static VISIT: RefCell<Option<Arc<str>>> = const { RefCell::new(None) };
+}
+
+/// Label the stream this thread finished now with the visit it shows, the
+/// location `url`, and return the label: shared by the streams that follow
+/// while the visit stays the same, so a paint copies no location.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn label(url: &str) -> Arc<str> {
+    VISIT.with(|v| {
+        let mut v = v.borrow_mut();
+        match v.as_ref() {
+            Some(visit) if **visit == *url => visit.clone(),
+            _ => v.insert(Arc::from(url)).clone(),
+        }
+    })
+}
+
+fn labelled() -> Option<Arc<str>> {
+    VISIT.with(|v| v.borrow().clone())
 }
 
 /// Replace the last finished recording's scroll-group offsets with the exact
@@ -94,6 +119,7 @@ pub(super) fn take_finished() -> Option<Stream> {
         ops,
         groups,
         painted_basis,
+        visit: labelled(),
     })
 }
 
@@ -351,10 +377,12 @@ impl Recorder {
             let driven = false;
             if let Some(old) = old {
                 if driven || !carry_definitions(&old, &mut ops) {
+                    // The label is still the older recording's: the newer one is labelled after this returns.
                     keep(Some(Stream {
                         ops: old,
                         groups: old_groups,
                         painted_basis: old_basis,
+                        visit: labelled(),
                     }));
                 }
             }
@@ -1307,12 +1335,38 @@ component App
         assert!(next_stream().is_none());
     }
 
+    /// A recording queued behind a newer one keeps the visit it shows, so the
+    /// reader that takes it later compares a push with that visit, not the
+    /// newer one's (LLP 1133.004 §9 P5).
+    #[test]
+    fn a_queued_recording_keeps_the_visit_it_was_labelled_with() {
+        FINISHED.with(|f| *f.borrow_mut() = None);
+        with_streams(VecDeque::clear);
+        let mut recorder = Recorder::new();
+        recorder.ops = vec![99];
+        recorder.finish_stream().unwrap();
+        label("/conversations/c1");
+        recorder.ops = vec![ROW_DRAW, 2, 0, 0];
+        recorder.finish_stream().unwrap();
+        label("/conversations/c2");
+        let older = after_turn(take_finished()).expect("the unsplittable recording");
+        assert_eq!(older.ops, vec![99]);
+        assert_eq!(older.visit.as_deref(), Some("/conversations/c1"));
+        let newer = next_stream().expect("the newer recording");
+        assert_eq!(newer.visit.as_deref(), Some("/conversations/c2"));
+        assert!(Arc::ptr_eq(
+            &label("/conversations/c2"),
+            newer.visit.as_ref().unwrap()
+        ));
+    }
+
     #[test]
     fn reader_replaced_only_clears_the_calling_tests_stream_queue() {
         let marker = Stream {
             ops: vec![99],
             groups: vec![],
             painted_basis: None,
+            visit: None,
         };
         keep(Some(marker.clone()));
         std::thread::spawn(reader_replaced).join().unwrap();

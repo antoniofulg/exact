@@ -81,12 +81,16 @@ final class PointerRecognizer: UIGestureRecognizer {
         let touch: UITouch
         @NodeRef var node: NodeView? = nil
         weak var presenter: Presenter?
+        weak var pressArea: TextArea?
+        weak var pressField: TextField?
+        let pressHold: TouchPressHold?
         let id: Int
         let isPrimary: Bool
         var buttons: Int
         let path: [NodeRef]
-        init(touch: UITouch, node: NodeView, presenter: Presenter?, id: Int, isPrimary: Bool, buttons: Int, path: [NodeRef]) {
+        init(touch: UITouch, node: NodeView, presenter: Presenter?, pressArea: TextArea?, pressField: TextField?, pressHold: TouchPressHold?, id: Int, isPrimary: Bool, buttons: Int, path: [NodeRef]) {
             self.touch = touch; self.node = node; self.presenter = presenter
+            self.pressArea = pressArea; self.pressField = pressField; self.pressHold = pressHold
             self.id = id; self.isPrimary = isPrimary; self.buttons = buttons; self.path = path
         }
     }
@@ -165,10 +169,22 @@ final class PointerRecognizer: UIGestureRecognizer {
             // the others from here up leave the touch to it (`nearer`), so it
             // sends the bubbling down and up for them all.
             let path = Self.bubbling(from: targetNode, relayed: relay != nil).map { NodeRef(wrappedValue: $0) }
-            let contact = Contact(touch: t, node: targetNode, presenter: presenter, id: touchId,
-                                  isPrimary: t.isPrimary(in: event), buttons: buttons, path: path)
-            contacts[key] = contact
             let start = source.flatMap(NodeView.innermost)
+            let area: TextArea? = source.flatMap { view in
+                guard let area = start?.textArea as? TextArea, view.isDescendant(of: area) else { return nil }
+                return area
+            }
+            let field: TextField? = area == nil ? source.flatMap { view in
+                guard let field = start?.field as? TextField, view.isDescendant(of: field) else { return nil }
+                return field
+            } : nil
+            let hold: TouchPressHold? = (area == nil && field == nil)
+                ? TouchPressHold(fields: presenter?.fieldSelections, scope: source ?? targetNode) : nil
+            let contact = Contact(touch: t, node: targetNode, presenter: presenter, pressArea: area, pressField: field, pressHold: hold, id: touchId, isPrimary: t.isPrimary(in: event), buttons: buttons, path: path)
+            contacts[key] = contact
+            area?.earlyPressBegan(t)
+            field?.earlyPressBegan(t)
+            hold?.earlyBegan(t, fields: presenter?.fieldSelections, scope: source ?? targetNode)
             let hit = initialHits[key] ?? start.flatMap { hitNode -> HeldNode? in
                 guard let presenter, presenter.views[hitNode.id] === hitNode, hitNode.incarnation != 0 else { return nil }
                 return HeldNode(hitNode)
@@ -301,6 +317,11 @@ final class PointerRecognizer: UIGestureRecognizer {
     private func release(_ contact: Contact, kind: PointerKind) {
         let held = contact.touch
         let presenter = contact.presenter
+        defer {
+            contact.pressArea?.earlyPressEnded(held)
+            contact.pressField?.earlyPressEnded(held)
+            contact.pressHold?.earlyEnded(held)
+        }
         // A turn later, once UIKit's own tap (a field's focus or a scroll view's
         // delayed content touch flushed on lift) has had the lift.
         if presenter?.preventedTouches.contains(held) == true { DispatchQueue.main.async { [weak presenter] in presenter?.preventedTouches.remove(held) } }
@@ -308,8 +329,18 @@ final class PointerRecognizer: UIGestureRecognizer {
         let nodes = contact.path.filter { $0.wrappedValue?.handlers.contains(kind == .up ? "pointerup" : "pointercancel") == true }
         Self.dispatch(nodes, in: presenter) { n in n.presenter?.pointer(n.id, kind, sample(held, contact: contact, lifted: true, button: kind == .cancel ? -1 : Self.domButton(contact.buttons), at: n)) }
     }
+    func releaseEarlyPresses(cancellingHolds: Bool = false) {
+        for contact in contacts.values {
+            contact.pressArea?.earlyPressEnded(contact.touch)
+            contact.pressField?.earlyPressEnded(contact.touch)
+            if cancellingHolds { contact.pressHold?.cancel() }
+            else { contact.pressHold?.earlyEnded(contact.touch) }
+        }
+    }
+    deinit { releaseEarlyPresses() }
     override func reset() {
         super.reset()
+        releaseEarlyPresses()
         contacts.removeAll()
     }
     // Never in anyone's way.
@@ -357,8 +388,17 @@ extension NodeView {
             g.cancelsTouchesInView = false; g.delaysTouchesBegan = false; g.delaysTouchesEnded = false
             addGestureRecognizer(g)
         } else if !wants, let current {
+            (current as? PointerRecognizer)?.releaseEarlyPresses()
             removeGestureRecognizer(current)
         }
+    }
+    /// The node left the window or the map: its presses, and those another
+    /// node's observer holds for a view inside it, no longer defer a blur.
+    func releasePointerPresses() {
+        for g in gestureRecognizers ?? [] {
+            (g as? PointerRecognizer)?.releaseEarlyPresses(cancellingHolds: true)
+        }
+        WindowPresses.shared.cancelHolds(under: self)
     }
 }
 #elseif os(tvOS)
@@ -372,6 +412,7 @@ final class PointerRecognizer: UIGestureRecognizer {
 
 extension NodeView {
     func syncPointerRecognizer() {}
+    func releasePointerPresses() { WindowPresses.shared.cancelHolds(under: self) }
 }
 #endif
 

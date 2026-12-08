@@ -89,10 +89,14 @@ extension Presenter {
         }
         lookHovered.removeAll { $0.view === view || $0.view == nil }
         if let run = hoveredInline, inlineOwners[run]?.owner == id { hoveredInline = nil }
+        if hoveredSvgOwner == id { hoveredSvg = []; hoveredSvgOwner = nil }
         selection.renewed(view)
         elements.destroyed(id)
         elements.created(view)
+        let hadSvgCursor = view.hasSvgShapeCursor
         svg?.forget(id); boxAnimations.forget(id)
+        if hadSvgCursor { noteCursorRects(view) }
+        view.syncHoverTracking()
         flightHost.land(id)
         // The old item's image left the document: its floating window closes, as at a destroy.
         MediaLink.pictureGone?(view)
@@ -134,10 +138,14 @@ extension NodeView {
         refreshPressOpacity()
         applyTransform()
         liveText = nil
-        // A rasterized label shows the old item's text until the new item's
-        // pixels land: a fresh row has none, and rasterizes its first ones as
-        // it shows (`TextRasterizer.ensure`, urgent).
+        // A rasterized label or reader paragraph shows the old item's text
+        // until the new item's pixels land: a fresh row has none, and a label
+        // rasterizes its first ones as it shows (`TextRasterizer.ensure`, urgent).
         if textRaster != nil { dropTextRaster() }
+        if PresentedText.readersHeld > 0, let reader = text?.readerParagraphs[id] {
+            reader.renew()
+            needsDisplay = true
+        }
         if boxExtension != nil { setExtension(NSEdgeInsetsZero) }
         if hasFrameOutset { setReach(NSEdgeInsetsZero); setCover(NSEdgeInsetsZero) }
         renewScroll()

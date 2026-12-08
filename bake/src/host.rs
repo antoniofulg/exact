@@ -17,9 +17,6 @@ pub struct Shape {
     /// as a TypeScript app's generated crates do (the crate's `main` is its own), and Android's links the update
     /// store. Otherwise the desktop entry carries `main`, with the packages and no hatches, as a game's does.
     pub composed: bool,
-    /// Whether the Apple entry names what it links and takes the update host when the binary has a store, as an
-    /// app's does; a game's links every capability into the plain host.
-    pub apple_linked: bool,
 }
 
 impl Shape {
@@ -27,7 +24,6 @@ impl Shape {
     pub const APP: Shape = Shape {
         replacement: true,
         composed: true,
-        apple_linked: true,
     };
 }
 
@@ -53,6 +49,17 @@ pub struct Entry<'a> {
     pub constructor: &'a str,
     /// The compatibility inputs.
     pub inputs: &'a serde_json::Value,
+}
+
+impl Entry<'_> {
+    /// Whether `inputs["linked"]` matches `exact-game-apple`'s full capability set
+    /// (`Uses::ALL`, allowing macOS to omit `Uses::MAC_CORE`).
+    pub fn links_all_apple(&self) -> bool {
+        let linked = contract::linked_uses(self.inputs);
+        linked == exact_runner::Uses::ALL
+            || (self.platform == "macos"
+                && linked == exact_runner::Uses::ALL.beyond(exact_runner::Uses::MAC_CORE))
+    }
 }
 
 #[derive(Default)]
@@ -705,7 +712,7 @@ include!(concat!(env!("OUT_DIR"), "/hatches.rs"));"#
             manifest.name,
         ),
         "web" => "exact_web::host!(AppData, PLAN, COMPAT, app_data);".into(),
-        "macos" | "ios" if shape.apple_linked => {
+        "macos" | "ios" => {
             let host = if compat.inputs["store"]["L"] == "0" {
                 "exact_apple"
             } else {
@@ -717,7 +724,6 @@ include!(concat!(env!("OUT_DIR"), "/hatches.rs"));"#
                 crate::apple_link(compat, host)
             )
         }
-        "macos" | "ios" => apple_host("PLAN", "COMPAT"),
         "android" => android_host(shape.composed && compat.inputs["store"]["L"] != "0"),
         _ => panic!("unsupported host platform: {platform}"),
     };
@@ -1306,6 +1312,101 @@ mod tests {
                 "builder path leaked into logical source name: {name}"
             );
         }
+    }
+
+    #[test]
+    fn game_apple_host_links_from_baked_set_and_shared_entry_requires_all_capabilities() {
+        let game = super::Shape {
+            replacement: false,
+            composed: false,
+        };
+        let plan = contract::compile("component App\n  view\n    text \"hi\"\n").unwrap();
+        let manifest = contract::Manifest {
+            json: serde_json::json!({}),
+            id: "dev.exact.kept-game".into(),
+            name: "Game".into(),
+            declared: true,
+        };
+        let make_compat = |platform: &str, linked: Vec<&str>| crate::Compat {
+            inputs: serde_json::json!({
+                "platform": platform,
+                "store": { "L": "0" },
+                "linked": linked,
+            }),
+            ..Default::default()
+        };
+        for platform in ["ios", "macos"] {
+            let without = make_compat(platform, vec!["surfaces", "sqlite"]);
+            let entry = super::host(
+                platform,
+                &game,
+                std::path::Path::new("."),
+                &plan,
+                "",
+                &without,
+                &manifest,
+                std::path::Path::new("."),
+            );
+            assert!(
+                entry.contains("exact_apple::host!(AppData, PLAN, COMPAT; linked = EXACT_LINKED);"),
+                "{platform}: {entry}"
+            );
+            assert!(
+                !entry.contains("Capability::FoldAccents"),
+                "{platform}: {entry}"
+            );
+            assert!(
+                entry.contains("Capability::Surfaces"),
+                "{platform}: {entry}"
+            );
+
+            let with = make_compat(platform, vec!["surfaces", "fold_accents"]);
+            let entry = super::host(
+                platform,
+                &game,
+                std::path::Path::new("."),
+                &plan,
+                "",
+                &with,
+                &manifest,
+                std::path::Path::new("."),
+            );
+            assert!(
+                entry.contains("Capability::FoldAccents"),
+                "{platform}: {entry}"
+            );
+        }
+
+        let all_ios: Vec<&str> = exact_runner::Capability::ALL
+            .iter()
+            .map(|c| c.name())
+            .collect();
+        let all_macos: Vec<&str> = exact_runner::Capability::ALL
+            .into_iter()
+            .filter(|c| !exact_runner::Uses::MAC_CORE.has(*c))
+            .map(exact_runner::Capability::name)
+            .collect();
+        let without_fold: Vec<&str> = exact_runner::Capability::ALL
+            .into_iter()
+            .filter(|&c| c != exact_runner::Capability::FoldAccents)
+            .map(exact_runner::Capability::name)
+            .collect();
+        let check = |platform: &str, inputs: serde_json::Value| {
+            super::Entry {
+                platform,
+                constructor: "Default::default()",
+                inputs: &inputs,
+            }
+            .links_all_apple()
+        };
+        assert!(check("ios", serde_json::json!({"linked": all_ios})));
+        assert!(check("ios", serde_json::json!({})));
+        assert!(!check("ios", serde_json::json!({"linked": all_macos})));
+        assert!(!check("ios", serde_json::json!({"linked": without_fold})));
+        assert!(check("macos", serde_json::json!({"linked": all_macos})));
+        assert!(check("macos", serde_json::json!({"linked": all_ios})));
+        assert!(!check("macos", serde_json::json!({"linked": without_fold})));
+        assert!(!check("macos", serde_json::json!({"linked": ["sqlite"]})));
     }
 
     #[test]

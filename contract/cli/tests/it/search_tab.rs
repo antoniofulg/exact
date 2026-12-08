@@ -87,3 +87,80 @@ fn a_tab_bar_some_branch_leaves_out_is_named() {
     );
     assert_eq!(warned(&styled), []);
 }
+
+/// Issue #2780: a single `role="tab"` with `aria-controls=""` (directly or via
+/// a typed component prop) is omitted at runtime, so it is not a panel tab and
+/// does not emit `lower-single-tab`.
+#[test]
+fn a_single_tab_with_empty_aria_controls_is_not_a_panel_tab_bar() {
+    let empty_one = r#"component App
+  view
+    column
+      row role="tablist"
+        button "Only" role="tab" aria-controls=""
+"#;
+    assert_eq!(warned(empty_one), []);
+
+    let forwarded = r#"component App
+  state open = false
+  view
+    column
+      row role="tablist"
+        Tab(controls="", open=open)
+
+component Tab
+  props
+    controls: string
+    open: bool
+  view
+    button "Only" role="tab" aria-controls=(open ? controls : "")
+"#;
+    assert_eq!(warned(forwarded), []);
+}
+
+/// `aria-controls=""` names no panel and is left out at runtime, so a search
+/// landmark that writes it is no tab; one whose `aria-controls` may name a
+/// panel is still refused as one.
+#[test]
+fn a_search_landmark_whose_aria_controls_is_empty_is_no_tab() {
+    let search = |controls: &str| {
+        format!("component App\n  state open = false\n  state target = \"results\"\n  view\n    column role=\"search\" aria-controls={controls}\n      text \"Search\"\n")
+    };
+    for empty in [
+        "\"\"",
+        "`${\"\"}`",
+        "(open ? \"\" : \"\")",
+        "`${open ? \"\" : \"\"}`",
+        "(match some(\"\") { case some(v) => v, case none => \"\" })",
+    ] {
+        contract::compile(&search(empty)).unwrap_or_else(|e| panic!("{empty}: {e}"));
+    }
+    let forwarded = |controls: &str| {
+        format!(
+            "component App\n  state open = false\n  view\n    SearchBox(controls={controls}, open=open)\n\ncomponent SearchBox\n  props\n    controls: string\n    open: bool\n  view\n    column role=\"search\" aria-controls=(open ? controls : \"\")\n      text \"Search\"\n"
+        )
+    };
+    contract::compile(&forwarded("\"\"")).unwrap_or_else(|e| panic!("{e}"));
+    let optional = |target: &str, none_arm: &str| {
+        format!(
+            "component App\n  view\n    Search(target={target})\n\ncomponent Search\n  props\n    target: option<string>\n  view\n    column role=\"search\" aria-controls=(match target {{ case some(v) => v, case none => {none_arm} }})\n      text \"Search\"\n"
+        )
+    };
+    contract::compile(&optional("none", "\"\"")).unwrap_or_else(|e| panic!("none: {e}"));
+    contract::compile(&optional("some(\"\")", "\"panel-home\""))
+        .unwrap_or_else(|e| panic!("some empty: {e}"));
+    for nonempty in [
+        search("target"),
+        forwarded("\"panel-home\""),
+        optional("some(\"panel-home\")", "\"\""),
+        optional("none", "\"panel-home\""),
+    ] {
+        let e = contract::compile(&nonempty)
+            .expect_err("an aria-controls that may name a panel")
+            .to_string();
+        assert!(
+            e.contains("keep `role=\"tab\"`; write `rel=\"search\"`"),
+            "{e}"
+        );
+    }
+}

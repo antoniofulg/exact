@@ -42,10 +42,11 @@ test('a node takes a link alone over a field, which HTML inserts only as plain t
 });
 
 test("a drop's text arrives at once and its files once minted, and a drop that delivered nothing is a leave", async () => {
-  const fileItem = { kind: 'file', getAsFileSystemHandle: () => Promise.resolve('handle'), webkitGetAsEntry: () => null };
+  const pdf = { name: 'a.pdf' };
+  const fileItem = { kind: 'file', getAsFile: () => pdf, getAsFileSystemHandle: () => Promise.resolve('handle'), webkitGetAsEntry: () => null };
   const dropOf = (data, items = []) => {
     const heard = [];
-    const event = { dataTransfer: { ...drag(data, items.length > 0), items, files: items.map(() => ({ name: 'a.pdf' })) }, exactLeave: () => heard.push('leave') };
+    const event = { dataTransfer: { ...drag(data, items.length > 0), items, files: items.map(() => pdf) }, exactLeave: () => heard.push('leave') };
     return { event, heard };
   };
   const delivered = [];
@@ -127,8 +128,9 @@ test('carrier-kind disjointness: a file item labeled x-exact/* matches files onl
 });
 
 test('release-time snapshot filters channels, preserves empty custom data="", and skips unpermitted file minting', async () => {
-  const pngItem = { kind: 'file', type: 'image/png', getAsFileSystemHandle: () => Promise.resolve('h-png'), webkitGetAsEntry: () => null };
-  const pdfItem = { kind: 'file', type: 'application/pdf', getAsFileSystemHandle: () => Promise.resolve('h-pdf'), webkitGetAsEntry: () => null };
+  const photo = { name: 'photo.png', type: 'image/png' }, doc = { name: 'doc.pdf', type: 'application/pdf' };
+  const pngItem = { kind: 'file', type: 'image/png', getAsFile: () => photo, getAsFileSystemHandle: () => Promise.resolve('h-png'), webkitGetAsEntry: () => null };
+  const pdfItem = { kind: 'file', type: 'application/pdf', getAsFile: () => doc, getAsFileSystemHandle: () => Promise.resolve('h-pdf'), webkitGetAsEntry: () => null };
   const customA = { kind: 'string', type: 'x-exact/landmark' };
   const customB = { kind: 'string', type: 'x-exact/tag' };
   const textItem = { kind: 'string', type: 'text/plain' };
@@ -141,7 +143,7 @@ test('release-time snapshot filters channels, preserves empty custom data="", an
   const dt = {
     types: ['Files', 'text/plain', 'x-exact/landmark', 'x-exact/tag'],
     items: [pngItem, pdfItem, textItem, customA, customB],
-    files: [{ name: 'photo.png', type: 'image/png' }, { name: 'doc.pdf', type: 'application/pdf' }],
+    files: [photo, doc],
     getData: (t) => ({ 'text/plain': 'caption', 'x-exact/landmark': '1001', 'x-exact/tag': '' }[t] ?? ''),
   };
   const delivered = [];
@@ -399,11 +401,12 @@ test('release resolves unknown-MIME file extension before field precedence, and 
     parentNode: null,
   };
   field.parentNode = pngAncestor;
+  const cargo = { name: 'Cargo.lock', type: '' };
   const cargoReleaseDt = {
     effectAllowed: 'copy',
     types: ['Files', 'text/plain'],
-    items: [{ kind: 'file', type: '' }, { kind: 'string', type: 'text/plain' }],
-    files: [{ name: 'Cargo.lock', type: '' }],
+    items: [{ kind: 'file', type: '', getAsFile: () => cargo }, { kind: 'string', type: 'text/plain' }],
+    files: [cargo],
   };
   const relRes = evaluateAt(field, offerFromTransfer(cargoReleaseDt, null));
   expect(relRes.verdict).toBe('cancel');
@@ -809,7 +812,7 @@ test('file ending dropAccept hovers copy provisionally, delivers rows.csv typed 
     expect([hoverCsv.defaultPrevented, hoverCsv.dataTransfer.dropEffect]).toEqual([true, 'copy']);
 
     // Release with rows.csv delivers it and omits `.csv` from e.types.
-    const dropCsv = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'application/vnd.ms-excel' }], files: [csvFile] });
+    const dropCsv = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'application/vnd.ms-excel', getAsFile: () => csvFile }], files: [csvFile] });
     registered.get('drop')(dropCsv);
     expect(dropCsv.exactDropAt?.el).toBe(zone);
     const delivered = [];
@@ -830,14 +833,14 @@ test('file ending dropAccept hovers copy provisionally, delivers rows.csv typed 
     expect([hoverTxt.defaultPrevented, hoverTxt.dataTransfer.dropEffect]).toEqual([true, 'copy']);
     expect(log).toEqual([['enter', ['files', 'text/plain']]]);
 
-    const dropTxt = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'text/plain' }], files: [txtFile] });
+    const dropTxt = makeEv('drop', { types: ['Files'], items: [{ kind: 'file', type: 'text/plain', getAsFile: () => txtFile }], files: [txtFile] });
     registered.get('drop')(dropTxt);
     expect([dropTxt.defaultPrevented, dropTxt.stopped, dropTxt.dataTransfer.dropEffect, dropTxt.exactDropAt?.el]).toEqual([true, true, 'none', null]);
     expect(log).toEqual([['enter', ['files', 'text/plain']], ['leave', ['files', 'text/plain']]]);
 
-    // Driver probe must not read File.name (even though synthetic DataTransfer populates dt.files).
+    // Driver probe must not read File.name (even though a synthetic DataTransfer holds the File).
     const probeItems = offerItemsOf(
-      { types: ['Files'], items: [{ kind: 'file', type: '' }], files: [txtFile] },
+      { types: ['Files'], items: [{ kind: 'file', type: '', getAsFile: () => txtFile }], files: [txtFile] },
       null,
       [{ name: 'notes.txt', isDirectory: false, mime: '', unknown: true }],
     );
@@ -864,7 +867,7 @@ test('file ending dropAccept hovers copy provisionally, delivers rows.csv typed 
     const mixedHover = offerFromTransfer({ effectAllowed: 'copy', types: ['Files', 'text/plain'], items: [{ kind: 'file', type: 'text/plain' }, { kind: 'string', type: 'text/plain' }], files: [] }, null, false);
     const fieldHover = evaluateAt(field, mixedHover);
     expect([fieldHover.verdict, fieldHover.provisionalFieldClaim]).toEqual(['copy', true]);
-    const mixedDrop = offerFromTransfer({ effectAllowed: 'copy', types: ['Files', 'text/plain'], items: [{ kind: 'file', type: 'text/plain' }, { kind: 'string', type: 'text/plain' }], files: [txtFile] }, null, true);
+    const mixedDrop = offerFromTransfer({ effectAllowed: 'copy', types: ['Files', 'text/plain'], items: [{ kind: 'file', type: 'text/plain', getAsFile: () => txtFile }, { kind: 'string', type: 'text/plain' }], files: [txtFile] }, null, true);
     expect(evaluateAt(field, mixedDrop).verdict).toBe('cancel');
 
     // Same-page lift carries file_name in filesMeta, matching `.csv` definitively during hover and release.

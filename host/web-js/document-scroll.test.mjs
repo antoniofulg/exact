@@ -327,11 +327,11 @@ chromeTest('scroll document automatically locks behind modal dialogs, modal shee
 component App
   state drawerOpen = false
 
-  action openDialog
-    showModal("dlg")
+  action openDialog(id: string)
+    showModal(id)
 
-  action closeDialog
-    close("dlg")
+  action closeDialog(id: string)
+    close(id)
 
   action openSheet
     nav = push(nav, path("sheet"))
@@ -352,15 +352,15 @@ component App
           column navigationKey=\`\${e.id}\` position="absolute" inset=0 display="flex" flex-direction="column"
             column inert=drawerOpen flex=1 min-height=0 display="flex" flex-direction="column" testId="page-wrap"
               row height=48 gap=8 position="sticky" top=0 z-index=2
-                button "Dialog" press=openDialog testId="open-dialog"
+                button "Dialog" press=openDialog(\`dlg-\${e.id}\`) testId="open-dialog"
                 button "Sheet" press=openSheet testId="open-sheet"
                 button "Drawer" press=toggleDrawer testId="open-drawer"
               scroll document flex=1 min-height=0 testId="home-scroll"
                 column height=3200
-            dialog id="dlg" width=300 height=280 display="flex" flex-direction="column" testId="dlg"
+            dialog id=\`dlg-\${e.id}\` width=300 height=280 display="flex" flex-direction="column" testId="dlg"
               row height=44 testId="dlg-header"
                 text "Modal title"
-                button "Close" press=closeDialog testId="close-dialog"
+                button "Close" press=closeDialog(\`dlg-\${e.id}\`) testId="close-dialog"
               scroll flex=1 min-height=0 testId="dlg-scroll"
                 column height=1000
             if drawerOpen

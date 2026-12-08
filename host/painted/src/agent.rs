@@ -12,6 +12,7 @@
 pub mod attached;
 pub(crate) mod contact;
 mod held;
+mod prefer;
 mod sensors;
 #[cfg(any(target_os = "android", test))]
 pub(crate) use sensors::hold_framed;
@@ -78,7 +79,7 @@ fn post<D: DataSource>(
     }
 }
 
-fn malformed(message: &str) -> String {
+pub(super) fn malformed(message: &str) -> String {
     serde_json::json!({ "error": message, "malformed": true }).to_string()
 }
 
@@ -108,7 +109,7 @@ pub fn serve<D: DataSource + Default>(
         if line.trim().is_empty() {
             return true;
         }
-        if field_str(line, "op").as_deref() == Some("quit") {
+        if stdio::carrier_op(line).as_deref() == Some("quit") {
             return false;
         }
         let _ = writeln!(out, "{}", handle(p, line));
@@ -120,7 +121,7 @@ pub fn serve<D: DataSource + Default>(
     0
 }
 
-pub use stdio::{handle, handle_for_window, handle_for_window_at_native_scale};
+pub use stdio::{carrier_op, handle, handle_for_window, handle_for_window_at_native_scale};
 
 /// Add the session identity after the host's operation (LLP 1029.000.002 D10).
 fn tagged<D: DataSource>(p: &Presenter<D>, _line: &str, reply: String) -> String {
@@ -137,6 +138,9 @@ pub(crate) fn answer<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String 
     reply
 }
 fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
+    if exact_runner::agent::source_hold_refusal(line).is_some() {
+        return held::faults(p, line);
+    }
     let id = || field_num(line, "id").map(|n| n as u32);
     let op = field_str(line, "op");
     let q: serde_json::Value = match serde_json::from_str(line) {
@@ -227,7 +231,7 @@ fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
                         {
                             return None;
                         }
-                        let shown = p.host().presented(b.id);
+                        let shown = p.host().shown(b.id);
                         let (x, y, w, h) = b.surface(shown)?;
                         Some(
                             serde_json::json!({"id": b.id, "x": x, "y": y, "w": w, "h": h,
@@ -438,24 +442,26 @@ fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
                     p.hold_modifier(code, true);
                 }
             }
+            let at = request.get("at").map(|at| {
+                at.as_array()
+                    .filter(|v| v.len() == 2)
+                    .and_then(|v| Some((v[0].as_f64()? as f32, v[1].as_f64()? as f32)))
+                    .filter(|&(x, y)| x.is_finite() && y.is_finite())
+                    .ok_or_else(|| "tap at needs two finite numbers".to_string())
+            });
             let r = match wheel {
                 Some((dx, dy)) if field_bool(line, "gesture") && p.tracks_scroll_end(id) => {
                     p.reader_wheel(id, dx, dy)
                 }
                 Some((dx, dy)) => p.wheel(id, dx, dy),
-                None if field_bool(line, "hover") => p.hover(id),
+                None if field_bool(line, "hover") => {
+                    at.transpose().and_then(|pt| p.hover_target(id, pt))
+                }
                 // `at`: a point in the target, whatever a press there reaches (LLP 1012 §1).
-                None => match request.get("at") {
-                    Some(at) => match at
-                        .as_array()
-                        .filter(|v| v.len() == 2)
-                        .and_then(|v| Some((v[0].as_f64()? as f32, v[1].as_f64()? as f32)))
-                    {
-                        Some(point) => p.tap_at(id, Some(point)),
-                        None => Err("tap at needs two finite numbers".into()),
-                    },
+                None => at.transpose().and_then(|pt| match pt {
+                    Some(point) => p.tap_at(id, Some(point)),
                     None => p.tap(id),
-                },
+                }),
             };
             // The named modifiers come up in reverse, each without its own bit (#140).
             for name in named.split('+').filter(|n| !n.is_empty()).rev() {
@@ -587,7 +593,7 @@ fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
                 None => malformed("prefer extension or permission"),
             }
         }
-        Some("prefer") => prefer(p, line),
+        Some("prefer") => prefer::prefer(p, line),
         Some("screenshot") => match field_str(line, "path") {
             Some(path) => p.screenshot(&path).unwrap_or_else(|e| error(&e)),
             None => malformed("screenshot needs a path"),
@@ -600,287 +606,6 @@ fn answer_line<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
 /// nested field that happens to spell it).
 fn top_level(line: &str, key: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(line).is_ok_and(|v| v.get(key).is_some())
-}
-
-/// `prefer` (LLP 1061 D5; LLP 1069.000 D6): the device facts by their web
-/// names, grouped as LLP 1069.007 D2 groups them — `media`, the display
-/// preferences `exactViewport()` answers (the scheme is also the system
-/// appearance `setScheme("system")` follows); `page`, what `exactPage()`
-/// answers and the root font size; `fold` (LLP 1078 D7), the posture and
-/// the segment grid this host, having no fold, makes by splitting its
-/// viewport evenly with the gap centred on each divider. A fact not named
-/// stays as it is; nothing applies unless all are known.
-fn prefer<D: DataSource>(p: &mut Presenter<D>, line: &str) -> String {
-    let request: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
-    let empty = serde_json::Map::new();
-    let group = |name: &str| request.get(name).and_then(|m| m.as_object());
-    let (media, page_facts, fold) = (group("media"), group("page"), group("fold"));
-    let mode = group("mode");
-    if media.is_none() && page_facts.is_none() && fold.is_none() && mode.is_none() {
-        return malformed(
-            "prefer needs media, page, fold or mode: {\"prefers-reduced-motion\": \"reduce\", …}",
-        );
-    }
-    // @ref LLP 1121 D13 — the mode group: checked before any fact is set,
-    // set after every other one in one commit; the scheme stays the system's.
-    let pins: Vec<(&str, &str)> = mode
-        .into_iter()
-        .flatten()
-        .map(|(axis, value)| (axis.as_str(), value.as_str().unwrap_or_default()))
-        .collect();
-    if let Err(e) = mode.map_or(Ok(()), |_| p.host().runner().check_modes(&pins)) {
-        return error(&format!("prefer mode: {e:?}"));
-    }
-    if let Some(fold) = fold {
-        if let Some(e) = prefer_fold(p, fold) {
-            return e;
-        }
-    }
-    let (media, page_facts) = (media.unwrap_or(&empty), page_facts.unwrap_or(&empty));
-    let mut preferences = p.host().runner().viewport().preferences;
-    let mut page = p.host().runner().page();
-    let mut root_font_size = None;
-    let mut display_scale = None;
-    let mut retier = None;
-    let mut presented = None;
-    let mut dark = p.scheme.1;
-    for (name, value) in media {
-        match (name.as_str(), value.as_str().unwrap_or_default()) {
-            ("prefers-reduced-motion", v @ ("reduce" | "no-preference")) => {
-                preferences.reduced_motion = v == "reduce"
-            }
-            ("prefers-reduced-transparency", v @ ("reduce" | "no-preference")) => {
-                preferences.reduced_transparency = v == "reduce"
-            }
-            ("prefers-contrast", v @ ("more" | "less" | "custom" | "no-preference")) => {
-                preferences.contrast = match v {
-                    "more" => exact_runner::Contrast::More,
-                    "less" => exact_runner::Contrast::Less,
-                    "custom" => exact_runner::Contrast::Custom,
-                    _ => exact_runner::Contrast::NoPreference,
-                }
-            }
-            ("prefers-color-scheme", v @ ("light" | "dark")) => dark = v == "dark",
-            // @ref LLP 1132 D10 — the primary input, as a touch screen or a mouse sets them.
-            ("pointer", v @ ("fine" | "coarse" | "none")) => {
-                preferences.pointer = match v {
-                    "coarse" => exact_runner::Pointer::Coarse,
-                    "none" => exact_runner::Pointer::None,
-                    _ => exact_runner::Pointer::Fine,
-                }
-            }
-            ("hover", v @ ("hover" | "none")) => {
-                preferences.hover = match v {
-                    "none" => exact_runner::Hover::None,
-                    _ => exact_runner::Hover::Hover,
-                }
-            }
-            // @ref LLP 1100 D10 — this host draws sRGB and SDR only.
-            ("color-gamut", "srgb") | ("dynamic-range", "standard") => {}
-            ("color-gamut" | "dynamic-range", v) => {
-                return error(&format!(
-                    "prefer: {name}: {v}: this host draws sRGB and standard dynamic range only"
-                ))
-            }
-            _ => {
-                let message = format!("prefer: {name}: {value} is not a preference this host sets");
-                // A real preference this host does not set stays a delivery refusal.
-                return if name == "display-mode" {
-                    error(&message)
-                } else {
-                    malformed(&message)
-                };
-            }
-        }
-    }
-    for (name, value) in page_facts {
-        let text = value
-            .as_str()
-            .map(str::to_owned)
-            .unwrap_or_else(|| value.to_string());
-        match (name.as_str(), text.as_str()) {
-            ("screen-reader", v @ ("on" | "off" | "unknown")) => {
-                preferences.screen_reader = match v {
-                    "on" => exact_runner::ScreenReader::On,
-                    "off" => exact_runner::ScreenReader::Off,
-                    _ => exact_runner::ScreenReader::Unknown,
-                };
-            }
-            ("visibility-state", v @ ("visible" | "hidden")) => page.hidden = v == "hidden",
-            ("online", v @ ("true" | "false")) => page.on_line = v == "true",
-            ("can-share", v @ ("true" | "false")) => page.can_share = v == "true",
-            ("can-share-files", v @ ("true" | "false")) => page.can_share_files = v == "true",
-            ("can-share-pictures", v @ ("true" | "false")) => page.can_share_pictures = v == "true",
-            ("can-open-files", v @ ("true" | "false")) => page.can_open_files = v == "true",
-            // @ref LLP 1020.002 D1 — false here, where no iframe loads.
-            ("iframe-partition", v @ ("true" | "false")) => page.iframe_partition = v == "true",
-            ("frozen", v @ ("true" | "false")) => page.frozen = v == "true",
-            ("has-focus", v @ ("true" | "false")) => page.has_focus = v == "true",
-            // @ref LLP 1069.000 D6 — held at the value named; no animation moves.
-            ("presented", v @ ("true" | "false")) => presented = Some(v == "true"),
-            // @ref LLP 1139.003 D2 — the fact, and the modules' tier: their
-            // renderers are made again at the new rung.
-            ("gpu-tier", v @ ("high" | "mid" | "low")) => {
-                page.gpu_tier = exact_runner::page::GPU_TIERS
-                    .iter()
-                    .position(|t| *t == v)
-                    .unwrap_or(0) as u8;
-                retier = Some(page.gpu_tier);
-            }
-            ("root-font-size", v) if v.parse::<f64>().is_ok_and(|n| n.is_finite() && n > 0.0) => {
-                root_font_size = v.parse::<f64>().ok()
-            }
-            // @ref LLP 1115.000 D10.3 — the pixels a point this host draws at.
-            ("display-scale", v) if v.parse::<f32>().is_ok_and(|n| n.is_finite() && n > 0.0) => {
-                display_scale = v.parse::<f32>().ok()
-            }
-            _ => {
-                let message = format!("prefer: {name}: {value} is not a page fact this host sets");
-                // A real page fact this host does not set stays a delivery refusal.
-                return if ["keyboard-navigation", "bold-text", "ask-siri"].contains(&name.as_str())
-                {
-                    error(&message)
-                } else {
-                    malformed(&message)
-                };
-            }
-        }
-    }
-    preferences.dark = dark;
-    if let Some(e) = p.set_preferences(preferences) {
-        return error(&e);
-    }
-    if let Some(code) = retier {
-        p.retier_surfaces(code);
-    }
-    let partition = page_facts.contains_key("iframe-partition");
-    if let Some(e) = p.prefer_page(page, partition) {
-        return error(&e);
-    }
-    if let Some(e) = presented.and_then(|v| p.prefer_presented(Some(v))) {
-        return error(&e);
-    }
-    if let Some(px) = root_font_size {
-        if let Some(e) = p.set_root_font_size(px) {
-            return error(&e);
-        }
-    }
-    if let Some(scale) = display_scale {
-        let (width, height) = p.viewport();
-        if let Some(e) = p.resize_scaled(width, height, scale) {
-            return error(&e);
-        }
-    }
-    if media.contains_key("prefers-color-scheme") {
-        p.set_system_scheme(dark);
-    }
-    if !pins.is_empty() {
-        if let Some(e) = p.set_modes(&pins) {
-            return error(&format!("prefer mode: {e}"));
-        }
-    }
-    let (preferences, page) = (
-        p.host().runner().viewport().preferences,
-        p.host().runner().page(),
-    );
-    let keyword = |on: bool| if on { "reduce" } else { "no-preference" };
-    let fold = p.host().runner().viewport().fold;
-    serde_json::json!({"media": {
-        "prefers-reduced-motion": keyword(preferences.reduced_motion),
-        "prefers-reduced-transparency": keyword(preferences.reduced_transparency),
-        "prefers-contrast": preferences.contrast.keyword(),
-        "prefers-color-scheme": if p.scheme.1 { "dark" } else { "light" },
-        "color-gamut": "srgb",
-        "dynamic-range": "standard",
-        "pointer": preferences.pointer.keyword(),
-        "hover": preferences.hover.keyword(),
-    }, "page": {
-        "visibility-state": page.visibility_state(),
-        "online": page.on_line,
-        "can-share": page.can_share,
-        "can-share-files": page.can_share_files,
-        "can-share-pictures": page.can_share_pictures,
-        "can-open-files": page.can_open_files,
-        "iframe-partition": page.iframe_partition,
-        "has-focus": page.has_focus,
-        "frozen": page.frozen,
-        "presented": p.host().runner().presented().value(),
-        "root-font-size": p.host().runner().root_font_size(),
-        "screen-reader": preferences.screen_reader.keyword(),
-        "display-scale": p.host().runner().display_scale(),
-        "gpu-tier": page.gpu_tier(),
-    }, "fold": {
-        "device-posture": fold.posture.keyword(),
-        "horizontal-viewport-segments": fold.cols,
-        "vertical-viewport-segments": fold.rows,
-        "viewport-segments": p.host().kernel().env().segments.iter().map(|r| [r.x, r.y, r.width, r.height]).collect::<Vec<_>>(),
-    }, "mode": p.host().runner().modes().into_iter().map(|(a, v)| (a, v.into())).collect::<serde_json::Map<String, serde_json::Value>>()})
-    .to_string()
-}
-
-/// The `fold` group: `posture` (`folded` | `continuous`), `cols` and `rows`
-/// (each at least 1), `gap` (points, 0 by default); the rects are the even
-/// split of the viewport. Each refusal names its fact (LLP 1078 D10).
-fn prefer_fold<D: DataSource>(
-    p: &mut Presenter<D>,
-    fold: &serde_json::Map<String, serde_json::Value>,
-) -> Option<String> {
-    let current = p.host().runner().viewport().fold;
-    let (mut posture, mut cols, mut rows, mut gap) =
-        (current.posture, current.cols, current.rows, 0.0);
-    for (name, value) in fold {
-        let count = || value.as_u64().and_then(|n| u32::try_from(n).ok());
-        match name.as_str() {
-            "posture" => match value.as_str().and_then(exact_runner::Posture::from_keyword) {
-                Some(p) => posture = p,
-                None => {
-                    return Some(malformed(&format!(
-                        "prefer: posture: {value} is folded or continuous"
-                    )))
-                }
-            },
-            "cols" => match count() {
-                Some(n) => cols = n,
-                None => {
-                    return Some(malformed(&format!(
-                        "prefer: segments: {value} columns is not a count"
-                    )))
-                }
-            },
-            "rows" => match count() {
-                Some(n) => rows = n,
-                None => {
-                    return Some(malformed(&format!(
-                        "prefer: segments: {value} rows is not a count"
-                    )))
-                }
-            },
-            "gap" => match value.as_f64() {
-                Some(g) => gap = g,
-                None => {
-                    return Some(malformed(&format!(
-                        "prefer: segments: gap {value} is not a length"
-                    )))
-                }
-            },
-            _ => {
-                return Some(malformed(&format!(
-                    "prefer: {name} is not a fold fact this host sets"
-                )))
-            }
-        }
-    }
-    let (w, h) = p.viewport();
-    let rects =
-        match exact_runner::viewport::even_segments(f64::from(w), f64::from(h), cols, rows, gap) {
-            Ok(rects) => rects
-                .into_iter()
-                .map(|[x, y, w, h]| exact_kernel::Rect::new(x as f32, y as f32, w as f32, h as f32))
-                .collect(),
-            Err(e) => return Some(error(&format!("prefer: {e}"))),
-        };
-    p.set_segments(posture, cols, rows, rects)
-        .map(|e| error(&e))
 }
 
 pub(super) fn parse_resize(request: &serde_json::Value) -> Result<(f64, f64), String> {
@@ -1209,7 +934,7 @@ fn clock_within<D: DataSource>(
             .filter(|w| w["quiescent"] == false)
             .filter_map(|w| w["settleAt"].as_f64())
             .fold(landed.max(settle(p).unwrap_or(landed)), f64::max);
-        if next <= landed && p.scroll_end_due().is_none() {
+        if next <= landed && p.scroll_end_due().is_none() && !p.host().timer_due_by(landed) {
             // A held device request never settles on its own and is never
             // waited on: the fixed point is reached, and the agent is told
             // what still waits for it (LLP 1069.007 D3).

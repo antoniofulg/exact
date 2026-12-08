@@ -303,7 +303,7 @@ pub(crate) struct Lowerer<'a> {
     /// The element whose attributes are lowered has element children, which
     /// inherit its text rows (stage 6 C: no type token that varies there).
     pub(crate) element_children: bool,
-    pub(crate) set_numbers: std::cell::OnceCell<roles::AuthoredSetNumbers>,
+    pub(crate) aria_numbers: std::cell::OnceCell<roles::AuthoredNumbers>,
     /// How many element levels below the node being lowered a list's rows
     /// are: 1 says it is one (LLP 1121 D8, `ElementStep::rows`).
     pub(crate) row_depth: u8,
@@ -399,6 +399,7 @@ pub fn lower_all(
         })
         .unwrap_or_default();
     asset_errors.extend(tags::id_refusals(checked));
+    asset_errors.extend(menus::duplicate_dialog_ids(checked));
     let mut text_styles = warnings::TextStyles::new();
     let lower = |text_styles: &mut warnings::TextStyles, fields: &mut EventRecordFields| {
         lower_with_sites(
@@ -532,7 +533,7 @@ fn lower_with_sites(
         svg_depth: 0,
         in_dl_group: false,
         element_children: false,
-        set_numbers: Default::default(),
+        aria_numbers: Default::default(),
         row_depth: 0,
         parent_positioned: true,
         site_parent: None,
@@ -1421,7 +1422,6 @@ impl<'a> Lowerer<'a> {
                 bindings.push(prop_row(prop, code, a.written));
             }
             tags::AttrTarget::Prop(prop) => {
-                roles::check_set_number(self, prop, a)?;
                 let glass;
                 values::check_numeric_prop(a, prop, scope, &self.types.shapes)?;
                 let aria_bool = values::aria_bool_literal(&a.name, prop, &a.value);
@@ -1444,6 +1444,9 @@ impl<'a> Lowerer<'a> {
                 {
                     glass = role;
                     &glass
+                } else if tag == "input" && prop == exact_kernel::PropId::Type {
+                    glass = controls::fold_input_type_expr(&a.value);
+                    &glass
                 } else {
                     aria_bool.as_ref().unwrap_or(&a.value)
                 };
@@ -1461,7 +1464,7 @@ impl<'a> Lowerer<'a> {
                     prop, value, a.span, scope, locals, &mut asm, &mut depth, &mut ty,
                 )?;
                 values::check_prop_value(&a.name, value, a.span, prop, &ty)?;
-                // ARIA's word-valued states; a bool is written as `true`/`false`.
+                // ARIA's word-valued states; a bool is written as `true`/`false` (options stay typed for the bridge).
                 if values::aria_words(prop).is_some_and(|(_, w)| values::aria_takes_bool(w))
                     && ty == Ty::Bool
                 {

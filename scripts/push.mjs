@@ -24,9 +24,9 @@ import { existsSync, realpathSync, watch } from 'node:fs';
 import { resolve, relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Refusal, refuse, loadSigner } from './deploy-signing.mjs';
-import { authenticatedReleaseFloor } from './deploy-heads.mjs';
+import { originFloor } from './deploy-heads.mjs';
 import { needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
-import { binaryCommand, defaultRelease, headChanges, publishStream, publishTools, streamCandidates, streams, sunsetFor } from './publisher.mjs';
+import { binaryCommand, defaultRelease, headChanges, publishStream, publishTools, streamCandidates, streamHeadValidator, streams, sunsetFor, validateCohort } from './publisher.mjs';
 import { classifyArtifacts, readBuilds, resolveApp } from './app.mjs';
 import { RustBaker } from './rust.mjs';
 import { appdropOrigin, channelOf, channelOrigin, checkAppdropSigning, openOrigin, validateChannel } from './origin.mjs';
@@ -98,7 +98,7 @@ export async function pusher(opts) {
     if (!check && !rawOrigin.writable) refuse(`${rawOrigin.describe()} is read-only: pass --origin <the directory it serves>`);
     const keys = prev ? prev.keys : resolveKeysDir(opts.keys, null, process.env);
     const signer = signerChanged ? loadSigner(app, prev ? resolveKeysDir(keys, prev.signer, process.env) : keys) : prev.signer;
-    const signingKey = signerChanged ? { id: signer.keyId, public: signing?.keys?.[signer.keyId] } : prev.signingKey;
+    const signingKey = signerChanged ? { id: signer.keyId, public: signer.publicKey ?? signing?.keys?.[signer.keyId] } : prev.signingKey;
     const origin = !prev && opts.watch && !rawOrigin.getURL && rawOrigin.url == null
       ? Object.create(rawOrigin, { url: { value: (opts.origin ? channelOrigin(app.manifest, channel) : spec) ?? '', enumerable: true } })
       : rawOrigin;
@@ -125,6 +125,12 @@ export async function pusher(opts) {
       refuse(`--stream ${only} matches ${found.length} of the channel's streams (${available})`);
     }
     if (only) console.log(`  only ${found[0].platform} ${found[0].stream.compatibilityId.slice(0, 8)}: ${all.length - 1} other stream(s) left as they are`);
+    for (const s of found) if (!s.superseded?.length) {
+      const verified = validateCohort(app, s.stream, s.cohort?.compat?.inputs, null, { builds: s.build, env });
+      if (verified && s.cohort?.compat && verified !== s.cohort.compat.inputs) {
+        s.cohort = { ...s.cohort, compat: { ...s.cohort.compat, inputs: verified } };
+      }
+    }
     const updates = [
       ...found.filter((s) => s.superseded?.length).map(({ stream, platform, superseded }) => ({ row: { kind: 'stream', platform, ...stream }, superseded })),
       ...await streamCandidates(app, origin, found.filter((s) => !s.superseded?.length), env, { baker, tools }),
@@ -141,6 +147,47 @@ export async function pusher(opts) {
     const why = (update) => `its binary predates these sources (${listed(update.superseded)}); ${binaryCommand(app, update.row.platform)} starts a new stream`;
     if (!check && !current.length) refuse(`no stream on the channel ${channel} can take this as an update: ${frozen.map((update) => `${name(update.row)}: ${why(update)}`).join('; ')}`);
     if (!check) for (const update of frozen) console.log(`  ${name(update.row)} — frozen: ${why(update)}`);
+    const byId = new Map(found.map((entry) => [entry.stream.compatibilityId, entry]));
+    const above = opts.seqAbove ?? 0;
+    const markKeys = resolveKeysDir(keys, signer, process.env);
+    const buildPreflight = async (selected) => {
+      const preflight = [];
+      for (const update of selected) {
+        const entry = byId.get(update.row.compatibilityId);
+        const head = entry?.head ?? null;
+        const headBytes = entry?.headBytes ?? (head ? (await origin.head(update.row))?.bytes : null);
+        const headAssetsOk = !head?.assets || Array.isArray(head.assets);
+        const cohortInputs = update.compat?.inputs;
+        const unchanged = Boolean(head && headAssetsOk && !headChanges(
+          { usable: true, head, cohort: entry.cohort }, update.bundle, sunsetFor(app, update.row),
+          { hasHead: true, requireCohort: Boolean(update.build), displayName: app.displayName,
+            verify: headBytes ? { bytes: headBytes, app, stream: update.row, inputs: cohortInputs } : null },
+        ).length);
+        const headSeq = head?.stream?.seq ?? null;
+        const needsSeq = !unchanged || needsMarkAdvance(headSeq, above, readMark(markKeys, app, update.row));
+        // The floor `publishStream` allocates above, under its refusals, checked before any stream advances. A read-only
+        // origin, which only --check reads, is never written: a check against it allocates nothing, and a push to the
+        // directory it serves establishes the floor.
+        const at = `the head of ${name(update.row)} at ${origin.describe()}`;
+        const originSeq = needsSeq && origin.writable ? await originFloor(origin, app, update.row, head ? { seq: headSeq } : null, at, { roots: cohortInputs?.keys }) : headSeq ?? 0;
+        const validate = streamHeadValidator({
+          app, bundle: update.bundle, stream: update.row, release, signer,
+          cohortCard: head?.cohortReceipt ?? null,
+          cohort: !head?.cohortReceipt && update.build ? (update.row.receipt ?? entry?.cohort ?? null) : null,
+          cohortBytes: entry?.inlineCohortBytes ?? null,
+        });
+        preflight.push({ ...update.row, headSeq, originSeq, unchanged, validate });
+      }
+      return preflight;
+    };
+    const checkOnly = async (fit, unfit) => {
+      if (fit.length) await verifyMarksWritable(markKeys, app, await buildPreflight(fit), { above, signer, write: false });
+      for (const update of frozen) console.log(`  ${name(update.row)} — check: cannot take this update (${why(update)})`);
+      for (const update of fit) console.log(`  ${name(update.row)} — check: can take this update`);
+      for (const { update, problems } of unfit) console.log(`  ${name(update.row)} — check: cannot take this update (${listed(problems)})`);
+      console.log(`check only: nothing published (${fit.length} of ${updates.length} stream(s) can take it)`);
+      return updates.length > 0 && fit.length === updates.length ? 0 : 1;
+    };
     // Every current stream is checked before any is published.
     // One whose binary provably cannot run the update is left as a superseded stream is (LLP 1156.006.000 D25,
     // amending LLP 1030.007 D3): the proof is a `requires` miss against the cohort's own receipt, or module grants
@@ -153,14 +200,9 @@ export async function pusher(opts) {
       return { update, problems, proven };
     });
     const unfit = judged.filter((j) => j.problems.length), fit = judged.filter((j) => !j.problems.length).map((j) => j.update);
+    for (const update of fit) validateCohort(app, update.row, update.compat?.inputs, signer, { checkInputs: false });
     // --check (or EXACT_PUSH_CHECK=1) classifies every kept stream without publishing and exits 0 only if all can take it.
-    if (check) {
-      for (const update of frozen) console.log(`  ${name(update.row)} — check: cannot take this update (${why(update)})`);
-      for (const update of fit) console.log(`  ${name(update.row)} — check: can take this update`);
-      for (const { update, problems } of unfit) console.log(`  ${name(update.row)} — check: cannot take this update (${listed(problems)})`);
-      console.log(`check only: nothing published (${fit.length} of ${updates.length} stream(s) can take it)`);
-      return updates.length > 0 && fit.length === updates.length ? 0 : 1;
-    }
+    if (check) return checkOnly(fit, unfit);
     if (unfit.some((j) => !j.proven) || unfit.length && !fit.length) {
       const said = unfit.map((j) => `${name(j.update.row)} cannot take this as an update — ${j.problems.join('; ')}. It needs ${binaryCommand(app, j.update.row.platform)}`);
       refuse(said.length === 1 ? said[0] : `${said.length} streams on the channel ${channel} cannot take this as an update, and nothing is published until each can:\n  ${said.join('\n  ')}`);
@@ -172,22 +214,13 @@ export async function pusher(opts) {
       if (update.note) console.log(`  note: ${update.note}`);
     }
     const results = [];
-    const byId = new Map(found.map((entry) => [entry.stream.compatibilityId, entry]));
-    const above = opts.seqAbove ?? 0;
-    const markKeys = resolveKeysDir(keys, signer, process.env);
-    const preflight = [];
-    for (const update of fit) {
-      const entry = byId.get(update.row.compatibilityId);
-      const head = entry?.head ?? null;
-      const headAssetsOk = !head?.assets || Array.isArray(head.assets);
-      const unchanged = Boolean(head && headAssetsOk && !headChanges({ usable: true, head, cohort: entry.cohort }, update.bundle, sunsetFor(app, update.row), { hasHead: true, requireCohort: Boolean(update.build) }).length);
-      const headSeq = head?.stream?.seq ?? null;
-      const needsSeq = !unchanged || needsMarkAdvance(headSeq, above, readMark(markKeys, app, update.row));
-      const originSeq = needsSeq && head ? Math.max(headSeq ?? 0, (await authenticatedReleaseFloor(origin, app, update.row)).floor ?? 0) : headSeq ?? 0;
-      preflight.push({ ...update.row, headSeq, originSeq, unchanged });
-    }
-    verifyMarksWritable(markKeys, app, preflight, { above, signer });
-    for (const update of fit) results.push(await publishStream({ origin, ...update, app, signer, release, snapshot, opts: { seqAbove: opts.seqAbove, keys: markKeys }, log: () => {}, onNotice: (note) => console.log(`  ${note}`) }));
+    await verifyMarksWritable(markKeys, app, await buildPreflight(fit), { above, signer });
+    for (const update of fit) results.push(await publishStream({
+      origin, ...update, app, signer, release, snapshot,
+      recoveryBuild: byId.get(update.row.compatibilityId)?.build,
+      opts: { seqAbove: opts.seqAbove, keys: markKeys, env },
+      log: () => {}, onNotice: (note) => console.log(`  ${note}`),
+    }));
     for (const r of results) {
       const what = r.action === 'current' ? 'already current' : `seq ${r.seq}: ${r.changes.map((c) => c.name).join(', ')}`;
       console.log(`  ${r.platform} ${r.compatibilityId.slice(0, 8)} — ${what}`);

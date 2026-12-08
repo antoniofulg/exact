@@ -75,6 +75,52 @@ final class SegmentedSizeIOSTests: XCTestCase {
         XCTAssertEqual(control.frame.height, own, accuracy: 0.5, "medium, UIKit's own height again")
     }
 
+    /// A newly projected segmented control joins its owner already holding its segments, initial
+    /// selection, and frame, with no `autoresizingMask` that would resize it outside `moveOrPlace`'s
+    /// unanimated placement when the tablist narrows (e.g. a split detail column settling on launch).
+    func testNewSegmentedControlHasNoAutoresizingMaskAndDoesNotAnimateOnInitialMountOrResize() throws {
+        let p = Presenter()
+        window = hostedWindowScene().map { UIWindow(windowScene: $0) } ?? UIWindow(frame: CGRect(x: 0, y: 0, width: 700, height: 400))
+        window.frame = CGRect(x: 0, y: 0, width: 700, height: 400)
+        p.viewport.frame = window.bounds
+        window.addSubview(p.viewport)
+        window.makeKeyAndVisible()
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "props": ["accessibilityRole": "tablist"]],
+            ["op": "create", "id": 3, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab", "accessibilitySelected": "true"]],
+            ["op": "create", "id": 4, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 5, "kind": "button", "handlers": ["press"], "props": ["accessibilityRole": "tab"]],
+            ["op": "create", "id": 6, "kind": "text", "props": ["text": "no-limit"]],
+            ["op": "create", "id": 7, "kind": "text", "props": ["text": "constrained"]],
+            ["op": "create", "id": 8, "kind": "text", "props": ["text": "standard"]],
+            ["op": "children", "id": 3, "ids": [6]], ["op": "children", "id": 4, "ids": [7]], ["op": "children", "id": 5, "ids": [8]],
+            ["op": "children", "id": 2, "ids": [3, 4, 5]], ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0, "y": 0, "w": 700, "h": 400],
+            ["op": "frame", "id": 2, "x": 20, "y": 40, "w": 640, "h": 31],
+        ], segments: [segmented(2, [3, 4, 5])]))
+        let control = try XCTUnwrap(p.segments.control(of: 2))
+        XCTAssertEqual(control.autoresizingMask, [], "segment host places the control explicitly without autoresizing")
+        XCTAssertEqual(control.numberOfSegments, 3)
+        XCTAssertEqual(control.selectedSegmentIndex, 0)
+        XCTAssertEqual(control.frame.width, 640, accuracy: 0.5)
+
+        // Permanent CAMatchMoveAnimation keys (e.g. iOS 26/27 Liquid Glass lens punchout) stay attached;
+        // check `Agent.wallMotion` so any real timed motion animation fails immediately.
+        XCTAssertFalse(Agent.wallMotion(under: control.layer), "initial mount adds no in-flight motion animations")
+
+        // Changing `owner.frame` directly must not autoresizing-resize `control` with animations enabled.
+        let owner = try XCTUnwrap(p.views[2])
+        owner.frame = CGRect(x: 20, y: 40, width: 357, height: 31)
+        XCTAssertEqual(control.frame.width, 640, accuracy: 0.5, "owner frame change alone does not bypass moveOrPlace")
+
+        // Narrow the tablist through a batch (as a split view's detail column narrows on launch).
+        p.apply(wireBatch([["op": "frame", "id": 2, "x": 20, "y": 40, "w": 357, "h": 31]]))
+        XCTAssertEqual(control.frame.width, 357, accuracy: 0.5)
+        XCTAssertFalse(Agent.wallMotion(under: control.layer), "unanimated resize adds no in-flight motion animations")
+    }
+
     /// A tablist the kernel decides is a tab bar, each of its tabs a symbol over its words once a third child leaves,
     /// is UIKit's tab bar of those tabs, whose faces are read from the children that stay: a child leaving keeps its
     /// place for its exit but is no longer its tab's. The bar spans the box's whole height, so its report is the

@@ -74,11 +74,11 @@ fn a_button_with_a_link_keeps_its_dialog_and_href_activation() {
         .replace("column navigationKey=", "column press=outside navigationKey=")
         .replace(
             "link href=\"/history\"",
-            &format!("button id=\"invoke\" href=\"{HREF}\" commandfor=\"details\" command=\"show-modal\" width=100 height=48 -exact-press-opacity=0.5"),
+            &format!("button id=\"invoke\" href=\"{HREF}\" commandfor=`details-${{e.id}}` command=\"show-modal\" width=100 height=48 -exact-press-opacity=0.5"),
         ) + r#"          box aria-label="Actions" aria-actions="invoke" testId="actions" height=24
-          dialog id="details" role="alertdialog" aria-label="Details" testId="details"
+          dialog id=`details-${e.id}` role="alertdialog" aria-label="Details" testId="details"
             text "Details about this item."
-            button commandfor="details" command="close"
+            button commandfor=`details-${e.id}` command="close"
               text "OK"
 "#;
     let page = source.replace("header display=", "header appearance=\"none\" display=");
@@ -177,15 +177,15 @@ component App
       for e in stack(nav) key=e.id
         column navigationKey=`${e.id}` position="absolute" inset=0
           header
-            button press=open commandfor="details" command="show-modal" testId="title"
+            button press=open commandfor=`details-${e.id}` command="show-modal" testId="title"
               text "Inbox" role="heading"
               row press=save testId="save"
                 text "Save"
           text `${saved}` testId="saved"
           text `${opened}` testId="opened"
-          dialog id="details" role="alertdialog" aria-label="Details" testId="details"
+          dialog id=`details-${e.id}` role="alertdialog" aria-label="Details" testId="details"
             text "Details about this item."
-            button commandfor="details" command="close"
+            button commandfor=`details-${e.id}` command="close"
               text "OK"
 "#;
     let (mut bar, _) = barred(source);

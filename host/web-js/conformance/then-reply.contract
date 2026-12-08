@@ -1,0 +1,131 @@
+// data: completion-storm
+// agent: failFetch=http://127.0.0.1:4320/
+// Synthetic conformance plan: a mutation's reply-taking `then` (LLP 1016.001 D2)
+// on every executor, on Completion Storm's sources: `settings(c, e)` answers now
+// with `{ count: c, errors: e }`; `fixtureStats()` (`127.0.0.1:4320/api/stats`)
+// and `lost(1, 0)` (`127.0.0.1:4320/api/lost?n=1`) are both intercepted by the
+// launch `failFetch` fixture above so neither touches any local listener —
+// `fixtureStats()` shapes `Transport Network` into `Control` and `lost(1, 0)`
+// always fails without an answer.
+// Covers: one shared handler across two mutations of the same shape, a captured
+// reply surviving a cleared slot, a button that sends and calls `focus("field")`
+// whose focus handler sends on the same mutation (delivering `1` then `2`),
+// `type field 12` exercising focus then input in order, a `queue` of three
+// delivering each reply in send order, a fixture-backed async reply, a failed
+// async send running no `then`, a refused `then` leaving its answer standing,
+// and an owned child whose `then` receives its captured prop, own state and
+// reply while live and drops it when removed. Two replies coalescing before one
+// advance, deferred view transitions, route-projection blur, and disabling a
+// focused field during `flush()` are tested in `host/web-js/then-reply.test.mjs`.
+shape Settings
+  count: number
+  errors: number
+
+shape Control
+  message: string
+  received: number
+  issued: number
+  held: number
+
+component ThenReply
+  state log = ""
+  state draft = ""
+  state refuse = false
+  state showChild = true
+  mutation first as shape Settings then onSettings
+  mutation second as shape Settings then onSettings
+  mutation queued as shape Settings queue then onQueued
+  mutation later as shape Control then onLater
+  mutation failing as shape number then onNum
+  mutation probe as shape number
+  derive firstCount = match first { case some(s) => s.count, case none => 0 }
+  action onSettings(r: Settings)
+    log = `${log} S${r.count}/${r.errors}`
+    // `counters()` answers now with a record, which does not conform to `number`
+    // and refuses this `then` commit while leaving `first` standing.
+    if refuse
+      send probe = counters()
+  action onQueued(r)
+    log = `${log} Q${r.count}`
+  action onLater(r: Control)
+    log = `${log} L:${r.message}:${r.held}`
+  action onNum(n: number)
+    log = `${log} N${n}`
+  action clearFirst
+    send first = settings("3", "1")
+    first = none
+  action sendSecond
+    send second = settings("5", "2")
+  action sendAndFocus
+    send first = settings("1", "0")
+    focus("field")
+  action focused
+    send first = settings("2", "0")
+  action typed(v: string)
+    draft = v
+    send first = settings(v, "0")
+  action queueThree
+    send queued = settings("11", "0")
+    send queued = settings("12", "0")
+    send queued = settings("13", "0")
+  action fetchLater
+    send later = fixtureStats()
+  action failSend
+    send failing = lost(1, 0)
+  action append(s: string)
+    log = `${log} ${s}`
+  action hideChild
+    showChild = false
+  action arm
+    log = `${log} R`
+    refuse = true
+    send first = settings("9", "0")
+  action disarm
+    log = `${log} D`
+    refuse = false
+  task armRefuse mount
+    after(1000, arm)
+  task disarmRefuse mount
+    after(1000, disarm)
+  view
+    column testId="root" height="100%" box-sizing="border-box" padding=10 gap=6 background-color="#ffffff"
+      text `first ${firstCount}` testId="first-count"
+      text log testId="log"
+      row gap=4 flex-wrap="wrap"
+        button press=clearFirst testId="clear-first"
+          text "clear first"
+        button press=sendSecond testId="send-second"
+          text "send second"
+        button press=sendAndFocus testId="send-focus"
+          text "send focus"
+        button press=queueThree testId="queue-three"
+          text "queue three"
+        button press=fetchLater testId="later"
+          text "later"
+        button press=failSend testId="fail-send"
+          text "fail send"
+      input id="field" value=draft focus=focused input=typed testId="field" aria-label="count"
+      if showChild
+        Child(tag="c", record=append, hide=hideChild)
+
+component Child
+  props
+    tag: string
+    record: action
+    hide: action
+  state prefix = "p"
+  mutation own as shape Settings then onOwn
+  action onOwn(r)
+    record(`${tag}/${prefix}:${r.count}.${r.errors}`)
+  action sendClear
+    send own = settings("4", "2")
+    own = none
+  action sendHide
+    send own = settings("9", "0")
+    hide()
+  view
+    row gap=4
+      button press=sendClear testId="child-clear"
+        text "child clear"
+      button press=sendHide testId="child-hide"
+        text "child hide"

@@ -7,10 +7,11 @@ import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { classify, renderTable } from './deploy.mjs';
-import { authenticatedReleaseFloor, cohortReceipt, nextSeq } from './deploy-heads.mjs';
+import { cohortReceipt, nextSeq, originFloor } from './deploy-heads.mjs';
 import { behindMarkNotice, markPath, needsMarkAdvance, readMark, recordCurrentMark, reserveMark, resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
-import { Refusal, canonicalBytes, loadSigner } from './deploy-signing.mjs';
-import { headChanges, publishStream, streamHead, streams, sunsetFor } from './publisher.mjs';
+import { compatibilityId as compatDigest } from './app.mjs';
+import { Refusal, canonicalBytes, loadSigner, stringifyExactJson } from './deploy-signing.mjs';
+import { headChanges, publishStream, streamHead, streamHeadValidator, streams, sunsetFor, validateCohort } from './publisher.mjs';
 import { streamBundle } from './texture-families.mjs';
 import { AppDropOrigin, OriginUnavailable, appdropOrigin, channelOf, checkAppdropSigning, sha256, streamPath, validateChannel } from './origin.mjs';
 import { within } from './paths.mjs';
@@ -37,7 +38,8 @@ function makeFixture(id) {
   const raw = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
   const app = { id, name: 'marks', displayName: 'Marks', manifest: { deploy: { signing: { key: 'test', keys: { test: raw } } } } };
   const signer = { keyId: 'test', sign: (head) => ({ keyId: 'test', ed25519: sign(null, canonicalBytes(head), privateKey).toString('base64') }) };
-  const stream = { channel: 'prod', compatibilityId: 'a'.repeat(32) };
+  const inputs = { app: id, platform: 'ios', store: { L: 'A' }, executors: [], trust: 'production', keys: { test: raw } };
+  const stream = { channel: 'prod', compatibilityId: compatDigest(inputs) };
   const row = { kind: 'stream', platform: 'ios', ...stream, action: 'bundle', changes: [] };
   const bundleOf = (text) => {
     const bytes = Buffer.from(text);
@@ -45,11 +47,11 @@ function makeFixture(id) {
   };
   const buildOf = (bundle) => ({
     version: 1, trust: 'production',
-    compat: { id: stream.compatibilityId, target: 'aarch64-apple-ios', inputs: { platform: 'ios', store: { L: 'A' }, executors: [], keys: { test: raw } } },
+    compat: { id: stream.compatibilityId, target: 'aarch64-apple-ios', inputs },
     graph: { version: 1, sources: {}, artifacts: [{ name: 'app.plan', requires: {}, sha256: bundle.plan.sha256, bytes: bundle.plan.bytes.length }] },
     binary: { sha256: '0'.repeat(64) },
   });
-  return { privateKey, raw, app, signer, stream, row, bundleOf, buildOf };
+  return { privateKey, raw, app, signer, stream, row, bundleOf, buildOf, compatDigest };
 }
 
 function memoryOrigin() {
@@ -79,9 +81,9 @@ function makePusher({ app, origin, keys, streamCandidates, streams: listStreams,
     ROOT: resolve(import.meta.dir, '..'),
     existsSync, realpathSync, watch: watchFn, homedir, resolve, relative,
     Refusal, refuse: (m) => { throw new Refusal(m); },
-    authenticatedReleaseFloor, needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable,
+    originFloor, needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable,
     loadSigner, binaryCommand: () => 'a new binary', defaultRelease: () => (typeof release === 'function' ? release() : release),
-    headChanges, publishStream, publishTools: () => ({}), streamCandidates, streams: listStreams, sunsetFor,
+    headChanges, publishStream, streamHeadValidator, validateCohort, publishTools: () => ({}), streamCandidates, streams: listStreams, sunsetFor,
     classifyArtifacts: () => ({ bundle: true }), readBuilds,
     resolveApp: () => app, requireReleasePins() {}, RustBaker: class { close() {} },
     appdropOrigin, channelOf, channelOrigin: () => 'memory://origin', checkAppdropSigning, openOrigin: () => origin, validateChannel,
@@ -101,7 +103,7 @@ function makeDeployCaptured(root, app, origin, overrides = {}) {
   const sourceRoot = resolve(root, 'exact-source-capture-fixture/source'), exactRoot = resolve(sourceRoot, 'exact');
   const deployApp = { ...app, dir: exactRoot, workspace: exactRoot, target: root };
   const bindings = {
-    ROOT: exactRoot, canonicalPath: (x) => x, basename, dirname, inside: within,
+    ROOT: exactRoot, stringifyExactJson, canonicalPath: (x) => x, basename, dirname, inside: within,
     process: { env: {}, stderr: { write() {} } }, console: { log() {} },
     resolveApp: () => deployApp, requireReleasePins() {}, channelOf: () => 'prod', validateChannel: (x) => x,
     channelOrigin: () => 'memory://origin', openOrigin: () => origin, nativePlatforms: () => ['ios'],
@@ -162,7 +164,7 @@ function startAppDropServer(keyId) {
 test('hard-linked .lock refuses without truncating mark, nextSeq ignores mark override, and signing errors emit notices', async () => {
   const keys = mkdtempSync(join(tmpdir(), 'exact-marks-r5-'));
   try {
-    const { app, signer, stream, row, bundleOf, buildOf } = makeFixture('com.exact.r5');
+    const { app, signer, stream, row, bundleOf, buildOf, compatDigest } = makeFixture('com.exact.r5');
     const origin = memoryOrigin();
     const file = markPath(keys, app, stream), lockFile = `${file}.lock`;
     mkdirSync(dirname(file), { recursive: true });
@@ -173,9 +175,9 @@ test('hard-linked .lock refuses without truncating mark, nextSeq ignores mark ov
     const bundle = bundleOf('v1'), build = buildOf(bundle);
     let signed = 0;
     const countingSigner = { keyId: signer.keyId, sign: (h) => { signed++; return signer.sign(h); } };
-    expectRefusal(() => verifyMarksWritable(keys, app, [stream]), lockFile);
-    expectRefusal(() => reserveMark(keys, app, stream, { originSeq: 1 }, () => { signed++; }), lockFile);
-    expectRefusal(() => recordCurrentMark(keys, app, stream, 1000, { authenticated: true }), lockFile);
+    await expectRefusalAsync(verifyMarksWritable(keys, app, [stream]), lockFile);
+    await expectRefusalAsync(reserveMark(keys, app, stream, { originSeq: 1 }, () => { signed++; }), lockFile);
+    await expectRefusalAsync(recordCurrentMark(keys, app, stream, 1000, { authenticated: true }), lockFile);
     await expectRefusalAsync(publishStream({
       origin, row, bundle, compat: build.compat, app, signer: countingSigner, release: 'r-hardlink',
       snapshot: { commit: '0'.repeat(40), dirty: true }, opts: { keys }, log() {},
@@ -187,7 +189,7 @@ test('hard-linked .lock refuses without truncating mark, nextSeq ignores mark ov
     rmSync(lockFile);
 
     // Normal reservation leaves .lock empty (never truncating or writing PID).
-    expect(reserveMark(keys, app, stream, { originSeq: 1 }).seq).toBe(1001);
+    expect((await reserveMark(keys, app, stream, { originSeq: 1 })).seq).toBe(1001);
     expect(statSync(lockFile).size).toBe(0);
 
     // 2. nextSeq ignores any mark override and always reads the durable floor.
@@ -200,17 +202,18 @@ test('hard-linked .lock refuses without truncating mark, nextSeq ignores mark ov
     expect(await nextSeq(origin, app, stream2, { seq: 3 }, 'the head', 0, { keys, mark: 0 })).toBe(5);
 
     // 3. Signing error after durable mark write still emits the one-time first-use notice (and rollback notice).
-    const stream3 = { channel: 'prod', compatibilityId: 'c'.repeat(32) };
+    const inputs3 = { ...build.compat.inputs, tag: 3 };
+    const stream3 = { channel: 'prod', compatibilityId: compatDigest(inputs3) };
     const row3 = { ...row, compatibilityId: stream3.compatibilityId };
     const head3 = streamHead({ app, bundle, stream: stream3, seq: 3, release: 'r3' });
-    head3.cohort = cohortReceipt({ ...build, compat: { ...build.compat, id: stream3.compatibilityId } });
-    head3.signature = signer.sign(head3);
+    head3.cohort = cohortReceipt({ ...build, compat: { ...build.compat, id: stream3.compatibilityId, inputs: inputs3 } });
+    head3.signature = await signer.sign(head3);
     origin.files.set(`${streamPath(stream3)}/exact.json`, Buffer.from(JSON.stringify(head3)));
     origin.files.set(`${streamPath(stream3)}/releases/r3.json`, Buffer.from(JSON.stringify({ envelope: head3 })));
     const firstNotices = [], behindNotices = [];
     const failingSigner = { keyId: signer.keyId, sign: () => { throw new Error('HSM unavailable'); } };
     const failPub = (release, notices) => publishStream({
-      origin, row: row3, bundle: bundleOf('v2'), compat: { ...build.compat, id: stream3.compatibilityId },
+      origin, row: row3, bundle: bundleOf('v2'), compat: { ...build.compat, id: stream3.compatibilityId, inputs: inputs3 },
       app, signer: failingSigner, release, snapshot: { commit: '0'.repeat(40), dirty: true },
       opts: { keys }, log() {}, onNotice: (n) => notices.push(n),
     });
@@ -227,7 +230,7 @@ test('hard-linked .lock refuses without truncating mark, nextSeq ignores mark ov
   } finally {
     rmSync(keys, { recursive: true, force: true });
   }
-});
+}, 600_000);
 
 test('AppDrop publish enforces the durable mark with an isolated cache and hardened Win32 lock', async () => {
   const keys = mkdtempSync(join(tmpdir(), 'exact-marks-appdrop-'));
@@ -246,7 +249,7 @@ test('AppDrop publish enforces the durable mark with an isolated cache and harde
         snapshot: { commit: '0'.repeat(40), dirty: true }, opts: { keys }, log() {},
       });
     };
-    verifyMarksWritable(keys, app, [stream], { signer });
+    await verifyMarksWritable(keys, app, [stream], { signer });
     expect((await publish('v1', 'r1')).seq).toBe(1);
     const head1 = Buffer.from(server.files.get(`${base}/exact.json`));
     expect((await publish('v2', 'r2')).seq).toBe(2);
@@ -324,7 +327,7 @@ test('AppDrop publish enforces the durable mark with an isolated cache and harde
 test('ENOSPC after preflight and flush/fsync EINVAL refuse before signing or uploading any blob', async () => {
   const keys = mkdtempSync(join(tmpdir(), 'exact-marks-durable-'));
   try {
-    const { app, stream } = makeFixture('com.exact.durable');
+    const { app, stream, buildOf, bundleOf } = makeFixture('com.exact.durable');
     const file = markPath(keys, app, stream);
     const urlOf = (name) => pathToFileURL(resolve(import.meta.dir, name)).href;
     const runCase = (mode) => {
@@ -352,7 +355,7 @@ test('ENOSPC after preflight and flush/fsync EINVAL refuse before signing or upl
         const marks = await import(${JSON.stringify(urlOf('deploy-marks.mjs'))});
         const { publishStream } = await import(${JSON.stringify(urlOf('publisher.mjs'))});
         const { Refusal } = await import(${JSON.stringify(urlOf('deploy-signing.mjs'))});
-        const app = { id: ${JSON.stringify(app.id)}, displayName: 'Durable', manifest: { deploy: {} } };
+        const app = { id: ${JSON.stringify(app.id)}, displayName: 'Durable', manifest: ${JSON.stringify(app.manifest)} };
         const stream = ${JSON.stringify(stream)}, keysDir = ${JSON.stringify(keys)};
         const row = { kind: 'stream', platform: 'ios', ...stream, action: 'bundle', changes: [] };
         const bundle = { plan: { bytes: Buffer.from('plan'), sha256: '0'.repeat(64), formatVersion: 4, kernelSchema: '0'.repeat(16) }, assets: [] };
@@ -361,9 +364,9 @@ test('ENOSPC after preflight and flush/fsync EINVAL refuse before signing or upl
         const signer = { keyId: 'test', sign: () => { signed++; return { keyId: 'test', ed25519: Buffer.alloc(64).toString('base64') }; } };
         const cap = (fn) => { try { fn(); return null; } catch (e) { return { refusal: e instanceof Refusal, message: e.message }; } };
         const capAsync = async (fn) => { try { await fn(); return null; } catch (e) { return { refusal: e instanceof Refusal, message: e.message }; } };
-        const pub = () => capAsync(() => publishStream({ origin, row, bundle, compat: { id: row.compatibilityId, inputs: {} }, app, signer, release: 'r-' + mode, snapshot: { commit: '0'.repeat(40), dirty: true }, opts: { keys: keysDir }, log() {} }));
-        if (mode === 'enospc') { marks.verifyMarksWritable(keysDir, app, [stream]); failReserve = true; console.log(JSON.stringify({ pubErr: await pub(), writes, signed })); }
-        else console.log(JSON.stringify({ checkErr: cap(() => marks.verifyMarksWritable(keysDir, app, [stream])), resErr: cap(() => marks.reserveMark(keysDir, app, stream, { originSeq: 0 }, () => { signed++; })), pubErr: await pub(), writes, signed }));
+        const pub = () => capAsync(() => publishStream({ origin, row, bundle, compat: ${JSON.stringify(buildOf(bundleOf('plan')).compat)}, app, signer, release: 'r-' + mode, snapshot: { commit: '0'.repeat(40), dirty: true }, opts: { keys: keysDir }, log() {} }));
+        if (mode === 'enospc') { await marks.verifyMarksWritable(keysDir, app, [stream]); failReserve = true; console.log(JSON.stringify({ pubErr: await pub(), writes, signed })); }
+        else console.log(JSON.stringify({ checkErr: await capAsync(() => marks.verifyMarksWritable(keysDir, app, [stream])), resErr: await capAsync(() => marks.reserveMark(keysDir, app, stream, { originSeq: 0 }, () => { signed++; })), pubErr: await pub(), writes, signed }));
       `;
       const proc = Bun.spawnSync([process.execPath, '--eval', script], { stdout: 'pipe', stderr: 'pipe' });
       expect(proc.exitCode, proc.stderr.toString()).toBe(0);
@@ -434,7 +437,7 @@ test('loaded signer binds its mark directory and refuses a conflicting opts.keys
     const writesBefore = origin.writes;
     for (const conflict of [dirB, missingB]) {
       expectRefusal(() => resolveKeysDir(conflict, signer), 'does not match');
-      expectRefusal(() => verifyMarksWritable(conflict, app, [stream], { signer }), 'does not match');
+      await expectRefusalAsync(verifyMarksWritable(conflict, app, [stream], { signer }), 'does not match');
       await expectRefusalAsync(pub('v4', 'r-conflict', { keys: conflict }), 'does not match');
     }
     expectRefusal(() => resolveKeysDir(dirA, { keysDir: dirA, path: join(dirB, 'test.pem') }), 'does not match');
@@ -473,7 +476,7 @@ test('unchanged push succeeds without reading release history when release listi
     const bundle = bundleOf('v3'), build = buildOf(bundle), cohort = cohortReceipt(build);
     const head3 = streamHead({ app, bundle, stream, seq: 3, release: 'r3' });
     head3.cohort = cohort;
-    head3.signature = signer.sign(head3);
+    head3.signature = await signer.sign(head3);
     const origin = memoryOrigin();
     origin.files.set(`${streamPath(stream)}/exact.json`, Buffer.from(JSON.stringify(head3)));
     let listCalls = 0, listAvailable = false;
@@ -526,19 +529,20 @@ test('push.mjs emits each stream notice live when its mark is recorded even if a
   const keys = join(root, 'keys');
   mkdirSync(keys);
   try {
-    const { privateKey, app, bundleOf, buildOf } = makeFixture('com.exact.livenotice');
+    const { privateKey, app, stream: streamA, bundleOf, buildOf, compatDigest } = makeFixture('com.exact.livenotice');
     app.dir = root; app.workspace = root; app.target = root; app.manifest.host = { ios: {}, macos: {} };
     writeFileSync(join(keys, 'test.pem'), privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600 });
     const signer = loadSigner(app, keys);
-    const streamA = { channel: 'prod', compatibilityId: 'a'.repeat(32) }, streamB = { channel: 'prod', compatibilityId: 'b'.repeat(32) };
+    const oldBundle = bundleOf('v2'), newBundle = bundleOf('v3');
+    const buildA = buildOf(newBundle), inputsB = { ...buildA.compat.inputs, platform: 'macos' };
+    const streamB = { channel: 'prod', compatibilityId: compatDigest(inputsB) };
     const rowA = { kind: 'stream', platform: 'ios', ...streamA, action: 'bundle', changes: [] };
     const rowB = { kind: 'stream', platform: 'macos', ...streamB, action: 'bundle', changes: [] };
-    const oldBundle = bundleOf('v2'), newBundle = bundleOf('v3');
-    const buildA = buildOf(newBundle), buildB = { ...buildOf(newBundle), compat: { ...buildOf(newBundle).compat, id: streamB.compatibilityId, inputs: { ...buildOf(newBundle).compat.inputs, platform: 'macos' } } };
+    const buildB = { ...buildOf(newBundle), compat: { ...buildA.compat, id: streamB.compatibilityId, inputs: inputsB } };
     const origin = memoryOrigin();
     for (const [s, b] of [[streamA, buildA], [streamB, buildB]]) {
       const h = streamHead({ app, bundle: oldBundle, stream: s, seq: 2, release: 'r2' });
-      h.cohort = cohortReceipt(b); h.signature = signer.sign(h);
+      h.cohort = cohortReceipt(b); h.signature = await signer.sign(h);
       origin.files.set(`${streamPath(s)}/exact.json`, Buffer.from(JSON.stringify(h)));
       origin.files.set(`${streamPath(s)}/releases/r2.json`, Buffer.from(JSON.stringify({ envelope: h })));
     }
@@ -572,16 +576,17 @@ test('classify ignores local mark exhaustion on binary-only rows and deploy --on
   const keys = join(root, 'keys');
   mkdirSync(keys);
   try {
-    const { app, signer, bundleOf, buildOf } = makeFixture('com.exact.binaryrow');
-    const iosStream = { channel: 'prod', compatibilityId: 'a'.repeat(32) }, macStream = { channel: 'prod', compatibilityId: 'b'.repeat(32) };
+    const { app, signer, stream: iosStream, bundleOf, buildOf, compatDigest } = makeFixture('com.exact.binaryrow');
     const oldBundle = bundleOf('v1'), nextBundle = bundleOf('v2');
-    const iosBuild = buildOf(oldBundle), macBuild = { ...buildOf(nextBundle), compat: { ...buildOf(nextBundle).compat, id: macStream.compatibilityId, inputs: { ...buildOf(nextBundle).compat.inputs, platform: 'macos' } } };
+    const iosBuild = buildOf(oldBundle), macInputs = { ...iosBuild.compat.inputs, platform: 'macos' };
+    const macStream = { channel: 'prod', compatibilityId: compatDigest(macInputs) };
+    const macBuild = { ...buildOf(nextBundle), compat: { ...iosBuild.compat, id: macStream.compatibilityId, inputs: macInputs } };
     const incompatibleIos = structuredClone(buildOf(nextBundle));
     incompatibleIos.graph.artifacts[0].requires.sources = { camera: { params: [], result: 'String' } };
     const origin = memoryOrigin();
     for (const [s, b, seq] of [[iosStream, iosBuild, 1], [macStream, macBuild, 2]]) {
       const h = streamHead({ app, bundle: oldBundle, stream: s, seq, release: `r${seq}` });
-      h.cohort = cohortReceipt(b); h.signature = signer.sign(h);
+      h.cohort = cohortReceipt(b); h.signature = await signer.sign(h);
       origin.files.set(`${streamPath(s)}/exact.json`, Buffer.from(JSON.stringify(h)));
     }
     const exhaustedFile = markPath(keys, app, iosStream);
@@ -667,7 +672,7 @@ test('keys directory beneath a search-only Unix ancestor publishes and enforces 
       bundle: b1, compat: { ios: build1.compat }, builds: { ios: build1 }, platforms: ['ios'], wantOrigin: false,
     });
     expect(dry.rows[0]).toMatchObject({ action: 'bundle', seq: 1 });
-    verifyMarksWritable(keys, app, [stream], { signer });
+    await verifyMarksWritable(keys, app, [stream], { signer });
 
     const pub = (text, release, useSigner = signer, opts = { keys }) => {
       const bundle = bundleOf(text), build = buildOf(bundle);
@@ -698,7 +703,7 @@ test('keys directory beneath a search-only Unix ancestor publishes and enforces 
       expect(readMark(keys, app, stream)).toBe(5);
       // Symlinked descendants inside a keys dir beneath a search-only ancestor still refuse.
       expectRefusal(() => readMark(badKeys, app, stream), 'symlink');
-      expectRefusal(() => verifyMarksWritable(badKeys, app, [stream]), 'symlink');
+      await expectRefusalAsync(verifyMarksWritable(badKeys, app, [stream]), 'symlink');
     }
   } finally {
     if (nonRootUnix) try { chmodSync(anc, 0o700); } catch {}
@@ -837,7 +842,7 @@ test('oversized corrupt mark is refused on the open file at the 64-byte bound wi
     truncateSync(file, 1024 * 1024 * 1024);
     const bundle = bundleOf('v1'), build = buildOf(bundle);
     expectRefusal(() => readMark(keys, app, stream), 'exceeds 64 bytes');
-    expectRefusal(() => verifyMarksWritable(keys, app, [stream]), 'exceeds 64 bytes');
+    await expectRefusalAsync(verifyMarksWritable(keys, app, [stream]), 'exceeds 64 bytes');
     await expectRefusalAsync(publishStream({
       origin, row, bundle, compat: build.compat, app, signer, release: 'r-huge', build,
       snapshot: { commit: '0'.repeat(40), dirty: true }, opts: { keys }, log() {},

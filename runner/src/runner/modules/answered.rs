@@ -1,11 +1,50 @@
-//! The agent's answers to the module tickets it holds (LLP 1133.002 §6).
+//! A held module request's reply, and the agent's answers to the module
+//! tickets it holds (LLP 1133.002 §6).
 
-use super::super::{DataSource, Runner};
-use super::{Decision, Route, Waits};
+use super::super::{DataError, DataSource, Runner, Target};
+use super::{bound, error_code, samples, Decision, Route, Waits};
+use crate::request::{Answer, Outcome, Response};
 use crate::HoldAnswer;
+use exact_plan::TypesId;
 use serde_json::json;
 
 impl<D: DataSource> Runner<D> {
+    /// The reply to a held module request, as `fulfill` parses it.
+    pub(super) fn module_parse_linked(
+        &mut self,
+        target: Target,
+        ty: TypesId,
+        source: &str,
+        outcome: Outcome,
+    ) -> Result<Answer, DataError> {
+        let row = self.module_row(source);
+        let key = self.key(&row);
+        let parsed = match outcome {
+            Outcome::Response(Response { body, .. }) => {
+                bound::parse_json(&body, self.exact_capture_numbers(&row, true))
+            }
+            _ => Err("no answer".into()),
+        };
+        let json = match parsed {
+            Ok(json) => json,
+            Err(why) => {
+                self.registration_answered(&row, target, None);
+                return Err(DataError::Unavailable(format!("{key}: {why}")));
+            }
+        };
+        let json = self.overlaid(&row, json);
+        let json = self.presence_status(&row, json);
+        self.note_poll_answer(&row, target, &json);
+        self.registration_answered(&row, target, Some(&json));
+        if let (Target::Resource(i), None) = (target, error_code(&json)) {
+            let cause = self.cause_for(target);
+            self.extensions.samples.asking = Some((samples::Reader::Resource(i), cause));
+            self.sampled_answered(&row, &json);
+            self.extensions.samples.asking = None;
+        }
+        self.answer_json(ty, &key, &json).map(Answer::Now)
+    }
+
     /// The agent answered hold `hold`, already spent: §6's transitions.
     pub(super) fn module_answered_linked(&mut self, hold: u64, answer: &HoldAnswer) {
         if self.effect_answered(hold, answer)

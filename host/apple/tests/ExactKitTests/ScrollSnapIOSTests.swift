@@ -563,5 +563,23 @@ final class ScrollSnapIOSTests: XCTestCase {
         // y: its end (500) at the 290 snapport's end, which starts 10 in.
         XCTAssertEqual(rest.y, 200, accuracy: 0.01)
     }
+
+    /// Layout-triggered `resnap(layout: true)` skips snapping while authored scroll animation or end-follow holds the scroll view.
+    func testLayoutResnapSkipsAuthoredAnimationAndZoom() throws {
+        let p = Presenter()
+        let (node, scroll) = try strip((0..<3).map { ("start", Double($0) * 300, 300) }, presenter: p)
+        scroll.contentOffset.x = rest(node, scroll, from: 300)
+        XCTAssertEqual(scroll.contentOffset.x, 300, accuracy: 0.01)
+        node.authoredScrollAnimating = true
+        p.apply(wireBatch([["op": "frame", "id": 11, "x": 400, "y": 0, "w": 300, "h": 100]]))
+        XCTAssertEqual(scroll.contentOffset.x, 300, accuracy: 0.01, "authored scroll animation suppresses layout resnap")
+        node.authoredScrollAnimating = false
+        node.followingEndAnimated = true
+        node.resnap(layout: true)
+        XCTAssertEqual(scroll.contentOffset.x, 300, accuracy: 0.01, "end-follow animation suppresses layout resnap")
+        node.followingEndAnimated = false
+        node.resnap(layout: true)
+        XCTAssertEqual(scroll.contentOffset.x, 400, accuracy: 0.01, "layout resnap moves to the shifted card once at rest")
+    }
 }
 #endif

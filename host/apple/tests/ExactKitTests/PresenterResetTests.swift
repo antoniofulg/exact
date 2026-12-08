@@ -562,7 +562,7 @@ final class PresenterResetTests: XCTestCase {
             "regionMeasures",
             // Session-wired event callbacks:
             "onPress", "onClose", "onCancel", "onChange", "onIntrinsic", "onCommand", "onViewportFit",
-            "onHover", "onFocus", "onBlur", "onKey", "onClipboard", "onContextmenu", "onDblclick",
+            "onHover", "onFocus", "onBlur", "onKey", "onClipboard", "onDrop", "onContextmenu", "onDblclick",
             "onSelectionChange", "onPointer", "onSwiperight", "onRefresh", "onPan", "onPanRelease",
             "onPanSample", "panVelocity", "onScroll", "onScrollend", "onScrollDrag", "onScrolled",
             "onSubmit", "onLoad", "onMessage", "onInput", "onChecked", "onControlValue",

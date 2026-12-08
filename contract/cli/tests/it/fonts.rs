@@ -509,6 +509,91 @@ fn shared_and_ascribed_literal_families_use_declared_stacks() {
 }
 
 #[test]
+fn matched_optional_font_props_resolve_in_their_declaring_scope() {
+    let app = AppDir::new(&format!(
+        r#"{DECLARATION}component App
+  view
+    column
+      Parent(font=some("serif"), id="generic")
+      Parent(font=none, id="fallback")
+      BundledParent(font=some("Fixture Sans"), id="bundled")
+      BundledShared(font=some("Fixture Sans"))
+      text "tpl" testId="template" font-family=(match some(`Fixture Sans`) {{ case some(f) => f, case none => "serif" }})
+
+component Parent
+  props
+    font: option<enum<"serif", "sans-serif">>
+    id: string
+  view
+    Child(family=(match font {{ case some(f) => f, case none => "sans-serif" }}), id=id)
+
+component Child
+  props
+    family: enum<"serif", "sans-serif">
+    id: string
+  view
+    text "hi" font-family=family testId=id
+
+component BundledParent
+  props
+    font: option<enum<"Fixture Sans", "serif">>
+    id: string
+  view
+    BundledChild(family=(match font {{ case some(f) => f == "Fixture Sans" ? f : "serif", case none => "serif" }}), id=id)
+
+component BundledChild
+  props
+    family: enum<"Fixture Sans", "serif">
+    id: string
+  view
+    text "hi" font-family=family testId=id
+
+component BundledShared
+  props
+    font: option<enum<"Fixture Sans", "serif">>
+  state on = true
+  derive x = "Fixture Sans"
+  derive opt = some(x)
+  derive matched = on ? (match font {{ case some(f) => f, case none => "serif" }}) : (match font {{ case some(g) => g, case none => "serif" }})
+  derive shadowed = match opt {{ case some(x) => on ? x : "serif", case none => "serif" }}
+  view
+    column
+      text "shared" testId="shared" font-family=matched
+      text "shadowed" testId="shadowed" font-family=shadowed
+"#
+    ));
+    let runner = Runner::boot(
+        app.compile().unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let kernel = runner.kernel();
+    let family = |id: &str| {
+        kernel
+            .node_by_key(kernel.find_by_test_id(id)[0])
+            .unwrap()
+            .style
+            .font_family
+    };
+    assert_eq!(family("generic"), 4);
+    assert_eq!(family("bundled"), 8);
+    assert_eq!(family("shared"), 8);
+    assert_eq!(family("shadowed"), 8);
+    assert_eq!(family("template"), 8);
+    // `fallback` matched `none`, so the opaque `some` arm left it a runtime string.
+    assert_eq!(runner.runtime_font_stacks(), ["sans-serif"]);
+
+    // An unreachable arm still undergoes family validation.
+    refusal(
+        "component App\n  view\n    text \"x\" font-family=(match some(\"serif\") { case some(f) => f, case none => \"cursive\" })\n",
+        "lower-font-family-generic",
+    );
+}
+
+#[test]
 fn a_state_string_can_name_an_installed_family_at_runtime() {
     for source in [
         "state family = \"Arial\"",

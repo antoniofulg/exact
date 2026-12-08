@@ -22,11 +22,14 @@ function encode(v, t) {
  * `resources` are the plan's declared resources in plan order, as `types` are, and a list writes each element's answer
  * in the list's order. */
 export function answers(resources, types, sourceTypes) {
-  const out = [], open = [], readers = [], instances = [], urls = [];
+  const out = [], open = [], readers = [], instances = [], effects = [], urls = [];
   const write = (r, type) => {
     // Leave out an answer not yet given, a placeholder, and a runner's own source (the date, the viewport), which is
     // the reader's device: the runtime asks it again, as `Runner::document_checkpoint` leaves it out
-    if (r.settled === undefined || r.owned || r.placeholder) {
+    const sent = r.ticket?.replayUnsafe || r.ticket?.call?.replayUnsafe;
+    const unsafe = sent || r.replayUnsafe || r.renderCall?.replayUnsafe;
+    const args = sent ? r.ticket.args : (unsafe ? r.failed ?? r.settled : r.settled);
+    if (args === undefined || r.owned || (!unsafe && r.placeholder)) {
       return;
     }
     const params = sourceTypes[r.source]?.[0] ?? [];
@@ -35,24 +38,25 @@ export function answers(resources, types, sourceTypes) {
     // stale or failed refresh keeping a baked/previous value, or the call that gave it watched a document or was
     // refused storage or visitor credentials (ts-data.js `refuseInRender`): each of a list's elements by its own
     // answer
-    if (r.ticket || r.stale || r.failed || r.renderCall?.watchedInRender || r.renderCall?.refused) {
+    if (!unsafe && (r.ticket || r.stale || r.failed || r.fact || r.renderCall?.watchedInRender || r.renderCall?.refused)) {
       open.push(out.length);
     }
-    if (r.store) {
+    if (unsafe) effects.push(out.length);
+    if (!unsafe && r.store) {
       readers.push(out.length);
     }
     if (r.path !== undefined) {
       instances.push([out.length, r.path]);
     }
     if (!globalThis.__exactProduction) urls.push([...(r.renderUrls ?? [])]);
-    out.push(`[${JSON.stringify(r.name)},${JSON.stringify(r.source)},[${r.settled.map((a, k) => encode(a, params[k] ?? 's')).join(',')}],${encode(r.value, type)}]`);
+    out.push(`[${JSON.stringify(r.name)},${JSON.stringify(r.source)},[${args.map((a, k) => encode(a, params[k] ?? 's')).join(',')}],${encode(r.value, type)}]`);
   };
   // a child's resource writes each instance's answer
   resources.forEach(({ r }, i) => r.each ? r.members().forEach(element => write(element, types[i][1])) : r.instances ? r.members().forEach(own => write(own, types[i])) : write(r, types[i]));
   if (typeof globalThis.__exactViewport === 'function' && Resources.some(r => !r.gone && r.source === 'exactViewport' && usedByEffect(r.node))) {
     globalThis.__exactViewport();
   }
-  return { answers: `[${out.join(',')}]`, open, readers, instances, ...(!globalThis.__exactProduction ? { urls } : {}) };
+  return { answers: `[${out.join(',')}]`, open, readers, instances, effects, ...(!globalThis.__exactProduction ? { urls } : {}) };
 }
 
 function usedByEffect(root) {
@@ -103,14 +107,17 @@ export function replacement() {
 // String write failures display the state name as the production build does.
 const stringSlotName = (type, key) => type === "s" ? key.split(/[#@]/, 1)[0] || key : undefined;
 
-/** A root slot carried by authored name and full declared shape. */
-export function devSignal(name, initial, type, declared, router = false) {
+/** A slot carried by authored name and full declared shape. */
+export function devSignal(name, initial, type, declared, router = false, initialize) {
   // The launch locale must reach newly added initializers before language().
   Slots.set(name, { type: declared, router });
   const cp = dev(), kept = name === '#locale' ? null : cp?.slots?.find(s => s[0] === name);
   const carried = !!(kept && (router || shape(kept[1], declared)));
   const value = carried ? (router ? carryRouter(decode(kept[2]), launchLocation()) : decode(kept[2])) : initial;
-  const out = sig(value, type, stringSlotName(type, name)); out.n.devName = name; out.n.devType = declared;
+  const slot = stringSlotName(type, name);
+  if (initialize && carried) initial();
+  const out = initialize && !carried ? initialize(initial, type, slot) : sig(value, type, slot);
+  out.n.devName = name; out.n.devType = declared;
   if (carried && kept.length > 3) out.n.devPersistCarried = kept[3];
   if (name.includes('@')) { Panels.live.add(out); Panels.used.add(name); }
   return out;
@@ -131,7 +138,7 @@ const Panels = globalThis.__exactDevPanels = { live: new Set(), used: new Set(),
 /** A settled resource carried only for the same source, arguments and type. */
 export function devResource(name, source, args, initial, initialArgs, type, placeholder, declared, elseRow = false) {
   const cp = dev(), kept = cp?.carryAnswers === false ? null : cp?.answers?.find(a => a[0] === name && a[1] === source && shape(a[4], declared));
-  const out = res(name, source, args, kept ? decode(kept[3]) : initial, kept ? decode(kept[2]) : initialArgs, type, placeholder, !!kept || elseRow);
+  const out = res(name, source, args, kept ? decode(kept[3]) : initial, kept ? decode(kept[2]) : initialArgs, type, placeholder, elseRow || !!kept);
   out.r.devType = declared; if (kept?.[5]) out.r.store = true; return out;
 }
 
@@ -516,7 +523,10 @@ export function prepareDev() {
     function restoreScroll(s, el, waiting) {
       const targets = Object.entries(s.axes).map(([name, axis]) => [name, axisTarget(el, axis, waiting, listPending)]);
       reader.delete(el);
-      el.scrollTo({ ...Object.fromEntries(targets.filter(([, a]) => a.target !== undefined).map(([name, a]) => [name, a.target])), behavior: 'instant' });
+      const wanted = targets.filter(([, a]) => a.target !== undefined);
+      if (wanted.some(([name, a]) => Math.abs(el[offsets[name]] - a.target) > 0.5)) {
+        el.scrollTo({ ...Object.fromEntries(wanted.map(([name, a]) => [name, a.target])), behavior: 'instant' });
+      }
       // Include clamping in the baseline so restoration never cancels itself.
       const at = positionOf(el);
       positions.set(el, at);

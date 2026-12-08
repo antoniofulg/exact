@@ -11,7 +11,7 @@
 use crate::code::{self, Scope, Uses};
 use crate::{style, svg_lengths};
 use exact_kernel::{NodeType, PropId};
-use exact_plan::{BindingKind, EventKind, NodesId, Plan, Value};
+use exact_plan::{BindingKind, EventKind, NodesId, Plan};
 use exact_web::host::template::{omits_empty, Parts};
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -77,6 +77,7 @@ mod viewport;
 use regions::root_slot;
 pub use sites::{Site, Sites};
 use type_descriptors::type_code;
+pub use type_descriptors::value_js;
 pub(crate) use type_descriptors::{
     surface_type_json, type_code_numeric, type_code_wire, type_json,
 };
@@ -112,25 +113,6 @@ pub struct Output {
     pub nodes: String,
     pub viewport: Option<String>,
     pub warnings: Vec<String>,
-}
-
-/// A plan value as a JavaScript literal (records and lists are arrays,
-/// `none` is `null`, `some(x)` is `x`).
-pub fn value_js(v: &Value) -> String {
-    match v {
-        Value::Number(n) => code::number(*n),
-        Value::Bool(b) => if *b { "!0" } else { "!1" }.into(),
-        text @ exact_plan::str_value!() => serde_json::to_string(text.text()).unwrap(),
-        Value::Unit => "null".into(),
-        Value::Option(None) => "null".into(),
-        Value::Option(Some(x)) => value_js(x),
-        Value::List(items) | Value::Record(items) => {
-            format!(
-                "[{}]",
-                items.iter().map(value_js).collect::<Vec<_>>().join(",")
-            )
-        }
-    }
 }
 
 struct Em<'a> {
@@ -207,38 +189,25 @@ struct Em<'a> {
     path_arms: Vec<bool>,
     /// Per-node and per-arm `sharedElement` arrival summaries (`motion.rs`).
     shared: motion::SharedPlan,
-    set_positions: Vec<(PropId, Option<String>)>,
+    baked: Option<&'a contract::web_bake::BakedAnswers>,
+    aria_numbers: Vec<(PropId, Option<String>)>,
 }
 
-/// The runner's reserved sources the JS runtime answers itself: the page's
-/// facts, never the build's (`exactTime` in the entry, by its readers'
-/// fields from facts.js; the rest in facts.js). `exactDelivery` answers
-/// what the build baked (facts.js).
-const HOST_FACTS: &[&str] = &[
-    "exactViewport",
-    "exactTime",
-    "exactPage",
-    "exactSurface",
-    "exactCanvasPerformance",
-    "exactTransport",
-    "exactMIDI",
-    "exactActivities",
-    "exactGeometry",
-    "exactNativeChain",
-    "exactSafeAreaUnsettled",
-];
-
+#[cfg(test)]
 pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, String> {
-    // Emitting parses the plan's CSS, and a plan decoded from a file has
-    // not passed the compiler, which links every grammar.
+    emit_with_answers(plan, site_attrs, dev_reload, None)
+}
+pub fn emit_with_answers(
+    plan: &Plan,
+    site_attrs: bool,
+    dev_reload: bool,
+    baked: Option<&contract::web_bake::BakedAnswers>,
+) -> Result<Output, String> {
+    // Emitting parses the plan's CSS; decoded plans bypass the compiler, which links every grammar.
     exact_kernel::style::link_all();
-    // @ref LLP 1013.002 §8 — placement comes to the JS target as its own piece.
-    // A development build makes every token a property (LLP 1121 stage 4).
-    let _every = crate::modes::every_for(plan, dev_reload);
-    // And every overridden role its sheet's property (stage 5).
-    let _live = exact_kernel::style::roles::live_properties(dev_reload);
-    // @ref LLP 1095 D4 — the roles the theme replaces, as the runner sets them.
-    let _roles = exact_runner::bridge::set_role_overrides(plan);
+    let _every = crate::modes::every_for(plan, dev_reload); // LLP 1013.002 §8; LLP 1121 stage 4
+    let _live = exact_kernel::style::roles::live_properties(dev_reload); // stage 5
+    let _roles = exact_runner::bridge::set_role_overrides(plan); // LLP 1095 D4
     let fonts = crate::faces::fonts(plan)?;
     let sites = Sites::new(plan)?;
     let mut warnings = Vec::new();
@@ -324,7 +293,8 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         panels: exact_runner::instance::tabs::panel_sites(plan),
         routes: navigation::deferred_route_sites(plan),
         path_arms: sites::instance_paths(plan),
-        set_positions: said::plan_set_positions(plan),
+        baked,
+        aria_numbers: said::plan_aria_numbers(plan),
     };
     em.heights = em.drag_targets(PropId::HeightDragFor);
     em.transforms = em.drag_targets(PropId::TransformDragFor);
@@ -442,6 +412,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
             i,
             &top,
             dev_reload,
+            em.baked,
             &mut em.uses,
         )?);
     }
@@ -468,6 +439,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
             i,
             &top,
             dev_reload,
+            em.baked,
             &mut em.uses,
         )?);
     }
@@ -519,7 +491,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         body.push_str("$installDocumentScroll();");
     }
     let mount = em.uses.rt("mount");
-    let _ = write!(body, "{mount}($R=>{{{view}}});");
+    let mut after = String::new();
     // A plan whose actions read geometry fetches the page's reader after
     // first paint, as the wasm host does for an artifact that imports it.
     if [
@@ -534,11 +506,11 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     .any(|name| em.uses.names.contains(*name))
     {
         let geo = em.uses.rt("geo");
-        let _ = write!(body, "{geo}();");
+        let _ = write!(after, "{geo}();");
     }
     if let Some(slot) = plan.locale {
         let language = em.uses.rt("language");
-        let _ = write!(body, "{language}(s_{});", slot.0);
+        let _ = write!(after, "{language}(s_{});", slot.0);
     }
     // @ref LLP 1013.001 D2 — a route's own entrance or exit plays through
     // shared.js, which loads with the presence piece after first paint: a
@@ -548,14 +520,14 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     // names it does the same.
     if em.route_parts || commands.iter().any(|c| c == "startViewTransition") {
         let (shared, load) = (em.uses.rt("useShared"), em.uses.rt("pr"));
-        let _ = write!(body, "{shared}();{load}();");
+        let _ = write!(after, "{shared}();{load}();");
     }
     if let Some(slot) = plan.router {
         let router = em.uses.rt("router");
-        let _ = write!(body, "{router}(s_{},$navigation);", slot.0);
+        let _ = write!(after, "{router}(s_{},$navigation);", slot.0);
     } else if roots {
         let project = em.uses.rt("navigationRoots");
-        let _ = write!(body, "{project}($navigation);");
+        let _ = write!(after, "{project}($navigation);");
     }
     let list = |p: &str, n: usize| {
         (0..n)
@@ -564,7 +536,7 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
             .join(",")
     };
     let _ = write!(
-        body,
+        after,
         "const $state=[[{}],[{}],[{}]];",
         plan.slots
             .iter()
@@ -584,16 +556,25 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     );
     if (plan.mutations.iter()).any(|m| m.mode == exact_plan::MutationMode::Queue) {
         let queues = em.uses.rt("queues");
-        let _ = write!(body, "{queues}($state);");
+        let _ = write!(after, "{queues}($state);");
     }
-    timers::timers(&mut em, &mut body)?;
-    timers::sequences(&mut em, &mut body)?;
+    timers::timers(&mut em, &mut after)?;
+    timers::sequences(&mut em, &mut after)?;
     let root_canvas = em
         .root_class
         .map(|at| crate::canvas::rule(&em.classes[at]))
         .unwrap_or_default();
     if !root_canvas.is_empty() {
-        let _ = write!(body, "{}();", em.uses.rt("syncThemeColor"));
+        let _ = write!(after, "{}();", em.uses.rt("syncThemeColor"));
+    }
+    let defer_boot = resources::baked_has_else(plan, em.baked);
+    if defer_boot {
+        let _ = write!(
+            body,
+            "return {mount}($R=>{{{view}}},()=>{{{after}return $state}},$defer);"
+        );
+    } else {
+        let _ = write!(body, "{mount}($R=>{{{view}}});{after}return $state");
     }
     if motion::has_clip_keyframes(plan) {
         let _ = write!(body, "{}();", em.uses.rt("clipPrecedence"));
@@ -695,17 +676,21 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         em.uses.commit_trap
     );
     let action_names = em.action_names();
+    let baked_reader = resources::baked_has_reader(plan, em.baked);
+    debug_assert!(!baked_reader || each::readers(plan));
+    let baked_fn = resources::baked_helper(plan, em.baked, &mut em.uses);
     let imports: Vec<String> = em.uses.names.iter().cloned().collect();
     let commands_import = commands::import(&commands);
-    let budget: Vec<String> = em.uses.budget.iter().cloned().collect();
     // What many sites share, built once (LLP 1071 §7, generated code at
     // scale): after `sources`, which build.mjs reads as the first match.
-    let consts: String = em
-        .uses
-        .consts
-        .iter()
-        .map(|(n, v)| format!("const {n}={v};\n"))
-        .collect();
+    let consts = format!(
+        "{baked_fn}{}",
+        em.uses
+            .consts
+            .iter()
+            .map(|(n, v)| format!("const {n}={v};\n"))
+            .collect::<String>()
+    );
     // What data can give its elements (`style::bound_tokens`), which
     // writers.mjs counts.
     let bound = crate::style::bound_tokens(plan);
@@ -719,13 +704,9 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
     };
     let (fetch_import, prepare, prepared) = crate::facts::prepared_sources(plan);
     let js = format!(
-        "// Generated by exact-web-js from the app's plan. Do not edit.\nimport{{{}}}from\"./rt.js\";{}{}{}{}{fetch_import}\nexport const sources={{{}}};export const wait={};{consts}{prepare}export default function(){{{prepared}{action_names}{body}return $state}}\n",
+        "// Generated by exact-web-js from the app's plan. Do not edit.\nimport{{{}}}from\"./rt.js\";{}{}{}{}{fetch_import}\nexport const sources={{{}}};export const wait={};{consts}{prepare}export default function({}){{{prepared}{action_names}{body}}}\n",
         imports.join(","),
-        if budget.is_empty() {
-            String::new()
-        } else {
-            format!("import{{{}}}from\"./budget.js\";", budget.join(","))
-        },
+        rows::text_style::extra_imports(&em.uses),
         if roots { "import{navigation as $navigation}from\"./navigation.js\";" } else { "" },
         if dev_reload { "import{devResource as $devRes,devSignal as $devSig,devLate as $devLate}from\"./checkpoint.js\";" } else { "" },
         // Loaded pieces, imported only where the plan uses them.
@@ -733,7 +714,14 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
             (!commands.is_empty(), commands_import.as_str()),
             (paint, "import{paintUse as $paint}from\"./paint.js\";"),
             (em.list, "import{vl as $vl,load as $loadLists}from\"./list.js\";"),
-            (each::readers(plan), "import{reader as $reader}from\"./store-reader.js\";"),
+            (
+                each::readers(plan),
+                if baked_reader {
+                    "import{reader as $reader,secretsOpened as $opened}from\"./store-reader.js\";"
+                } else {
+                    "import{reader as $reader}from\"./store-reader.js\";"
+                },
+            ),
             (em.follow, "import\"./follow.js\";"),
             (em.zoom, "import{zoom as $zoom}from\"./zoom.js\";"),
             (em.media, "import{mediaUse as $media}from\"./media.js\";"),
@@ -758,8 +746,10 @@ pub fn emit(plan: &Plan, site_attrs: bool, dev_reload: bool) -> Result<Output, S
         .map(|(_, i)| *i)
         .collect::<String>(),
         sources.join(","),
-        // A resource with no compiled value: the page waits for its source.
-        false
+        // A resource with no compiled value (or a web-baked `else` row whose
+        // arguments vary outside baked static routes and locales): wait for Wasm.
+        resources::else_wait_js(plan, em.baked),
+        if defer_boot { "$defer" } else { "" }
     );
     // Canvas text names a declared family by its declared name (LLP 1056 D8).
     let js = if !em.canvas2d.is_empty() && !fonts.aliases.is_empty() {
@@ -1060,6 +1050,7 @@ impl Em<'_> {
                 "const {e}={h}({parent},\"{element}\",{style_class},{attrs_js},{text});"
             );
         }
+        self.control_site(scope, i, &e);
         // Its children go in the zoom's layer.
         let zoomable = exact_runner::uses::zoomable(plan, NodesId(i));
         let parent_of_children = if zoomable {
@@ -1161,7 +1152,7 @@ impl Em<'_> {
                         && b.id == PropId::AccessibilityKeyShortcuts as u16
                         && v.as_str().is_some_and(exact_plan::shortcut::portable))
                     && (b.kind != BindingKind::Prop
-                        || !exact_runner::bridge::prop_value(b.id, &v)
+                        || !exact_runner::bridge::prop_value(node_type, b.id, &v)
                             .is_err_and(|e| said::deferred_prop_refusal(&e)))
                 {
                     continue;
@@ -1225,7 +1216,7 @@ impl Em<'_> {
                         ",\"lazy\""
                     } else if prop == PropId::Href && commands::link_role(plan, row, &parts) {
                         ",\"link\""
-                    } else if omits_empty(prop, &name) {
+                    } else if omits_empty(prop, node_type) {
                         ",1"
                     } else {
                         ""
@@ -1434,7 +1425,7 @@ impl Em<'_> {
                 continue;
             }
             // The event family's binder (rt.js), imported only where a plan binds it.
-            let bind = crate::events::binder(h.event).map(|b| format!(",{}", self.uses.rt(b)));
+            let bind = crate::events::binder_for(plan, h).map(|b| format!(",{}", self.uses.rt(b)));
             let handler = if filtered.contains(&h.event) && plan.action(h.action).writes.len != 0 {
                 format!("{}({e},{handler}{control})", self.uses.rt("filterInput"))
             } else {

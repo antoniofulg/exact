@@ -4,7 +4,7 @@ use exact_runner::Request;
 #[cfg(target_os = "linux")]
 mod lifetime;
 
-pub(super) fn compile_fixture(source: &std::path::Path, path: &std::path::Path) {
+pub(crate) fn compile_fixture(source: &std::path::Path, path: &std::path::Path) {
     #[cfg(not(windows))]
     let mut command = {
         let mut command = std::process::Command::new("cc");
@@ -53,6 +53,10 @@ pub(super) fn compile_fixture(source: &std::path::Path, path: &std::path::Path) 
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+pub(crate) fn module_digest(path: &std::path::Path) -> String {
+    digest::file(path, true).unwrap()
 }
 
 #[test]
@@ -115,12 +119,12 @@ fn deferred_restore_keeps_bytes_until_commit_and_late_refusal_is_once() {
             restored_controls: None,
             restore_error: None,
             restore_input: true,
-            restore_bytes: Some(vec![1]),
+            restore_bytes: Some(vec![1].into()),
             restore_logged: false,
             uploaded: None,
         };
         c.finish_restore(None, Some(&json!({"world":{"restored":false}})));
-        assert_eq!(c.restore_bytes, Some(vec![1]));
+        assert_eq!(c.restore_bytes.as_deref(), Some(&[1u8][..]));
         if refused {
             assert!(c
                 .finish_restore(Some("restore refused: invalid save".into()), None)
@@ -133,7 +137,7 @@ fn deferred_restore_keeps_bytes_until_commit_and_late_refusal_is_once() {
                 c.restore_error.as_deref(),
                 Some("restore refused: invalid save")
             );
-            assert_eq!(c.restore_bytes, Some(vec![1]));
+            assert_eq!(c.restore_bytes.as_deref(), Some(&[1u8][..]));
         } else {
             c.finish_restore(
                 None,
@@ -246,6 +250,8 @@ static char journal_reply[256];
 static const char *output;
 static uint32_t journal_next;
 void test_journal_next(uint32_t next) { journal_next = next; }
+static bool world_state;
+void test_world_state(bool on) { world_state = on; }
 uint32_t gpu_agent(uint32_t id, const unsigned char *text, size_t len) {
   output = reply;
   char query[4096];
@@ -262,6 +268,7 @@ uint32_t gpu_agent(uint32_t id, const unsigned char *text, size_t len) {
     output=journal_reply; return strlen(output);
   }
   for (size_t i=0; i+6<=len; ++i) if (!memcmp(text+i, "layout", 6)) return sizeof(reply)-1;
+  if (world_state) { output="{\"world\":{}}"; return strlen(output); }
   return 268435457;
 }
 static uint32_t cancels = 0;
@@ -291,7 +298,7 @@ uint32_t gpu_wants_input(uint32_t id) { return id != 98; }
 uint32_t gpu_presentation_flags(uint32_t id) { return 0; }
 uint32_t gpu_assets(void) { return 0; }
 bool gpu_asset(void) { return true; }
-uint32_t gpu_published(void) { return 268435457; }
+uint32_t gpu_published(void) { return world_state ? UINT32_MAX : 268435457; }
 static bool reporting;
 static uint32_t performance_reads;
 bool gpu_performance_reporting(uint32_t id, bool enabled) { reporting = enabled; return true; }
@@ -300,8 +307,8 @@ uint32_t gpu_performance(uint32_t id, double now) {
   performance_reads++; if (!reporting) return UINT32_MAX;
   output = "{\"frames\":0,\"fps\":0}"; return strlen(output);
 }
-uint32_t gpu_messages(void) { return 268435457; }
-uint32_t gpu_carry(void) { return 268435457; }
+uint32_t gpu_messages(void) { return world_state ? UINT32_MAX : 268435457; }
+uint32_t gpu_carry(void) { return world_state ? UINT32_MAX : 268435457; }
 uint32_t gpu_restore(void) { return 1; }
 static uint32_t destroys;
 void gpu_destroy(uint32_t id) { destroys++; }
@@ -819,6 +826,7 @@ fn a_primary_surface_cannot_shadow_a_declared_module() {
 /// renderers, and the page follows the module's answer.
 #[test]
 fn the_page_fact_follows_the_modules_gpu_tier() {
+    let _tier = tier::lock_tier();
     let (path, compat) = fixture();
     let plan = contract::compile("component App\n  view\n    text \"test\"\n").unwrap();
     let (mut p, _) = Presenter::boot(
@@ -844,12 +852,194 @@ fn the_page_fact_follows_the_modules_gpu_tier() {
     );
     p.sync_surfaces();
     assert_eq!(p.host.runner().page().gpu_tier(), "low");
-    p.retier_surfaces(1);
+    p.retier_surfaces(1, &[]);
     assert_eq!(unsafe { retiers() }, 1);
     p.sync_surfaces();
     assert_eq!(p.host.runner().page().gpu_tier(), "mid");
     drop(p);
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A refused `prefer gpu-tier` puts each module back at the tier it had, not at the primary's.
+#[test]
+fn a_refused_prefer_puts_each_module_back_at_its_own_tier() {
+    let _tier = tier::lock_tier();
+    let (path, compat) = fixture();
+    // A second file, so the second module keeps its own tier.
+    let other = path.with_file_name(format!("libother.{}", std::env::consts::DLL_EXTENSION));
+    std::fs::copy(&path, &other).unwrap();
+    let plan = contract::compile(
+        "shape PageFacts\n  onLine: bool\ncomponent App\n  state zero = 0\n  resource g = exactPage() as shape PageFacts\n  action noop\n    zero = 0\n  task refuseOnline when g.onLine == false key=(1 / zero)\n    after(100, noop)\n  view\n    text \"test\"\n",
+    )
+    .unwrap();
+    let dir = path.parent().unwrap().into();
+    let (mut p, _) = Presenter::boot(&plan.encode(), (), (100., 100.), 1., dir).unwrap();
+    for (artifact, module) in [("", path.to_path_buf()), ("other", other)] {
+        let abi = Abi::open_path(&module, &compat, "").unwrap();
+        p.surfaces.abis.insert(artifact.into(), abi);
+    }
+    p.retier_surfaces(0, &[("other".into(), 2)]);
+    let reply = crate::agent::handle(
+        &mut p,
+        r#"{"op":"prefer","page":{"gpu-tier":"mid","online":false}}"#,
+    );
+    assert!(reply.contains("error"), "{reply}");
+    assert_eq!(
+        p.surfaces.tiers(),
+        [(String::new(), 0), ("other".into(), 2)]
+    );
+    drop(p);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A module tier the page refuses stops nothing else a sync does: a canvas the app removes is
+/// destroyed all the same.
+#[test]
+fn a_refused_module_tier_still_retires_a_removed_canvas() {
+    let (path, compat) = fixture();
+    let source = "shape Facts\n  pointer: string\n  gpuTier: enum<\"high\">\ncomponent App\n  resource v = exactViewport() as shape Facts\n  view\n    column\n      text v.pointer\n      if v.pointer == \"coarse\"\n        canvas surface=world() width=50 height=50\n";
+    let plan = contract::compile(source).unwrap().encode();
+    let dir = path.parent().unwrap().into();
+    let (mut p, _) = Presenter::boot(&plan, (), (100., 100.), 1., dir).unwrap();
+    let abi = Abi::open_path(&path, &compat, "").unwrap();
+    // SAFETY: the probe exports its count of destroyed native surfaces.
+    let destroys = unsafe { abi.symbol::<unsafe extern "C" fn() -> u32>(b"test_destroys") };
+    p.surfaces.abis.insert(String::new(), abi);
+    p.surfaces.attempted.insert(String::new());
+    p.compat = compat.to_string();
+    let fine = p.host.runner().viewport().preferences;
+    let coarse = exact_runner::Preferences {
+        pointer: exact_runner::Pointer::Coarse,
+        ..fine
+    };
+    assert!(p.set_preferences(coarse).is_none());
+    p.sync_surfaces();
+    assert_eq!(p.surfaces.canvases.len(), 1);
+    assert!(
+        p.surfaces.error.take().is_some(),
+        "the page refuses the module's low tier"
+    );
+    assert!(p.set_preferences(fine).is_none());
+    p.sync_surfaces();
+    assert!(p.surfaces.canvases.is_empty());
+    assert_eq!(unsafe { destroys() }, 1);
+}
+
+/// A tier the page refuses leaves `prefer gpu-tier` able to end it: the command's own sync
+/// decides its reply, and the refusal a sync before it left is in the journal.
+#[test]
+fn prefer_gpu_tier_ends_a_module_tier_the_page_refuses() {
+    let _tier = tier::lock_tier();
+    let (path, compat) = fixture();
+    let source = "shape Facts\n  gpuTier: enum<\"high\">\ncomponent App\n  resource v = exactViewport() as shape Facts\n  view\n    text v.gpuTier\n";
+    let plan = contract::compile(source).unwrap().encode();
+    let dir = path.parent().unwrap().into();
+    let (mut p, _) = Presenter::boot(&plan, (), (100., 100.), 1., dir).unwrap();
+    let abi = Abi::open_path(&path, &compat, "").unwrap();
+    p.surfaces.abis.insert(String::new(), abi);
+    p.surfaces.attempted.insert(String::new());
+    p.compat = compat.to_string();
+    p.sync_surfaces();
+    assert!(
+        p.surfaces.error.take().is_some(),
+        "the page refuses the module's low tier"
+    );
+    let reply = crate::agent::handle(&mut p, r#"{"op":"prefer","page":{"gpu-tier":"high"}}"#);
+    assert!(!reply.contains("error"), "{reply}");
+    assert_eq!(p.surfaces.tiers(), [(String::new(), 0)]);
+    let logs = crate::agent::handle(&mut p, r#"{"op":"logs"}"#);
+    assert!(logs.contains("gpu: "), "{logs}");
+}
+
+/// A refused `prefer` whose canvas took the one-shot world restore leaves it owed: the same
+/// command is refused the same way again.
+#[test]
+fn a_refused_prefer_leaves_the_world_restore_owed() {
+    let (path, compat) = fixture();
+    let source = "shape Facts\n  pointer: string\ncomponent App\n  resource v = exactViewport() as shape Facts\n  view\n    column\n      text v.pointer\n      if v.pointer == \"coarse\"\n        canvas surface=world() width=50 height=50\n";
+    let plan = contract::compile(source).unwrap().encode();
+    let dir = path.parent().unwrap().into();
+    let (mut p, _) = Presenter::boot(&plan, (), (100., 100.), 1., dir).unwrap();
+    let abi = Abi::open_path(&path, &compat, "").unwrap();
+    // SAFETY: the probe exports the switch that has its canvases report a world.
+    let world = unsafe { abi.symbol::<unsafe extern "C" fn(bool)>(b"test_world_state") };
+    unsafe { world(true) };
+    p.surfaces.abis.insert(String::new(), abi);
+    p.surfaces.attempted.insert(String::new());
+    p.compat = compat.to_string();
+    // What `EXACT_WORLD` naming a save that is not there reads.
+    (p.surfaces.restore_read, p.surfaces.restore) = (true, Some(Err("gone".into())));
+    for attempt in 0..2 {
+        let reply = crate::agent::handle(&mut p, r#"{"op":"prefer","media":{"pointer":"coarse"}}"#);
+        assert!(
+            reply.contains("restore refused: gone"),
+            "{attempt}: {reply}"
+        );
+        assert!(p.surfaces.canvases.is_empty(), "{attempt}");
+    }
+    unsafe { world(false) };
+    drop(p);
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// A sync binds every binding the commits since the last one made, in order.
+#[test]
+fn a_sync_binds_each_committed_binding_in_order() {
+    let (path, compat) = fixture();
+    let source = "shape Facts\n  pointer: string\ncomponent App\n  resource v = exactViewport() as shape Facts\n  view\n    canvas surface=world(v.pointer) width=50 height=50\n";
+    let plan = contract::compile(source).unwrap().encode();
+    let dir = path.parent().unwrap().into();
+    let (mut p, _) = Presenter::boot(&plan, (), (100., 100.), 1., dir).unwrap();
+    let abi = Abi::open_path(&path, &compat, "").unwrap();
+    // SAFETY: the probe exports its count of bindings and the last one bound.
+    let (calls, bound) = unsafe {
+        (
+            abi.symbol::<unsafe extern "C" fn() -> u32>(b"test_bind_calls"),
+            abi.symbol::<unsafe extern "C" fn() -> *const std::ffi::c_char>(b"test_bound"),
+        )
+    };
+    p.surfaces.abis.insert(String::new(), abi);
+    p.surfaces.attempted.insert(String::new());
+    p.compat = compat.to_string();
+    p.sync_surfaces();
+    let first = unsafe { calls() };
+    let fine = p.host.runner().viewport().preferences;
+    for pointer in [exact_runner::Pointer::Coarse, exact_runner::Pointer::None] {
+        let preferences = exact_runner::Preferences { pointer, ..fine };
+        assert!(p.set_preferences(preferences).is_none());
+    }
+    p.sync_surfaces();
+    assert_eq!(unsafe { calls() }, first + 2, "coarse, then none");
+    let last = unsafe { std::ffi::CStr::from_ptr(bound()) };
+    assert!(last.to_str().unwrap().contains("none"), "{last:?}");
+}
+
+/// A view bound twice keeps the place of its first binding, with its last: a canvas mounted
+/// first is created first.
+#[test]
+fn surface_updates_keep_first_mount_order_with_the_last_binding() {
+    let update = |view: u32, value: &str| exact_runner::SurfaceUpdate {
+        view,
+        name: "world".into(),
+        mode: exact_plan::SurfaceArgsMode::Positional,
+        names: Vec::new(),
+        values: vec![exact_plan::Value::str(value)],
+        colors: Vec::new(),
+        types: Vec::new(),
+    };
+    let updates = vec![
+        update(1, "a"),
+        update(2, "b"),
+        update(1, "a2"),
+        update(3, "dead"),
+    ];
+    let latest = tier::latest_in_mount_order(updates, |view| view != 3);
+    let seen: Vec<_> = latest
+        .iter()
+        .map(|u| (u.view, u.values[0].clone()))
+        .collect();
+    let value = exact_plan::Value::str;
+    assert_eq!(seen, [(1, value("a2")), (2, value("b"))]);
 }
 
 #[test]

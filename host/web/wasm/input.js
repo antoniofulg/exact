@@ -1,8 +1,8 @@
 import { traversed, host, root, views, authoredDisabled, motion, focusAutofocus, messageFrames, retiredViews, writeIn, now, moduleReady, messageViews, focus, compositionFlush, composing, heldValues, markupPending, iframeLoading, frameNav, loadAfterPaint, log, track, documentsGlue, agentMode, picker, inflight, encoder, keyChord, notifyKeyboardGeometry } from "../glue.js";
-import { guestMessageAuthorized, scrollDrag, pageScroller, scrollPort, scrollValues, sourceField, controlEvent, onSelection, inertAncestor, pressPointerType } from "../navigation.js";
+import { guestMessageAuthorized, scrollDrag, pageScroller, scrollPort, scrollValues, sourceField, controlEvent, compositionSession, onSelection, inertAncestor, pressPointerType } from "../navigation.js";
 import { send, sendBatch, applyBatch } from "./commit.js";
 import { writeValue, syncMarkup, imageEvents } from "./views.js";
-import { loadOnce } from '../load-once.js';
+import { loadOnce, pasteFiles } from '../load-once.js';
 import { guardFileDrops } from '../drag-input.js';
 import { EARLY_STATE, earlyDragLine, earlyDeliverDrop, earlyStateOf, guardEarlyRefusal } from "./early-drag.js";
 
@@ -73,6 +73,15 @@ export function rootStop(el, first) {
   if (first) el.removeAttribute("tabindex");
   else el.tabIndex = 0;
 }
+function trackResize(pending) {
+  host.mediaAttaching.add(pending);
+  host.sizes.add(pending);
+  pending.then(() => {
+    host.mediaAttaching.delete(pending);
+    host.sizes.delete(pending);
+  });
+}
+
 export function attach(el, id, handlers) {
   el.dataset.view = String(id);
   el.exactHandlers = handlers;
@@ -132,13 +141,17 @@ export function attach(el, id, handlers) {
       }
     }));
   };
+  let heldEnded;
   // with nothing focused a key or a clipboard event targets `<body>`, outside the app, where the DOM's `window` listeners hear it: the first root's handlers hear any event whose target is `<body>` or `<html>` (never a node a flow forwards a copy to, detached), on `<html>` as it bubbles, so after the shortcuts and before the document's defaults, its `keycapture` before its `key` (rt.js `atBody`)
   if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
-    on("compositionstart", () => {
-      clearTimeout(compositionFlush.get(el));
+    if (el.exactComposing) {
       composing.add(el);
-    });
-    on("compositionend", () => {
+    }
+    // A `compositionstart` handler that takes the focus hands the composition to the field that took it (Chromium),
+    // and no `compositionend` reaches this one: a field composes only while it holds the focus. One that takes the
+    // field's editing ends the hold (`compositionSession`'s `release`).
+    heldEnded = () => {
+      clearTimeout(compositionFlush.get(el));
       compositionFlush.set(el, setTimeout(() => {
         composing.delete(el);
         if (views.get(id) !== el || retiredViews.has(el)) {
@@ -150,6 +163,18 @@ export function attach(el, id, handlers) {
         markupPending.delete(el);
         syncMarkup(el);
       }, 0));
+    };
+    on("compositionstart", () => {
+      clearTimeout(compositionFlush.get(el));
+      if (el === document.activeElement) {
+        composing.add(el);
+      }
+    });
+    on("compositionend", heldEnded);
+    on("blur", () => {
+      if (composing.has(el)) {
+        heldEnded();
+      }
     });
   }
   if (el.localName === "img" && (handlers.includes("load") || handlers.includes("error"))) {
@@ -299,23 +324,32 @@ export function attach(el, id, handlers) {
       const first = new Promise((r) => {
         landed = r;
       });
-      host.mediaAttaching.add(first);
-      host.sizes.add(first);
-      first.finally(() => {
-        host.mediaAttaching.delete(first);
-        host.sizes.delete(first);
-      });
+      trackResize(first);
       el.exactResize = landed;
       (loadOnce(host, "resizes", () => Promise.all([loadAfterPaint("./resize-glue.js", "observeResize"), host.geometryLoading?.catch(() => {})]).then(([o]) => o))).then((observe) => {
-        observe(el, (r) => {
+        if (views.get(id) !== el || retiredViews.has(el)) {
+          landed();
+          return;
+        }
+        const watched = (host.watchedResizes ??= new Set());
+        watched.add(el);
+        const stop = observe(el, (r) => {
+          host.reportingResize = el;
           try {
             if (views.get(id) === el && !retiredViews.has(el)) {
               send(host.wasm.exact_dispatch(id, 39, writeIn(`${r.x},${r.y},${r.width},${r.height}`), now()));
             }
           } finally {
+            host.reportingResize = null;
             landed();
           }
-        });
+        }, log, trackResize);
+        el.exactResize = () => {
+          watched.delete(el);
+          host.ownResizes?.delete(el);
+          stop();
+          landed();
+        };
         if (!el.isConnected || !el.getClientRects().length) {
           landed();
         } else {
@@ -393,6 +427,23 @@ export function attach(el, id, handlers) {
           "Meta+"
         ].filter((_, i) => held[i]).join("")}\n${k}\n${href}\n${source}`), now()));
       });
+    } else if ((kind === "compositionstart" || kind === "compositionend") && !el.$compose) {
+      const live = () => el.isConnected && views.get(id) === el && !retiredViews.has(el);
+      const has = (k) => el.exactHandlers?.includes(k);
+      const s = el.$compose = compositionSession(el, {
+        has,
+        live,
+        deliver: (k, value) => {
+          if (has(k) && host.inputReady && live()) {
+            send(host.wasm.exact_dispatch(id, k === "compositionstart" ? 74 : 75, writeIn(value), now()));
+          }
+        },
+        release: () => composing.has(el) && heldEnded(),
+      });
+      el.exactComposeClear = () => {
+        s.clear();
+        s.open = s.pre = false;
+      };
     } else if (kind === "beforeinput" || kind === "selectionchange" && sourceField(el)) {
       controlEvent(el, kind, on, (k, text, e) => {
         const outer = host.keyEvent;
@@ -417,23 +468,27 @@ export function attach(el, id, handlers) {
         }
       });
     } else if (kind === "copy" || kind === "cut" || kind === "paste") {
-      // the clipboard's events at the focused node, the nearest handler's (spreadsheet F4); a field's own paste proceeds; a paste's files are minted `doc:` handles at once (57: their count, a line each, then the text; documents-glue.js `pasted`), the driver's standing in under the agent
+      // the clipboard's events at the focused node, the nearest handler's (spreadsheet F4); a field's own paste proceeds; a paste's files are `[path, name, type, size]` records minted at once (57: JSON `[files, text]`; `pasteFiles` via documents-glue.js or early synchronous minting), the driver's standing in under the agent
       if (kind === "paste") {
-        documentsGlue();
+        documentsGlue()?.catch?.(() => {});
       }
       atBody(kind, on(kind, (e) => {
         e.stopPropagation();
         const outer = host.keyEvent;
         host.keyEvent = e;
         try {
-          const text = e.clipboardData?.getData("text/plain") ?? "", driver = agentMode ? globalThis.exact.agentPaste : null;
+          // Well-formed, as `TextEncoder` makes a text-only paste: JSON keeps a lone surrogate that serde refuses
+          const raw = e.clipboardData?.getData("text/plain") ?? "", text = raw.toWellFormed?.() ?? raw, driver = agentMode ? globalThis.exact.agentPaste : null;
           globalThis.exact.agentPaste = null;
-          const files = kind === "paste" && (e.clipboardData?.files?.length || driver) ? globalThis.exact.documents?.pasted(e.clipboardData, driver) ?? [] : [];
+          const files = kind === "paste"
+            ? pasteFiles(e.clipboardData, driver, text, globalThis.exact?.documents, log, host.grantSet)
+            : [];
+          if (!files) return;
           send(host.wasm.exact_dispatch(id, files.length ? 57 : 32 + [
             "copy",
             "cut",
             "paste"
-          ].indexOf(kind), writeIn(files.length ? `${files.length}\n${files.join("\n")}\n${text}` : text), now()));
+          ].indexOf(kind), writeIn(files.length ? JSON.stringify([files, text]) : text), now()));
         } finally {
           host.keyEvent = outer;
         }

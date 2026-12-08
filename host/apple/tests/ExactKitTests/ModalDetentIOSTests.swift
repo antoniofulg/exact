@@ -525,6 +525,24 @@ final class ModalDetentIOSTests: XCTestCase {
             made.updateSheet(detent: "medium large", cornerRadius: nil, grabber: nil)
             XCTAssertEqual(made.sheetPresentationController?.detents.count, 2, "\(sizing ?? "unsaid"): its detents")
         }
+        // `navigationSizing="fitted"` resolves to a single `fit-content` detent and refuses explicit detents (LLP 1123 D7)
+        XCTAssertEqual(ModalController.sheetStyle("fitted"), .automatic, "fitted uses platform automatic sheet style")
+        route.props["navigationSizing"] = "fitted"
+        route.props["navigationDetent"] = nil
+        let fitId = SheetDetents.fitContentIdentifier(in: "fit-content")
+        let fittedMade = ModalController(host: session.presenter.modalHost, route: route, kind: "modal", detent: nil, grabber: nil)
+        XCTAssertEqual(fittedMade.detentValue, "fit-content")
+        XCTAssertEqual(fittedMade.sheetPresentationController?.detents.count, 1)
+        XCTAssertEqual(fittedMade.sheetPresentationController?.detents.first?.identifier, fitId)
+        XCTAssertNotNil(fittedMade.fitted, "fitted sizing activates D7 fitted sheet transaction")
+        // Explicit dynamic `navigationDetent` under `navigationSizing="fitted"` stays on `fit-content` and journals refusal
+        route.props["navigationDetent"] = "medium large"
+        fittedMade.updateSheet(detent: "medium large", cornerRadius: nil, grabber: nil)
+        XCTAssertEqual(fittedMade.detentValue, "fit-content")
+        XCTAssertEqual(fittedMade.sheetPresentationController?.detents.count, 1)
+        XCTAssertEqual(fittedMade.sheetPresentationController?.detents.first?.identifier, fitId)
+        route.props["navigationSizing"] = nil
+        route.props["navigationDetent"] = nil
     }
 
     /// LLP 1123 D7: a sheet resting at or below its undimmed detent dims nothing and is no modal dialog: the screen

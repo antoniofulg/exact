@@ -733,6 +733,27 @@ fn grown_field(node: &Node) -> Option<Node> {
     Some(node)
 }
 
+pub(super) fn action_ink(span: Span) -> Expr {
+    mv("action-color", span)
+}
+
+pub(super) fn label_ink(span: Span) -> Expr {
+    Expr::Str(LABEL.into(), span)
+}
+
+/// A grouped row's ink colour: `TERTIARY` while disabled, the destructive ink
+/// while destructive, otherwise `plain`.
+pub(super) fn row_tint(attrs: &[Attr], plain: Expr, span: Span) -> Expr {
+    let ink = flagged(
+        attrs,
+        "destructive",
+        mv("destructive-color", span),
+        plain,
+        span,
+    );
+    by_flag(attrs, "disabled", TERTIARY, ink, span)
+}
+
 /// `yes` where the boolean attribute `name` is true, else `otherwise`; a
 /// bound one chooses as it changes.
 fn by_flag(attrs: &[Attr], name: &str, yes: &str, otherwise: Expr, span: Span) -> Expr {
@@ -815,29 +836,20 @@ fn styled(
     // label's in the Mac's form, whose button says it); a disabled row is the
     // tertiary label's grey, its symbols too, as UIKit draws one
     // (`GroupedListIOS.swift`).
-    let tint = |plain: Expr| -> Expr {
-        let ink = flagged(
-            attrs,
-            "destructive",
-            mv("destructive-color", span),
-            plain,
-            span,
-        );
-        by_flag(attrs, "disabled", TERTIARY, ink, span)
-    };
-    let label = || Expr::Str(LABEL.into(), span);
+    let tint = |plain: Expr| -> Expr { row_tint(attrs, plain, span) };
+    let label = || label_ink(span);
     // @ref LLP 1116.019 D6 — a `button` row that is an action cell (a title,
     // a symbol before it at most, nothing at its trailing edge) is in the
     // platform's action ink: the tint in UIKit's list, as SwiftUI's
     // `List { Button }` and a hand-built action cell draw it. The kernel
     // reads the same shape (`GroupedRow::action`). A row that says whether
-    // it is selected is a choice, whose mark comes and goes: never one.
-    let choice = attrs.iter().any(|a| a.name == "aria-selected");
-    let acting = tag == "button" && !choice && action_cell(children);
-    let ink = if acting {
-        mv("action-color", span)
-    } else {
-        label()
+    // it is selected is a choice, whose mark comes and goes: never one;
+    // `aria-selected=none` (and a dynamic `option<bool>` when `none`) leaves
+    // the prop absent and stays an action cell.
+    let action = actions::classify(tag == "button", action_cell(children), attrs);
+    let ink = match &action {
+        Some(actions::RowAction::Static(true)) => action_ink(span),
+        _ => label(),
     };
     // A destructive `button` row's shape, where the platform's form shows
     // its push button: the button's height, its title at the button's
@@ -1024,7 +1036,7 @@ fn styled(
     }
     // A card-less section's rows draw no separator (§6.2).
     sheet.extend(separator(separated, span));
-    sheet.extend(actions::mark(tag == "button", acting, span));
+    sheet.extend(actions::mark(action, span));
     // The title grows to push a value to the far edge; a push button's is
     // as wide as its words.
     let title_grow = || {

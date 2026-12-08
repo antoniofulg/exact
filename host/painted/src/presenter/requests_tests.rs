@@ -225,7 +225,7 @@ fn desktop_linux_has_no_shell_and_keeps_what_each_command_did() {
     assert_eq!(
         says(
             &p,
-            "openURL mailto:someone@example.com: the Linux host has no browser"
+            "openURL mailto:someone@example.com: this host has no browser"
         ),
         1
     );

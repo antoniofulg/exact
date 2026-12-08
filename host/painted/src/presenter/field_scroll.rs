@@ -86,6 +86,7 @@ impl<D: DataSource> Presenter<D> {
             return None;
         }
         self.scroll.insert(id, next);
+        self.publish_scroll_offset(id);
         Some(id)
     }
 }

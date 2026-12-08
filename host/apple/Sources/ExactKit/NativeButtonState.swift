@@ -67,6 +67,14 @@ extension NodeView {
         return names.isEmpty
     }
 
+    /// Journal once when a native `select` drops authored `:hover`/`:focus-visible` looks.
+    package func rejectNativeSelectLooks(on component: String) {
+        let base = pressPaint.lookBase ?? style
+        let states = [("hover", ":hover"), ("focus_visible", ":focus-visible")].compactMap { Self.look($0.0, in: base) != nil ? $0.1 : nil }
+        let message = states.isEmpty ? nil : "node #\(id): \(states.joined(separator: ", ")) looks cannot be represented by \(component). Dropping authored look overrides; set appearance=\"none\" for a custom box. Keeping \(component)."
+        if message != nativeActiveRefusals[component] { nativeActiveRefusals[component] = message; if let message { presenter?.session?.log(message) } }
+    }
+
     package var nativeButtonColorOwnership: (title: Bool, secondary: Bool, image: Bool)? {
         guard isNativeButton, let face else { return nil }
         return NativeButtonState.colorOwnership(face.rows)

@@ -50,17 +50,16 @@ impl Fit {
                 .node_unblocked(id)
                 .filter(|c| !c.is_inline_run() && c.style.display != Display::None)
         })?;
-        let (bl, bt, br, bb) = kernel.resolved_border(node.key).unwrap_or_default();
         let (_, _, pr, pb) = kernel.layout_padding(node.key).unwrap_or_default();
         let [_, mr, mb, _] = kernel.laid_margins(child.id).unwrap_or_default();
-        let f = node.frame;
+        let port = kernel.laid_out_scrollport(node.key).unwrap_or(node.frame);
         let c = child.frame;
         Some(Self {
             child: child.id,
-            lead: (c.x - f.x - bl, c.y - f.y - bt),
+            lead: (c.x - port.x, c.y - port.y),
             size: (c.width, c.height),
             trail: (mr.max(0.) + pr, mb.max(0.) + pb),
-            port: ((f.width - bl - br).max(0.), (f.height - bt - bb).max(0.)),
+            port: (port.width, port.height),
         })
     }
 
@@ -113,6 +112,23 @@ impl Fit {
     }
 }
 
+/// A zoomable container's travel for a given zoom map: D3's extent less its port.
+pub(crate) fn bounds(
+    kernel: &Kernel,
+    node: &NodeRef<'_>,
+    zoom: &std::collections::BTreeMap<ViewId, f32>,
+) -> Option<ScrollBounds> {
+    let (low, high) = range(node)?;
+    let z = zoom.get(&node.id).copied().unwrap_or(1.).clamp(low, high);
+    let fit = Fit::of(kernel, node)?;
+    Some(ScrollBounds {
+        axes: effective_overflow(node),
+        min: (0., 0.),
+        max: fit.max(z),
+        client: fit.port,
+    })
+}
+
 impl Painter {
     /// The zoom `node`'s child is drawn at, when `node` is a zoomable
     /// container: what the presenter set, else the range's nearest to 1.
@@ -129,13 +145,7 @@ impl Painter {
 
     /// A zoomable container's travel: D3's extent less its port.
     pub(crate) fn zoom_bounds(&self, kernel: &Kernel, node: &NodeRef<'_>) -> Option<ScrollBounds> {
-        let z = self.zoom_of(node)?;
-        let fit = Fit::of(kernel, node)?;
-        Some(ScrollBounds {
-            axes: effective_overflow(node),
-            min: (0., 0.),
-            max: fit.max(z),
-        })
+        bounds(kernel, node, &self.zoom)
     }
 
     /// The transform the children of `node` are drawn under: `ts`, and for

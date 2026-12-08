@@ -207,17 +207,19 @@ pub use painter::SubmittedAppleFrame;
 pub use painter::{set_custom_painter, PainterChoice, PainterFactory, PainterInfo};
 pub(crate) use palette::reported_accent;
 pub use palette::{material, ContrastPalette, Material, Palette, ReaderPalette, MATERIAL_ROLES};
+pub use pointer::finger as secondary_pointer;
 pub use pointer::PointerKind;
 #[cfg(target_os = "android")]
 #[doc(hidden)]
 pub use requests::android::attach as attach_android_module;
+pub use requests::open_url::UrlAnswer;
 pub use requests::{AgentTurn, Handed, Haptic, Pick, Request};
-pub use scrollers::{Scroller, Under, PAGE};
+pub use scrollers::{PanSet, Scroller, Under, PAGE};
 pub use stage::SHEET_HANDLE;
-pub(crate) use stage::{sheet_full_size, sheet_handle, sheet_span};
+pub(crate) use stage::{sheet_detent, sheet_full_size, sheet_handle, sheet_span};
 pub use window::{Chrome, Window};
 
-use addressed_tap::PaintHit;
+pub(crate) use addressed_tap::PaintHit;
 
 /// The presenter: one host, its painter, and the host state.
 pub struct Presenter<D: DataSource> {
@@ -260,7 +262,7 @@ pub struct Presenter<D: DataSource> {
     /// What is pressed as the shell delivered it, whatever became of its
     /// contact, by bit: 1 the primary button or first touch
     /// ([`Presenter::pointer_down`]); 2, 4, 8 and 16 `pointer_aux`'s; 32 and
-    /// 64 a touch on the shell's top and bottom bar ([`Presenter::bar_event`]).
+    /// 64 a touch on the shell's top and bottom bar ([`Presenter::bar_tool`]).
     pub(crate) pressed: u32,
     /// A touch is down on the shell's view, by its own word
     /// ([`Presenter::set_touching`]).
@@ -295,6 +297,7 @@ pub struct Presenter<D: DataSource> {
     pub(crate) focus: Option<ViewId>,
     /// A focus command selected a node before its first presented layout.
     pub(crate) focus_reveal: Option<exact_kernel::NodeKey>,
+    pub(crate) focus_prevented_scroll: Option<ViewId>,
     /// What was typed into a menu in its last half second (`tabs.rs`).
     type_ahead: exact_kernel::TypeAhead,
     /// Last connected `focusout` path, group recovery snapshot, and focus move count.
@@ -324,7 +327,7 @@ pub struct Presenter<D: DataSource> {
     field_reveal: bool,
     window_focus: Option<exact_kernel::NodeKey>,
     clipboard: Option<Box<dyn clipboard::Clipboard>>,
-    url_opener: Option<links::UrlOpener>,
+    url_opener: Option<requests::open_url::UrlOpener>,
     file_viewer: Option<links::FileViewer>,
     window_closer: Option<Box<dyn Fn()>>,
     window_focuser: Option<Box<dyn Fn()>>,
@@ -361,17 +364,20 @@ pub struct Presenter<D: DataSource> {
     /// Where the pointer last moved for hover (`hover_at`): a frame that
     /// moves content under it hovers again there (`follow_pointer`).
     hover_point: Option<(f32, f32)>,
+    /// Engine time (seconds) of the last resting-pointer hover check for
+    /// reader-lowered SVG geometry animations (ensures one final settled check).
+    lowered_svg_hover_at: Option<f64>,
     /// The node holding the pointer's `pointerdown` until it lifts.
     pointer_held: Option<exact_kernel::NodeKey>,
-    /// Where the last pointer press was, its `clientX`/`clientY` (LLP 1021 D2).
-    pub(crate) press_point: Option<(f32, f32)>,
+    /// The last pointer press: viewport point, click count and device (LLP 1021 D2).
+    pub(crate) press_point: Option<pointer::Press>,
     /// Bubbling path from `pointer_held` up for `pointerdown`/`pointerup`/`pointercancel`.
     pointer_path: Vec<exact_kernel::NodeKey>,
     /// During a pointer or wheel walk, defer retired-contact cancel until it ends.
     pointer_walking: bool,
     /// Held primary pointer buttons (DOM bits) and active multi-touch contacts (#3002).
     pointer_buttons: u8,
-    pointers: pointer::Contacts,
+    pub(crate) pointers: pointer::Contacts,
     pub(crate) pads: crate::surfaces::controls::PadRoute,
     pub(crate) control_bindings: BTreeMap<(u32, u32), crate::surfaces::ControlBinding>,
     pub(crate) control_contact: Option<(ViewId, f32, f32)>,
@@ -430,6 +436,7 @@ pub struct Presenter<D: DataSource> {
     /// The executor for a request that leaves the process (LLP 1016 D2).
     executor: crate::executor::Executor,
     start_executor: crate::executor::Start,
+    fold_accents: Option<exact_runner::AccentFold>,
     /// Requests held at dispatch until a commit or source wake releases them (LLP 1027.002 D3).
     parked: BTreeMap<u64, exact_runner::RequestOut>,
     refusal_turn: bool,
@@ -548,7 +555,7 @@ impl<D: DataSource> Presenter<D> {
             Some(delivery),
             launch,
             region,
-            services,
+            services.for_compat(compat),
         )?;
         presenter.compat = compat.to_string();
         presenter.host.incoming_links = crate::app::IncomingLinks::from_compat(compat);
@@ -623,6 +630,7 @@ impl<D: DataSource> Presenter<D> {
             Some(text.clone()),
             (painted_boot && !assets.is_selected()).then_some((&mut images, scale)),
             false,
+            services.fold_accents,
             Some(requests.inbox.clone()),
         )?;
         // Mark before the first delivery, which the presenter makes: the budget runs from the boot
@@ -676,6 +684,7 @@ impl<D: DataSource> Presenter<D> {
             host,
             executor,
             start_executor,
+            fold_accents: services.fold_accents,
             parked: BTreeMap::new(),
             refusal_turn: false,
             collection: collection::State::default(),
@@ -698,6 +707,7 @@ impl<D: DataSource> Presenter<D> {
             hosts: 0,
             focus: None,
             focus_reveal: None,
+            focus_prevented_scroll: None,
             type_ahead: Default::default(),
             focus_state: Default::default(),
             autofocus_from: None,
@@ -737,6 +747,7 @@ impl<D: DataSource> Presenter<D> {
             pointer: None,
             hovered: Vec::new(),
             hover_point: None,
+            lowered_svg_hover_at: None,
             pointer_held: None,
             press_point: None,
             pointer_path: Vec::new(),
@@ -1031,11 +1042,11 @@ impl<D: DataSource> Presenter<D> {
         self.sync_field_values();
         let admitted = self.host.grants();
         for r in self.host.take_requests() {
-            // A deadline the surface and auth paths can't keep, or a long poll
-            // on work that is no HTTP request (LLP 1016.000 D8): the executor
-            // refuses it at admission, fencing later ordered work.
+            // A deadline, keepalive, or long poll no non-HTTP path can keep:
+            // the executor refuses it at admission, fencing later ordered work.
             if r.request
                 .timeout_refusal()
+                .or(r.request.keepalive_refusal())
                 .or(r.request.long_poll_refusal())
                 .is_some()
             {
@@ -1225,7 +1236,7 @@ impl<D: DataSource> Presenter<D> {
             }
             self.scroll_end.forget(*id);
             self.wheel_snap.remove(id);
-            self.dirty |= self.scroll.remove(id).is_some();
+            self.dirty |= self.forget_scroll(*id);
         }
         self.renew_scroll_anchors(&renewed);
         self.drag_renewed(&renewed);
@@ -1237,57 +1248,6 @@ impl<D: DataSource> Presenter<D> {
         }
         self.dirty = true;
         self.host.set_intrinsics(reports)
-    }
-
-    fn clamp_scroll(&mut self) -> bool {
-        self.restore_scroll_anchors();
-        let (collection_limits, held) = (self.collection_scroll_limits(), self.hidden_scrollers());
-        let kernel = self.host.kernel();
-        let region = self.host.content_region();
-        let mut gone = Vec::new();
-        let mut clamped = Vec::new();
-        let mut changed = false;
-        for (id, off) in self.scroll.iter_mut().filter(|(id, _)| !held.contains(*id)) {
-            match kernel.node(*id) {
-                Some(n) => {
-                    let next = self
-                        .display
-                        .bounds(kernel, *id)
-                        .unwrap_or_else(|| {
-                            self.brush.scroll_bounds(
-                                kernel,
-                                region,
-                                &n,
-                                collection_limits.get(id).copied(),
-                                &|id| self.host.presented(id),
-                                self.host.scaled_presented(),
-                            )
-                        })
-                        .clamp(*off);
-                    if *off != next {
-                        clamped.push((*id, *off, next));
-                        changed = true;
-                    }
-                    *off = next;
-                }
-                None => gone.push(*id),
-            }
-        }
-        for (id, before, after) in clamped {
-            self.rebase_clamped_anchor(id, before, after);
-        }
-        changed |= !gone.is_empty();
-        for id in gone {
-            self.scroll.remove(&id);
-        }
-        let doc = self.document();
-        let viewport = self.display.viewport().unwrap_or(self.viewport);
-        let page = self.page;
-        self.page.0 = self.page.0.clamp(0.0, (doc.0 - viewport.0).max(0.0));
-        self.page.1 = self.page.1.clamp(0.0, (doc.1 - viewport.1).max(0.0));
-        self.rebase_clamped_anchor(PAGE, page, self.page);
-        self.publish_scroll();
-        changed || self.page != page
     }
 
     /// Every node's painted box, in paint order (a fresh frame when stale).
@@ -1324,7 +1284,7 @@ impl<D: DataSource> Presenter<D> {
                 &node,
                 collection_limits.get(&id).copied(),
                 &|id| self.host.presented(id),
-                self.host.scaled_presented(),
+                self.host.transformed_presented(),
             )
         });
         let (min, max) = (bounds.min, bounds.max);
@@ -1362,37 +1322,7 @@ impl<D: DataSource> Presenter<D> {
 
     /// Hit-test a slice of the latest paint, in front-to-back order.
     fn painted_hit(&self, boxes: &[PaintedBox], x: f32, y: f32, mode: PaintHit) -> Option<ViewId> {
-        self.box_hit(boxes, x, y, mode).map(|(id, _)| id)
-    }
-
-    fn box_hit(&self, boxes: &[PaintedBox], x: f32, y: f32, mode: PaintHit) -> Option<Hit> {
-        boxes
-            .iter()
-            .rev()
-            .filter(|b| {
-                (mode == PaintHit::PublishedAll || self.alert_allows(b.id))
-                    && !self.host.flying(b.id)
-                    && (b.contains(x, y)
-                        && crate::paint::hits(self.host.kernel(), b, x, y)
-                        && (mode != PaintHit::ScrollbarCover
-                            || b.for_hit().inside_rounded_border(x, y))
-                        || crate::paint::slop_hits(self.host.kernel(), b, x, y))
-                    && !self.host.route_visibility(b.id).1
-                    && self.display.allows(self.host.kernel(), b.id)
-            })
-            .find_map(|b| {
-                if mode == PaintHit::Current && !self.brush.region_blocks_action(b.id) {
-                    let mut hit = b.for_hit();
-                    let node = self.host.kernel().node(b.id)?;
-                    hit.pointer_hit = node
-                        .computed_row(exact_kernel::StyleId::PointerEvents, |s| s.pointer_events)
-                        != exact_kernel::PointerEvents::None
-                        && crate::paint::paints(self.host.kernel(), b.id, None);
-                    self.svg_hit(&hit, x, y)
-                } else {
-                    self.svg_hit(b, x, y)
-                }
-            })
+        self.painted_hit_with_region(boxes, x, y, mode, false)
     }
 
     /// The agent's wheel: over the node's center.

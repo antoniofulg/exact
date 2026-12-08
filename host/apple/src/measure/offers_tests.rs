@@ -361,6 +361,135 @@ fn real_host_revisited_widths_avoid_callbacks_and_match_uncached_layout_and_base
     );
 }
 
+#[allow(unsafe_code)]
+#[test]
+fn rebound_row_measurement_sets_renewed_once_and_clears_for_inplace_edits() {
+    use crate::abi::{Bridge, Hooks};
+    use exact_runner::{CollectionFeedback, DataError, DataSource, Event, Value};
+
+    struct Rows;
+    impl DataSource for Rows {
+        fn query(&mut self, _: &str, _: &[Value]) -> Result<Value, DataError> {
+            Ok(Value::list(
+                (0..1000).map(|i| Value::Number(i as f64)).collect(),
+            ))
+        }
+    }
+
+    let source = r#"
+component App
+  state rev = 0
+  resource rows = rows() as shape number[]
+  action bump
+    rev = rev + 1
+  view
+    column
+      button press=bump testId="bump"
+        text "bump"
+      list virtualized=true height=160 width=240 testId="history"
+        for row in rows key=row
+          text `${row}-${rev}` testId=`row-${row}`
+"#;
+    extern "C" fn record(ctx: *mut c_void, req: *const CRequest) -> CMetrics {
+        let log = unsafe { &mut *ctx.cast::<Vec<(u32, u8)>>() };
+        let req = unsafe { &*req };
+        log.push((req.view, req.renewed));
+        CMetrics {
+            width: 100.0,
+            height: 20.0,
+            baseline: 14.0,
+        }
+    }
+    let mut seen: Vec<(u32, u8)> = Vec::new();
+    let plan = contract::compile(source).unwrap().encode();
+    let mut bridge = Bridge::new();
+    bridge.set_row_reuse(true);
+    bridge.input_write(&plan);
+    let hooks = Hooks {
+        measure: Some(record),
+        ctx: std::ptr::from_mut(&mut seen).cast(),
+        ..Hooks::none()
+    };
+    assert!(bridge.boot_plan(plan.len(), Rows, hooks, 400.0, 600.0) > 0);
+    assert!(
+        seen.iter().all(|&(_, r)| r == 0),
+        "boot measures with renewed == 0"
+    );
+    seen.clear();
+    let snap = bridge
+        .host
+        .as_ref()
+        .unwrap()
+        .runner()
+        .collections()
+        .remove(0);
+    let bytes = CollectionFeedback {
+        view: snap.view,
+        revision: snap.revision,
+        scroll_sequence: snap.scroll_sequence + 1,
+        offset: 4_000.0,
+        port_cross: 240.0,
+        port_main: 160.0,
+        cross: 240.0,
+        padding: [0.0; 2],
+        measurements: Vec::new(),
+        focus_view: None,
+        interaction_view: None,
+    }
+    .encode()
+    .unwrap();
+    bridge.input_write(&bytes);
+    let n = bridge.collection_feedback(bytes.len(), 10.0) as usize;
+    let batch = std::str::from_utf8(bridge.output_bytes(n)).unwrap();
+    assert!(batch.contains("\"op\":\"renew\""), "rows were rebound");
+    let renewed_views: Vec<u32> = seen
+        .iter()
+        .filter(|&&(_, r)| r == 1)
+        .map(|&(v, _)| v)
+        .collect();
+    assert!(
+        !renewed_views.is_empty(),
+        "rebound text measurements carry renewed == 1: {seen:?}"
+    );
+    seen.clear();
+    let bump = {
+        let k = bridge.host.as_ref().unwrap().runner().kernel();
+        k.node_by_key(k.find_by_test_id("bump")[0]).unwrap().id
+    };
+    bridge
+        .host
+        .as_mut()
+        .unwrap()
+        .dispatch_at(bump, Event::Press, 20.0);
+    assert!(
+        seen.iter()
+            .any(|&(v, r)| renewed_views.contains(&v) && r == 0),
+        "in-place edit on rebound view must measure with renewed == 0: {seen:?}"
+    );
+    assert!(
+        seen.iter().all(|&(_, r)| r == 0),
+        "no stale renewed flag after layout: {seen:?}"
+    );
+}
+
+#[test]
+fn c_header_abi_version_tracks_renewed_measure_request() {
+    let header = include_str!("../../include/exact.h");
+    let version: u32 = header
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("#define EXACT_ABI_VERSION"))
+        .and_then(|rest| rest.trim().parse().ok())
+        .expect("exact.h declares EXACT_ABI_VERSION");
+    assert!(
+        header.contains("uint8_t renewed;"),
+        "exact.h must declare ExactMeasureRequest.renewed"
+    );
+    assert!(
+        version >= 26,
+        "EXACT_ABI_VERSION must be at least 26 for ExactMeasureRequest.renewed, got {version}"
+    );
+}
+
 // Test-binary allocator accounting, enabled only on the storage test's thread.
 // Production has no allocator hook or storage instrumentation.
 #[allow(unsafe_code)]
@@ -457,6 +586,7 @@ mod storage {
             && actual.has_markup_line_height_ratio == expected.has_markup_line_height_ratio
             && actual.markup_line_height_ratio.to_bits()
                 == expected.markup_line_height_ratio.to_bits()
+            && actual.renewed == expected.renewed
             && same_run(&actual.strut, &expected.strut)
             && !actual.runs.is_null();
         if probe.exact {
@@ -679,6 +809,7 @@ mod storage {
                 natural: 0,
                 has_markup_line_height_ratio: 0,
                 markup_line_height_ratio: 0.0,
+                renewed: 0,
             },
             calls: 0,
             exact: true,

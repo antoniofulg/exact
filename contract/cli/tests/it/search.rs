@@ -243,3 +243,88 @@ fn string_order_and_slice_are_typed() {
     )
     .unwrap();
 }
+
+/// LLP 1017.003 §Refused (expo/exact#2786): `foldAccents(text)` folds accents
+/// for case- and accent-insensitive matching, refuses invalid types/arities
+/// and method syntax, and `.normalize(…)` hints `foldAccents(s)`.
+#[test]
+fn fold_accents_compiles_evaluates_and_hints_normalize() {
+    let src = r#"component App
+  state query = "CALÉ"
+  state names = ["Café", "Calendar", "Việt", "Straße", "한국어"]
+  derive folded = foldAccents(query.toLowerCase())
+  derive matchCal = "calendar".includes(folded)
+  derive hits = names.filter(n => foldAccents(n.toLowerCase()).includes(foldAccents(query.toLowerCase())))
+  derive pairs = [
+    foldAccents("é"),
+    foldAccents("é"),
+    foldAccents("Việt"),
+    foldAccents("ά"),
+    foldAccents("ё"),
+    foldAccents("ßøłæıﬁ"),
+    foldAccents("한"),
+    foldAccents("مَرْحَبًا"),
+    foldAccents(""),
+    foldAccents("ASCII 123"),
+    foldAccents("😀".slice(0, 1))
+  ].join("|")
+  action setQuery(q: string)
+    query = q
+  view
+    column
+      text folded testId="folded"
+      text `${matchCal}` testId="matchCal"
+      text hits.join(",") testId="hits"
+      text pairs testId="pairs"
+"#;
+    let plan = contract::compile(src).unwrap();
+    let mut r = Runner::boot(
+        plan,
+        boxed(Sessions),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    assert_eq!(text(&r, "folded"), "cale");
+    assert_eq!(text(&r, "matchCal"), "true");
+    assert_eq!(text(&r, "hits"), "Calendar");
+    assert_eq!(
+        text(&r, "pairs"),
+        "e|e|Viet|α|е|ßøłæıﬁ|한|مرحبا||ASCII 123|\u{fffd}"
+    );
+    r.act("setQuery", vec![Value::str("cafe")]).unwrap();
+    assert_eq!(text(&r, "hits"), "Café");
+    r.act("setQuery", vec![Value::str("viet")]).unwrap();
+    assert_eq!(text(&r, "hits"), "Việt");
+
+    for (expr, id, needle) in [
+        (
+            "\"é\".normalize(\"NFD\")",
+            "syntax-method-call",
+            "`foldAccents(s)`",
+        ),
+        ("normalize(\"é\")", "type-refused-idiom", "`foldAccents(s)`"),
+        (
+            "\"é\".foldAccents()",
+            "syntax-method-call",
+            "write `foldAccents(s)`",
+        ),
+        (
+            "foldAccents(1)",
+            "type-argument",
+            "argument 1 of `foldAccents` expects `string`",
+        ),
+        ("foldAccents()", "type-arity", "`foldAccents` takes 1"),
+        (
+            "foldAccents(\"a\", \"b\")",
+            "type-arity",
+            "`foldAccents` takes 1",
+        ),
+    ] {
+        let bad = format!("component App\n  derive x = {expr}\n  view\n    text `${{x}}`\n");
+        let e = contract::compile(&bad).unwrap_err();
+        assert_eq!(e.id, id, "{expr}: {e}");
+        assert!(e.message.contains(needle), "{expr}: {e}");
+    }
+}

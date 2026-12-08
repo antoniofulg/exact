@@ -136,7 +136,10 @@ extension Agent {
         }
         let (admittedItems, skippedBudget) = DragAccept.filterAndBudgetCustomItems(decoded, reject: parsed.reject)
         if skippedBudget > 0 { session.log("drop: skipped \(skippedBudget) custom items past the 1 MiB limit") }
-        let ok = live && node.drop(filteredURLs, text: outText, url: outUrl, types: syntheticOffer.types, items: admittedItems, line: line)
+        var taken: Bool?
+        if live { node.drop(filteredURLs, text: outText, url: outUrl, types: syntheticOffer.types, items: admittedItems, line: line) { taken = $0 } }
+        // A drop waiting for the batch being applied is taken as the presenter's other waiting events are
+        let ok = live && taken != false
         // The taker's `drop` ran first: send the held crossing leaves, then the other leaves (LLP 1094.002 D3)
         if !rel.crossingLeaves.isEmpty { FileDrag.leave(rel.crossingLeaves) }
         if ok {

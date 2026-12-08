@@ -277,11 +277,13 @@ fn virtual_row_margins_are_measured_and_reach_the_end() {
         };
         let measure = |runner: &mut Runner<_>| {
             let list = runner.collections().remove(0);
+            let rev = list.revision;
             runner
                 .kernel_mut()
                 .compute_layout(list.view, Offer::definite(200., 100.))
                 .unwrap();
-            runner.measure_laid_out_rows().unwrap()
+            assert!(runner.measure_laid_out_rows().unwrap().is_none());
+            runner.collections()[0].revision != rev
         };
         for offset in [0., end] {
             report(&mut runner, offset);

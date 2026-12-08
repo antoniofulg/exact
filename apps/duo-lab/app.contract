@@ -249,8 +249,8 @@ component DuoLab
     nav = select(nav, name)
   action openNote
     nav = push(nav, path("note"))
-  action showSheet
-    showModal("fold-sheet")
+  action showSheet(id: string)
+    showModal(id)
   action openPanesNext
     nav = push(nav, path("panes-next"))
   action openArrangement(settings: ArrangementSettings, depth: number)
@@ -497,14 +497,14 @@ component DuoLab
                         Facts(viewport=viewport)
                         ItemList(items=items, selected=selected, choose=choose)
                     column testId="pane-detail" position="absolute" top=detailTop left=detailLeft right=0 bottom=0 box-sizing="border-box" -exact-layout-transition=detailSpring background-color="-exact-secondary-background"
-                      Detail(items=items, selected=selected, show=navigate, showSheet=showSheet, padTop=(across ? safeTop : clearHalf), padRight=safeRight, padBottom=safeBottom, padLeft=(across ? clearHalf : safeLeft))
+                      Detail(items=items, selected=selected, show=navigate, showSheet=showSheet(`fold-sheet-${entry.id}`), padTop=(across ? safeTop : clearHalf), padRight=safeRight, padBottom=safeBottom, padLeft=(across ? clearHalf : safeLeft))
                       // The line: a point just outside the detail's left or top edge, its right or bottom border a hairline
                       column position="absolute" pointer-events="none" aria-hidden=true box-sizing="border-box" top=(across ? "0px" : "-1px") left=(across ? "-1px" : "0px") right=(across ? "auto" : "0px") bottom=(across ? "0px" : "auto") width=(across ? "1px" : "auto") height=(across ? "auto" : "1px") border-right=(across ? "-exact-hairline solid -exact-separator" : none) border-bottom=(across ? none : "-exact-hairline solid -exact-separator") testId="pane-line"
                     // The sheet a claim opens, which UIKit places
-                    dialog id="fold-sheet" testId="fold-sheet" width="100%" box-sizing="border-box"
+                    dialog id=`fold-sheet-${entry.id}` testId="fold-sheet" width="100%" box-sizing="border-box"
                       header
                         text "A sheet" role="heading" aria-level=2
-                        button command="close" commandfor="fold-sheet" testId="fold-sheet-done"
+                        button command="close" commandfor=`fold-sheet-${entry.id}` testId="fold-sheet-done"
                           text "Done"
                       text "On iOS, UIKit places this sheet: centred along the bottom of the display opened flat, on the leading segment folded like a book." padding=20
                   if entry.name == "note"

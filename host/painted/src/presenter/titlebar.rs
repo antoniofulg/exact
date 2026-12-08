@@ -21,10 +21,11 @@ impl<D: DataSource> Presenter<D> {
         {
             return false;
         }
-        let Some(id) = self.painted_hit(&self.boxes, x, y, PaintHit::Published) else {
+        let Some(id) = self.painted_hit_with_region(&self.boxes, x, y, PaintHit::Published, true)
+        else {
             return false;
         };
-        let mut cursor = Some(self.inline_hit_with_region(id, x, y, true).unwrap_or(id));
+        let mut cursor = Some(id);
         while let Some(node) = cursor.and_then(|id| self.host.kernel().node(id)) {
             if node.style.mask.has(StyleId::AppRegion) {
                 return node.style.app_region == AppRegion::Drag;

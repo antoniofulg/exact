@@ -146,9 +146,5 @@ fn crossing_matches_pointer_moved_and_ieee_predicates() {
         (0, false, false, false, (0, -1))
     );
 
-    // stage_move uses !(dx.max(dy) <= SLOP), which diverges from Crossing::of on (NaN, NaN);
-    // stage_move therefore remains unwired in change 1a.
     assert!(Crossing::of((200.0f32, 500.0), &[(f32::NAN, f32::NAN)], 8.0).is_none());
-    let stage_skips = f32::NAN.max(f32::NAN) <= 8.0;
-    assert!(!stage_skips);
 }

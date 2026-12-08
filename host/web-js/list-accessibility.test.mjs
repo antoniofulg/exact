@@ -1,7 +1,7 @@
 import { test, expect } from 'bun:test';
 import { EXE } from '../../scripts/paths.mjs';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { resolve } from 'node:path';
 import { suiteBrowser } from '../../scripts/agent-launch.mjs';
@@ -13,6 +13,8 @@ import { renderedPages } from './rendered-pages.mjs';
 import { engineTests } from '../../scripts/coverage.mjs';
 
 const engineTest = await engineTests(['chromium', 'webkit']);
+const targetDir = root => resolve(root, process.env.CARGO_TARGET_DIR || 'target');
+const webJsBin = root => resolve(targetDir(root), `debug/exact-web-js${EXE}`);
 
 test('the render DOM writes list items and unwraps their rows', () => {
   const previous = globalThis.document, doc = createDocument();
@@ -59,11 +61,13 @@ engineTest.chromium('list role fallbacks agree with Chrome’s native accessibil
 
 for (const engine of ['chromium', 'webkit']) engineTest[engine](`list items keep links, layout and identity on ${engine}`, async () => {
   const root = resolve(import.meta.dir, '../..');
-  const dir = mkdtempSync(resolve(root, 'target/list-items-'));
+  const target = targetDir(root);
+  mkdirSync(target, { recursive: true });
+  const dir = mkdtempSync(resolve(target, 'list-items-'));
   const style = withLook(readFileSync(resolve(root, 'host/web/index.html'), 'utf8')).match(/<style>([\s\S]*?)<\/style>/)[1];
   let server, browser;
   try {
-    const compiled = spawnSync(resolve(root, `target/debug/exact-web-js${EXE}`), ['js', resolve(import.meta.dir, 'conformance/list-items.contract'), '-o', dir], { encoding: 'utf8' });
+    const compiled = spawnSync(webJsBin(root), ['js', resolve(import.meta.dir, 'conformance/list-items.contract'), '-o', dir], { encoding: 'utf8' });
     expect(compiled.status, compiled.stderr).toBe(0);
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
       const path = new URL(request.url).pathname.slice(1);
@@ -138,7 +142,9 @@ for (const engine of ['chromium', 'webkit']) engineTest[engine](`list items keep
 
 engineTest.chromium('authored aria-posinset and aria-setsize render and unset out-of-range computed values', async () => {
   const root = resolve(import.meta.dir, '../..');
-  const dir = mkdtempSync(resolve(root, 'target/set-position-'));
+  const target = targetDir(root);
+  mkdirSync(target, { recursive: true });
+  const dir = mkdtempSync(resolve(target, 'set-position-'));
   const src = resolve(dir, 'app.contract');
   writeFileSync(src, `component Repro
   state place = 5
@@ -164,13 +170,13 @@ engineTest.chromium('authored aria-posinset and aria-setsize render and unset ou
       button "ZeroCount" press=setCount(0) testId="zero-count"
       button "ValidCount" press=setCount(4) testId="valid-count"
 component Child
-  derive place = 0
+  state place = 0
   view
     text "Fig" role="option" aria-posinset=place aria-setsize=100 testId="fig"
 `);
   let server, browser;
   try {
-    const compiled = spawnSync(resolve(root, `target/debug/exact-web-js${EXE}`), ['js', src, '-o', dir], { encoding: 'utf8' });
+    const compiled = spawnSync(webJsBin(root), ['js', src, '-o', dir], { encoding: 'utf8' });
     expect(compiled.status, compiled.stderr).toBe(0);
     server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
       const path = new URL(request.url).pathname.slice(1);
@@ -233,12 +239,193 @@ component Child
   } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
 }, 60000);
 
-engineTest.chromium('prerender adoption clears omitted authored set attributes and keeps virtualized positions', async () => {
+engineTest.chromium('set positions on other roles, menu rows and sets in a virtualized row and row numbers render, and out-of-range row numbers unset', async () => {
+  const root = resolve(import.meta.dir, '../..');
+  const target = targetDir(root);
+  mkdirSync(target, { recursive: true });
+  const dir = mkdtempSync(resolve(target, 'row-numbers-'));
+  const src = resolve(dir, 'app.contract');
+  writeFileSync(src, `component Repro
+  state count = 100
+  state index = 40
+  state same = "button"
+  state many = true
+  state selectRole = "combobox"
+  state url = "/paste"
+  state linkRole = "link"
+  state inputRole = "radio"
+  state items = ["a", "b"]
+  action bad
+    count = -1
+    index = 0
+  action good
+    count = 7
+    index = 3
+  action toggleNative
+    many = not many
+    url = url == "" ? "/paste" : ""
+    inputRole = inputRole == "radio" ? "option" : "radio"
+  view
+    column
+      list virtualized=true height=120 aria-label="Rows" testId="vlist"
+        for item in items key=item
+          column testId=\`vrow-\${item}\`
+            text item
+            row role="tablist" aria-label="Views"
+              button "Grid" role="tab" aria-posinset=3 aria-setsize=9 testId=\`vtab-\${item}\`
+      row role="tablist" aria-label="Slides"
+        button "Slide 2" role="tab" aria-posinset=2 aria-setsize=6 testId="tab"
+      ul
+        li aria-posinset=5 aria-setsize=12 testId="li"
+          text "Item"
+      table aria-label="Rows" aria-rowcount=count testId="tbl"
+        tr aria-rowindex=index testId="tr"
+          td
+            text "Cell"
+      column role="grid" aria-label="Grid" aria-rowcount=250 testId="grid"
+        row role="row" aria-rowindex=12 testId="row"
+          text "Cell" role="gridcell"
+      column role="menu" aria-label="Edit"
+        button "Cut" aria-posinset=1 aria-setsize=4 testId="cut"
+        link href="/paste" role="menuitem" aria-posinset=2 aria-setsize=4 testId="paste"
+          text "Paste"
+        button "Bound" role=same testId="bound"
+        link href=url role=linkRole testId="bound-link"
+          text "MenuLink"
+        button "BtnLink" href=url role=linkRole testId="bound-btn-link"
+      link role=linkRole href=url testId="plain-link"
+        text "PlainLink"
+      select multiple=many role=selectRole testId="sel-a"
+        option value="a"
+          text "A"
+      select role=selectRole multiple=many testId="sel-b"
+        option value="a"
+          text "A"
+      input type="radio" role=inputRole aria-label="Choice" testId="bound-input"
+      column role=\`menu\` aria-label="Folded"
+        button "Copy" aria-posinset=3 aria-setsize=4 testId="copy"
+      Menu(r="menu")
+      Choice(kind="radio")
+      button "Bad" press=bad testId="bad"
+      button "Good" press=good testId="good"
+      button "ToggleNative" press=toggleNative testId="toggle-native"
+
+component Choice
+  props
+    kind: string
+  view
+    input type=kind checked=false aria-label="Pick" aria-posinset=2 aria-setsize=3 testId="radio"
+
+component Menu
+  props
+    r: enum<"menu", "listbox">
+  view
+    column role=r aria-label="Typed"
+      button "Find" aria-posinset=4 aria-setsize=4 testId="find"
+`);
+  let server, browser;
+  try {
+    const compiled = spawnSync(webJsBin(root), ['js', src, '-o', dir], { encoding: 'utf8' });
+    expect(compiled.status, compiled.stderr).toBe(0);
+    server = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch(request) {
+      const path = new URL(request.url).pathname.slice(1);
+      if (!path) return new Response(`<div id="exact-root"></div><script type="module">import app from '/app.js';import { journal } from '/rt.js';import '/menu-rows.js';globalThis.__journal = journal;app();globalThis.exact?.menuRows?.();</script>`, { headers: { 'content-type': 'text/html' } });
+      const bases = path.startsWith('web/') ? [resolve(root, 'host')] : [dir, import.meta.dir, resolve(root, 'host/web')];
+      const file = bases.map(base => resolve(base, path)).find(existsSync);
+      return file ? new Response(Bun.file(file)) : new Response(null, { status: 404 });
+    } });
+    browser = await suiteBrowser('chromium');
+    const page = await browser.newPage();
+    await page.goto(server.url.href);
+    await page.waitForSelector('[data-testid="tbl"]');
+    const read = () => page.evaluate(() => {
+      const at = (id, names) => names.map(a => document.querySelector(`[data-testid="${id}"]`).getAttribute(a));
+      return {
+        tab: at('tab', ['aria-posinset', 'aria-setsize']),
+        li: at('li', ['aria-posinset', 'aria-setsize']),
+        menu: ['cut', 'paste', 'copy', 'find'].flatMap(id => at(id, ['role', 'aria-posinset', 'aria-setsize'])),
+        radio: at('radio', ['type', 'aria-posinset', 'aria-setsize']),
+        nested: [...at('vtab-a', ['aria-posinset', 'aria-setsize']), ...at('vtab-b', ['aria-posinset', 'aria-setsize'])],
+        rows: [...at('tbl', ['aria-rowcount']), ...at('tr', ['aria-rowindex'])],
+        grid: [...at('grid', ['aria-rowcount']), ...at('row', ['aria-rowindex'])],
+        nativeRoles: {
+          selA: at('sel-a', ['multiple', 'role']),
+          selB: at('sel-b', ['multiple', 'role']),
+          menuLink: at('bound-link', ['href', 'role', 'data-exact-menuitem']),
+          menuBtnLink: at('bound-btn-link', ['href', 'role', 'data-exact-menuitem']),
+          plainLink: at('plain-link', ['href', 'role']),
+          input: at('bound-input', ['type', 'role']),
+        },
+        journal: [...globalThis.__journal],
+      };
+    });
+    await page.waitForSelector('[data-testid="vtab-b"]');
+    // A role bound to the element's live native role is none, so a menu gives
+    // its button and linked anchors `menuitem`.
+    await page.waitForFunction(() => ['cut', 'copy', 'find', 'bound', 'bound-link', 'bound-btn-link'].every(id => document.querySelector(`[data-testid="${id}"]`).getAttribute('role') === 'menuitem'));
+    const first = await read();
+    expect(first.tab).toEqual(['2', '6']);
+    expect(first.li).toEqual(['5', '12']);
+    // A plain button in a menu, whose role is written as a template or given as
+    // an enum, is its item, as is a link that says so; each keeps its numbers.
+    expect(first.menu).toEqual(['menuitem', '1', '4', 'menuitem', '2', '4', 'menuitem', '3', '4', 'menuitem', '4', '4']);
+    expect(first.radio).toEqual(['radio', '2', '3']);
+    // A set inside a virtualized row keeps its own numbers; the list numbers the row.
+    expect(first.nested).toEqual(['3', '9', '3', '9']);
+    expect(first.rows).toEqual(['100', '40']);
+    expect(first.grid).toEqual(['250', '12']);
+    expect(first.nativeRoles).toEqual({
+      selA: ['', 'combobox'],
+      selB: ['', 'combobox'],
+      menuLink: ['/paste', 'menuitem', ''],
+      menuBtnLink: ['/paste', 'menuitem', ''],
+      plainLink: ['/paste', null],
+      input: ['radio', null],
+    });
+    await page.locator('[data-testid="toggle-native"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="sel-a"]').hasAttribute('role'));
+    expect((await read()).nativeRoles).toEqual({
+      selA: [null, null],
+      selB: [null, null],
+      menuLink: [null, 'link', null],
+      menuBtnLink: [null, 'link', null],
+      plainLink: [null, 'link'],
+      input: ['radio', 'option'],
+    });
+    await page.locator('[data-testid="toggle-native"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="bound-link"]').getAttribute('role') === 'menuitem'
+      && document.querySelector('[data-testid="sel-a"]').getAttribute('role') === 'combobox');
+    expect((await read()).nativeRoles).toEqual({
+      selA: ['', 'combobox'],
+      selB: ['', 'combobox'],
+      menuLink: ['/paste', 'menuitem', ''],
+      menuBtnLink: ['/paste', 'menuitem', ''],
+      plainLink: ['/paste', null],
+      input: ['radio', null],
+    });
+    await page.locator('[data-testid="bad"]').click();
+    await page.waitForFunction(() => !document.querySelector('[data-testid="tbl"]').hasAttribute('aria-rowcount'));
+    const unset = await read();
+    expect(unset.rows).toEqual([null, null]);
+    expect(unset.journal.some(l => l.includes('invalid aria-rowcount value -1; unset'))).toBe(true);
+    expect(unset.journal.some(l => l.includes('invalid aria-rowindex value 0; unset'))).toBe(true);
+    await page.locator('[data-testid="good"]').click();
+    await page.waitForFunction(() => document.querySelector('[data-testid="tbl"]').getAttribute('aria-rowcount') === '7');
+    expect((await read()).rows).toEqual(['7', '3']);
+  } finally { await browser?.close(); server?.stop(true); rmSync(dir, { recursive: true, force: true }); }
+}, 60000);
+
+engineTest.chromium('prerender adoption clears omitted authored positions and row numbers, keeps virtualized positions and an adopted authored menuitem', async () => {
   const src = `routes nav
   home "/" render=build
 
 component Repro
   state mode = "served" persist
+  state same = "button"
+  state url = "/paste"
+  state linkRole = "link"
+  state many = true
+  state selectRole = "combobox"
   state dynPlace = 5
   state items = ["Alpha", "Beta"]
   action switchBranch
@@ -255,6 +442,31 @@ component Repro
         else
           text "Orange" role="option" testId="cleared"
         text "Plum" role="option" aria-posinset=dynPlace aria-setsize=100 testId="dyn"
+      if mode == "served"
+        table aria-label="Rows" aria-rowcount=100 testId="tbl"
+          tr aria-rowindex=40 testId="tr"
+            td
+              text "Cell"
+      else
+        table aria-label="Rows" testId="tbl"
+          tr testId="tr"
+            td
+              text "Cell"
+      if mode == "served"
+        column role="menu" aria-label="Edit"
+          button "Cut" aria-posinset=1 aria-setsize=4 testId="cut"
+          button "Copy" role=same testId="bound"
+          link href=url role=linkRole testId="bound-link"
+            text "Paste"
+      else
+        column role="menubar" aria-label="Edit"
+          button "Cut" role="menuitem" aria-posinset=1 aria-setsize=4 testId="cut"
+          button "Copy" role=same testId="bound"
+          link href=url role=linkRole testId="bound-link"
+            text "Paste"
+      select multiple=many role=selectRole testId="bound-select"
+        option value="a"
+          text "A"
       list virtualized=true height=120 role="listbox" aria-label="Virtual" testId="vlist"
         for item in items key=item
           text item role="option" testId=\`v-\${item}\`
@@ -264,6 +476,9 @@ component Repro
     const servedHtml = html('');
     expect(servedHtml).toContain('aria-posinset="5"');
     expect(servedHtml).toContain('data-exact-list-position');
+    expect(servedHtml).toMatch(/<button[^>]*role="menuitem"[^>]*data-exact-menuitem/);
+    expect(servedHtml).toMatch(/<a[^>]*data-testid="bound-link"[^>]*role="menuitem"[^>]*data-exact-menuitem/);
+    expect(servedHtml).toMatch(/<select[^>]*data-testid="bound-select"[^>]*multiple[^>]*role="combobox"/);
     const server = createServer((req, res) => serveBuildTree(dist, req, res));
     await new Promise(done => server.listen(0, '127.0.0.1', done));
     const url = `http://127.0.0.1:${server.address().port}/`;
@@ -272,15 +487,18 @@ component Repro
       const page = await browser.newPage();
       await page.addInitScript(() => {
         globalThis.__setAttrWrites = [];
+        globalThis.__roleWrites = [];
         const obs = new MutationObserver(records => {
           for (const r of records) {
             const id = r.target.getAttribute?.('data-testid');
-            if (id === 'dyn' || id === 'v-Alpha') globalThis.__setAttrWrites.push([id, r.attributeName]);
+            if (r.attributeName === 'role') {
+              if (id === 'bound' || id === 'bound-link' || id === 'bound-select') globalThis.__roleWrites.push([id, r.target.getAttribute('role')]);
+            } else if (id === 'dyn' || id === 'v-Alpha') globalThis.__setAttrWrites.push([id, r.attributeName]);
           }
         });
         document.addEventListener('DOMContentLoaded', () => {
           const root = document.getElementById('exact-root');
-          if (root) obs.observe(root, { subtree: true, attributes: true, attributeFilter: ['aria-posinset', 'aria-setsize'] });
+          if (root) obs.observe(root, { subtree: true, attributes: true, attributeFilter: ['aria-posinset', 'aria-setsize', 'role'] });
         });
       });
       await page.goto(url);
@@ -294,6 +512,12 @@ component Repro
           cleared: pair('cleared'),
           dyn: pair('dyn'),
           vAlpha: pair('v-Alpha'),
+          rows: [['tbl', 'aria-rowcount'], ['tr', 'aria-rowindex']].map(([id, a]) => document.querySelector(`[data-testid="${id}"]`)?.getAttribute(a) ?? null),
+          cut: ['role', 'aria-posinset'].map(a => document.querySelector('[data-testid="cut"]').getAttribute(a)),
+          bound: document.querySelector('[data-testid="bound"]').getAttribute('role'),
+          boundLink: document.querySelector('[data-testid="bound-link"]').getAttribute('role'),
+          boundSelect: document.querySelector('[data-testid="bound-select"]').getAttribute('role'),
+          roleWrites: [...globalThis.__roleWrites],
           writes: [...globalThis.__setAttrWrites],
         };
       });
@@ -303,14 +527,27 @@ component Repro
       expect(initial.cleared).toEqual(['5', '100']);
       expect(initial.dyn).toEqual(['5', '100']);
       expect(initial.vAlpha).toEqual(['1', '2']);
+      expect(initial.rows).toEqual(['100', '40']);
+      expect(initial.cut).toEqual(['menuitem', '1']);
+      // A role bound to the element's live native role is none, so the menu's
+      // projection gives button and link `menuitem`, kept without a write.
+      expect(initial.bound).toBe('menuitem');
+      expect(initial.boundLink).toBe('menuitem');
+      expect(initial.boundSelect).toBe('combobox');
+      expect(initial.roleWrites).toEqual([]);
       expect(initial.writes).toEqual([]);
       await page.locator('[data-testid="switch"]').click();
       await page.waitForFunction(() => !document.querySelector('[data-testid="item"]').hasAttribute('aria-posinset'));
       const flipped = await read();
       expect(flipped.item).toEqual([null, '-1']);
       expect(flipped.cleared).toEqual([null, null]);
+      expect(flipped.rows).toEqual([null, null]);
+      expect(flipped.cut).toEqual(['menuitem', '1']);
+      expect(flipped.bound).toBe(null);
+      expect(flipped.boundLink).toBe(null);
+      expect(flipped.boundSelect).toBe('combobox');
       await page.reload();
-      await page.waitForFunction(() => globalThis.exact?.journal?.some(l => l.endsWith('adopted the document')));
+      await page.waitForFunction(() => globalThis.exact?.journal?.some(l => l.endsWith('adopted the document')) && globalThis.exactMenuRows);
       await page.evaluate(async () => { await exact.lists.pending(); await exact.lists.settle(); });
       const reloaded = await read();
       expect(reloaded.adopted).toBe(true);
@@ -318,6 +555,13 @@ component Repro
       expect(reloaded.cleared).toEqual([null, null]);
       expect(reloaded.dyn).toEqual(['5', '100']);
       expect(reloaded.vAlpha).toEqual(['1', '2']);
+      expect(reloaded.rows).toEqual([null, null]);
+      // The menubar's button says `menuitem` itself: the served page's mark for
+      // the menu's projected role goes, so the menu rows leave it.
+      expect(reloaded.cut).toEqual(['menuitem', '1']);
+      expect(reloaded.bound).toBe(null);
+      expect(reloaded.boundLink).toBe(null);
+      expect(reloaded.boundSelect).toBe('combobox');
       expect(reloaded.writes).toEqual([]);
     } finally { await browser.close(); server.close(); }
   }, {}, {}, 'js');

@@ -15,16 +15,21 @@ mod column;
 pub use column::Column;
 mod constants;
 mod decoded;
+mod extent;
 mod fast;
 pub(crate) use constants::Constants;
+#[cfg(test)]
+use extent::MEASURED;
+use extent::{Extent, Extents};
 pub(crate) use fast::{FastProg, MAX_FAST_OPS};
+mod lazy;
 mod list_call;
 mod prepared;
 use decoded::Decoded;
 use list_call::list_call;
 pub(crate) use prepared::Prepared;
 
-use crate::machine::{self, Host, Kind, Machine, Num, Val};
+use crate::machine::{Host, Kind, Machine, Num, Val};
 pub use crate::machine::{Instruction, Trap};
 use crate::stdlib;
 use exact_plan::bytes::Reader;
@@ -64,10 +69,6 @@ pub const MAX_LIST_STEPS: u32 = 1 << 16;
 /// The deepest executable derive calls may nest in one evaluation.
 pub const MAX_CALL_DEPTH: u16 = 64;
 
-/// Only extents at least this large are remembered: smaller ones cost less
-/// to walk again than to look up.
-const REMEMBERED: u64 = 64;
-
 /// An instance's own storage — the values of the `state` a child component
 /// declared, one set per keyed row or shown `if`/`match` arm (LLP 1017
 /// P4c), and what its own requests show (LLP 1035.005.004 D1) — shared by
@@ -80,6 +81,8 @@ pub type RowSlots = Rc<RefCell<Owned>>;
 pub struct Owned {
     /// Its state, by slot index.
     pub slots: BTreeMap<u32, Value>,
+    /// Render provenance of state until the initializer value is replaced.
+    pub(crate) initializer_facts: BTreeMap<u32, u8>,
     /// Its requests, one per resource its arm owns, in plan order.
     pub requests: Vec<OwnedRequest>,
     /// The runner's row for each mutation its arm owns that it has sent,
@@ -183,6 +186,9 @@ pub struct Env<'a> {
     pub lists: Option<&'static crate::instance::ListLinks>,
     /// The `format` capability, when linked (LLP 1054.000.003 D8).
     pub format: crate::runner::FormatLink,
+    /// `foldAccents(text)`, when linked (LLP 1017.003 §Refused).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fold_accents: Option<crate::AccentFold>,
     /// Geometry reads: present only while an action's body runs
     /// (LLP 1051.000 D2).
     pub geometry: Option<&'a crate::geometry::GeometryEnv<'a>>,
@@ -247,128 +253,6 @@ fn step(steps: &mut u32, n: usize, pc: usize) -> Result<(), Trap> {
         return Err(Trap::IterationLimit { pc });
     }
     Ok(())
-}
-
-/// A value's expanded extent: its values (a shared one counted once per
-/// place), their string bytes, and how deep below it they nest.
-#[derive(Debug, Clone, Copy, Default, PartialEq)]
-struct Extent {
-    nodes: u64,
-    bytes: u64,
-    depth: u32,
-}
-
-impl Extent {
-    fn scalar(v: &Value) -> Option<Extent> {
-        match v {
-            Value::List(_) | Value::Record(_) | Value::Option(Some(_)) => None,
-            v if v.is_str() => Some(Extent {
-                nodes: 1,
-                bytes: v.text_len() as u64,
-                depth: 0,
-            }),
-            _ => Some(Extent {
-                nodes: 1,
-                ..Extent::default()
-            }),
-        }
-    }
-
-    fn check(self, pc: usize) -> Result<Extent, Trap> {
-        if self.depth > MAX_VALUE_DEPTH {
-            Err(Trap::ValueTooDeep { pc })
-        } else if self.nodes > MAX_VALUE_NODES || self.bytes > MAX_VALUE_BYTES {
-            Err(Trap::ValueTooLarge { pc })
-        } else {
-            Ok(self)
-        }
-    }
-
-    /// Add `part` as one child of a value being built.
-    fn with(mut self, part: Extent, pc: usize) -> Result<Extent, Trap> {
-        self.nodes += part.nodes;
-        self.bytes += part.bytes;
-        self.depth = self.depth.max(part.depth + 1);
-        self.check(pc)
-    }
-}
-
-/// The extents of the lists, records and options one evaluation met, by
-/// allocation, so building from shared parts costs the parts' count and not
-/// their expansion. Each entry pins its value: an address cannot be reused
-/// for another while it is remembered.
-#[derive(Default)]
-struct Extents(exact_kernel::id::IdMap<usize, (Value, Extent)>);
-
-impl Extents {
-    fn key(v: &Value) -> Option<usize> {
-        match v {
-            Value::List(items) | Value::Record(items) => Some(items.addr()),
-            Value::Option(Some(inner)) => Some(Rc::as_ptr(inner) as usize),
-            _ => None,
-        }
-    }
-
-    /// The extent of `v`, walked only if this evaluation has not measured
-    /// that allocation, and only as far as the bounds.
-    fn of(&mut self, v: &Value, pc: usize) -> Result<Extent, Trap> {
-        if let Some(e) = Extent::scalar(v) {
-            return e.check(pc);
-        }
-        let key = Self::key(v);
-        if let Some((_, e)) = key.and_then(|k| self.0.get(&k)) {
-            return Ok(*e);
-        }
-        let mut total = Extent::default();
-        measure(v, 0, &mut total, pc)?;
-        self.remember(v, total);
-        Ok(total)
-    }
-
-    /// The extent of a list or record of `items`.
-    fn built(&mut self, items: &[Value], pc: usize) -> Result<Extent, Trap> {
-        let mut e = Extent {
-            nodes: 1,
-            ..Extent::default()
-        };
-        for item in items {
-            e = e.with(self.of(item, pc)?, pc)?;
-        }
-        Ok(e)
-    }
-
-    fn remember(&mut self, v: &Value, e: Extent) {
-        if e.nodes >= REMEMBERED {
-            if let Some(k) = Self::key(v) {
-                self.0.insert(k, (v.clone(), e));
-            }
-        }
-    }
-}
-
-/// Count `v`, `depth` below where the walk began, into `total`; stops at the
-/// first bound passed, so neither its time nor its recursion outgrows them.
-fn measure(v: &Value, depth: u32, total: &mut Extent, pc: usize) -> Result<(), Trap> {
-    #[cfg(test)]
-    MEASURED.with(|m| m.set(m.get() + 1));
-    total.depth = total.depth.max(depth);
-    // A `Some` is not a value of its own (LLP 1090 D2), only a level.
-    if let Value::Option(Some(inner)) = v {
-        total.check(pc)?;
-        return measure(inner, depth + 1, total, pc);
-    }
-    total.nodes += 1;
-    match v {
-        v if v.is_str() => total.bytes += v.text_len() as u64,
-        Value::List(items) | Value::Record(items) => {
-            total.check(pc)?;
-            for item in items.iter() {
-                measure(item, depth + 1, total, pc)?;
-            }
-        }
-        _ => {}
-    }
-    total.check(pc).map(|_| ())
 }
 
 /// What a body produced: its value, slot writes in order, and commands.
@@ -725,17 +609,31 @@ fn projected_string_default(code: &[u8], env: &Env<'_>, value: &Value) -> Option
     }
 }
 
-/// Observe the loads executed by one binding, including an at-read derive.
-pub(crate) fn observe_reads(code: &[u8], env: &Env<'_>, observer: ReadObserver<'_>) {
-    let _ = eval_machine_main(
+/// Evaluate `code` in `env` reusing `scratch`, passing every executed
+/// instruction (including inside inline unsettled derives) to `observer`.
+pub(crate) fn eval_observing(
+    code: &[u8],
+    env: &Env<'_>,
+    allowed_writes: &[u32],
+    scratch: &mut Scratch,
+    observer: ReadObserver<'_>,
+) -> Result<Outcome, Trap> {
+    eval_machine_main(
         true,
         code,
         env,
-        &[],
-        &mut Scratch::default(),
+        allowed_writes,
+        scratch,
         Some(observer),
         |_| (),
-    );
+    )
+    .0
+}
+
+/// Observe the loads executed by one binding, including an at-read derive.
+/// Returns false when a trap interrupted the reads.
+pub(crate) fn observe_reads(code: &[u8], env: &Env<'_>, observer: ReadObserver<'_>) -> bool {
+    eval_observing(code, env, &[], &mut Scratch::default(), observer).is_ok()
 }
 
 // The general interpreter remains the oracle for a projected row field.
@@ -792,13 +690,13 @@ fn eval_machine_main<R>(
         depth: 0,
         refused_read: None,
     };
-    let value = machine::run(&mut run, &mut scratch.machine);
+    let value = lazy::run(&mut run, &mut scratch.machine);
     let captured = capture(&run);
     scratch.machine.pos = 0;
     scratch.machine.stack.clear();
     scratch.machine.locals.clear();
     scratch.machine.callbacks.clear();
-    run.extents.0.clear();
+    run.extents.clear();
     scratch.extents = run.extents;
     run.decoded.clear();
     scratch.decoded = run.decoded;
@@ -1114,7 +1012,7 @@ impl Host<Value> for Run<'_, '_> {
                 depth: self.depth + 1,
                 refused_read: None,
             };
-            let value = machine::run(&mut nested, &mut Machine::default());
+            let value = lazy::run(&mut nested, &mut Machine::default());
             self.refused_read = nested.refused_read;
             self.steps = nested.steps;
             self.calls = nested.calls;
@@ -1377,16 +1275,7 @@ impl Host<Value> for Run<'_, '_> {
         } else {
             call_args
         };
-        stdlib::call(
-            f,
-            call_args,
-            env.now_ms,
-            env.plan,
-            env.router.map(|router| (router, env.traversal)),
-            env.format,
-            env.geometry,
-        )
-        .map_err(|error| match error {
+        stdlib::call(f, call_args, env).map_err(|error| match error {
             stdlib::CallError::TypeMismatch
                 if f == Stdlib::EncodeRouteSegment
                     && call_args.first().is_some_and(Value::is_str) =>
@@ -1479,12 +1368,6 @@ impl Host<Value> for Run<'_, '_> {
         self.extents.remember(&v, e);
         v
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Values `measure` walked on this thread: sizing, counted.
-    static MEASURED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]

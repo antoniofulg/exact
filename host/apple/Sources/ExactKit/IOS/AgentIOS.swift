@@ -385,6 +385,7 @@ extension Agent {
         if presenter.inlineText(UInt32(id)) != nil { native["inline"] = true }
         if let canvas = visibility.canvas { native["canvas"] = "#\(canvas.id)" }
         if let f = host.field { native["editor"] = String(describing: Swift.type(of: f)); native["firstResponder"] = f.isFirstResponder }
+        if let size = host.fieldControlSizeObservation { native["controlSize"] = size }
         #if os(iOS)
         if let stepper = host.stepperObservation { native["stepper"] = stepper }
         #endif
@@ -444,8 +445,8 @@ extension Agent {
     }
 
     func view(_ req: [String: Any]) -> NodeView? {
-        guard let id = req["id"] as? Int else { return nil }
-        return presenter.textHost(UInt32(id))
+        guard let id = Agent.requestID(req) else { return nil }
+        return presenter.textHost(id)
     }
 
     /// `tap {back:true}` (LLP 1116.006 D4): the platform's Back as a person
@@ -551,13 +552,10 @@ extension Agent {
         // (A canvas's down or one-shot press lets a hold go; its hover, wheel or a contact's later phase does not.)
         if let reply = canvasTap(req) { return req["wheel"] == nil && req["hover"] == nil && (req["phase"] as? String ?? "down") == "down" ? delivered(reply, view(req)) : reply }
         if req["phase"] == nil, req["wheel"] == nil, req["x"] == nil, req["y"] == nil, req["at"] == nil,
-           let id = req["id"] as? UInt32, let run = presenter.inlineText(id), let node = presenter.textHost(id) {
+           let id = Agent.requestID(req),
+           let run = presenter.inlineText(id), let node = presenter.textHost(id) {
             guard node.window != nil, !node.inert, !(req["contextmenu"] as? Bool == true ? node.formDisabled : node.disabled), !run.hidden else { return ["error": "inline node #\(id) is unavailable"] }
-            if req["hover"] as? Bool == true {
-                presenter.hoverInline(run.handlers.contains("hover") ? id : nil)
-                return ["tapped": Int(id), "hover": true]
-            }
-            if req["contextmenu"] == nil, req["dblclick"] == nil, req["pinch"] == nil,
+            if req["hover"] == nil, req["contextmenu"] == nil, req["dblclick"] == nil, req["pinch"] == nil,
                node.activateInline(id, at: tapPoint(req, node: node).map(windowPoint), input: agentPressInput(for: node)) {
                 return delivered(["tapped": Int(id), "delivery": "host-activation", "native": "inline-text"], node)
             }
@@ -655,33 +653,35 @@ extension Agent {
         // finger there reaches; without one, the target's own press
         // (`AgentAddressedTap.swift`).
         let plain = plainPress && v.kind != "iframe"
-        // The target's box as it is seen now, or the refusal.
-        func aimed() -> (box: CGRect, refusal: [String: Any]?) {
-            var b = flat.map { box($0.host.container, region: $0.rect) } ?? v.tapBox(box(v))
-            let flatBounds = flat == nil ? nil : b
-            // A run is touched on a fragment it paints (the web's driver taps
-            // the span's), not at its paragraph's middle.
-            if ["at", "x", "y"].allSatisfy({ req[$0] == nil }), (req["id"] as? Int).map({ presenter.inlineText(UInt32($0)) != nil }) == true,
-               let q = tapPoint(req, node: v) { b = CGRect(origin: q, size: .zero) }
-            // A long press or a double tap at a point too: where its word is (LLP 1115.000 D11.6). A pinch's is its midpoint.
-            if req["x"] != nil || req["y"] != nil || req["at"] != nil && (plain || req["contextmenu"] as? Bool == true || req["dblclick"] as? Bool == true || req["pinch"] != nil) {
-                if req["at"] != nil {
-                    guard let at = req["at"] as? [Double], at.count == 2, at.allSatisfy(\.isFinite) else { return (b, ["error": "tap at needs two finite numbers"]) }
-                }
-                guard let point = tapPoint(req, node: v, drawn: flatBounds), point.x.isFinite, point.y.isFinite else { return (b, ["error": "tap needs finite coordinates"]) }
-                let whole = flatBounds ?? box(v)
-                guard whole.contains(point) else { return (b, ["error": "tap #\(v.id) at: (\(Agent.r2(point.x - whole.minX)), \(Agent.r2(point.y - whole.minY))) is outside its \(Agent.r2(whole.width))×\(Agent.r2(whole.height)) box"]) }
-                b = CGRect(x: point.x, y: point.y, width: 0, height: 0)
-            }
-            return (b, nil)
-        }
-        var aim = aimed()
-        if let refusal = aim.refusal { return refusal }
-        var b = aim.box
         // The middle of the box as seen — through a surface's placement when
         // there is one (LLP 1014 D5) — as a point in the window.
         let vp = presenter.viewport
         let window = { (q: CGPoint) in vp.convert(CGPoint(x: q.x + vp.pageOrigin.x, y: q.y + vp.pageOrigin.y), to: nil) }
+        // The target's box as it is seen now, or the refusal.
+        func aimed() -> (box: CGRect, svgOverflow: Bool, refusal: [String: Any]?) {
+            var b = flat.map { box($0.host.container, region: $0.rect) } ?? v.tapBox(box(v))
+            let flatBounds = flat == nil ? nil : b
+            var svgOverflow = false
+            // A run is touched on a fragment it paints (the web's driver taps
+            // the span's), not at its paragraph's middle.
+            if ["at", "x", "y"].allSatisfy({ req[$0] == nil }), Agent.requestID(req).map({ presenter.inlineText($0) != nil }) == true,
+               let q = tapPoint(req, node: v) { b = CGRect(origin: q, size: .zero) }
+            // A long press or a double tap at a point too: where its word is (LLP 1115.000 D11.6). A pinch's is its midpoint.
+            if req["x"] != nil || req["y"] != nil || req["at"] != nil && (plain || req["hover"] as? Bool == true || req["contextmenu"] as? Bool == true || req["dblclick"] as? Bool == true || req["pinch"] != nil) {
+                if req["at"] != nil {
+                    guard let at = req["at"] as? [Double], at.count == 2, at.allSatisfy(\.isFinite) else { return (b, false, ["error": "tap at needs two finite numbers"]) }
+                }
+                guard let point = tapPoint(req, node: v, drawn: flatBounds), point.x.isFinite, point.y.isFinite else { return (b, false, ["error": "tap needs finite coordinates"]) }
+                let whole = flatBounds ?? box(v)
+                svgOverflow = !whole.contains(point) && v.kind == "svg" && v.svgOverflowHits(v.local(window(point)))
+                guard whole.contains(point) || svgOverflow else { return (b, false, ["error": "tap #\(v.id) at: (\(Agent.r2(point.x - whole.minX)), \(Agent.r2(point.y - whole.minY))) is outside its \(Agent.r2(whole.width))×\(Agent.r2(whole.height)) box"]) }
+                b = CGRect(x: point.x, y: point.y, width: 0, height: 0)
+            }
+            return (b, svgOverflow, nil)
+        }
+        var aim = aimed()
+        if let refusal = aim.refusal { return refusal }
+        var b = aim.box
         var p = window(CGPoint(x: b.midX, y: b.midY))
         var at = [Agent.r2(b.midX), Agent.r2(b.midY)]
         // The wait runs the run loop, and what was pending there may move the
@@ -703,6 +703,9 @@ extension Agent {
         if req["wheel"] == nil, let why = offscreen(v, box: b, hit: seen) {
             return ["error": "tap #\(v.id): \(why)"]
         }
+        if aim.svgOverflow, seen !== v, seen?.isDescendant(of: v) != true {
+            return ["error": "tap #\(v.id) at (\(at[0]), \(at[1])): outside its clip or covered"]
+        }
         var hit = seen ?? v
         if req["wheel"] == nil, req["hover"] == nil,
            let why = obscured(v, at: p, hit: hit) ?? flat.flatMap({ flatObscured($0, at: p, hit: hit) }) {
@@ -712,7 +715,7 @@ extension Agent {
         // inside it that its middle happens to reach.
         var avoided: PressReach?
         if let flat, plain, req["at"] == nil, let refusal = flatAddressed(flat, at: p, in: win) { return refusal }
-        if flat == nil, plain, req["at"] == nil, (req["id"] as? Int).map({ presenter.inlineText(UInt32($0)) == nil }) == true {
+        if flat == nil, plain, req["at"] == nil, Agent.requestID(req).map({ presenter.inlineText($0) == nil }) == true {
             switch addressedPoint(v, box: b, in: win) {
             case .refused(let refusal): return refusal.reply
             case .at(let q, let middle):
@@ -799,13 +802,11 @@ extension Agent {
             return delivered(reply, hit)
         }
         if req["hover"] as? Bool == true {
-            // The pointer onto the target: the node with a hover handler at
-            // the hit point enters, whatever was hovered leaves (UIKit
+            // The pointer onto the target: the node or SVG element path with a hover
+            // handler at the hit point enters, whatever was hovered leaves (UIKit
             // offers no pointer synthesis; a real one is the hover recognizer).
-            var n: UIView? = hit
-            while let cur = n, !((cur as? NodeView)?.handlers.contains("hover") ?? false) { n = cur.superview }
-            if let node = n as? NodeView { presenter.hover(node, true) } else if let h = presenter.hovered { presenter.hover(h, false) }
-            return ["tapped": Int(v.id), "hover": true, "at": at]
+            presenter.hoverAt(hit: hit, windowPoint: p, window: win)
+            return ["tapped": Agent.requestID(req).map(Int.init) ?? Int(v.id), "hover": true, "at": at]
         }
         if let wheel = req["wheel"] as? [Double], wheel.count == 2 {
             // The web's sign (a positive dy scrolls down), points.

@@ -52,6 +52,7 @@ impl<D: DataSource> Presenter<D> {
     /// Whether anything changed.
     pub fn poll_images(&mut self) -> bool {
         self.images.paint_with(self.brush.text.clone());
+        self.images.set_max_part_side(self.brush.max_image_side());
         let reports = self.images.poll();
         // A picture's time to ask again for a failed download has come: the
         // next paint's sync asks (`Images::sync_visible`).
@@ -238,6 +239,11 @@ impl<D: DataSource> Presenter<D> {
             stage_moving,
             keep_open,
         );
+        (self.images).show_parts(self.host.kernel(), &walk, self.viewport, |id| {
+            drawn_off_box(&self.host, &self.zooms, &self.brush, id)
+        });
+        let ancestors = self.images.part_ancestors(self.host.kernel());
+        self.brush.set_part_ancestors(ancestors);
         for note in journal {
             self.host.log(note);
         }
@@ -354,14 +360,20 @@ impl<D: DataSource> Presenter<D> {
         let viewport = self.viewport;
         self.images.screen = (viewport.0 * self.brush.scale, viewport.1 * self.brush.scale);
         self.images.paint_with(self.brush.text.clone());
+        self.images.set_max_part_side(self.brush.max_image_side());
         // Where its painted box is in the viewport: None for a picture with no
         // painted box (not painted yet, or under `display: none`).
         let boot_visible_only = self.images.boot_visible_only;
         let status_sizes = self.images.status_sizes.clone();
         let bar_sizes = self.images.bar_sizes.clone();
         let has_picture_zoom = self.zooms.has_picture_zoom();
-        let placed = |id: ViewId| -> crate::image::order::Placement {
-            use crate::image::order::{score_rect, Placement, RANK_UNPLACED};
+        let boxes_stale = if self.display.attached() && !self.display.submitting() {
+            !self.display.boxes_current(epoch, viewport)
+        } else {
+            self.brush.paint_epoch != Some(epoch) || self.brush.viewport != viewport
+        };
+        let placed = |id: ViewId, was_visible: bool| -> crate::image::order::Placement {
+            use crate::image::order::{score_rect, Placement, Shown, RANK_UNPLACED};
             if status_sizes.get(&id).is_some_and(|&s| s > 0)
                 || bar_sizes.get(&id).is_some_and(|&(s, _)| s > 0)
             {
@@ -370,6 +382,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: true,
                     rank: 1,
                     zoom: 1.,
+                    shown: Shown::None,
                 };
             }
             let zoom = if has_picture_zoom {
@@ -384,6 +397,7 @@ impl<D: DataSource> Presenter<D> {
                     on_screen: false,
                     rank: RANK_UNPLACED,
                     zoom,
+                    shown: Shown::None,
                 };
             }
             let Some((i, b)) = boxes(&id) else {
@@ -394,6 +408,7 @@ impl<D: DataSource> Presenter<D> {
                             on_screen: false,
                             rank: RANK_UNPLACED,
                             zoom,
+                            shown: Shown::None,
                         },
                         |n| {
                             let f = n.frame;
@@ -408,15 +423,25 @@ impl<D: DataSource> Presenter<D> {
                                 on_screen,
                                 rank,
                                 zoom,
+                                shown: Shown::None,
                             }
                         },
                     );
                 }
+                let shown = if boxes_stale
+                    && zoom == 1.
+                    && !drawn_off_box(host, &self.zooms, &self.brush, id)
+                {
+                    Shown::Stale
+                } else {
+                    Shown::None
+                };
                 return Placement {
                     visible: true,
                     on_screen: false,
                     rank: RANK_UNPLACED,
                     zoom,
+                    shown,
                 };
             };
             let (mut x, mut y, w, h) = b.rect;
@@ -440,8 +465,34 @@ impl<D: DataSource> Presenter<D> {
             }
             let travel = travel_for(id, i);
             let (on_screen, rank) = score_rect((x, y, w, h), clip, viewport, travel);
+            // What of it shows, which a part of it is decoded for
+            // (`image::parts`): of a box drawn where it was painted, and drawn
+            // at all (not under `visibility: hidden` or `opacity: 0`). When
+            // the painted boxes are from before a commit or resize, keep any
+            // held part until the paint walk checks coverage.
+            let shown = if zoom != 1. || drawn_off_box(host, &self.zooms, &self.brush, id) {
+                Shown::None
+            } else if boxes_stale {
+                Shown::Stale
+            } else if !b.visible {
+                Shown::None
+            } else {
+                box_shown(
+                    host,
+                    &self.zooms,
+                    &self.brush,
+                    id,
+                    (x, y, w, h),
+                    clip,
+                    b.on_pixel_grid(),
+                    viewport,
+                    zoom,
+                )
+            };
             let visible = if initial_mounts || *AT_MOUNT {
                 true
+            } else if boxes_stale {
+                on_screen || was_visible
             } else {
                 on_screen
             };
@@ -450,6 +501,7 @@ impl<D: DataSource> Presenter<D> {
                 on_screen,
                 rank,
                 zoom,
+                shown,
             }
         };
         let reports = (self.images).sync_placed(host.kernel(), &live, self.brush.scale, &placed);
@@ -470,8 +522,81 @@ impl<D: DataSource> Presenter<D> {
         }
         self.host.set_intrinsics(reports)
     }
+
+    /// After a deferred display frame is acknowledged, refresh placement if any
+    /// part view was marked stale while its boxes were pending and schedule
+    /// paint if a deferred crop was promoted or a drawn part released.
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "android", test))]
+    pub(super) fn recheck_stale_parts(&mut self) {
+        if !self.images.has_stale_parts() {
+            return;
+        }
+        let epoch = self.host.kernel().epoch();
+        if !self.display.boxes_current(epoch, self.viewport) {
+            return;
+        }
+        if let Some(error) = self.sync_images() {
+            self.host.log(error);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn box_shown<D: DataSource>(
+    host: &crate::host::Host<D>,
+    zooms: &super::zoom::Zooms,
+    brush: &crate::paint::Painter,
+    id: ViewId,
+    rect: (f32, f32, f32, f32),
+    clip: Option<(f32, f32, f32, f32)>,
+    on_pixel_grid: bool,
+    viewport: (f32, f32),
+    zoom: f32,
+) -> crate::image::order::Shown {
+    use crate::image::order::{shown_part, Shown};
+    if zoom != 1. || drawn_off_box(host, zooms, brush, id) {
+        return Shown::None;
+    }
+    (on_pixel_grid.then(|| host.kernel().node(id)).flatten())
+        .and_then(|n| {
+            let size = (n.frame.width, n.frame.height);
+            shown_part(rect, clip, viewport, size, zoom)
+        })
+        .map_or(Shown::None, Shown::Box)
 }
 
 #[cfg(test)]
 #[path = "images_tests.rs"]
 mod tests;
+
+/// Whether a node's picture is drawn off the box the walk found for it (or not
+/// drawn at all): a filter above it reads past that box, a transform the reader
+/// plays (`host::lower`) or a zoom moves it, a content region's picture keeps
+/// it to replay where its scroll moves (`paint::region`), an active drag ghost
+/// paints it outside its list clip (`paint::lift`), a shared element's drawing
+/// flies apart from its clips (`paint::shared`), or a playing video hides its
+/// poster (`Painter::poster_hidden`).
+fn drawn_off_box<D: DataSource>(
+    host: &crate::host::Host<D>,
+    zooms: &super::zoom::Zooms,
+    brush: &crate::paint::Painter,
+    id: ViewId,
+) -> bool {
+    let moved = crate::host::lower::LOWER_TRANSFORM | crate::host::lower::LOWER_DRAG_TRANSFORM;
+    let region = host.content_region().map(|r| r.binding().content);
+    let ghost = brush.lift.ghost.map(|g| g.wrapper);
+    let k = host.kernel();
+    if k.node(id).is_some_and(|n| brush.poster_hidden(&n)) {
+        return true;
+    }
+    // Bounded by the tree's depth.
+    std::iter::successors(k.node(id), |n| k.node(n.parent?)).any(|n| {
+        !n.style.filter.is_none()
+            || host.presented_filter(n.id).is_some()
+            || host.layer_mask(n.key) & moved != 0
+            || zooms.zoomable(n.id, n.key)
+            || Some(n.key) == region
+            || Some(n.key) == ghost
+            || (n.props.str(PropId::SharedElement)).is_some_and(|name| !name.is_empty())
+    })
+}

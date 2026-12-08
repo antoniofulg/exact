@@ -70,6 +70,7 @@ fn plist_keys_ignore_translation_prose_and_keep_library_calls() {
         window_controls_overlay: false,
         game: false,
         host_work: false,
+        data_crate_replay: Default::default(),
     };
     emit(
         &mut compat,

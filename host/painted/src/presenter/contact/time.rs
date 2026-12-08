@@ -42,7 +42,8 @@ impl InputClock {
 
 impl<D: DataSource> Presenter<D> {
     /// [`Presenter::pointer_down`] for a down that happened at `event_ms` on
-    /// the session clock.
+    /// the session clock, with no device tool supplied by the caller.
+    #[cfg(any(target_os = "android", test))]
     pub(crate) fn pointer_down_at(
         &mut self,
         x: f32,
@@ -50,7 +51,7 @@ impl<D: DataSource> Presenter<D> {
         now_ms: f64,
         event_ms: f64,
     ) -> Result<bool, String> {
-        self.pointer_down_counted(x, y, now_ms, event_ms, 1)
+        self.pointer_down_counted(x, y, now_ms, event_ms, (1, ""))
     }
     pub(crate) fn contact_event_ms(&self, platform_ms: Option<f64>) -> Option<f64> {
         let (event_ms, delivered_ms) = self

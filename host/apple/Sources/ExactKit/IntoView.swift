@@ -88,11 +88,12 @@ extension Presenter {
         let (block, inline) = IntoView.options(args)
         var moves: [(NSClipView, NodeView?, NSPoint)] = []
         var from: NSView = target
-        var frame = IntoView.area(target.bounds, style: target.style)
+        var frame = IntoView.area(target.laidOutBox, style: target.style)
         for case let clip as NSClipView in sequence(first: target.superview, next: { $0?.superview }).compactMap({ $0 }) {
             frame = from.convert(frame, to: clip)
             let owner = (clip.superview?.superview as? NodeView)
-            let port = owner?.snapport(in: clip.bounds) ?? clip.bounds
+            let visible = (clip.superview as? NSScrollView)?.visibleScrollport ?? clip.bounds
+            let port = owner?.snapport(in: visible) ?? visible
             let origin = NSPoint(
                 x: IntoView.aligned(inline, target: frame.minX, frame.maxX, port: port.minX, size: port.width) - (port.minX - clip.bounds.minX),
                 y: IntoView.aligned(block, target: frame.minY, frame.maxY, port: port.minY, size: port.height) - (port.minY - clip.bounds.minY))
@@ -108,18 +109,21 @@ extension Presenter {
             guard to != clip.bounds.origin else { continue }
             if IntoView.animates(args) {
                 let token = UUID()
+                let sv = clip.superview as? NSScrollView
                 if let owner {
                     let end = owner.scrollEnd ?? ScrollEnd()
                     owner.scrollEnd = end
                     end.elementAnimation = token; end.hold()
-                    NSAnimationContext.runAnimationGroup({ _ in clip.animator().setBoundsOrigin(to) }, completionHandler: { [weak owner] in
+                    NSAnimationContext.runAnimationGroup({ _ in clip.animator().setBoundsOrigin(to) }, completionHandler: { [weak owner, weak sv] in
+                        if let sv { sv.reflectScrolledClipView(sv.contentView) }
                         guard end.elementAnimation == token else { return }
                         end.elementAnimation = nil
                         owner?.endScroll()
                     })
                 } else {
                     pageElementAnimation = token
-                    NSAnimationContext.runAnimationGroup({ _ in clip.animator().setBoundsOrigin(to) }, completionHandler: { [weak self] in
+                    NSAnimationContext.runAnimationGroup({ _ in clip.animator().setBoundsOrigin(to) }, completionHandler: { [weak self, weak sv] in
+                        if let sv { sv.reflectScrolledClipView(sv.contentView) }
                         guard self?.pageElementAnimation == token else { return }
                         self?.pageElementAnimation = nil
                     })
@@ -127,8 +131,8 @@ extension Presenter {
             } else {
                 NSAnimationContext.runAnimationGroup({ c in c.duration = 0; clip.animator().setBoundsOrigin(to) })
                 clip.scroll(to: to)
+                (clip.superview as? NSScrollView)?.reflectScrolledClipView(clip)
             }
-            (clip.superview as? NSScrollView)?.reflectScrolledClipView(clip)
         }
     }
 }
@@ -266,7 +270,7 @@ package final class ElementScrolls {
         guard let reveal = reveal(on: scroll) else { return false }
         guard let destination = reveal.realigned() else { cutReveal(scroll); return true }
         let to = PixelGrid.offset(destination, in: scroll)
-        guard to != reveal.to else { return false }
+        guard !PixelGrid.same(to, reveal.to, in: scroll) else { return false }
         // Where a person's scroll would hold the animation's frames, it lands at once, as a new reveal does
         if (scroll as? ScrollView)?.wouldHoldAnimation(to: to) == true {
             cutReveal(scroll)
@@ -388,7 +392,7 @@ extension Presenter {
                 }
                 guard sv.adjustedContentInset.top != topInset else { return }
                 sv.layoutIfNeeded()
-                if let settled = realigned(), settled != sv.contentOffset {
+                if let settled = realigned(), !PixelGrid.same(settled, sv.contentOffset, in: sv) {
                     ScrollView.writingOffset { sv.setContentOffset(PixelGrid.offset(settled, in: sv), animated: false) }
                 }
             }
@@ -396,7 +400,7 @@ extension Presenter {
             // A reveal already headed there goes on: a held request carried
             // out again, or another target the same offset aligns, which
             // it now follows.
-            if animated, elementScrolls.revealing(sv) == to {
+            if animated, let current = elementScrolls.revealing(sv), PixelGrid.same(current, to, in: sv) {
                 if elementScrolls.revealTarget(sv).map({ $0 != key }) ?? true {
                     elementScrolls.revealBegan(sv, to: to, target: key, realigned: realigned, arrived: settle)
                 }
@@ -404,7 +408,7 @@ extension Presenter {
             }
             // A new request replaces a running reveal, even one needing no move.
             elementScrolls.cutReveal(sv)
-            guard to != sv.contentOffset else { continue }
+            guard !PixelGrid.same(to, sv.contentOffset, in: sv) else { continue }
             ScrollView.writingOffset { sv.setContentOffset(PixelGrid.offset(to, in: sv), animated: animated) }
             guard animated else { settle(); continue }
             // UIKit's own scroll animation; its end ends the reveal and

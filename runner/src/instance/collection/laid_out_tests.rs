@@ -22,6 +22,16 @@ fn lay_out(h: &mut Harness, width: f32) {
         .unwrap();
 }
 
+fn measure(h: &mut Harness) -> bool {
+    let mut u = Update::new(env_with(&h.plan, &h.slots, h.strings), &h.sites, &mut h.ids);
+    let changed = h.tree.measure_laid_out(&mut u, &h.kernel).unwrap();
+    if !u.ops.is_empty() {
+        h.batch += 1;
+        h.kernel.apply(0, h.batch, &u.ops).unwrap();
+    }
+    changed
+}
+
 /// Before any report, a list that opens at its end takes its mounted rows'
 /// laid-out sizes, and its opening correction is the measured extent.
 #[test]
@@ -30,7 +40,7 @@ fn an_opening_takes_its_rows_laid_out_sizes_before_any_report() {
     let before = h.snapshot();
     assert!(before.rows.iter().all(|r| !r.measured));
     lay_out(&mut h, 640.0);
-    assert!(h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(measure(&mut h));
     let after = h.snapshot();
     assert!(after.revision > before.revision);
     for row in &after.rows {
@@ -43,10 +53,7 @@ fn an_opening_takes_its_rows_laid_out_sizes_before_any_report() {
         correction.offset, after.total_extent,
         "to the measured extent"
     );
-    assert!(
-        !h.tree.measure_laid_out(&h.kernel).unwrap(),
-        "a second pass finds nothing"
-    );
+    assert!(!measure(&mut h), "a second pass finds nothing");
 }
 
 /// Away from its start, the rows a report mounts above the port at their
@@ -63,7 +70,7 @@ fn rows_mounted_above_the_port_keep_the_first_visible_row_in_place() {
         .index;
     let into = 3200.0 - before.rows.iter().find(|r| r.index == first).unwrap().start;
     lay_out(&mut h, 640.0);
-    assert!(h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(measure(&mut h));
     let after = h.snapshot();
     let correction = after.correction.expect("the anchor's correction");
     let start = after.rows.iter().find(|r| r.index == first).unwrap().start;
@@ -85,7 +92,7 @@ fn rows_laid_out_at_another_cross_size_are_left_to_reports() {
     let mut h = Harness::new(1000, false, false);
     h.send(h.feedback(0.0));
     lay_out(&mut h, 600.0);
-    assert!(!h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(!measure(&mut h));
     assert!(h.snapshot().rows.iter().all(|r| !r.measured));
 }
 
@@ -117,10 +124,7 @@ fn a_request_under_way_keeps_its_correction() {
     *batch += 1;
     kernel.apply(0, *batch, &u.ops).unwrap();
     lay_out(&mut h, 640.0);
-    assert!(
-        h.tree.measure_laid_out(&h.kernel).unwrap(),
-        "its rows are measured"
-    );
+    assert!(measure(&mut h), "its rows are measured");
     assert_eq!(
         h.snapshot().correction,
         Some(planned),
@@ -214,7 +218,7 @@ fn provisional_positive_unsettled_rows_anchor_without_marking_measured() {
         .expect("visible row")
         .index;
     let into = 1600.0 - before.rows.iter().find(|r| r.index == first).unwrap().start;
-    assert!(h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(measure(&mut h));
     let after = h.snapshot();
     assert!(
         after.rows.iter().all(|r| !r.measured),
@@ -230,7 +234,7 @@ fn provisional_positive_unsettled_rows_anchor_without_marking_measured() {
     let start = after.rows.iter().find(|r| r.index == first).unwrap().start;
     assert!((correction.offset - start - into).abs() < 0.01);
     assert_eq!(correction.from, Some(1600.0));
-    assert!(!h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(!measure(&mut h));
     // Settle image intrinsics: rows now mark measured at 120 pt with no shift.
     let images: Vec<_> = after
         .rows
@@ -248,7 +252,7 @@ fn provisional_positive_unsettled_rows_anchor_without_marking_measured() {
         h.kernel.set_intrinsic_size(id, size).unwrap();
     }
     lay_out(&mut h, 640.0);
-    assert!(h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(measure(&mut h));
     assert!(h.snapshot().rows.iter().all(|r| r.measured));
 }
 
@@ -316,7 +320,7 @@ fn continue_visible_fills_exposed_port_and_respects_glimpse_limit() {
     // At estimated 88 pt, 240 pt only sees 3 rows (264 pt), leaving 2 rows in budget.
     let before = h.snapshot();
     assert_eq!(before.rows.len(), 3);
-    assert!(h.tree.measure_laid_out(&h.kernel).unwrap());
+    assert!(measure(&mut h));
     // Now those 3 rows measure 40 pt each (120 pt total), exposing 3 more visible rows.
     let view = before.view;
     let remaining = CollectionFill {

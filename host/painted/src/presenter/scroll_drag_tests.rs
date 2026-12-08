@@ -415,6 +415,41 @@ fn agent_reader_scroll_preserves_pan_ownership_and_nested_containment() {
 }
 
 #[test]
+fn agent_reader_scroll_ignores_a_sub_slop_horizontal_component_on_a_vertical_scroller() {
+    let mut p = boot(
+        r#"component App
+  view
+    scroll testId="feed" width=400 height=300 touch-action="pan-right pan-y"
+      box width=400 height=600
+"#,
+    );
+    let feed = id(&p, "feed");
+    p.agent_scroll_drag(&serde_json::json!({"id": feed, "scrollDrag": [1, -60], "ms": 100}))
+        .unwrap();
+    let (x, y) = p.scroll[&feed];
+    assert_eq!(x, 0.);
+    assert!((y - 60.).abs() < 0.01);
+}
+
+#[test]
+fn agent_reader_scroll_refuses_a_claimed_leading_direction_without_a_scroller() {
+    let mut p = boot(
+        r#"component App
+  view
+    scroll width=400 height=300
+      box testId="row" width=400 height=600 touch-action="pan-right pan-y"
+"#,
+    );
+    let row = id(&p, "row");
+    let request =
+        serde_json::json!({"id": row, "from": [200, 80], "scrollDrag": [60, 30], "ms": 100});
+    assert!(p
+        .agent_scroll_drag(&request)
+        .unwrap_err()
+        .contains("gesture owns"));
+}
+
+#[test]
 fn agent_drags_text_in_its_enclosing_scroller_or_the_page() {
     for container in ["scroll height=300", "column"] {
         let mut p = boot(&format!(

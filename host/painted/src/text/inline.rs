@@ -159,6 +159,99 @@ impl Paragraph {
         (ascent, descent)
     }
 
+    fn room_span(
+        ownership: &Ownership,
+        room: &super::lines::LayoutRoom,
+        runs: &Range<usize>,
+        start: usize,
+        end: usize,
+        reach: &BoxReach,
+        paragraph_rtl: bool,
+    ) -> Option<(f32, f32)> {
+        let run = room.run as usize;
+        let (chars, _) = ownership.runs.get(run).filter(|_| runs.contains(&run))?;
+        let clone_entry = || {
+            reach
+                .clone_reaches
+                .iter()
+                .find(|(r, _, _)| *r == run)
+                .map(|(_, cr, jr)| (*cr, *jr))
+        };
+        let w = match room.kind {
+            RoomKind::Start if chars.start == start => reach.sides.start,
+            RoomKind::End if chars.end == end => reach.sides.end,
+            RoomKind::Start | RoomKind::End => room.w,
+            RoomKind::CloneStart => clone_entry().map_or(0.0, |(cr, _)| cr.start),
+            RoomKind::CloneEnd => clone_entry().map_or(0.0, |(cr, _)| cr.end),
+            RoomKind::JoinStart if chars.start > start => {
+                clone_entry().map_or(0.0, |(_, jr)| jr.start)
+            }
+            RoomKind::JoinEnd if chars.end < end => clone_entry().map_or(0.0, |(_, jr)| jr.end),
+            RoomKind::JoinStart | RoomKind::JoinEnd => 0.0,
+            _ => room.w,
+        }
+        .min(room.w);
+        if start == end || w <= 0. {
+            return None;
+        }
+        let text_left = room.kind.is_start() == paragraph_rtl;
+        let lo = match room.kind {
+            RoomKind::Before | RoomKind::After => room.x,
+            _ if !text_left => room.x + room.w - w,
+            _ => room.x,
+        };
+        Some((lo, lo + w))
+    }
+
+    fn piece_span(
+        (mut lo, mut hi): (f32, f32),
+        rtl: bool,
+        first: bool,
+        last: bool,
+        reach: &BoxReach,
+        end_room: f32,
+    ) -> (f32, f32) {
+        // Text flowed around shapes draws only a start room, before its run's first glyph.
+        if first {
+            if rtl {
+                hi += reach.sides.start;
+            } else {
+                lo -= reach.sides.start;
+            }
+        }
+        if last {
+            let past = reach.sides.end - end_room;
+            if rtl {
+                lo -= past;
+            } else {
+                hi += past;
+            }
+        }
+        (lo, hi)
+    }
+
+    /// Byte range and x position of the preserved hard line break ending `line`,
+    /// if any: at the line's logical end, or at `line.line_x` on an empty line.
+    fn hard_break_fragment(
+        ownership: &Ownership,
+        line: &LayoutRun<'_>,
+        logical_end: usize,
+    ) -> Option<(Range<usize>, f32)> {
+        let ended = ownership.hard[line.line_i].end;
+        let next = ownership.hard.get(line.line_i + 1);
+        let broken = ended..next.map_or(ownership.text.len(), |h| h.start);
+        if broken.is_empty() {
+            return None;
+        }
+        let x = (line.glyphs.iter())
+            .find(|g| g.end as usize == logical_end)
+            .map_or(
+                line.line_x,
+                |g| if g.level % 2 == 1 { g.x } else { g.x + g.w },
+            );
+        Some((broken, x))
+    }
+
     /// Each contiguous fragment of the addressed inline's border box: its
     /// own ascent and descent and `reach.above` and `reach.below` down, its
     /// glyphs across, and `reach.sides` past its first and last characters
@@ -171,6 +264,16 @@ impl Paragraph {
         reach: &BoxReach,
     ) -> Vec<(usize, Rect4)> {
         let ownership = Ownership::new(self);
+        self.inline_rects_with(&ownership, runs, metrics, reach)
+    }
+
+    fn inline_rects_with(
+        &self,
+        ownership: &Ownership,
+        runs: Range<usize>,
+        metrics: (f32, f32),
+        reach: &BoxReach,
+    ) -> Vec<(usize, Rect4)> {
         let start = ownership
             .runs
             .get(runs.start)
@@ -194,7 +297,8 @@ impl Paragraph {
         let mut out = Vec::new();
         let mut insertion = None;
         let mut previous = None;
-        for (i, line) in self.layout_runs().enumerate() {
+        let mut lines = self.layout_runs().enumerate().peekable();
+        while let Some((i, line)) = lines.next() {
             let base = ownership.base(self, &line);
             let logical_end = line
                 .glyphs
@@ -241,70 +345,39 @@ impl Paragraph {
                     if !runs.contains(&piece.run) {
                         continue;
                     }
-                    let (mut lo, mut hi) = (piece.lo, piece.hi);
-                    // Text flowed around shapes draws only a start room, before
-                    // its run's first glyph.
-                    if first {
-                        if rtl {
-                            hi += reach.sides.start;
-                        } else {
-                            lo -= reach.sides.start;
-                        }
-                    }
-                    if last {
-                        let past = reach.sides.end - end_room;
-                        if rtl {
-                            lo -= past;
-                        } else {
-                            hi += past;
-                        }
-                    }
-                    spans.push((lo, hi));
+                    spans.push(Self::piece_span(
+                        (piece.lo, piece.hi),
+                        rtl,
+                        first,
+                        last,
+                        reach,
+                        end_room,
+                    ));
                 }
             }
-            // The room beside its runs (`Run::edges`), where the line draws it:
-            // its own reach at its start and end, beside its text (a start is
-            // right of its text under `rtl`, an end left of it), and all of the
-            // room of the runs inside it.
             for room in line.rooms {
-                let run = room.run as usize;
-                let Some((chars, _)) = ownership.runs.get(run).filter(|_| runs.contains(&run))
-                else {
-                    continue;
-                };
-                let clone_entry = || {
-                    reach
-                        .clone_reaches
-                        .iter()
-                        .find(|(r, _, _)| *r == run)
-                        .map(|(_, cr, jr)| (*cr, *jr))
-                };
-                let w = match room.kind {
-                    RoomKind::Start if chars.start == start => reach.sides.start,
-                    RoomKind::End if chars.end == end => reach.sides.end,
-                    RoomKind::Start | RoomKind::End => room.w,
-                    RoomKind::CloneStart => clone_entry().map_or(0.0, |(cr, _)| cr.start),
-                    RoomKind::CloneEnd => clone_entry().map_or(0.0, |(cr, _)| cr.end),
-                    RoomKind::JoinStart if chars.start > start => {
-                        clone_entry().map_or(0.0, |(_, jr)| jr.start)
-                    }
-                    RoomKind::JoinEnd if chars.end < end => {
-                        clone_entry().map_or(0.0, |(_, jr)| jr.end)
-                    }
-                    RoomKind::JoinStart | RoomKind::JoinEnd => 0.0,
-                    _ => room.w,
+                if let Some(span) =
+                    Self::room_span(ownership, room, &runs, start, end, reach, paragraph_rtl)
+                {
+                    spans.push(span);
                 }
-                .min(room.w);
-                if start == end || w <= 0. {
-                    continue;
+            }
+            // A hard break the run owns ends this line: its fragment here is
+            // empty, at the line's logical end, as Chrome's client rectangle
+            // of a preserved line break is (on an empty line where alignment
+            // put it, as an empty run's insertion box is). The paragraph's
+            // final break has no hard line after it. Flowed text collapses its
+            // hard breaks.
+            let ends_hard_line = lines
+                .peek()
+                .is_none_or(|(_, next)| next.line_i != line.line_i);
+            if spans.is_empty() && start < end && !flowed && ends_hard_line {
+                if let Some((broken, x)) = Self::hard_break_fragment(ownership, &line, logical_end)
+                {
+                    if broken.start < end && start < broken.end {
+                        spans.push((x, x));
+                    }
                 }
-                let text_left = room.kind.is_start() == paragraph_rtl;
-                let lo = match room.kind {
-                    RoomKind::Before | RoomKind::After => room.x,
-                    _ if !text_left => room.x + room.w - w,
-                    _ => room.x,
-                };
-                spans.push((lo, lo + w));
             }
             spans.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut merged: Vec<(f32, f32)> = Vec::new();
@@ -320,7 +393,7 @@ impl Paragraph {
                     .map(|(lo, hi)| (i, rect(lo, line.line_y, hi - lo))),
             );
             if start == end && insertion.is_none() && line.glyphs.is_empty() && base == start {
-                insertion = Some((i, rect(0., line.line_y, 0.)));
+                insertion = Some((i, rect(line.line_x, line.line_y, 0.)));
             }
         }
         if start == end {
@@ -328,7 +401,7 @@ impl Paragraph {
             let place = runs
                 .clone()
                 .last()
-                .and_then(|run| self.empty_run_place(&ownership, run));
+                .and_then(|run| self.empty_run_place(ownership, run));
             if let Some(((i, x, rtl), line)) =
                 place.and_then(|p| Some((p, self.layout_runs().nth(p.0)?)))
             {
@@ -342,6 +415,258 @@ impl Paragraph {
             return insertion.or(previous).into_iter().collect();
         }
         out
+    }
+
+    /// Single-pass [`Self::inline_rects`] for many inline nodes in one paragraph.
+    pub(crate) fn inline_rects_batch<'a>(
+        &self,
+        items: impl IntoIterator<Item = (Range<usize>, (f32, f32), &'a BoxReach)>,
+    ) -> Vec<Vec<(usize, Rect4)>> {
+        let items: Vec<_> = items.into_iter().collect();
+        let ownership = Ownership::new(self);
+        let n_runs = ownership.runs.len();
+        let flowed = self.flow.as_ref().is_some_and(|f| !f.incomplete);
+        let paragraph_rtl = self.source.spec.direction == exact_kernel::Direction::Rtl;
+        let run_bounds = |runs: &Range<usize>| {
+            let start = ownership
+                .runs
+                .get(runs.start)
+                .map_or(ownership.text.len(), |r| r.0.start);
+            let end = runs
+                .clone()
+                .last()
+                .and_then(|i| ownership.runs.get(i))
+                .map_or(start, |r| r.0.end);
+            (start, end)
+        };
+        let mut empty_starts: Vec<usize> = items
+            .iter()
+            .filter_map(|(runs, ..)| {
+                let (start, end) = run_bounds(runs);
+                (start == end).then_some(start)
+            })
+            .collect();
+        empty_starts.sort_unstable();
+        empty_starts.dedup();
+        let track_empty = !empty_starts.is_empty();
+        let mut first_at_start: Vec<Option<(usize, f32)>> = vec![None; empty_starts.len()];
+        let mut last_at_end: Vec<Option<(usize, f32)>> = vec![None; empty_starts.len()];
+        let mut insertion: Vec<Option<(usize, f32)>> = vec![None; empty_starts.len()];
+        // `(range.end, layout_seq, line_i, end_x)` for the `previous` fallback when `insertion` is absent.
+        let mut glyph_ends: Vec<(usize, usize, usize, f32)> = Vec::new();
+        let mut glyph_seq = 0usize;
+
+        let mut line_y = Vec::new();
+        let mut run_pieces = vec![Vec::new(); n_runs];
+        let mut run_rooms = vec![Vec::new(); n_runs];
+        let mut hard_breaks: Vec<(Range<usize>, usize, f32)> = Vec::new();
+        let mut lines = self.layout_runs().enumerate().peekable();
+        while let Some((i, line)) = lines.next() {
+            line_y.push(line.line_y);
+            let base = ownership.base(self, &line);
+            let logical_end = line
+                .glyphs
+                .iter()
+                .map(|g| g.end as usize)
+                .max()
+                .unwrap_or(0);
+            let trim = if self.source.spec.white_space.model().preserves() {
+                logical_end
+            } else {
+                line.text[..logical_end].trim_end_matches([' ', '\t']).len()
+            };
+            for g in line.glyphs {
+                let local = g.range();
+                if local.is_empty() {
+                    continue;
+                }
+                let range = base + local.start..base + local.end;
+                let rtl = g.level % 2 == 1;
+                if track_empty {
+                    let start_x = if rtl { g.x + g.w } else { g.x };
+                    let end_x = if rtl { g.x } else { g.x + g.w };
+                    let lo = empty_starts.partition_point(|&s| s < range.start);
+                    let hi = empty_starts.partition_point(|&s| s <= range.end);
+                    for idx in lo..hi {
+                        let s = empty_starts[idx];
+                        if s == range.start && first_at_start[idx].is_none() {
+                            first_at_start[idx] = Some((i, start_x));
+                        }
+                        if s == range.end {
+                            last_at_end[idx] = Some((i, end_x));
+                        }
+                        if insertion[idx].is_none() {
+                            let x = if s == range.start { start_x } else { end_x };
+                            insertion[idx] = Some((i, x));
+                        }
+                    }
+                    glyph_ends.push((range.end, glyph_seq, i, end_x));
+                    glyph_seq += 1;
+                }
+                if g.w <= 0. || local.start >= trim {
+                    continue;
+                }
+                for piece in ownership.cluster_pieces(g, range.clone()) {
+                    if let Some(bucket) = run_pieces.get_mut(piece.run) {
+                        bucket.push((i, piece.lo, piece.hi, range.start, range.end, rtl));
+                    }
+                }
+            }
+            for room in line.rooms {
+                if let Some(bucket) = run_rooms.get_mut(room.run as usize) {
+                    bucket.push((i, *room));
+                }
+            }
+            let ends_hard_line = lines
+                .peek()
+                .is_none_or(|(_, next)| next.line_i != line.line_i);
+            if !flowed && ends_hard_line {
+                if let Some((broken, x)) = Self::hard_break_fragment(&ownership, &line, logical_end)
+                {
+                    debug_assert!(hard_breaks
+                        .last()
+                        .is_none_or(|(prev, ..)| prev.end <= broken.start));
+                    hard_breaks.push((broken, i, x));
+                }
+            }
+            if track_empty && line.glyphs.is_empty() {
+                if let Ok(idx) = empty_starts.binary_search(&base) {
+                    if insertion[idx].is_none() {
+                        insertion[idx] = Some((i, line.line_x));
+                    }
+                }
+            }
+        }
+        if !glyph_ends.is_empty() {
+            glyph_ends.sort_unstable_by_key(|&(end, seq, ..)| (end, seq));
+            let mut best = glyph_ends[0];
+            for entry in &mut glyph_ends {
+                if entry.1 > best.1 {
+                    best = *entry;
+                } else {
+                    entry.1 = best.1;
+                    entry.2 = best.2;
+                    entry.3 = best.3;
+                }
+            }
+        }
+        let mut spans = Vec::new();
+        items
+            .into_iter()
+            .map(|(runs, metrics, reach)| {
+                let (start, end) = run_bounds(&runs);
+                let (ascent, descent) = (metrics.0 + reach.above, metrics.1 + reach.below);
+                if start == end {
+                    let rect =
+                        |x: f32, y: f32, width: f32| (x, y - ascent, width, ascent + descent);
+                    let idx = empty_starts
+                        .binary_search(&start)
+                        .expect("empty start indexed");
+                    let place = runs.clone().last().and_then(|run| {
+                        let edges = self.source.spec.runs.get(run)?.edges;
+                        if let Some(&(i, room)) = run_rooms.get(run).and_then(|v| v.first()) {
+                            let x = if paragraph_rtl {
+                                room.x + room.w - edges.start
+                            } else {
+                                room.x + edges.start
+                            };
+                            return Some((i, x, paragraph_rtl));
+                        }
+                        let at = ownership.runs.get(run)?.0.start;
+                        debug_assert_eq!(at, start);
+                        first_at_start[idx]
+                            .or(last_at_end[idx])
+                            .map(|(i, x)| (i, x, paragraph_rtl))
+                    });
+                    if let Some((i, x, rtl)) = place {
+                        let (before, after) = if rtl {
+                            (reach.sides.end, reach.sides.start)
+                        } else {
+                            (reach.sides.start, reach.sides.end)
+                        };
+                        return vec![(i, rect(x - before, line_y[i], before + after))];
+                    }
+                    let fallback = insertion[idx].or_else(|| {
+                        let p = glyph_ends.partition_point(|e| e.0 <= start);
+                        (p > 0).then(|| {
+                            let e = glyph_ends[p - 1];
+                            (e.2, e.3)
+                        })
+                    });
+                    return fallback
+                        .map(|(i, x)| (i, rect(x, line_y[i], 0.)))
+                        .into_iter()
+                        .collect();
+                }
+                let end_room = runs
+                    .clone()
+                    .rev()
+                    .find(|i| ownership.runs.get(*i).is_some_and(|r| !r.0.is_empty()))
+                    .and_then(|i| self.source.spec.runs.get(i))
+                    .map_or(0., |r| r.edges.end);
+                spans.clear();
+                for r in runs.clone() {
+                    if let Some(pieces) = run_pieces.get(r) {
+                        for &(line, lo, hi, rstart, rend, rtl) in pieces {
+                            let first = flowed && (rstart..rend).contains(&start);
+                            let last = flowed && (rstart..rend).contains(&(end - 1));
+                            let (lo, hi) =
+                                Self::piece_span((lo, hi), rtl, first, last, reach, end_room);
+                            spans.push((line, lo, hi));
+                        }
+                    }
+                    if let Some(rooms) = run_rooms.get(r) {
+                        for (line, room) in rooms {
+                            if let Some((lo, hi)) = Self::room_span(
+                                &ownership,
+                                room,
+                                &runs,
+                                start,
+                                end,
+                                reach,
+                                paragraph_rtl,
+                            ) {
+                                spans.push((*line, lo, hi));
+                            }
+                        }
+                    }
+                }
+                spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+                if !hard_breaks.is_empty() {
+                    let existing = spans.len();
+                    let first = hard_breaks.partition_point(|(broken, ..)| broken.end <= start);
+                    for (broken, line, x) in &hard_breaks[first..] {
+                        if broken.start >= end {
+                            break;
+                        }
+                        if spans[..existing]
+                            .binary_search_by_key(line, |&(l, ..)| l)
+                            .is_err()
+                        {
+                            spans.push((*line, *x, *x));
+                        }
+                    }
+                    if spans.len() > existing {
+                        spans.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+                    }
+                }
+                let mut merged: Vec<(usize, f32, f32)> = Vec::new();
+                for &(line, lo, hi) in &spans {
+                    match merged.last_mut() {
+                        Some(last) if last.0 == line && lo <= last.2 + 0.01 => {
+                            last.2 = last.2.max(hi);
+                        }
+                        _ => merged.push((line, lo, hi)),
+                    }
+                }
+                merged
+                    .into_iter()
+                    .map(|(line, lo, hi)| {
+                        (line, (lo, line_y[line] - ascent, hi - lo, ascent + descent))
+                    })
+                    .collect()
+            })
+            .collect()
     }
 }
 
@@ -381,6 +706,129 @@ mod tests {
                 ownership.hard,
                 [0..1, blank..blank, last..last + 1],
                 "{sep:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn inline_rects_batch_matches_single_and_scales_with_empty_runs() {
+        let mut engine = TextEngine::with_catalog(catalog::Catalog::from_bytes(
+            &[
+                include_bytes!("../../../../scripts/fixtures/fonts/assets/DejaVuSans.ttf")
+                    .as_slice(),
+            ],
+            "DejaVu Sans",
+        ));
+        let ltr = StyleProps::default();
+        let pre = StyleProps::default().with_rows(|rows| {
+            rows.white_space = WhiteSpace::Pre;
+        });
+        let pre_center = StyleProps::default().with_rows(|rows| {
+            rows.white_space = WhiteSpace::Pre;
+            rows.text_align = exact_kernel::TextAlign::Center;
+        });
+        let rtl = StyleProps::default().with_rows(|rows| {
+            rows.direction = exact_kernel::Direction::Rtl;
+        });
+
+        type RunSpec<'a> = (&'a str, f32, f32);
+        let cases: &[(&str, &StyleProps, &[RunSpec<'_>])] = &[
+            (
+                "mixed_empty_ltr",
+                &ltr,
+                &[
+                    ("", 0., 0.),
+                    ("Alpha ", 0., 0.),
+                    ("", 4., 6.),
+                    ("", 0., 0.),
+                    ("Beta", 0., 0.),
+                    ("", 0., 0.),
+                ],
+            ),
+            (
+                "empty_lines_pre",
+                &pre,
+                &[
+                    ("a\n", 0., 0.),
+                    ("", 0., 0.),
+                    ("\n", 0., 0.),
+                    ("", 0., 0.),
+                    ("b", 0., 0.),
+                ],
+            ),
+            (
+                "centered_empty_and_breaks_pre",
+                &pre_center,
+                &[
+                    ("a\r", 0., 0.),
+                    ("\n", 0., 0.),
+                    ("", 0., 0.),
+                    ("\n", 0., 0.),
+                    ("b", 0., 0.),
+                    ("\n", 0., 0.),
+                ],
+            ),
+            (
+                "rtl_with_empties",
+                &rtl,
+                &[
+                    ("", 0., 0.),
+                    ("שלום ", 0., 0.),
+                    ("", 3., 5.),
+                    ("עולם", 0., 0.),
+                    ("", 0., 0.),
+                ],
+            ),
+        ];
+        for &(name, style, runs) in cases {
+            let mut spec = crate::paint::text_spec(style, "");
+            let ts = TextStyle::from_style(style);
+            spec.runs = runs
+                .iter()
+                .map(|&(text, start, end)| {
+                    let mut r = Run::from_style(text, ts);
+                    r.edges = exact_kernel::InlineEdges { start, end };
+                    r
+                })
+                .collect();
+            let p = engine.paragraph(&spec, Some(200.));
+            let metrics = p.inline_metrics(ts);
+            let reaches: Vec<BoxReach> = runs
+                .iter()
+                .map(|&(_, start, end)| BoxReach {
+                    sides: exact_kernel::InlineEdges { start, end },
+                    ..Default::default()
+                })
+                .collect();
+            let mut queries: Vec<(Range<usize>, (f32, f32), &BoxReach)> = (0..runs.len())
+                .map(|i| (i..i + 1, metrics, &reaches[i]))
+                .collect();
+            queries.push((0..runs.len(), metrics, &reaches[0]));
+            queries.push((0..0, metrics, &reaches[0]));
+            let batched = p.inline_rects_batch(queries.iter().cloned());
+            for ((range, m, reach), got) in queries.iter().zip(batched) {
+                let want = p.inline_rects(range.clone(), *m, reach);
+                assert_eq!(got, want, "{name} range={range:?}");
+            }
+        }
+
+        // 1,024 alternating word/empty pairs must index in one shared pass, not O(N^2).
+        let mut spec = crate::paint::text_spec(&ltr, "");
+        let ts = TextStyle::from_style(&ltr);
+        spec.runs = (0..1024)
+            .flat_map(|_| [Run::from_style("word ", ts), Run::from_style("", ts)])
+            .collect();
+        let p = engine.paragraph(&spec, Some(300.));
+        let metrics = p.inline_metrics(ts);
+        let reach = BoxReach::default();
+        let batched =
+            p.inline_rects_batch((0..spec.runs.len()).map(|i| (i..i + 1, metrics, &reach)));
+        assert_eq!(batched.len(), 2048);
+        for idx in [0, 1, 1023, 1024, 2046, 2047] {
+            assert_eq!(
+                batched[idx],
+                p.inline_rects(idx..idx + 1, metrics, &reach),
+                "1024-pair run {idx}"
             );
         }
     }

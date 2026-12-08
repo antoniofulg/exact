@@ -166,7 +166,7 @@ impl FetchLog {
         if let Some(rec) = self
             .records
             .iter_mut()
-            .find(|r| r.prefix == prefix && r.method == norm)
+            .find(|r| exact_grants::same_fault_prefix(&r.prefix, prefix) && r.method == norm)
         {
             rec.times = rec.times.saturating_add(1);
             if seq >= rec.last_seq {

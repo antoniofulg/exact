@@ -22,10 +22,10 @@ use crate::{Overflow, StyleId};
 /// (D9: a scroller passes an edge only by D4 ignore), or the area it may draw
 /// into for reach, extension, and nested scroller terms (D13: a reached
 /// scroller also passes a non-scrolling axis up to its reached scrollport).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum Pass {
+#[derive(Clone, Copy)]
+pub(super) enum Pass<'a> {
     Observed,
-    Drawable,
+    Drawable(&'a Kernel),
 }
 
 /// The area reaching a box on each edge, top right bottom left (D9, D13, D14).
@@ -240,7 +240,7 @@ pub(super) fn walk(
     space: &Space,
     band: [f32; 4],
     bar: Option<BarSlot>,
-    pass: Pass,
+    pass: Pass<'_>,
 ) -> Reached {
     let may_reserve = !arena.reserving.is_empty() || !arena.observations.bars.styled.is_empty();
     let mut has_scroller = false;
@@ -290,7 +290,11 @@ pub(super) fn walk(
     }
 
     let tolerance = tolerance(arena);
-    let track_stops = pass == Pass::Drawable && has_scroller;
+    let drawable = match pass {
+        Pass::Drawable(kernel) if has_scroller => Some(kernel),
+        _ => None,
+    };
+    let track_stops = drawable.is_some();
     let mut draw = Track::new(band);
     let mut held = false;
     // Under `Pass::Drawable`, keep D9's observed incoming state separate from drawable reach so a
@@ -337,9 +341,9 @@ pub(super) fn walk(
             } else {
                 [0.0; 4]
             };
-            let (cross, s_reach, s_past) = if track_stops {
+            let (cross, s_reach, s_past) = if let Some(kernel) = drawable {
                 cross_pass(
-                    arena,
+                    kernel,
                     s,
                     space,
                     band,
@@ -738,7 +742,7 @@ pub(super) fn passed(arena: &NodeArena, slot: u32, space: &Space, band: [f32; 4]
 /// reject before measuring overflow.
 #[allow(clippy::too_many_arguments)]
 fn cross_pass(
-    arena: &NodeArena,
+    kernel: &Kernel,
     slot: u32,
     space: &Space,
     band: [f32; 4],
@@ -749,8 +753,9 @@ fn cross_pass(
     padding: [f32; 4],
     stops: ([f32; 4], [bool; 4]),
 ) -> ([bool; 4], [f32; 4], [f32; 4]) {
+    let arena = &kernel.arena;
     let (terms, s_past) = super::scroll_terms::build_terms(
-        arena,
+        kernel,
         slot,
         space,
         band,
@@ -787,10 +792,12 @@ fn cross_pass(
     }
     let authored = authored_scroll_insets(arena, slot);
     let pass_x = (eligible[1] || eligible[3])
-        && axis_allows_cross_pass(arena, slot, space, band, true, &terms, &authored, tolerance);
+        && axis_allows_cross_pass(
+            kernel, slot, space, band, true, &terms, &authored, tolerance,
+        );
     let pass_y = (eligible[0] || eligible[2])
         && axis_allows_cross_pass(
-            arena, slot, space, band, false, &terms, &authored, tolerance,
+            kernel, slot, space, band, false, &terms, &authored, tolerance,
         );
     let cross = std::array::from_fn(|e| eligible[e] && if e % 2 == 1 { pass_x } else { pass_y });
     (cross, s_reach, s_past)
@@ -848,7 +855,7 @@ pub(super) fn drawn_through(style: &StyleProps) -> bool {
 /// travel (`scroll_max` plus any net inset excess over reach) stays at zero.
 #[allow(clippy::too_many_arguments)]
 fn axis_allows_cross_pass(
-    arena: &NodeArena,
+    kernel: &Kernel,
     slot: u32,
     space: &Space,
     band: [f32; 4],
@@ -857,6 +864,7 @@ fn axis_allows_cross_pass(
     authored: &[f32; 4],
     tolerance: f32,
 ) -> bool {
+    let arena = &kernel.arena;
     let s = arena.style(slot);
     let authored_scrolls = if x {
         s.mask.has(StyleId::OverflowX) && matches!(s.overflow_x, Overflow::Auto | Overflow::Scroll)
@@ -880,7 +888,10 @@ fn axis_allows_cross_pass(
             0.0
         };
         let container = if terms.container[e] {
-            terms.reserved[e].unwrap_or(live).max(0.0)
+            terms.reserved[e]
+                .or(terms.carried[e])
+                .unwrap_or(live)
+                .max(0.0)
         } else {
             0.0
         };
@@ -896,7 +907,7 @@ fn axis_allows_cross_pass(
     }
     let (sx, sy) = scroll_axes(arena, slot);
     if if x { sx } else { sy } {
-        let overflow = arena.observations.scroll_max(arena, slot, x);
+        let overflow = arena.observations.scroll_max(kernel, slot, x);
         if overflow > 0.5 || overflow + f64::from(diff_lead) + f64::from(diff_trail) > 0.5 {
             return false;
         }

@@ -16,6 +16,7 @@ mod decls;
 mod decorations;
 mod drag;
 mod expr;
+pub(crate) use expr::MAX_TREE_DEPTH;
 mod keyframes;
 mod layout_step;
 mod media;

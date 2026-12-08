@@ -2,6 +2,40 @@
 //! and Mac App Store store-level selection).
 
 use contract::Manifest;
+use std::path::Path;
+
+/// Refuses `-exact-control-size` on controls a native host does not present:
+/// `input type="file"` on Apple hosts and `input type="color"` on all non-web
+/// hosts (LLP 1069.011.001 D8).
+pub(crate) fn check_control_size<'a>(
+    app: &Path,
+    platform: &str,
+    plans: impl IntoIterator<Item = &'a exact_plan::Plan>,
+) -> Result<(), String> {
+    if platform == "web" {
+        return Ok(());
+    }
+    let apple = matches!(platform, "ios" | "macos" | "tvos" | "watchos" | "apple");
+    let (mut file, mut color) = (false, false);
+    for plan in plans {
+        file |= apple && exact_runner::uses::file_input_uses_control_size(plan);
+        color |= exact_runner::uses::color_input_uses_control_size(plan);
+    }
+    let mut errs = Vec::new();
+    if file {
+        errs.push(format!(
+            "{}: {platform} does not support `-exact-control-size` on `input type=\"file\"` (Apple hosts present no control for file inputs)",
+            app.display()
+        ));
+    }
+    if color {
+        errs.push(format!(
+            "{}: {platform} does not support `-exact-control-size` on `input type=\"color\"` (native hosts present no color well)",
+            app.display()
+        ));
+    }
+    errs.is_empty().then_some(()).ok_or_else(|| errs.join("\n"))
+}
 
 /// Refuses a plan that runs `scrollBy(x, y)` for a host that does not run it
 /// (LLP 1010 §6.5).

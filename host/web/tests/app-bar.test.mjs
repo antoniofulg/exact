@@ -485,7 +485,7 @@ const clear = page.match(/^<style>[\s\S]*?<\/style>/)[0] + `
   window.project = () => navigation.project(root, () => {});
   window.look = () => {
     const header = document.querySelector('#photo > header'), style = getComputedStyle(header), top = document.getElementById('photo').getBoundingClientRect().top;
-    return { ground: style.backgroundColor, line: style.borderBottomColor, header: header.offsetHeight, content: document.getElementById('scroller').getBoundingClientRect().top - top, below: document.getElementById('below').getBoundingClientRect().top - top };
+    return { ground: style.backgroundColor, line: style.borderBottomColor, header: header.getBoundingClientRect().height, content: document.getElementById('scroller').getBoundingClientRect().top - top, below: document.getElementById('below').getBoundingClientRect().top - top };
   };
   window.scrolled = (y) => new Promise((done) => { document.getElementById('scroller').scrollTop = y; requestAnimationFrame(() => requestAnimationFrame(() => done(look()))); });
   project();
@@ -527,6 +527,18 @@ check('a route\'s bar, opaque or transparent, holds the window\'s top inset', ()
   expect(opaque.backTop).toBeGreaterThanOrEqual(47);
   expect(opaque.content).toBe(opaque.barBottom);
   expect(opaque.below).toBe(47);
+  // Route bar clears window side safe areas (left 24 > 16, right 16 == 16)
+  expect(await evaluate(`{ const s = getComputedStyle(document.querySelector('#photo > header')); [s.paddingLeft, s.paddingRight]; }`)).toEqual(['24px', '16px']);
+  // A route nested below an opaque outer bar does not pad its own bar by the window top band again
+  expect(await evaluate(`(async () => {
+    const scroller = document.getElementById('scroller');
+    scroller.insertAdjacentHTML('beforeend', '<main id="inner-opaque-nav" navigationKey="inner" navigationBack="inner-back"><section id="inner-opaque" navigationKey="inner"><header><h2>Inner</h2></header></section></main>');
+    project();
+    const pad = getComputedStyle(document.querySelector('#inner-opaque > header')).paddingTop;
+    document.getElementById('inner-opaque-nav').remove();
+    project();
+    return pad;
+  })()`)).toBe('6px');
 
   await evaluate(`document.getElementById('photo').setAttribute('data-navigationbar', 'transparent'); project()`);
   const transparent = await measure();

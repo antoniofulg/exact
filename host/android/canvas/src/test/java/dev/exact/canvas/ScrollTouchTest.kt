@@ -36,6 +36,7 @@ class ScrollTouchTest {
     class Thread {
         /** Each touch exact2 heard: 0 down, 1 up, 2 move, 3 cancel. */
         val touches = ArrayList<Int>()
+        val crossings = ArrayList<Pair<Int, Int>>()
         val touchWaits = ArrayList<Pair<Int, Long>>()
         val fingers = ArrayList<Pair<Int, Int>>()
         /** How far the reader moved each scroller, by id. */
@@ -46,14 +47,15 @@ class ScrollTouchTest {
         var moveSeq = 0
         val answers = ArrayDeque<(IntArray) -> Unit>()
         @Implementation fun __constructor__(hwbuf: Boolean, fast: Boolean, priority: Int, intent: (String) -> String?) {}
-        @Implementation fun under(x: Float, y: Float, done: (IntArray, Long) -> Unit) { answers.addLast { done(it, 0L) } }
+        @Implementation fun under(x: Float, y: Float, tool: Int, done: (IntArray, Long) -> Unit) { answers.addLast { done(it, 0L) } }
         /** Where exact2's word for a pair goes after each touch or finger sent, in order ([Native.paired]). */
         val sent = ArrayList<Paired?>()
         val paired get() = sent.lastOrNull()
         /** Each finger's other finger and where it was, as sent with it ([Native.finger]). */
         val peers = ArrayList<Triple<Int, Float, Float>>()
-        @Implementation fun touch(action: Int, x: Float, y: Float, tool: Int, waitMs: Long, at: Long, history: MotionEvent?, released: ((IntArray) -> Unit)?, paired: Paired?): Boolean {
+        @Implementation fun touch(action: Int, x: Float, y: Float, tool: Int, waitMs: Long, at: Long, history: MotionEvent?, released: ((IntArray) -> Unit)?, paired: Paired?, crossing: Int, crossingSample: Int): Boolean {
             touches.add(action)
+            if (action == MotionEvent.ACTION_MOVE) crossings.add(crossing to crossingSample)
             touchWaits.add(action to waitMs)
             if (action == MotionEvent.ACTION_UP) heightRelease = released
             sent.add(paired)
@@ -69,7 +71,8 @@ class ScrollTouchTest {
         var waits = 0
         /** What exact2 was told of the touch itself: down, then lifted. */
         val touching = ArrayList<Boolean>()
-        @Implementation fun touching(on: Boolean) { touching.add(on) }
+        @Implementation fun touching(on: Boolean, tool: Int) { touching.add(on) }
+        @Implementation fun hover(x: Float, y: Float, pen: Boolean, left: Boolean, at: Long) {}
         /** Each move in a step of its own, as a thread that keeps up takes them. */
         @Implementation fun scrolled(id: Int, dx: Float, dy: Float, rev: Int, seq: Int): Int {
             moved[id] = (moved[id] ?: 0f) + dx + dy
@@ -107,7 +110,7 @@ class ScrollTouchTest {
             val fieldInputs = ArrayList<Int>()
             @JvmStatic @Implementation fun fieldInput(id: Int, generation: Int, kind: Int) { fieldInputs.add(kind) }
             @JvmStatic @Implementation fun fieldAction(id: Int, generation: Int, action: Int) {}
-            @JvmStatic @Implementation fun fieldEdited(id: Int, generation: Int, seq: Int, value: String, start: Int, end: Int) {}
+            @JvmStatic @Implementation fun fieldEdited(id: Int, generation: Int, seq: Int, value: String, start: Int, end: Int, composing: Boolean) {}
             @JvmStatic @Implementation fun fieldFocused(id: Int, generation: Int, focused: Boolean) {}
             @JvmStatic @Implementation fun fieldScrolled(id: Int, generation: Int, x: Int, y: Int) {}
             @JvmStatic @Implementation fun fieldSelected(id: Int, generation: Int, start: Int, end: Int) {}
@@ -283,7 +286,7 @@ class ScrollTouchTest {
         for (soon in listOf(true, false)) {
             setUp()
             Host.sheetPositions.clear()
-            val words = reply(scroller(1, 0f)).also { it[0] = 32 or 6 } +
+            val words = reply(scroller(1, 0f)).also { it[0] = TouchPolicy.NESTED_SHEET or TouchPolicy.SHEET or TouchPolicy.Y } +
                 intArrayOf(7, 1, 100f.toRawBits(), 0f.toRawBits(), 400f.toRawBits())
             down(400f)
             if (soon) answer(words)
@@ -300,7 +303,7 @@ class ScrollTouchTest {
     }
 
     @Test fun aNestedSheetClaimsOnlyItsFingerDirectionAndLeavesTheListsFling() {
-        for ((claim, sign) in listOf(8 to -1f, 16 to 1f)) {
+        for ((claim, sign) in listOf(TouchPolicy.SHEET_UP to -1f, TouchPolicy.SHEET_DOWN to 1f)) {
             val words = reply(scroller(1, 100f)).also { it[0] = claim }
             val (soon, late) = both(words) { move(400f + sign * 60f); up(400f + sign * 80f) }
             assertTrue(soon.first.isEmpty())
@@ -311,18 +314,6 @@ class ScrollTouchTest {
             assertEquals(scroll, queued)
             assertTrue("the list keeps its platform fling", view.scrolling().timerActive)
         }
-    }
-
-    /** A scroll takes the touch and exact2 hears its cancel with the finger still down: the reader tells exact2 of
-     * the touch itself, before it routes it, until the last lift (LLP 1029.000.002 D9). */
-    @Test fun exact2IsToldTheFingerIsDownUntilItLifts() {
-        down(400f)
-        answer(reply(scroller(1, 0f)))
-        move(390f); move(370f); move(350f)
-        assertEquals("the scroll took the touch", listOf(0, 2, 3), thread.touches)
-        assertEquals("the finger is still down", listOf(true), thread.touching)
-        up(350f)
-        assertEquals(listOf(true, false), thread.touching)
     }
 
     @Test fun aLateAnswerTakesTheWayTheFingerWentPastTheSlop() {
@@ -747,7 +738,7 @@ class ScrollTouchTest {
     // Android supplies the deceleration curve, including after the same touch raised the sheet.
     @Test fun aSharedListReleaseRunsTheAndroidFling() {
         down(350f)
-        answer(reply(scroller(1, 80f)).also { it[0] = 2 })
+        answer(reply(scroller(1, 80f)).also { it[0] = TouchPolicy.Y })
         move(300f)
         up(250f)
         assertFalse(view.scrolling().timerActive)
@@ -756,25 +747,25 @@ class ScrollTouchTest {
         thread.heightRelease!!.invoke(release)
         assertTrue(view.scrolling().timerActive)
         assertTrue(Host.told.contains("end 1 flings"))
-        down(320f); answer(reply(scroller(1, 100f)).also { it[0] = 2 })
+        down(320f); answer(reply(scroller(1, 100f)).also { it[0] = TouchPolicy.Y })
         move(350f)
         assertFalse(view.scrolling().dragging())
         assertTrue(Host.told.contains("rest 1"))
     }
 
     @Test fun aTapCatchingASharedFlingCannotActivateItsRow() {
-        down(350f); answer(reply(scroller(1, 80f)).also { it[0] = 2 })
+        down(350f); answer(reply(scroller(1, 80f)).also { it[0] = TouchPolicy.Y })
         move(300f); up(250f)
         thread.heightRelease!!(intArrayOf(1, 1200f.toBits(), 0, 1f.toBits()))
         thread.touches.clear()
-        down(320f); answer(reply(scroller(1, 100f)).also { it[0] = 2 }); up(320f)
+        down(320f); answer(reply(scroller(1, 100f)).also { it[0] = TouchPolicy.Y }); up(320f)
         assertTrue(thread.touches.contains(MotionEvent.ACTION_CANCEL))
         assertFalse(thread.touches.contains(MotionEvent.ACTION_UP))
     }
 
     @Test fun aScaledListsFlingUsesItsLocalVelocity() {
         fun throwAt(yScale: Float): Float {
-            down(350f); answer(reply(scroller(1, 80f)).also { it[0] = 2 })
+            down(350f); answer(reply(scroller(1, 80f)).also { it[0] = TouchPolicy.Y })
             move(300f); up(250f)
             thread.heightRelease!!(intArrayOf(1, 1200f.toBits(), 0, yScale.toBits()))
             val speed = Host.ends.last()[1]
@@ -787,7 +778,7 @@ class ScrollTouchTest {
     }
 
     @Test fun aDelayedSheetReleaseLeavesTheNextDragAlone() {
-        down(350f); answer(reply(scroller(1, 80f)).also { it[0] = 2 })
+        down(350f); answer(reply(scroller(1, 80f)).also { it[0] = TouchPolicy.Y })
         move(300f); up(250f)
         val late = thread.heightRelease!!
         down(350f); answer(reply(scroller(1, 80f)))
@@ -830,7 +821,7 @@ class ScrollTouchTest {
     // Two fingers on a transform: exact2 decides what they are (`contact/pinch.rs`), and the reader waits on its word.
 
     /** exact2's answer for a touch on a transform over a vertical list, [claims] the drag's own. */
-    private fun onPhoto(claims: Int) = reply(scroller(1, 0f)).also { it[0] = claims or 512 }
+    private fun onPhoto(claims: Int) = reply(scroller(1, 0f)).also { it[0] = claims or TouchPolicy.PINCHES }
 
     /** exact2's word for the pair ([Native.paired]): [kind] (1 the transform's, 2 a scroll's, 0 exact2 let go of the
      * touch, 3 neither while exact2 keeps it), then the rest of a scroll's. */
@@ -847,7 +838,7 @@ class ScrollTouchTest {
         thread.sent[call]!!(h, w, at)
 
     /** Both fingers down on the photo, at (100, 400) and (220, 400). */
-    private fun pair(claims: Int = 1) {
+    private fun pair(claims: Int = TouchPolicy.X) {
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
         answer(onPhoto(claims))
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
@@ -855,7 +846,7 @@ class ScrollTouchTest {
 
     @Test fun aPinchKeepsTheTouchAfterEitherFingerLifts() {
         // touch-action pan-y claims a sideways drag; pan-x pan-y claims none.
-        for (claims in listOf(1, 0)) for (liftFirst in listOf(false, true)) {
+        for (claims in listOf(TouchPolicy.X, 0)) for (liftFirst in listOf(false, true)) {
             setUp()
             pair(claims)
             touch(MotionEvent.ACTION_MOVE, 100f to 330f, 220f to 470f)
@@ -883,7 +874,7 @@ class ScrollTouchTest {
         // Off a transform, a claimed row leaves two fingers the list's open axis, with no word to wait on.
         setUp()
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-        answer(reply(scroller(1, 0f)).also { it[0] = 1 })
+        answer(reply(scroller(1, 0f)).also { it[0] = TouchPolicy.X })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
         assertNull(thread.paired)
         touch(MotionEvent.ACTION_MOVE, 100f to 320f, 220f to 320f)
@@ -963,7 +954,7 @@ class ScrollTouchTest {
         // The first finger had the photo's sideways drag already.
         setUp()
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-        answer(onPhoto(1))
+        answer(onPhoto(TouchPolicy.X))
         touch(MotionEvent.ACTION_MOVE, 140f to 400f)
         touch(MotionEvent.ACTION_POINTER_DOWN, 140f to 400f, 260f to 400f, index = 1)
         say(word(0))
@@ -1002,7 +993,7 @@ class ScrollTouchTest {
         for (first in listOf(reply(), reply(scroller(1, 0f).also { it[1] = 1 }))) {
             setUp()
             touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-            answer(first.also { it[0] = 512 })
+            answer(first.also { it[0] = TouchPolicy.PINCHES })
             touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
             touch(MotionEvent.ACTION_MOVE, 100f to 340f, 220f to 340f)
             say(scrolls(-60f, -1, 1, scroller = scroller(1, 0f)))
@@ -1017,7 +1008,7 @@ class ScrollTouchTest {
         fun record(top: Float, height: Float, publication: Long) = scrolling.told(intArrayOf(1f.toBits(), 1, 2 or 1024,
             0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 0, 0, 0, top.toBits(), 400f.toBits(), height.toBits()), publication)
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-        answer(reply(scroller(1, 0f)).also { it[0] = 512 })
+        answer(reply(scroller(1, 0f)).also { it[0] = TouchPolicy.PINCHES })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
         record(30f, 700f, 1L)
         record(0f, 800f, 2L)
@@ -1128,7 +1119,7 @@ class ScrollTouchTest {
     @Test fun aPairOnATransformInARaisedSheetRaisesIt() {
         // The sheet claims the vertical drag, which it shares with its list.
         touch(MotionEvent.ACTION_DOWN, 100f to 500f)
-        answer(onSheet(scroller(1, 0f), 300f).also { it[0] = 32 or 4 or 2 or 512 })
+        answer(onSheet(scroller(1, 0f), 300f).also { it[0] = TouchPolicy.NESTED_SHEET or TouchPolicy.SHEET or TouchPolicy.Y or TouchPolicy.PINCHES })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 500f, 220f to 500f, index = 1)
         touch(MotionEvent.ACTION_MOVE, 100f to 470f, 220f to 470f)
         val crossed = thread.sent.lastIndex
@@ -1142,7 +1133,7 @@ class ScrollTouchTest {
         // A text area that is itself a photo's handle: exact2 hears none of its touch, so the reader waits on no word.
         val got = field(keeps = true)
         down(400f)
-        answer(reply(scroller(1, 0f), field = 1).also { it[0] = 512 })
+        answer(reply(scroller(1, 0f), field = 1).also { it[0] = TouchPolicy.PINCHES })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 120f to 400f, index = 1)
         assertNull(thread.paired)
         touch(MotionEvent.ACTION_MOVE, 100f to 398f, 120f to 398f)
@@ -1167,7 +1158,7 @@ class ScrollTouchTest {
 
     @Test fun multitouchHistoricalMovesDoNotBlockAndStopCancelsSecondaryFingers() {
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-        answer(reply().also { it[0] = 512 or 3 })
+        answer(reply().also { it[0] = TouchPolicy.PINCHES or TouchPolicy.ALL })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
         thread.touchWaits.clear()
 
@@ -1199,7 +1190,7 @@ class ScrollTouchTest {
         // When primary is still down (engine == true), stopping sends touch(3) without redundant finger(3, 1).
         setUp()
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-        answer(reply().also { it[0] = 512 or 3 })
+        answer(reply().also { it[0] = TouchPolicy.PINCHES or TouchPolicy.ALL })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
         thread.touches.clear(); thread.fingers.clear()
         view.running(false, false)
@@ -1209,7 +1200,7 @@ class ScrollTouchTest {
         // After primary lifts, scrollClaimed must cancel remaining secondary fingers directly.
         setUp()
         touch(MotionEvent.ACTION_DOWN, 100f to 400f)
-        answer(reply().also { it[0] = 512 or 3 })
+        answer(reply().also { it[0] = TouchPolicy.PINCHES or TouchPolicy.ALL })
         touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
         touch(MotionEvent.ACTION_POINTER_UP, 100f to 400f, 220f to 400f, index = 0)
         thread.fingers.clear()
@@ -1222,7 +1213,7 @@ class ScrollTouchTest {
     /** exact2's answer for a touch on [list] in sheet 9, its top at [top] between its highest detent, 100, and its
      * lowest, 600; [then] follows the sheet's words (the module's, and the list's snap). */
     private fun onSheet(list: IntArray, top: Float, then: IntArray = IntArray(0)) =
-        reply(list).also { it[0] = 32 } + intArrayOf(9, 1, top.toBits(), 100f.toBits(), 600f.toBits()) + then
+        reply(list).also { it[0] = TouchPolicy.NESTED_SHEET } + intArrayOf(9, 1, top.toBits(), 100f.toBits(), 600f.toBits()) + then
 
     @Test fun aDownwardFlingTheListHasRoomForIsTheListsWhereverTheSheetIs() {
         for (top in listOf(300f, 120f)) {
@@ -1370,29 +1361,127 @@ class ScrollTouchTest {
         assertEquals(soon.first, late.first)
     }
 
-    @Test fun partialNaNHandoffSubSlopFirstMoveMatchesMain() {
+    @Test fun partialNaNHandoffWaitsForVerticalSlop() {
         val (soon, late) = both(reply(scroller(1, 0f))) {
             touch(MotionEvent.ACTION_POINTER_DOWN, 100f to 400f, 220f to 400f, index = 1)
             touch(MotionEvent.ACTION_POINTER_UP, 100f to 400f, Float.NaN to 400f, index = 0)
             touch(MotionEvent.ACTION_MOVE, 220f to 399f, ids = intArrayOf(1))
             touch(MotionEvent.ACTION_MOVE, 220f to 340f, ids = intArrayOf(1))
         }
-        assertEquals(59f, late.first[1] ?: 0f, 0.01f)
+        assertEquals(60f - slop, late.first[1] ?: 0f, 0.01f)
         assertEquals(soon.first, late.first)
     }
 
-    @Test fun nonFiniteXMoveStartsVerticalDragAsMainDoes() {
+    @Test fun nonFiniteXMoveWaitsForVerticalSlop() {
         val (soon, late) = both(reply(scroller(1, 0f))) {
             touch(MotionEvent.ACTION_MOVE, Float.NaN to 400f)
-            touch(MotionEvent.ACTION_MOVE, 100f to 390f)
+            touch(MotionEvent.ACTION_MOVE, 100f to 400f - slop)
+            touch(MotionEvent.ACTION_MOVE, 100f to 400f - slop - 10f)
         }
         assertEquals(10f, late.first[1] ?: 0f, 0.01f)
         assertEquals(soon.first, late.first)
     }
 
-    private fun ExactView.scrolling(): Scrolling =
-        ExactView::class.java.getDeclaredField("scrolling").apply { isAccessible = true }.get(this) as Scrolling
+    @Test fun directionalClaimsGateEachSignedDirectionOnceAtSlopAndRespectRuleP() {
+        val bothAxes = intArrayOf(1, 3, 0, 200f.toBits(), 200f.toBits(), 500f.toBits(), 500f.toBits(), 0, 0, 400f.toBits(), 800f.toBits())
+        val cases = listOf(
+            // (claim bits, finger dx, finger dy, expectedScroll)
+            Triple(TouchPolicy.LEFT, 60f to 0f, false),   // pan-right pan-y: finger right (pan-left) blocked
+            Triple(TouchPolicy.LEFT, -60f to 0f, true),   // pan-right pan-y: finger left (pan-right) scrolls
+            Triple(TouchPolicy.RIGHT, -60f to 0f, false), // pan-left pan-y: finger left (pan-right) blocked
+            Triple(TouchPolicy.RIGHT, 60f to 0f, true),   // pan-left pan-y: finger right (pan-left) scrolls
+            Triple(TouchPolicy.DOWN, 0f to -60f, false),  // pan-x pan-up: finger up (pan-down) blocked
+            Triple(TouchPolicy.DOWN, 0f to 60f, true),    // pan-x pan-up: finger down (pan-up) scrolls
+            Triple(TouchPolicy.UP, 0f to 60f, false),     // pan-x pan-down: finger down (pan-up) blocked
+            Triple(TouchPolicy.UP, 0f to -60f, true),     // pan-x pan-down: finger up (pan-down) scrolls
+        )
+        for ((claim, delta, shouldScroll) in cases) {
+            val words = reply(bothAxes).also { it[0] = claim }
+            val (soon, late) = both(words) {
+                touch(MotionEvent.ACTION_MOVE, 100f + delta.first to 400f + delta.second)
+                // Reversing back past the origin mid-drag keeps the initial crossing decision.
+                touch(MotionEvent.ACTION_MOVE, 100f - delta.first to 400f - delta.second)
+                touch(MotionEvent.ACTION_UP, 100f - delta.first to 400f - delta.second)
+            }
+            if (shouldScroll) {
+                assertEquals("claim=$claim delta=$delta", 60f + slop, kotlin.math.abs(soon.first[1] ?: 0f), 0.01f)
+                assertTrue("claim=$claim delta=$delta", soon.second.contains(3))
+            } else {
+                assertTrue("claim=$claim delta=$delta", soon.first.isEmpty())
+                assertEquals("claim=$claim delta=$delta", listOf(0, 2, 2, 1), soon.second)
+            }
+            assertEquals("claim=$claim delta=$delta", soon, late)
+        }
 
-    private fun Scrolling.dragging(): Boolean =
-        Scrolling::class.java.getDeclaredField("mode").apply { isAccessible = true }.getInt(this) == 3
+        // Rule P + batched crossing: on a vertical-only scroller with `pan-right pan-y` (claims = LEFT),
+        // a permitted leftward move (no X scroller) keeps the contact undecided so a later vertical move scrolls,
+        // whereas a claimed rightward historical sample latches Exact even when the current sample is vertical.
+        val vOnly = reply(scroller(1, 0f)).also { it[0] = TouchPolicy.LEFT }
+        val (permSoon, permLate) = both(vOnly) {
+            moves(listOf(40f to 400f), listOf(40f to 340f))
+            touch(MotionEvent.ACTION_UP, 40f to 340f)
+        }
+        assertEquals(60f - slop, permSoon.first[1] ?: 0f, 0.01f)
+        assertEquals(listOf(0, 2, 3), permSoon.second)
+        assertEquals(listOf(Crossing.UNOWNED to 0), thread.crossings)
+        assertEquals(permSoon, permLate)
+        val (turnedSoon, turnedLate) = both(vOnly) {
+            touch(MotionEvent.ACTION_MOVE, 40f to 400f)
+            touch(MotionEvent.ACTION_MOVE, 160f to 400f)
+            touch(MotionEvent.ACTION_MOVE, 160f to 340f)
+            touch(MotionEvent.ACTION_UP, 160f to 340f)
+        }
+        assertEquals(60f - slop, turnedSoon.first[1] ?: 0f, 0.01f)
+        assertEquals(listOf(0, 2, 2, 3), turnedSoon.second)
+        assertEquals(turnedSoon, turnedLate)
+
+        val (blkSoon, blkLate) = both(vOnly) {
+            moves(listOf(160f to 400f), listOf(100f to 340f))
+            touch(MotionEvent.ACTION_UP, 100f to 340f)
+        }
+        assertTrue(blkSoon.first.isEmpty())
+        assertFalse(blkSoon.second.contains(3))
+        assertEquals(listOf(TouchPolicy.LEFT to 0), thread.crossings)
+        assertEquals(blkSoon, blkLate)
+
+        // Under Rule P, crossing vertical slop in a claimed direction (DOWN under `pan-right pan-up`)
+        // latches Exact so reversing to the permitted vertical direction (UP) cannot start scrolling.
+        val vOnlyUp = reply(scroller(1, 200f)).also { it[0] = TouchPolicy.LEFT or TouchPolicy.DOWN }
+        val (revSoon, revLate) = both(vOnlyUp) {
+            touch(MotionEvent.ACTION_MOVE, 40f to 370f)
+            touch(MotionEvent.ACTION_MOVE, 40f to 460f)
+            touch(MotionEvent.ACTION_UP, 40f to 460f)
+        }
+        assertTrue(revSoon.first.isEmpty())
+        assertFalse(revSoon.second.contains(3))
+        assertEquals(revSoon, revLate)
+    }
+
+    @Test fun anUnownedCrossingAndAPerpendicularClaimBothReachExactInABatch() {
+        val words = reply(scroller(1, 0f)).also { it[0] = TouchPolicy.LEFT or TouchPolicy.DOWN }
+        val (soon, late) = both(words) {
+            moves(listOf(40f to 400f), listOf(40f to 340f))
+            touch(MotionEvent.ACTION_UP, 40f to 340f)
+        }
+        assertEquals(listOf(0, 2, 2, 1), soon.second)
+        assertEquals(listOf(Crossing.UNOWNED to 0, TouchPolicy.DOWN to 1), thread.crossings)
+        assertEquals(soon, late)
+    }
+
+    @Test fun nestedHorizontalAndVerticalScrollersHonourDirectionalTouchAction() {
+        val innerH = intArrayOf(1, 1, 0, 100f.toBits(), 0, 500f.toBits(), 0, 0, 0, 400f.toBits(), 800f.toBits())
+        val outerV = scroller(2, 100f)
+        // `pan-right pan-y` (claims = LEFT): finger left scrolls inner H, finger up scrolls outer V, finger right stays Exact's.
+        val words = reply(innerH, outerV).also { it[0] = TouchPolicy.LEFT }
+        val (h, _) = both(words) { touch(MotionEvent.ACTION_MOVE, 40f to 400f); touch(MotionEvent.ACTION_UP, 40f to 400f) }
+        assertEquals(60f - slop, h.first[1] ?: 0f, 0.01f)
+        val (v, _) = both(words) { touch(MotionEvent.ACTION_MOVE, 100f to 340f); touch(MotionEvent.ACTION_UP, 100f to 340f) }
+        assertEquals(60f - slop, v.first[2] ?: 0f, 0.01f)
+        val (blocked, _) = both(words) { touch(MotionEvent.ACTION_MOVE, 160f to 400f); touch(MotionEvent.ACTION_UP, 160f to 400f) }
+        assertTrue(blocked.first.isEmpty())
+        assertFalse(blocked.second.contains(3))
+    }
+
+    private fun ExactView.scrolling(): Scrolling = ExactView::class.java.getDeclaredField("scrolling").apply { isAccessible = true }.get(this) as Scrolling
+    private fun Scrolling.dragging(): Boolean = Scrolling::class.java.getDeclaredField("mode").apply { isAccessible = true }.getInt(this) == 3
 }

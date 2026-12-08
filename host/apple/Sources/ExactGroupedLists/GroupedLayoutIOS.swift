@@ -17,6 +17,10 @@ final class GroupedLayout: UICollectionViewCompositionalLayout {
     enum Key: Hashable { case row(UInt32), section(UInt32, String) }
     /// The key of the element at `attributes`; nil for one the list does not know.
     var key: (UICollectionViewLayoutAttributes) -> Key? = { _ in nil }
+    #if DEBUG
+    var testWholeInvalidations = 0
+    var testTargetedInvalidations = 0
+    #endif
     /// Each element's heights, by the width it was measured at (`widthKey`)
     private var heights: [Key: [Int: CGFloat]] = [:]
     /// The count of heights past which those of elements the list no longer holds go.
@@ -32,19 +36,79 @@ final class GroupedLayout: UICollectionViewCompositionalLayout {
         return super.shouldInvalidateLayout(forPreferredLayoutAttributes: preferred, withOriginalAttributes: original)
     }
 
+    private var invalidatingAll = false
+
+    private func noteWholeInvalidation() {
+        #if DEBUG
+        testWholeInvalidations &+= 1
+        #endif
+        (collectionView as? GroupedCollectionView)?.heightsDropped()
+    }
+
     override func invalidationContext(forBoundsChange newBounds: CGRect) -> UICollectionViewLayoutInvalidationContext {
-        if let view = collectionView as? GroupedCollectionView, newBounds.width != view.bounds.width { view.heightsDropped() }
+        if let view = collectionView as? GroupedCollectionView, newBounds.width != view.bounds.width {
+            view.heightsDropped()
+        }
         return super.invalidationContext(forBoundsChange: newBounds)
     }
 
     override func invalidateLayout() {
-        (collectionView as? GroupedCollectionView)?.heightsDropped()
+        invalidatingAll = true
+        defer { invalidatingAll = false }
+        noteWholeInvalidation()
         super.invalidateLayout()
     }
 
     override func invalidateLayout(with context: UICollectionViewLayoutInvalidationContext) {
-        if context.invalidateEverything { (collectionView as? GroupedCollectionView)?.heightsDropped() }
+        if context.invalidateEverything, !invalidatingAll {
+            noteWholeInvalidation()
+        }
         super.invalidateLayout(with: context)
+    }
+
+    /// Invalidates only the listed custom rows and custom section headers whose laid-out heights differ,
+    /// using UIKit's preferred-attributes invalidation context so unchanged elements keep their heights.
+    /// Pre-checks every target before applying any invalidation and returns false when an element has no
+    /// positive height or layout attributes yet, or declines preferred-attribute invalidation.
+    func invalidate(rows: [UInt32: CGFloat], headers: [UInt32: CGFloat], in source: GroupedSource) -> Bool {
+        var rowTargets: [(IndexPath, CGFloat)] = []
+        for (id, height) in rows {
+            guard let path = source.indexPath(for: id) else { continue }
+            guard height > 0, layoutAttributesForItem(at: path) != nil else { return false }
+            rowTargets.append((path, height))
+        }
+        var headerTargets: [(IndexPath, CGFloat)] = []
+        if !headers.isEmpty {
+            let sections = source.snapshot().sectionIdentifiers
+            for (sectionId, height) in headers {
+                guard let index = sections.firstIndex(of: sectionId) else { continue }
+                let path = IndexPath(item: 0, section: index)
+                guard height > 0,
+                      layoutAttributesForSupplementaryView(ofKind: UICollectionView.elementKindSectionHeader, at: path) != nil else {
+                    return false
+                }
+                headerTargets.append((path, height))
+            }
+        }
+        func apply(_ original: UICollectionViewLayoutAttributes, height: CGFloat) -> Bool {
+            guard abs(original.size.height - height) > 0.25 else { return true }
+            let preferred = original.copy() as! UICollectionViewLayoutAttributes
+            preferred.size.height = height
+            guard shouldInvalidateLayout(forPreferredLayoutAttributes: preferred, withOriginalAttributes: original) else { return false }
+            #if DEBUG
+            testTargetedInvalidations &+= 1
+            #endif
+            invalidateLayout(with: invalidationContext(forPreferredLayoutAttributes: preferred, withOriginalAttributes: original))
+            return true
+        }
+        for (path, height) in rowTargets {
+            guard let original = layoutAttributesForItem(at: path), apply(original, height: height) else { return false }
+        }
+        for (path, height) in headerTargets {
+            guard let original = layoutAttributesForSupplementaryView(ofKind: UICollectionView.elementKindSectionHeader, at: path),
+                  apply(original, height: height) else { return false }
+        }
+        return true
     }
 
     /// Gives back each kept height the laid-out elements no longer have at their width, as their cells give one
@@ -106,6 +170,65 @@ extension GroupedListView {
         default:
             return nil
         }
+    }
+
+    /// Drops pending row or header height invalidations that UIKit's current layout has already adopted.
+    func pruneSettledResizes() {
+        if !resizedRows.isEmpty {
+            resizedRows = resizedRows.filter { entry in
+                guard let path = source.indexPath(for: entry.key),
+                      let current = collection.layoutAttributesForItem(at: path)?.size.height else { return true }
+                return abs(current - entry.value) > 0.25
+            }
+        }
+        if !resizedHeaders.isEmpty {
+            let sections = source.snapshot().sectionIdentifiers
+            resizedHeaders = resizedHeaders.filter { entry in
+                guard let index = sections.firstIndex(of: entry.key),
+                      let current = collection.layoutAttributesForSupplementaryElement(
+                          ofKind: UICollectionView.elementKindSectionHeader,
+                          at: IndexPath(item: 0, section: index))?.size.height else { return true }
+                return abs(current - entry.value) > 0.25
+            }
+        }
+    }
+
+    /// Applies pending layout invalidations: whole invalidation for padding, separator moves, or
+    /// `forceWhole`, else targeted preferred-attribute invalidations for resized custom rows/headers.
+    func invalidateResized(forceWhole: Bool = false) {
+        if needsLayoutInvalidation || (forceWhole && resized) {
+            needsLayoutInvalidation = false
+            resizedRows.removeAll()
+            resizedHeaders.removeAll()
+            collection.collectionViewLayout.invalidateLayout()
+            return
+        }
+        guard !resizedRows.isEmpty || !resizedHeaders.isEmpty else { return }
+        let rows = resizedRows, headers = resizedHeaders
+        resizedRows.removeAll()
+        resizedHeaders.removeAll()
+        let applied = (collection.collectionViewLayout as? GroupedLayout)?.invalidate(rows: rows, headers: headers, in: source) ?? false
+        if !applied { collection.collectionViewLayout.invalidateLayout() }
+    }
+}
+
+/// The list's data, and its section index: each lettered section's title, read against the sections UIKit has, which it
+/// asks about before and after a snapshot is applied. No index unless every section from the first with a title on has
+/// one, and every section has a row.
+final class GroupedSource: UICollectionViewDiffableDataSource<UInt32, UInt32> {
+    var titles: [UInt32: String] = [:]
+    /// How many sections stand above the first titled one.
+    private func lead(_ shown: NSDiffableDataSourceSnapshot<UInt32, UInt32>) -> Int {
+        shown.sectionIdentifiers.firstIndex { titles[$0] != nil } ?? shown.numberOfSections
+    }
+    override func indexTitles(for collectionView: UICollectionView) -> [String]? {
+        let shown = snapshot(), lead = lead(shown)
+        let all = shown.sectionIdentifiers.dropFirst(lead).compactMap { titles[$0] }
+        let full = shown.sectionIdentifiers.allSatisfy { shown.numberOfItems(inSection: $0) > 0 }
+        return all.count > 1 && all.count == shown.numberOfSections - lead && full ? all : nil
+    }
+    override func collectionView(_ collectionView: UICollectionView, indexPathForIndexTitle title: String, at index: Int) -> IndexPath {
+        IndexPath(item: 0, section: lead(snapshot()) + index)
     }
 }
 #endif

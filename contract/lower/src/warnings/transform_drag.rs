@@ -223,6 +223,9 @@ fn binding(
 struct StaticStyle {
     props: StyleProps,
     unknown: StyleMask,
+    /// True when the last literal `translate` retained a relative axis that is
+    /// provably non-zero for every finite positive root font size.
+    nonzero_relative_translate: bool,
 }
 
 impl StaticStyle {
@@ -230,6 +233,7 @@ impl StaticStyle {
         let mut this = Self {
             props: StyleProps::default(),
             unknown: StyleMask::EMPTY,
+            nonzero_relative_translate: false,
         };
         let Some(rows) = rows else {
             this.unknown = StyleMask::ALL;
@@ -242,6 +246,9 @@ impl StaticStyle {
         }
         // A sheet the lowering adds (a grouped list's, a swipe's) sits under authored rows.
         this.unknown = unknown;
+        if unknown.has(StyleId::Translate) {
+            this.nonzero_relative_translate = false;
+        }
         let boxed = crate::box_transform::lower(tag, false, rows).ok().flatten();
         let attrs = boxed.as_deref().unwrap_or(rows);
         for attr in attrs {
@@ -258,7 +265,7 @@ impl StaticStyle {
                 }
                 Err(_) => {
                     for id in crate::tags::rows(attr) {
-                        this.unknown.set(id);
+                        this.mark_unknown(id);
                     }
                 }
             }
@@ -274,11 +281,18 @@ impl StaticStyle {
                     ..attr.clone()
                 };
                 for id in crate::tags::rows(&row) {
-                    this.unknown.set(id);
+                    this.mark_unknown(id);
                 }
             }
         }
         this
+    }
+
+    fn mark_unknown(&mut self, id: StyleId) {
+        self.unknown.set(id);
+        if id == StyleId::Translate {
+            self.nonzero_relative_translate = false;
+        }
     }
 
     fn set(&mut self, id: StyleId, expr: &Expr) {
@@ -293,7 +307,7 @@ impl StaticStyle {
             Expr::None(_) => Some(StyleValue::Text("unset".into())),
             _ => crate::values::numeric_literal(expr).map(StyleValue::Number),
         };
-        self.unknown.set(id);
+        self.mark_unknown(id);
         if let Some(value) = value {
             if matches!(&value, StyleValue::Text(s) if exact_kernel::style::theme::names(s.trim()))
                 || exact_kernel::style::metrics::of(id, &value).is_some()
@@ -303,10 +317,16 @@ impl StaticStyle {
             if value.unsets(id) {
                 self.props.clear(StyleMask::of(id));
                 self.unknown.clear(id);
-            } else if self.props.set_dynamic(id, &value).is_ok()
-                && self.props.relative.get_spec(id).is_none()
-            {
-                self.unknown.clear(id);
+            } else if self.props.set_dynamic(id, &value).is_ok() {
+                if self.props.relative.get_spec(id).is_none() {
+                    self.unknown.clear(id);
+                } else if id == StyleId::Translate {
+                    self.nonzero_relative_translate = matches!(
+                        self.props.relative.get_spec(id),
+                        Some(exact_kernel::style::relative::LengthSpec::Translate(axes))
+                            if axes.iter().any(|axis| axis.provably_nonzero())
+                    );
+                }
             }
         }
     }
@@ -354,8 +374,8 @@ impl StaticStyle {
         let percent = self.known(StyleId::TranslatePercent)
             && (s.translate_percent.x != 0.0 || s.translate_percent.y != 0.0);
         let moved = !target
-            && self.known(StyleId::Translate)
-            && (s.translate.x != 0.0 || s.translate.y != 0.0);
+            && ((self.known(StyleId::Translate) && (s.translate.x != 0.0 || s.translate.y != 0.0))
+                || self.nonzero_relative_translate);
         if percent || moved {
             out.push(if target {
                 "needs pixel translation; replace percentage `translate` values with px".into()

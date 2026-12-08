@@ -705,8 +705,7 @@ export function createInputHandlers({ root, views, retiredViews, ready, inertAnc
     // state and the rows that state shows, by their
     // wire names: a press's paint rows (`:active` lowered to them), else the state look's rows in the looks sheet
     // (its `[data-exact-held~=…]` rule). The rows' places are the server's to join, from the source map.
-    const timingProperty = "--exact-press-timing-in", timingRow = "press_transition";
-    const WIRE = { "--exact-press-translate": "press_translate", "--exact-press": "press_scale", "--exact-press-background-color": "press_background_color", "--exact-press-color": "press_color", "--exact-press-opacity": "press_opacity", "--exact-press-opacity-to": "press_opacity_to", [timingProperty]: timingRow };
+    const WIRE = { "--exact-press-translate": "press_translate", "--exact-press": "press_scale", "--exact-press-background-color": "press_background_color", "--exact-press-color": "press_color", "--exact-press-opacity": "press_opacity", "--exact-press-opacity-to": "press_opacity_to", "--exact-press-timing-in": "press_transition" };
     // `ask`: the runner's agent (the wasm page): the rows as `layout` says the press's own (its D7 rows, `:active`
     // lowered to them) or its look's, each with the token it read (LLP 1121 D8, stage 9 E). Without one (the JS
     // target) they are the CSS the page holds, a varying token named where modes.js knows it. Either names the node
@@ -718,14 +717,9 @@ export function createInputHandlers({ root, views, retiredViews, ready, inertAnc
       const view = /^\d+$/.test(el.dataset?.view ?? "") ? Number(el.dataset.view) : globalThis.$exactViewId?.(el) ?? null;
       const node = ask && view != null ? ask({ op: "node", id: view, plan: true }) : null;
       if (node && !node.error) {
-        const own = held.state === "active" ? Object.fromEntries(Object.entries(node.style ?? {}).filter(([name]) => name !== timingRow && Object.values(WIRE).includes(name)))
+        const own = held.state === "active" ? Object.fromEntries(Object.entries(node.style ?? {}).filter(([name]) => Object.values(WIRE).includes(name)))
           : node.looks?.[held.state === "hover" ? "hover" : "focus_visible"] ?? {};
         const rows = Object.entries(own).map(([name, row]) => ({ name, value: row.value, ...(row.token ? { token: row.token } : {}) }));
-        // The runner summarizes transition rows. Read the map the web press actually plays.
-        if (held.state === "active") {
-          const value = el.style.getPropertyValue(timingProperty).trim();
-          if (value) rows.push({ name: timingRow, value });
-        }
         return { held: { state: held.state, node: view, site: node.site ?? null, instance: node.instance ?? [], rows } };
       }
       const rows = [];
@@ -1137,24 +1131,32 @@ export function createInputHandlers({ root, views, retiredViews, ready, inertAnc
   // `aria-modal` (none on a popover route the browser presents, which is nonmodal), named by its header's heading, and the focus moves into it and returns on close as it does for any
   // route (`arrive`). The host's marks (`data-exact-dialog`: "named" when the name is its own too) are not the app's:
   // a role or a label the author wrote is left as written, and the agent's tree leaves the marks out (agent.js).
+  const ownLabel = new WeakMap();
   const dialog = route => {
-    const mark = route.getAttribute("data-exact-dialog"), modal = /^(modal|fullscreen|popover)$/.test(route.getAttribute("navigationPresentation") ?? "") && (mark != null || !route.hasAttribute("role"));
-    if (!modal) { if (mark != null) for (const name of ["data-exact-dialog", "role", "aria-modal", ...(mark ? ["aria-labelledby"] : [])]) route.removeAttribute(name); return; }
-    const title = titleOf(route), names = !!title && !route.hasAttribute("aria-label") && (!!mark || !route.hasAttribute("aria-labelledby"));
-    if (names) { title.id ||= `exact-title-${route.getAttribute("navigationKey")}`; if (route.getAttribute("aria-labelledby") !== title.id) route.setAttribute("aria-labelledby", title.id); }
-    else if (mark) route.removeAttribute("aria-labelledby");
+    const inspector = route.getAttribute("data-exact-split") === "inspector";
+    const mark = route.getAttribute("data-exact-dialog"), modal = !inspector && /^(modal|fullscreen|popover)$/.test(route.getAttribute("navigationPresentation") ?? "") && (mark != null || !route.hasAttribute("role"));
+    const authored = route.exactAuthoredLabelledBy != null;
+    const own = ownLabel.get(route), hasOwn = !authored && !!mark && own !== undefined && route.getAttribute("aria-labelledby") === own;
+    if (!modal) { if (mark != null) { for (const name of ["data-exact-dialog", "role", "aria-modal", ...(hasOwn ? ["aria-labelledby"] : [])]) route.removeAttribute(name); ownLabel.delete(route); } return; }
+    const title = titleOf(route), names = !!title && !route.hasAttribute("aria-label") && !authored && (hasOwn || !route.hasAttribute("aria-labelledby"));
+    if (names) { title.id ||= `exact-title-${route.getAttribute("navigationKey")}`; if (route.getAttribute("aria-labelledby") !== title.id) route.setAttribute("aria-labelledby", title.id); ownLabel.set(route, title.id); }
+    else { if (hasOwn) route.removeAttribute("aria-labelledby"); ownLabel.delete(route); }
     if (mark !== (names ? "named" : "")) { route.setAttribute("data-exact-dialog", names ? "named" : ""); route.setAttribute("role", "dialog"); }
     // A popover route the browser presents is nonmodal (LLP 1123 D7, route-popovers.js): the page under it stays live
     const nonmodal = route.hasAttribute("data-exact-route-popover");
     if (route.hasAttribute("aria-modal") === nonmodal) nonmodal ? route.removeAttribute("aria-modal") : route.setAttribute("aria-modal", "true");
   };
+  const syncDialogs = () => {
+    for (const route of root.querySelectorAll(":is([navigationPresentation], [data-exact-dialog]):not([data-exiting])")) {
+      if (route.parentElement.closest("[navigationBack]")) dialog(route);
+    }
+  };
+  if (NAV_ROOTS) navigation.afterProject?.(projected => { if (projected === root && root.isConnected) syncDialogs(); });
   const arrive = () => {
     if (!NAV_ROOTS) return;
     const navs = root.querySelectorAll("[navigationBack]");
     if (navs.length === 0) return;
-    for (const route of root.querySelectorAll(":is([navigationPresentation], [data-exact-dialog]):not([data-exiting])")) {
-      if (route.parentElement.closest("[navigationBack]")) dialog(route);
-    }
+    syncDialogs();
     const active = document.activeElement, by = recentPress();
     let arrival;
     for (const nav of navs) {
@@ -1293,8 +1295,8 @@ export function createInputHandlers({ root, views, retiredViews, ready, inertAnc
       },
       // Studio diary R22, R3, R19, R17: a `contextmenu` with its point (10),
       // `dblclick` (11), a `wheel` (37, its record; a prevented one does not
-      // scroll), what a drag drops (38: its files, each minted a `doc:` handle,
-      // documents-glue.js, its text and its link, drag-in.js), a drag's enter (55, documents-glue.js
+      // scroll), what a drag drops (38: its files as `[path, name, type, size]` tuples,
+      // each `path` a minted `doc:` handle, documents-glue.js, its text and its link, drag-in.js), a drag's enter (55, documents-glue.js
       // `hearDrags`) and the window's `beforeunload` (36), as the JS target's
       // rt.js and files.js hear them. `fire(kind, line)` dispatches.
       mouse(el, kind, e, fire) {

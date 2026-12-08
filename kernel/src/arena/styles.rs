@@ -6,7 +6,7 @@ use crate::StyleId;
 
 /// Paint, transform, inset and size rows with plain values: they change no
 /// inheritance, reader or wide colour, so writing one changes none of the
-/// sets `set_shared_style` keeps but `scaled`. The caller lays out again.
+/// indexes other than the transform indexes. The caller lays out again.
 fn in_place_rows() -> crate::StyleMask {
     [
         StyleId::Left,
@@ -30,7 +30,7 @@ fn in_place_rows() -> crate::StyleMask {
 }
 
 /// Whether a node's style scales or applies a box `transform` list, so
-/// scroller overflow walks below it (`Kernel::has_transformed_descendant`, and
+/// scroller overflow walks below it (`Kernel::has_scroll_transform_descendant`, and
 /// `Kernel::has_scaled_descendant` for `scale` alone).
 fn tracks_transform(node_type: NodeType, style: &StyleProps) -> bool {
     style.scale.x != 1.
@@ -55,6 +55,18 @@ fn plain_dimensions(held: &StyleProps, patch: &StyleProps) -> bool {
     .all(|(id, a, b)| {
         !patch.mask.has(id) || matches!((a, b), (Points(_) | Percent(_), Points(_) | Percent(_)))
     })
+}
+
+fn track_translation_and_rotation(slots: &mut SlotSet, slot: u32, style: &StyleProps) {
+    if style.translate != crate::style::Vec2::default()
+        || style.translate_percent != crate::style::Vec2::default()
+        || style.rotate != 0.
+        || style.translate_z != 0.
+    {
+        slots.insert(slot);
+    } else {
+        slots.remove(slot);
+    }
 }
 
 impl NodeArena {
@@ -115,6 +127,7 @@ impl NodeArena {
         ));
         debug_assert!(self.relative.translates.contains(slot));
         self.shared.unshared.remove(slot);
+        track_translation_and_rotation(&mut self.translated_or_rotated, slot, &style);
         self.styles[slot as usize] = self.shared.intern(style);
     }
 
@@ -145,6 +158,12 @@ impl NodeArena {
             } else {
                 self.scaled.remove(slot);
             }
+            if style.translate_z != 0. {
+                self.translated_z.insert(slot);
+            } else {
+                self.translated_z.remove(slot);
+            }
+            track_translation_and_rotation(&mut self.translated_or_rotated, slot, style);
             self.shared.unshared.insert(slot);
             return;
         }
@@ -162,15 +181,41 @@ impl NodeArena {
         self.set_shared_style(slot, style);
     }
 
+    /// Whether a slot of `set` lies below `key`.
+    pub(crate) fn holds_below(&self, set: &SlotSet, key: NodeKey) -> bool {
+        !set.is_empty()
+            && set.iter().any(|slot| {
+                let mut parent = self.parent(slot);
+                while let Some(at) = parent {
+                    if self.key(at) == key {
+                        return true;
+                    }
+                    parent = self.parent(at);
+                }
+                false
+            })
+    }
+
     fn set_shared_style(&mut self, slot: u32, style: Rc<StyleProps>) {
         if Rc::ptr_eq(&self.styles[slot as usize], &style) && !self.ignoring.contains(slot) {
             return;
         }
         self.relative.update(slot, &style.relative);
+        track_translation_and_rotation(&mut self.translated_or_rotated, slot, &style);
         if tracks_transform(self.node_types[slot as usize], &style) {
             self.scaled.insert(slot);
         } else {
             self.scaled.remove(slot);
+        }
+        if style.translate_z != 0. {
+            self.translated_z.insert(slot);
+        } else {
+            self.translated_z.remove(slot);
+        }
+        if style.transform.0.is_empty() || self.node_type(slot).is_svg_element() {
+            self.transform_lists.remove(slot);
+        } else {
+            self.transform_lists.insert(slot);
         }
         if crate::fragment::is_multicol(&style) {
             self.frag.containers.insert(slot);
@@ -316,6 +361,17 @@ mod tests {
         assert!(arena.shared.unshared.contains(a));
         assert!(!arena.scaled.contains(a));
 
+        // `translated_z` follows both interned and in-place `TranslateZ` patches.
+        let lifted = |z| patch(|p| p.translate_z = z, &[StyleId::TranslateZ]);
+        arena.patch_style(a, &lifted(100.));
+        assert!(!arena.shared.unshared.contains(a));
+        assert!(arena.translated_z.contains(a));
+        arena.patch_style(a, &lifted(0.));
+        assert!(arena.shared.unshared.contains(a));
+        assert!(!arena.translated_z.contains(a));
+        arena.patch_style(a, &lifted(50.));
+        assert!(arena.translated_z.contains(a));
+
         // An authored clear unsets the row, so it interns and the sets follow.
         let mut clear = StyleProps::default();
         clear.written.set(StyleId::Translate);
@@ -346,6 +402,7 @@ mod tests {
         assert!(!arena.shared.unshared.contains(c) && !arena.shared.unshared.contains(d));
         arena.reset();
         assert!(!arena.shared.unshared.contains(a));
+        assert!(arena.translated_z.is_empty());
     }
 
     #[test]

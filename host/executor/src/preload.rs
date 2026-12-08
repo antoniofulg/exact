@@ -900,7 +900,10 @@ fn settle(
     r: &RequestOut,
     grants: Option<&str>,
 ) -> Option<(Outcome, CompletionTiming)> {
-    if !eligible(&r.request, r.class, r.forced, false) || r.request.timeout_refusal().is_some() {
+    if !eligible(&r.request, r.class, r.forced, false)
+        || r.request.timeout_refusal().is_some()
+        || r.request.keepalive_refusal().is_some()
+    {
         return None;
     }
     expire(cache);
@@ -1386,6 +1389,7 @@ pub fn valid_request(request: &Request) -> bool {
             && !request.body.is_empty())
         || request.preload_refusal().is_some()
         || request.timeout_refusal().is_some()
+        || request.keepalive_refusal().is_some()
     {
         return false;
     }
@@ -1430,7 +1434,7 @@ pub fn launch_fetch(
             .unwrap_or(DEFAULT_DEADLINE.as_millis() as u32),
         &abort,
     )?;
-    let fetch = reach::gate_fetch(host.endow(grants).fetch, request.reach);
+    let fetch = reach::gate_fetch(host.endow(grants).fetch, &request, None);
     let mut req = fetch_request(request, false);
     req.max_body = Some(cache::MAX_ENTRY);
     req.collected = true;

@@ -270,7 +270,7 @@ impl<D: DataSource> Presenter<D> {
                     &name,
                     Some(invoker.id),
                     Some(point),
-                    false,
+                    top::SurfaceOpen::Popover,
                     now,
                 );
             }

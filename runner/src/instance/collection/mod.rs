@@ -44,6 +44,9 @@ use sizing::Sizing;
 pub(super) use state::{create_state, update_state};
 pub(super) use traversal::{collections_json, invalidate_typography};
 
+pub(crate) type IntoViewTargetLink =
+    fn(&mut Tree, &Update<'_>, &IntoView) -> Result<Result<ViewId, String>, InstanceError>;
+
 pub(super) struct DataUpdate<'a> {
     pub frames: &'a [Frame],
     pub follow: bool,
@@ -196,6 +199,8 @@ pub(crate) struct Collection {
     next_epoch: u64,
     zero_heights: std::collections::BTreeSet<String>,
     geometry: Option<CollectionFeedback>,
+    /// The list's border-box height when the host measured `geometry`'s port ([`Update::port_box`]).
+    port_box: Option<f32>,
     correction: Option<AnchorCorrection>,
     follow_end: bool,
     /// Whether the list's current `scroll-behavior` asks the host to animate
@@ -259,6 +264,7 @@ pub(crate) struct Collection {
     into_view_status: Option<(Rc<str>, IntoViewStatus)>,
     /// What the platform covers of the port at its start and end, where a row is not aligned.
     covered: [f64; 2],
+    last_covered: [f64; 2],
     /// Where the window starts before the host reports: 0, a restored
     /// position, or the end.
     start_offset: f64,
@@ -320,14 +326,19 @@ impl Drop for Collection {
 }
 
 impl Collection {
-    /// A host report becomes the geometry; a change of its pins moves the
-    /// pin count ([`nest::PinEpoch`]).
-    fn set_geometry(&mut self, g: CollectionFeedback) {
+    /// A host report, less its measurements, becomes the geometry; a change
+    /// of its pins moves the pin count ([`nest::PinEpoch`]).
+    fn set_geometry(&mut self, feedback: &CollectionFeedback, port_box: Option<f32>) {
+        let g = CollectionFeedback {
+            measurements: Vec::new(),
+            ..feedback.clone()
+        };
         let pins = |g: Option<&CollectionFeedback>| g.map(|g| (g.focus_view, g.interaction_view));
         if pins(self.geometry.as_ref()) != pins(Some(&g)) {
             nest::PinEpoch::bump();
         }
         self.geometry = Some(g);
+        self.port_box = port_box;
     }
 
     /// @ref LLP 1010 §6.12 — whether the list has shown its settled first
@@ -1173,7 +1184,7 @@ impl Collection {
                     plan.str(s.name),
                 ));
             }
-            slots.borrow_mut().slots.insert(i, value);
+            super::region::write_initializer(u, i, value, &slots, &inner);
         }
         let around = std::mem::replace(&mut u.theme, self.around.clone());
         let roots = realize(u, None, plan.region(self.region).arms.iter().next(), &inner);
@@ -1323,10 +1334,7 @@ impl Collection {
             },
         );
         self.set_padding(padding);
-        self.set_geometry(CollectionFeedback {
-            measurements: Vec::new(),
-            ..feedback.clone()
-        });
+        self.set_geometry(&feedback, u.port_box);
         self.correction = None;
         if changed_width {
             self.index.clear_recalled();

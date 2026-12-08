@@ -505,7 +505,7 @@ final class PressFeedbackIOSTests: XCTestCase {
         // model, is the model pressed to 0.75.
         let k: CGFloat = 0.75 / 0.5, o = v.transformOriginPoint, d = CGPoint(x: o.x - v.bounds.midX, y: o.y - v.bounds.midY)
         let mid = CATransform3DConcat(CATransform3DMakeAffineTransform(CGAffineTransform(translationX: d.x, y: d.y).scaledBy(x: k, y: k).translatedBy(x: -d.x, y: -d.y)), pressed)
-        let model = CATransform3DConcat(try XCTUnwrap(v.spaceTransform(origin: d, scale: CGPoint(x: 0.75, y: 0.75))), CATransform3DIdentity)
+        let model = CATransform3DConcat(try XCTUnwrap(v.spaceTransform(origin: d, scale: CGPoint(x: 0.75, y: 0.75), list: .identity)), CATransform3DIdentity)
         for (a, b) in zip(entries(mid), entries(model)) { XCTAssertEqual(a, b, accuracy: 1e-9, "inside the rotation part way too") }
     }
 

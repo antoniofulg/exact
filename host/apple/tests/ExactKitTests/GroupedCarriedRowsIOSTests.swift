@@ -145,5 +145,59 @@ final class GroupedCarriedRowsIOSTests: GroupedListFixture {
         host(p).prepare(wireBatch([["op": "style", "id": 1, "style": ["opacity": 0.5]]]).ops)
         XCTAssertFalse(row.superview === shown.contentView, "a style op on an ancestor still restores carried rows")
     }
+
+    /// `scrollTerms` and its per-node owner/reach/terms kin keep carried rows in their cells,
+    /// skip quiet remounts and navigation/segments/menus passes, while `scrollportBars` stays
+    /// non-geometry and ancestor style ops still restore carried rows.
+    func testScrollTermsAndReachOpsLeaveCarriedRowsInCellsAndSkipUnchangedPasses() throws {
+        let p = presenter { self.model(custom: true) }
+        let row = try XCTUnwrap(p.views[21]), section = try XCTUnwrap(p.views[3])
+        let shown = try cell(p, 21)
+        let h = host(p)
+        let beforeRestore = h.testRestoreCalls
+        let beforeSendHome = h.testSendHomeCalls
+        let beforeMounts = h.testMountCalls
+        let beforeMenus = p.menus.kept.syncCount
+
+        let terms: [String: Any] = [
+            "reach": [0.0, 0.0, 0.0, 0.0],
+            "reserved": [NSNull(), NSNull(), NSNull(), NSNull()],
+            "keyboard": [0.0, 0.0, 0.0, 0.0],
+            "bandReaches": [false, false, false, false],
+            "container": [false, false, false, false],
+        ]
+        let scrollTermsBatch = wireBatch([["op": "scrollTerms", "id": 1, "scrollTerms": terms]])
+        let classified = p.classifyListRows(scrollTermsBatch)
+        XCTAssertTrue(classified.rowsOnly, "scrollTerms alone is not a navigation/segments input")
+        XCTAssertTrue(classified.skipsMenus, "scrollTerms alone is not a menus input")
+
+        p.apply(scrollTermsBatch)
+        XCTAssertTrue(row.superview === shown.contentView, "scrollTerms keeps carried rows in their cells")
+        XCTAssertTrue(section.isHidden, "scrollTerms keeps authored sections hidden")
+        XCTAssertEqual(h.testRestoreCalls, beforeRestore, "scrollTerms must not restore carried rows")
+        XCTAssertEqual(h.testSendHomeCalls, beforeSendHome, "scrollTerms must not send carried rows home")
+        XCTAssertEqual(h.testMountCalls, beforeMounts, "unchanged grouped list skips quiet remount")
+        XCTAssertEqual(p.menus.kept.syncCount, beforeMenus, "menus pass skips when its inputs did not change")
+
+        let kinBatch = wireBatch([
+            ["op": "reach", "id": 1, "reach": [0.0, 0.0, 0.0, 0.0]],
+            ["op": "holderReach", "id": 1, "reach": [0.0, 0.0, 0.0, 0.0]],
+            ["op": "rootOffset", "id": 1, "offset": [0.0, 0.0, 0.0, 0.0]],
+            ["op": "ownerCleared", "id": 1, "cleared": [0.0, 0.0, 0.0, 0.0]],
+            ["op": "edgeScrollers", "id": 1, "edges": [NSNull(), NSNull()]],
+            ["op": "ownerWrites", "id": 1, "additional": [0.0, 0.0, 0.0, 0.0], "padding": [0.0, 0.0, 0.0, 0.0]],
+            ["op": "nativeTerms", "id": 21, "scrollTerms": terms],
+        ])
+        h.prepare(kinBatch.ops)
+        XCTAssertTrue(row.superview === shown.contentView, "reach/owner/terms kin ops keep carried rows in their cells")
+        XCTAssertEqual(h.testRestoreCalls, beforeRestore)
+        XCTAssertEqual(h.testSendHomeCalls, beforeSendHome)
+
+        let scrollportOp = wireBatch([["op": "scrollportBars", "id": 0, "bars": []]]).ops[0]
+        XCTAssertFalse(scrollportOp.isGeometry, "scrollportBars reparents children and is not geometry-only")
+
+        h.prepare(wireBatch([["op": "style", "id": 1, "style": ["opacity": 0.5]]]).ops)
+        XCTAssertGreaterThan(h.testRestoreCalls, beforeRestore, "a style op on an ancestor still restores carried rows")
+    }
 }
 #endif

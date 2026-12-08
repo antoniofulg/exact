@@ -1,9 +1,8 @@
 //! Shared resolution logic for sizing keywords (`min-content`, `max-content`, `fit-content`,
 //! `fit-content(...)`, and `stretch`) on the `width`/`height` style properties
-use crate::geometry::{AbsoluteAxis, Line, Rect, Size};
+use crate::geometry::{AbsoluteAxis, Line, Size};
 use crate::style::{AvailableSpace, CalcHandle, CoreStyle};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId, SizingMode};
-use crate::util::sys::f32_max;
 use crate::{CompactLength, Dimension};
 
 /// How a sizing keyword resolves to a used size
@@ -118,10 +117,13 @@ pub(crate) fn resolve_sizing_keyword(
 /// and `stretch`) on the size styles of an absolutely positioned item, filling in the
 /// corresponding `known_dimensions` axes.
 ///
-/// - `area_size` is the size of the item's containing block (which insets and percentages
-///   resolve against).
-/// - The stretch size in each axis is the containing block minus the item's insets and margins
-///   in that axis.
+/// - `area_size` is the size of the item's containing block (which percentages resolve
+///   against).
+/// - `stretch_size` is, in each axis, the inset-modified containing block less the item's
+///   margins (EXACT PATCH 100: the block floored at zero before the margins come off it).
+/// - `stretched_height` is the height both insets stretch an automatic one to: EXACT PATCH
+///   100, a keyword width is measured at it, which a ratio transfers, and the height stays
+///   unknown, for the ratio to give it from the width.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn resolve_absolute_sizing_keywords(
     tree: &mut impl LayoutPartialTree,
@@ -129,29 +131,11 @@ pub(crate) fn resolve_absolute_sizing_keywords(
     known_dimensions: &mut Size<Option<f32>>,
     size_style: Size<Dimension>,
     area_size: Size<f32>,
-    inset: Rect<Option<f32>>,
-    margin: Rect<Option<f32>>,
+    stretch_size: Size<f32>,
+    stretched_height: Option<f32>,
     sizing_mode: SizingMode,
 ) {
-    let stretch_size = Size {
-        width: f32_max(
-            area_size.width
-                - inset.left.unwrap_or(0.0)
-                - inset.right.unwrap_or(0.0)
-                - margin.left.unwrap_or(0.0)
-                - margin.right.unwrap_or(0.0),
-            0.0,
-        ),
-        height: f32_max(
-            area_size.height
-                - inset.top.unwrap_or(0.0)
-                - inset.bottom.unwrap_or(0.0)
-                - margin.top.unwrap_or(0.0)
-                - margin.bottom.unwrap_or(0.0),
-            0.0,
-        ),
-    };
-
+    debug_assert!(stretch_size.width >= 0.0 && stretch_size.height >= 0.0);
     let keyword_width = if known_dimensions.width.is_none() {
         resolve_sizing_keyword(size_style.width, Some(stretch_size.width), Some(area_size.width), |val, basis| {
             tree.calc(val, basis)
@@ -186,11 +170,15 @@ pub(crate) fn resolve_absolute_sizing_keywords(
         }
         (keyword_width, keyword_height) => {
             if let Some(resolution) = keyword_width {
+                let measured_at = Size {
+                    width: known_dimensions.width,
+                    height: known_dimensions.height.or(stretched_height),
+                };
                 known_dimensions.width = Some(measure_keyword_width(
                     tree,
                     node,
                     resolution,
-                    *known_dimensions,
+                    measured_at,
                     area_size.map(Some),
                     AvailableSpace::Definite(stretch_size.height),
                     sizing_mode,
@@ -223,7 +211,7 @@ pub(crate) fn resolve_absolute_sizing_keywords(
 
 /// Whether `bound` is a keyword [`keyword_bounds`] resolves.
 #[inline]
-fn is_content_keyword(bound: Dimension) -> bool {
+pub(crate) fn is_content_keyword(bound: Dimension) -> bool {
     bound.is_sizing_keyword() && !bound.is_stretch()
 }
 

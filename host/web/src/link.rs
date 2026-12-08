@@ -360,7 +360,7 @@ pub fn linked() -> Linked {
 pub(crate) fn link_for_tests() {
     link(Linked {
         motion: Some(crate::motion::springs),
-        collections: Some(&exact_runner::LISTS),
+        collections: Some(&exact_runner::BROWSER_LISTS),
         drag: true,
         surface_answer: exact_runner::RunnerLinks::ALL.surface_answer,
         canvas: exact_runner::RunnerLinks::ALL.canvas,
@@ -379,6 +379,9 @@ pub(crate) fn runner_links() -> exact_runner::RunnerLinks {
         lists: linked().collections,
         canvas: linked().canvas,
         format: linked().format,
+        // Not linked yet: a plan that calls `foldAccents` is refused at boot.
+        #[cfg(not(target_arch = "wasm32"))]
+        fold_accents: None,
         geometry: linked().geometry,
         // The browser's grants are I/O it does itself (LLP 1047.001).
         grants: exact_runner::RunnerLinks::ALL.grants,
@@ -388,18 +391,8 @@ pub(crate) fn runner_links() -> exact_runner::RunnerLinks {
     }
 }
 
-/// Refuse commands the wasm web host does not run (LLP 1010 §6.5).
-pub(crate) fn admit_commands(plan: &exact_plan::Plan) -> Result<(), &'static str> {
-    if exact_runner::uses::runs_document_scroll_by(plan) {
-        return Err("`scrollBy(x, y)` is unavailable on the wasm web host");
-    }
-    Ok(())
-}
-
-/// Admit a plan only if this artifact links everything it uses (D6) and this
-/// host runs every command it calls (LLP 1010 §6.5).
+/// Admit a plan only if this artifact links everything it uses (D6).
 pub(crate) fn admit(plan: &exact_plan::Plan) -> Result<(), HostError> {
-    admit_commands(plan).map_err(HostError::Unsupported)?;
     let missing = exact_runner::uses(plan).beyond(linked().uses());
     if missing.is_empty() {
         Ok(())
@@ -599,26 +592,66 @@ mod tests {
         let time = contract::compile("component A\n  view\n    text formatTime(0, 0, \"short\")\n")
             .unwrap();
         assert!(Host::boot(&time.encode(), (), Default::default(), "/").is_ok());
+        // LLP 1017.003 §Refused (expo/exact#2786): `foldAccents` has its own
+        // capability, refused by name at wasm boot while unlinked (LLP 1047 D6).
+        let fold = contract::compile("component A\n  view\n    text foldAccents(\"é\")\n")
+            .unwrap()
+            .encode();
+        let refused = Host::boot(&fold, (), Default::default(), "/").map(|_| ());
+        assert!(
+            matches!(&refused, Err(HostError::Unlinked(names)) if names == "fold_accents"),
+            "{refused:?}"
+        );
     }
 
     #[test]
-    fn document_scroll_by_is_refused_at_wasm_boot_while_element_form_boots() {
+    fn document_and_element_scroll_by_boot_under_core_links_and_emit_command_ops() {
         crate::link(crate::Linked::CORE);
-        let doc = contract::compile(
-            "component A\n  action down\n    scrollBy(0, 200)\n  view\n    button \"Down\" press=down\n",
+        let plan = contract::compile(
+            r#"component A
+  state divisor = 0
+  action doc
+    scrollBy(0, 200)
+  action nonFinite
+    scrollBy(1 / divisor, 0 / divisor)
+  action elem
+    scrollBy("port", 0, 80)
+  view
+    column
+      button "Doc" press=doc testId="doc"
+      button "NonFinite" press=nonFinite testId="nf"
+      button "Elem" press=elem testId="elem"
+      scroll id="port" height=100
+        text "inner"
+"#,
         )
         .unwrap()
         .encode();
-        let refused = Host::boot(&doc, (), Default::default(), "/").map(|_| ());
-        assert!(
-            matches!(&refused, Err(HostError::Unsupported(why)) if why.contains("scrollBy(x, y)") && why.contains("wasm web host")),
-            "{refused:?}"
-        );
-        let elem = contract::compile(
-            "component A\n  action down\n    scrollBy(\"port\", 0, 200)\n  view\n    scroll id=\"port\" height=100\n      button \"Down\" press=down\n",
-        )
-        .unwrap()
-        .encode();
-        assert!(Host::boot(&elem, (), Default::default(), "/").is_ok());
+        let (mut host, _) = Host::boot(&plan, (), Default::default(), "/").unwrap();
+        let view = |host: &Host<()>, test_id: &str| {
+            let k = host.runner().kernel();
+            k.node_by_key(k.find_by_test_id(test_id)[0]).unwrap().id
+        };
+        for (test_id, expected_args) in [
+            ("doc", serde_json::json!([0, 200])),
+            ("nf", serde_json::json!([null, null])),
+            ("elem", serde_json::json!(["port", 0, 80])),
+        ] {
+            let id = view(&host, test_id);
+            let batch: serde_json::Value =
+                serde_json::from_str(&host.dispatch(id, exact_runner::Event::Press)).unwrap();
+            assert_eq!(
+                batch["error"],
+                serde_json::Value::Null,
+                "{test_id}: {batch}"
+            );
+            let cmd = batch["ops"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|op| op["op"] == "command" && op["name"] == "scrollBy")
+                .unwrap_or_else(|| panic!("{test_id}: missing scrollBy command in {batch}"));
+            assert_eq!(cmd["args"], expected_args, "{test_id}: {batch}");
+        }
     }
 }

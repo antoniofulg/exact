@@ -189,7 +189,13 @@ fn device_ink_uses_a_reported_swatch_and_a_palette_edit_keeps_the_held_tab() {
         Item::Text(_, _, [0xf9, 0xf9, 0, 255], _, _)
     ));
     let target = p.bars.bottom.as_ref().unwrap().layout.targets[1].rect;
-    p.bar_event(super::super::BOTTOM, 0, target.0 + 5., target.1 + 5., 0.);
+    p.bar_tool(
+        super::super::BOTTOM,
+        0,
+        (target.0 + 5., target.1 + 5.),
+        1,
+        0.,
+    );
     let held = p.bars.pressed.expect("a held destination");
     p.bars.focused = Some(held);
     let revision = p.bars.revision;

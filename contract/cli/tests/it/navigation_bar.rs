@@ -137,6 +137,18 @@ fn detail_search_placement_reaches_the_host_only_on_paired_header_search() {
         ),
         (
             "header",
+            format!("input type=\"search\" aria-controls=\"\" {attr}"),
+            "lower-attr-tag",
+        ),
+        (
+            "header",
+            format!(
+                "input type=\"search\" aria-controls=(e.name == \"viewer\" ? \"\" : \"\") {attr}"
+            ),
+            "lower-attr-tag",
+        ),
+        (
+            "header",
             format!("{field} searchResultsPlacement=\"sidebar\""),
             "lower-attr-value",
         ),

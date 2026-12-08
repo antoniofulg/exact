@@ -17,8 +17,9 @@
 //! - `:hover` and `:focus-visible` are recorded for the hosts to apply on
 //!   their own tracking: their rows by longhand ([`Folded::looks`]).
 //! - Hover and focus looks are literal; active targets may compute.
-//! - Paint rows only. List rows and native buttons admit active properties;
-//!   other native controls keep their platform states.
+//! - Paint rows only. List rows and native buttons admit `:active`; `select`
+//!   admits `:hover` and `:focus-visible`; `appearance="none"` controls admit
+//!   all states; other native controls keep their platform states.
 
 use super::*;
 use contract_syntax::state::{state_attr, state_of};
@@ -71,8 +72,76 @@ const ACTIVE_ROWS: [(&str, &[exact_kernel::StyleId]); 6] = [
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StateTarget {
     NativeControl,
+    NativeSelect,
     NativeButton,
     ListRow,
+    TextRun,
+}
+
+/// Whether `attrs` (a class's then the node's, `@media` rows among them)
+/// make `appearance` a literal `"none"` at every viewport width (LLP 1069.001
+/// D6): at each width the last matching `@media` row's, else the last plain
+/// one's, as the cascade has it. A component's typed prop passes a literal.
+pub(crate) fn bare_appearance(attrs: &[Attr]) -> bool {
+    use contract_syntax::media::{media_of, WidthQuery};
+    let media = |a: &Attr| {
+        let (query, prop) = media_of(&a.name)?;
+        (prop == "appearance").then(|| WidthQuery::parse_canonical(query))?
+    };
+    // The winner changes only at a bound, so each bound and the widths
+    // either side of it decide every width.
+    let bounds = attrs.iter().filter_map(media).flat_map(|q| [q.min, q.max]);
+    let widths = bounds
+        .flatten()
+        .flat_map(|b| [b.px.next_down().max(0.0), b.px, b.px.next_up()]);
+    widths.chain([0.0]).all(|w| {
+        let winner = (attrs.iter().rev())
+            .find(|a| media(a).is_some_and(|q| q.matches(w)))
+            .or_else(|| attrs.iter().rfind(|a| a.name == "appearance"));
+        winner.is_some_and(|a| {
+            matches!(crate::controls::without_ascriptions(&a.value), Expr::Str(v, _) if v == "none")
+        })
+    })
+}
+
+impl StateTarget {
+    /// Why `self` refuses `state`: `(why, class_fix, escape)`, or `None`
+    /// when admitted. A list's row keeps its non-press states for its cell
+    /// whatever it is, so that refusal comes first: `appearance="none"`
+    /// would not admit them.
+    fn refused(self, state: &str, row: bool) -> Option<(&'static str, &'static str, &'static str)> {
+        match self {
+            _ if row && state != "active" => Some((
+                "a list's row: its non-press states are the cell's",
+                "give the row a style without non-press state parts, or ",
+                match self.refused(state, false) {
+                    Some(_) => "make a box the row and put the element inside it, with `appearance=\"none\"`",
+                    None => "make a box the row and put the styled element inside it",
+                },
+            )),
+            Self::NativeControl => Some((
+                "a native control: its states are the platform's",
+                "give it a style without state parts, ",
+                "set `appearance=\"none\"`, style it with `accent-color`, or wrap it in a box",
+            )),
+            Self::NativeSelect if !matches!(state, "hover" | "focus-visible") => Some((
+                "a native control: only `:hover` and `:focus-visible` apply to its box",
+                "give it a style without that state part, ",
+                "set `appearance=\"none\"` or wrap it in a box",
+            )),
+            Self::NativeButton if state != "active" => Some((
+                "a native button: its non-press states are the platform's",
+                "give it a style without non-press state parts, ",
+                "set `appearance=\"none\"` or wrap it in a box",
+            )),
+            Self::TextRun if matches!(state, "active" | "hover" | "focus-visible") => Some((
+                "a run inside a paragraph: its press, hover and focus are its paragraph's",
+                "",
+                "put the state part on the paragraph or make the run a box",
+            )),
+            _ => None,
+        }
+    }
 }
 
 /// The rows a written active part supplies, including before button admission.
@@ -450,8 +519,10 @@ impl<'a> Lowerer<'a> {
 
     /// Fold `expanded`'s state parts; `None` when it has none. `target` is
     /// which states the platform alone handles (all on other native controls,
-    /// non-press states on a native button or list row); `class_len` how many
-    /// of `expanded` are its sheet's and class's.
+    /// non-hover/focus states on a native `select`, non-press states on a
+    /// native button and on any list's row, host states on a nested text run);
+    /// `class_len` how many of `expanded` are its sheet's and class's, and
+    /// `class_spans` the source spans that came from `class=`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn fold_states(
         &mut self,
@@ -459,20 +530,21 @@ impl<'a> Lowerer<'a> {
         target: Option<(StateTarget, &str, Span, Option<&Expr>)>,
         class_meta: &crate::class::ClassMeta,
         class_len: usize,
+        class_spans: &std::collections::BTreeSet<Span>,
         scope: &Scope,
         locals: u16,
     ) -> Result<Option<Folded>, LowerError> {
-        // Each part's row, and whether its class (or sheet) wrote it.
+        // Each part's row, and whether its class wrote it (by span, so
+        // earlier rewrites that shift `class_len` keep attribution intact).
         let parts: Vec<(&str, Attr, bool)> = expanded
             .iter()
-            .enumerate()
-            .filter_map(|(i, a)| {
+            .filter_map(|a| {
                 let (state, row) = state_of(&a.name)?;
                 let row = Attr {
                     name: row.to_string(),
                     ..a.clone()
                 };
-                Some((state, row, i < class_len))
+                Some((state, row, class_spans.contains(&a.span)))
             })
             .collect();
         let Some((_, first, _)) = parts.first() else {
@@ -480,57 +552,34 @@ impl<'a> Lowerer<'a> {
         };
         if let Some((target, tag, element_span, class_expr)) = target {
             debug_assert!(!tag.is_empty());
-            if let Some((state, row, from_class)) = parts
-                .iter()
-                .find(|(state, ..)| target == StateTarget::NativeControl || *state != "active")
+            if let Some((state, row, from_class, (why, class_fix, escape))) =
+                parts.iter().find_map(|(s, r, c)| {
+                    let refused = target.refused(s, self.row_depth == 1);
+                    refused.map(|info| (*s, r, *c, info))
+                })
             {
-                if *from_class {
-                    if let Some((written_class, declared_style)) =
-                        self.class_state_origin(class_expr, row.span)
-                    {
-                        let (why, fix) = match target {
-                            StateTarget::NativeControl => (
-                                "a native control: its states are the platform's",
-                                "give the control a style without state parts",
-                            ),
-                            StateTarget::NativeButton => (
-                                "a native button: its non-press states are the platform's",
-                                "give the control a style without non-press state parts",
-                            ),
-                            StateTarget::ListRow => (
-                                "a list's row: its non-press states are the cell's",
-                                "give the row a style without non-press state parts",
-                            ),
-                        };
-                        let from = if row.span.source_id == element_span.source_id {
-                            format!("`style {written_class}` (line {})", row.span.line)
-                        } else if written_class == declared_style {
-                            format!("imported `style {written_class}` (line {})", row.span.line)
-                        } else {
-                            format!(
-                                "imported class `{written_class}` (`style {declared_style}`, line {})",
-                                row.span.line
-                            )
-                        };
-                        return err(
-                            "lower-state-target",
-                            format!(
-                                "`{tag}` takes `:{state}` from {from}, and `{tag}` is {why} (LLP 1121 D8); {fix}, style it with `accent-color`, or use a box of your own"
-                            ),
-                            element_span,
-                        );
-                    }
+                let line = element_span.line;
+                if let Some((written, declared)) = from_class
+                    .then(|| self.class_state_origin(class_expr, row.span))
+                    .flatten()
+                {
+                    let rline = row.span.line;
+                    let from = if row.span.source_id == element_span.source_id {
+                        format!("`style {written}` (line {rline})")
+                    } else if written == declared {
+                        format!("imported `style {written}` (line {rline})")
+                    } else {
+                        format!("imported class `{written}` (`style {declared}`, line {rline})")
+                    };
+                    return err(
+                        "lower-state-target",
+                        format!("`{tag}` (line {line}) takes `:{state}` from {from}, and `{tag}` is {why} (LLP 1121 D8); {class_fix}{escape}"),
+                        element_span,
+                    );
                 }
-                let why = match target {
-                    StateTarget::NativeControl => "a native control",
-                    StateTarget::NativeButton => {
-                        "a native button, whose non-press states are the platform's"
-                    }
-                    StateTarget::ListRow => "a list's row, whose non-press states are the cell's",
-                };
                 return err(
                     "lower-state-target",
-                    format!("a state part on {why}: its states are the platform's (LLP 1121 D8); style it with `accent-color`, or a box of your own"),
+                    format!("`:{state}` on `{tag}` (line {line}): `{tag}` is {why} (LLP 1121 D8); {escape}"),
                     row.span,
                 );
             }
@@ -590,36 +639,51 @@ impl<'a> Lowerer<'a> {
         let span = first.span;
         let disabled = written("disabled");
         let mut checked: Option<Expr> = None;
-        for name in ["checked", "aria-checked", "aria-selected", "aria-pressed"] {
-            let Some(v) = written(name) else { continue };
-            let v = match tags::attr(name) {
-                Some(tags::AttrTarget::Prop(prop)) => {
-                    values::aria_bool_literal(name, prop, &v).unwrap_or(v)
-                }
-                _ => v,
-            };
-            let v = match (name, &v) {
-                ("aria-pressed", Expr::Str(s, sp)) => Expr::Bool(s == "true", *sp),
-                ("aria-pressed", Expr::Bool(..)) => v,
-                ("aria-pressed", _) => {
-                    let mut asm = Asm::new();
-                    let mut locals = locals;
-                    match expr::compile(self, &mut asm, &v, scope, &mut locals)? {
-                        Ty::Bool => v,
-                        _ => Expr::Binary(
-                            BinOp::Eq,
-                            v.clone().into(),
-                            Expr::Str("true".into(), v.span()).into(),
-                            v.span(),
-                        ),
+        if parts.iter().any(|(s, ..)| *s == "checked") {
+            for name in ["checked", "aria-checked", "aria-selected", "aria-pressed"] {
+                let Some(v) = written(name) else { continue };
+                let v = match tags::attr(name) {
+                    Some(tags::AttrTarget::Prop(prop)) => {
+                        values::aria_bool_literal(name, prop, &v).unwrap_or(v)
                     }
-                }
-                _ => v,
-            };
-            checked = Some(match checked {
-                Some(c) => Expr::Binary(BinOp::Or, c.into(), v.into(), span),
-                None => v,
-            });
+                    _ => v,
+                };
+                let v = match (name, crate::controls::without_ascriptions(&v)) {
+                    ("aria-pressed", Expr::Str(s, sp)) => Expr::Bool(s == "true", *sp),
+                    (_, Expr::Bool(..)) => v,
+                    ("aria-checked" | "aria-selected" | "aria-pressed", Expr::None(sp)) => {
+                        Expr::Bool(false, *sp)
+                    }
+                    ("aria-checked" | "aria-selected" | "aria-pressed", _) => {
+                        let mut asm = Asm::new();
+                        let mut locals = locals;
+                        match expr::compile(self, &mut asm, &v, scope, &mut locals)? {
+                            Ty::Bool => v,
+                            Ty::Option(inner) if matches!(*inner, Ty::Bool | Ty::Unknown) => {
+                                let sp = v.span();
+                                Expr::Binary(
+                                    BinOp::Eq,
+                                    v.into(),
+                                    Expr::Some(Expr::Bool(true, sp).into(), sp).into(),
+                                    sp,
+                                )
+                            }
+                            _ if name == "aria-pressed" => Expr::Binary(
+                                BinOp::Eq,
+                                v.clone().into(),
+                                Expr::Str("true".into(), v.span()).into(),
+                                v.span(),
+                            ),
+                            _ => v,
+                        }
+                    }
+                    _ => v,
+                };
+                checked = Some(match checked {
+                    Some(c) => Expr::Binary(BinOp::Or, c.into(), v.into(), span),
+                    None => v,
+                });
+            }
         }
         // Each folded longhand: its value, where, written, whether its class
         // wrote every state row in it, its sources, and whether its base may

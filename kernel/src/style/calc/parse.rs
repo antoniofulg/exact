@@ -672,13 +672,18 @@ pub(super) fn env_parts(
         .map_err(|_| Fail::Why(refusal::SYNTAX))?;
     let name = name.ok_or(EnvRefusal::UnknownVariable)?;
     let indices: Vec<&str> = indices.iter().map(String::as_str).collect();
-    let term = match env::TitleBarVar::from_name(&name) {
-        Some(var) if indices.is_empty() => EnvTerm::TitleBar(var),
-        _ => match env::named(&name, &indices)? {
+    let term = if let Some(var) = env::TitleBarVar::from_name(&name).filter(|_| indices.is_empty())
+    {
+        EnvTerm::TitleBar(var)
+    } else if let Some(var) = env::KeyboardInsetVar::from_name(&name).filter(|_| indices.is_empty())
+    {
+        EnvTerm::KeyboardInset(var)
+    } else {
+        match env::named(&name, &indices)? {
             Dimension::Env(edge, _) => EnvTerm::Inset(edge),
             Dimension::Segment(var, x, y, _) => EnvTerm::Segment(var, x, y),
             _ => return Err(Fail::Why(refusal::NOT_A_LENGTH)),
-        },
+        }
     };
     let fallback = match p.next() {
         Err(_) => None,

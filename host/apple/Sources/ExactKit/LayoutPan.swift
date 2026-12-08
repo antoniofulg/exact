@@ -18,7 +18,7 @@ final class MouseLayoutPan {
         escape = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53, let self, event.window === self.presenter?.viewport.window {
                 let hadPan = self.candidate != nil
-                if hadPan || self.presenter?.pointerHolds == true { self.systemCancel() }
+                if hadPan || self.presenter?.pointerHolds == true || self.presenter?.mouseChain.earlyArea != nil { self.systemCancel() }
                 if hadPan { return nil }
             }
             return event
@@ -48,6 +48,13 @@ final class MouseLayoutPan {
             source.svgPressed = nil
             (presenter?.controls.controls[source.id] as? NativeButtonMac)?.cancelHeldContact()
             source.pointerReleased(nil, cancelled: true)
+        }
+        if let presenter, !presenter.mouseChain.earlyBubbling {
+            if let area = presenter.mouseChain.earlyArea {
+                presenter.mouseChain.earlyArea = nil
+                area.earlyPressEnded()
+            }
+            presenter.flushDeferredBlurs()
         }
         if release, let view, let presenter, presenter.views[view.id] === view { presenter.panRelease(view.id, 0, 0) }
     }

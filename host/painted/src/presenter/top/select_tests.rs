@@ -212,8 +212,8 @@ fn choose_second_row(p: &mut Presenter<()>, host: &str) {
     let (x, y) = (x + w / 2., y + h / 2.);
     if host == "android" {
         let (serial, now) = (open.serial, p.host.now());
-        p.surface_event(serial, 0, x, y, now);
-        p.surface_event(serial, 1, x, y, now + 1.);
+        p.surface_tool(serial, 0, (x, y), 1, now);
+        p.surface_tool(serial, 1, (x, y), 1, now + 1.);
     } else {
         let [left, top, ..] = open.frame;
         click(p, left as f32 + x, top as f32 + y);
@@ -234,7 +234,7 @@ fn select_keeps_its_holder(host: &str, modal: bool) {
         match ending {
             "outside press" if host == "android" => {
                 let serial = p.surface().unwrap().serial;
-                p.surface_event(serial, event::DISMISSED, 0., 0., p.host.now());
+                p.surface_tool(serial, event::DISMISSED, (0., 0.), 0, p.host.now());
             }
             "outside press" => click(&mut p, 10., 340.),
             "Escape" => hw_key(&mut p, "Escape", "Escape"),
@@ -511,8 +511,8 @@ fn select_ownership_model(host: &str) {
         if let Some((serial, x, y)) = stale {
             if let Some(serial) = serial {
                 let now = p.host.now();
-                p.surface_event(serial, 0, x, y, now);
-                p.surface_event(serial, 1, x, y, now + 1.);
+                p.surface_tool(serial, 0, (x, y), 1, now);
+                p.surface_tool(serial, 1, (x, y), 1, now + 1.);
             } else {
                 click(&mut p, x, y);
             }

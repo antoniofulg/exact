@@ -75,12 +75,12 @@ extension NodeView {
         let beforeOrigin = Self.scrollScreenOrigin(sv)
         let top = beforeOffset.y + scrollTopInset(sv), left = beforeOffset.x + scrollLeftInset(sv)
         let free = sv.scrollsItself
-        let mark = presenter?.collections.portMark(id)
-        defer { if let mark { presenter?.collections.portMoved(id, since: mark) } }
-        more.reach = reach
-        // A layout transition's surface that took the clip over keeps it until it ends (`endSurface`)
-        if surface?.clippedSelf != true, clipsToBounds != clipsItself { clipsToBounds = clipsItself }
         SafeAreaSteps.stepping {
+            var mark = presenter?.collections.portMark(id)
+            defer { if let mark { presenter?.collections.portMoved(id, since: mark) } }
+            more.reach = reach
+            // A layout transition's surface that took the clip over keeps it until it ends (`endSurface`)
+            if surface?.clippedSelf != true, clipsToBounds != clipsItself { clipsToBounds = clipsItself }
             let chain = collectCoverChain(from: self)
             let highest = applyCoverChainTopDown(chain)
             let nextFrame = scrollFrame
@@ -103,7 +103,9 @@ extension NodeView {
                 (sv as? any SafeIndicators)?.clearPendingRewrite()
             }
             restoreScrollOffset(sv, top: top, left: left,
-                                beforeOffset: beforeOffset, beforeScreenOrigin: beforeOrigin, free: free)
+                                beforeOffset: beforeOffset, beforeScreenOrigin: beforeOrigin, free: free) { target in
+                if let m = mark { mark = nil; presenter?.collections.portMoved(id, since: m, at: target) }
+            }
         }
     }
 }

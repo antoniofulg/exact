@@ -90,16 +90,16 @@ pub use grouped::{
 };
 pub use handoff::Handoff;
 pub use id::{AxisOffer, Frame, NodeFlags, NodeKey, Offer, ViewId};
-pub use invocation::Invocation;
+pub use invocation::{Invocation, PopoverKind};
 pub use kernel::{
     decode_registration, encode_registration, BarEdgeEffect, BlockAxis, BlockMeasure, BlockShown,
     BlockSpace, FitCandidate, FitCarry, FitLimits, FitResult, FitState, FitStep, HostBlock,
-    HostCover, Kernel, Keyboard, KeyboardFacts, KeyboardPolicy, KeyboardReport, NodeRef, Overscan,
-    OwnerChrome, OwnerMargins, OwnerUpdate, PairedSearch, PresentedHeight, RegionKind,
-    ReservedRegion, ScrollTerms, SessionUpdate, StickyConstraint, TablePlace, VerticalBarEdge,
-    WindowCorners, WindowMap,
+    HostCover, Kernel, Keyboard, KeyboardFacts, KeyboardPolicy, KeyboardReport, KeyboardTracking,
+    NodeRef, Overscan, OwnerChrome, OwnerMargins, OwnerUpdate, PairedSearch, PresentedHeight,
+    RegionKind, ReservedRegion, ScrollGeometry, ScrollTerms, SessionUpdate, StickyConstraint,
+    TablePlace, TrialState, VerticalBarEdge, WindowCorners, WindowMap,
 };
-pub use layout::LayoutReceipt;
+pub use layout::{LayoutAnchor, LayoutReceipt};
 pub use motion::{motion_node, MotionSync};
 pub use node::NodeFacts;
 pub use props::{PropList, PropValue};
@@ -110,8 +110,9 @@ pub use style::fixed::FixedContainingBlock;
 pub use style::{
     link_segments, uses_env, BoxShadow, Color, ColorValue, Dimension, Edge, Env, EnvRefusal,
     GridFitContent, GridLine, GridPlacement, GridRepeat, GridRepeatCount, GridTrack,
-    GridTrackComponent, GridTrackMax, GridTrackMin, GridTracks, LineHeight, Rect, Region, RowValue,
-    SegmentVar, SizeKeyword, StyleValue, TitleBarVar, Transitions, Vec2, ViewportUnit,
+    GridTrackComponent, GridTrackMax, GridTrackMin, GridTracks, KeyboardInsetVar, LineHeight, Rect,
+    Region, RowValue, SegmentVar, SizeKeyword, StyleValue, TitleBarVar, Transitions, Vec2,
+    ViewportUnit,
 };
 pub use text::case::link as link_text_transform;
 pub use text::case::{

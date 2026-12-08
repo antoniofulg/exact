@@ -3,6 +3,12 @@
 // no navigation root otherwise drops it without a word.
 //
 // @ref LLP 1038 D8
+#if canImport(UIKit)
+import UIKit
+#else
+import AppKit
+#endif
+import CExact
 import Foundation
 import UniformTypeIdentifiers
 
@@ -156,10 +162,16 @@ extension ExactSession {
         return kept.isEmpty ? base + fragment : base + "?" + kept.joined(separator: "&") + fragment
     }
 
+    /// An incoming location as it opens: without `_exact_share`, and without
+    /// NUL, which the bridge reads as marking an internal location.
+    static func incoming(_ location: String) -> String {
+        stripShareIdParam(location).replacingOccurrences(of: "\0", with: "")
+    }
+
     /// Before boot the first incoming location is the launch location and
     /// later ones navigate in order after it; afterwards each is one event.
     func openIncoming(_ location: String, external: Bool = true) -> Bool {
-        let location = Self.stripShareIdParam(location).replacingOccurrences(of: "\0", with: "")
+        let location = Self.incoming(location)
         if !booted {
             if launchLocation == nil {
                 runtime.launch(external ? location : "\0" + location)
@@ -210,6 +222,109 @@ extension ExactSession {
     public func shows(_ location: String) -> Bool {
         guard let shown = self.location else { return false }
         return shown == location || !location.contains("#") && routerOp?["url"] as? String == location
+    }
+
+    /// Whether this session is presented in the focused window on screen
+    /// (LLP 1133.004 §9 P5). Must be read on the main thread.
+    package func isFocusedWindow(appActive: Bool) -> Bool {
+        assert(Thread.isMainThread)
+        guard acceptsRouting, booted else { return false }
+        guard let page = view?.window ?? presenter.viewport.window else { return false }
+        // The page shows nothing where its viewport is hidden, at zero opacity,
+        // clipped away or painted over, though its window can stay key: an
+        // embedded view scrolled out of its container, or a Mac window at
+        // zero opacity (`setWindowOpacity(0)`), which its views do not carry.
+        guard let seen = presenter.viewport.visibleInWindow, !isPaintedOver(seen, in: page) else { return false }
+        #if os(macOS)
+        if page.alphaValue <= 0 { return false }
+        #else
+        if isCovered(in: page) { return false }
+        #endif
+        if PageFacts.substituted {
+            guard !PageFacts.hidden, PageFacts.agent.hasFocus else { return false }
+            #if os(macOS)
+            guard !page.isMiniaturized, !PageFacts.hiddenForClose(page), !PageFacts.isUnshown(page) else { return false }
+            if let key = NSApp.keyWindow { return presenter.hosts(key) }
+            return page.isVisible
+            #else
+            return !page.isHidden && page.isKeyWindow
+            #endif
+        }
+        #if os(macOS)
+        // A window stays key and visible under an opaque floating panel that covers it all.
+        let key = pageWindow ?? page
+        guard appActive, !NSApp.isHidden, page.isVisible, !page.isMiniaturized, !PageFacts.hiddenForClose(page),
+              !PageFacts.isUnshown(page), page.screenOcclusionState.contains(.visible),
+              key.screenOcclusionState.contains(.visible) else { return false }
+        return key.isKeyWindow
+        #else
+        guard appActive, !PageFacts.hidden, !page.isHidden, page.isKeyWindow else { return false }
+        if let scene = page.windowScene { return scene.activationState == .foregroundActive }
+        return true
+        #endif
+    }
+
+    /// Whether a view the session does not own paints over all of `seen`, the
+    /// part of its viewport that shows (window coordinates): one an embedder
+    /// lays over the session's view, or over a view that holds it, without
+    /// presenting a controller. On the Mac the walk ends at the window's
+    /// content view, whose siblings are the window's frame.
+    private func isPaintedOver(_ seen: CGRect, in window: Window) -> Bool {
+        #if canImport(UIKit)
+        let top: UIView? = window
+        let own = presenter.surfaces().map(\.view)
+        #else
+        let top = window.contentView
+        let own: [NSView] = []
+        #endif
+        var at: PlatformView = presenter.viewport
+        if let view { at = view }
+        while at !== top, let parent = at.superview {
+            let above = parent.subviews.drop { $0 !== at }.dropFirst()
+            if above.contains(where: { paintsOver($0, seen, apartFrom: own) }) { return true }
+            at = parent
+        }
+        return false
+    }
+
+    #if canImport(UIKit)
+    /// Whether a controller presented over the page covers it: the window's
+    /// topmost presentation holds none of this session's surfaces. UIKit
+    /// keeps the page in its window under a controller presented full screen
+    /// over it (`.overFullScreen`), where the page's views alone say it
+    /// shows. A route, dialog or popover the session presents is one of its
+    /// surfaces; an alert, a share sheet or an embedder's controller is not.
+    private func isCovered(in window: UIWindow) -> Bool {
+        guard let top = window.topPresentation, top !== window.rootViewController else { return false }
+        let over: UIView = top.view
+        return !presenter.surfaces().contains { $0.view.isDescendant(of: over) }
+    }
+    #endif
+
+    /// Whether a push's tap would open the visit this session shows as it is
+    /// (LLP 1133.004 §9 P5), given `location`, its `navigate` as the tap reads
+    /// it (`pushLocation(of:answer:)`). The router change the presenter
+    /// applied last decides: the route table admits an external entry there
+    /// unchanged, the tap reaches that visit, and `location`'s path and query
+    /// are its own. The tap goes to the navigation root's `navigate`, and
+    /// with no root only to a declared route, never `notfound` (kind 72; LLP
+    /// 1038 §7). Main thread.
+    package func showsPushLocation(_ location: String) -> Bool {
+        assert(Thread.isMainThread)
+        guard acceptsRouting, booted, let op = routerOp, op["external"] as? Bool == true,
+              let shown = op["url"] as? String,
+              navigationRoot != nil || !(op["pattern"] as? String ?? "").isEmpty else { return false }
+        return Self.incoming(location).prefix { $0 != "#" } == shown.prefix { $0 != "#" }
+    }
+
+    /// A push's `navigate` as its tap reads it (the router's `location_of`),
+    /// read on the owner after the work queued before it and never waited
+    /// for: `answer` runs on the main thread with it, or with nil for a
+    /// runtime destroyed or replaced since (`askLater`).
+    package func pushLocation(of navigate: String, answer: @escaping (String?) -> Void) {
+        runtime.askLater(exact_location_of, navigate) { location, _, _ in
+            DispatchQueue.main.async { answer(location) }
+        }
     }
 
     /// Where a link to one of the app's paths goes by its `target` (LLP
@@ -322,3 +437,35 @@ extension String {
         return !digits.isEmpty && digits.allSatisfy { (48...57).contains($0) }
     }
 }
+
+/// Whether `view`, or a view inside it, paints over all of `seen` (window
+/// coordinates): it covers `seen`, shows, and fills its bounds with a
+/// background that is not clear. A clear view paints nothing itself, so the
+/// views inside it that cover `seen` are asked in turn. A view that holds one
+/// of `own`, the session's surfaces, is the session's and covers nothing.
+/// Past 64 views that cover `seen` the answer is yes, which presents the push.
+private func paintsOver(_ view: PlatformView, _ seen: CGRect, apartFrom own: [PlatformView]) -> Bool {
+    let covers = { (v: PlatformView) in v.convert(v.bounds, to: nil).contains(seen) }
+    var pending = covers(view) ? [view] : []
+    for _ in 0..<64 {
+        guard let v = pending.popLast() else { return false }
+        guard !v.isHidden, v.alphaValue > 0, !own.contains(where: { $0.isDescendant(of: v) }) else { continue }
+        if v.fillsWithBackground { return true }
+        pending.append(contentsOf: v.subviews.filter(covers))
+    }
+    return true
+}
+
+#if canImport(UIKit)
+private typealias Window = UIWindow
+private extension UIView {
+    var alphaValue: CGFloat { alpha }
+    /// `isOpaque` is no promise on UIKit, where it defaults to true.
+    var fillsWithBackground: Bool { (layer.backgroundColor?.alpha ?? 0) > 0 }
+}
+#else
+private typealias Window = NSWindow
+private extension NSView {
+    var fillsWithBackground: Bool { isOpaque || (layer?.backgroundColor?.alpha ?? 0) > 0 }
+}
+#endif

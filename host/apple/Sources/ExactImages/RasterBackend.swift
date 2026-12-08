@@ -368,6 +368,10 @@ final class RasterBackend: @unchecked Sendable {
     func setHasTestRequest(_ value: Bool) { lock.lock(); hasTestRequest = value; lock.unlock() }
     #endif
     private var budgetNotice: [UInt64] = []
+    /// A picture on screen waits for room to grow into (`RasterLoader.regrow`):
+    /// a change in the bytes views hold wakes a pass that looks again.
+    private var roomWanted = false
+    private var roomChanged = false
     init(id: UInt64, budget: UInt64 = RasterLoader.minimumBudget, sourceLimit: Int = defaultSourceLimit, metadataLimit: Int = 64, revealMetadataLimit: Int = defaultRevealMetadataLimit) {
         self.id = id; self.budget = budget; self.sourceLimit = sourceLimit; self.metadataLimit = metadataLimit; self.revealMetadataLimit = revealMetadataLimit
     }
@@ -375,6 +379,9 @@ final class RasterBackend: @unchecked Sendable {
     var isRevealWaitActive: Bool { lock.lock(); defer { lock.unlock() }; return revealWaitActive }
     func setBudget(_ bytes: UInt64) { lock.lock(); budget = bytes; lock.unlock() }
     func setHasDeferred(_ value: Bool) { lock.lock(); hasDeferred = value; lock.unlock() }
+    func setRoomWanted(_ value: Bool) { lock.lock(); roomWanted = value; lock.unlock() }
+    /// Whether the bytes views hold changed while a picture waited for room, cleared as it is read.
+    func takeRoomChanged() -> Bool { lock.lock(); defer { roomChanged = false; lock.unlock() }; return roomChanged }
 
     func acquire(_ name: String, resolver: AssetResolver, order: RasterOrder = .unplaced, want: RasterWant? = nil, reveal: Bool = false) -> RasterAcquire {
         RasterWorkers.shared.start()
@@ -816,10 +823,10 @@ final class RasterBackend: @unchecked Sendable {
                     want.finishIneligible("over 2 megapixels"); notifyReveal = true; needsWake = true; continue
                 }
             } else {
-                let used = exact_raster_stats(id)
-                let held = used.resident_bytes - min(used.resident_bytes, used.cold_bytes)
-                let available = Int(currentBudget - min(currentBudget, held))
-                plan = RasterDecodePlan.fit(metadata, pixel: pixel, available: available, hdr: hdr, aspect: aspect)
+                // As `RasterLoader.available`: the budget less the pixels views hold.
+                let available = Int(currentBudget - min(currentBudget, exact_raster_stats(id).pinned_bytes))
+                // Its size and depth with the budget to itself (LLP 1100 D7).
+                plan = RasterDecodePlan.fit(metadata, pixel: pixel, available: Int(currentBudget), hdr: hdr, aspect: aspect)
                 if plan == nil || plan!.peakBytes > available {
                     // Off-screen views park on main; on-screen views ask main to
                     // release off-screen pictures first when other views hold bytes.
@@ -995,12 +1002,15 @@ final class RasterBackend: @unchecked Sendable {
     }
     func notifyBudgetChange() {
         let s = exact_raster_stats(id)
-        let signature = [s.waiting_budget, s.resident_bytes + s.reserved_bytes]
+        // A lease let go of moves its bytes from pinned to cold, which is room.
+        let signature = [s.waiting_budget, s.resident_bytes + s.reserved_bytes, s.pinned_bytes]
         lock.lock(); pruneLocked()
         let changed = signature != budgetNotice
         budgetNotice = signature
+        let room = changed && roomWanted
+        if room { roomChanged = true }
         lock.unlock()
-        if changed && s.waiting_budget > 0 { wake() }
+        if changed && (s.waiting_budget > 0 || room) { wake() }
     }
     func reset(stop: Bool) {
         lock.lock(); stopped = stop
@@ -1010,7 +1020,7 @@ final class RasterBackend: @unchecked Sendable {
             let pending = source.wants; source.wants.removeAll(); return pending
         }
         let evicted = cold; cold.removeAll()
-        sources.removeAll(); byName.removeAll(); hasDeferred = false; lock.unlock()
+        sources.removeAll(); byName.removeAll(); hasDeferred = false; roomWanted = false; roomChanged = false; lock.unlock()
         for want in wants {
             let req = want.kill()
             if req != 0 { exact_raster_cancel(id, req) }

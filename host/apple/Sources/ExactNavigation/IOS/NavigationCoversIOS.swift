@@ -188,11 +188,10 @@ extension NavigationHost {
     /// Whether the scroller rests at its top under the bar as UIKit lays it out now: nothing moving it (the reader, a
     /// deceleration, an animation) and no refresh holding it open.
     static func restsAtTop(_ sv: UIScrollView) -> Bool {
-        guard !sv.isTracking, !sv.isDragging, !sv.isDecelerating else { return false }
+        guard !sv.scrollsItself else { return false }
         #if os(iOS)
         if sv.refreshControl?.isRefreshing == true { return false }
         #endif
-        if #available(iOS 17.4, tvOS 17.4, *), sv.isScrollAnimating { return false }
         return abs(sv.contentOffset.y + sv.adjustedContentInset.top) < 0.5
     }
 
@@ -567,10 +566,11 @@ extension RouteController {
     /// the next turn, after UIKit's layout, as a title that turns large
     /// again in place is (`restAtTop`).
     func reopenTitle() {
-        guard collapseScroll != nil, let host, let sv = host.contentScrollView(of: self), !sv.isTracking, !sv.isDecelerating,
+        guard collapseScroll != nil, let host, let sv = host.contentScrollView(of: self), !sv.scrollsItself,
               sv.contentOffset.y <= 0.5 - sv.adjustedContentInset.top else { return }
         DispatchQueue.main.async { [weak self, weak sv] in
-            guard let self, let sv, let host = self.host, sv.contentOffset.y <= 0.5 - sv.adjustedContentInset.top else { return }
+            guard let self, let sv, let host = self.host, !sv.scrollsItself,
+                  sv.contentOffset.y <= 0.5 - sv.adjustedContentInset.top else { return }
             host.restAtTop(sv, in: self)
         }
     }

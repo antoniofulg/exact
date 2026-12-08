@@ -1,8 +1,12 @@
 //! Authored desktop top-layer boxes, laid out and painted as ordinary subtrees.
 //! Alerts keep their title prefix; dialogs add a scrim; popovers anchor to an invoker.
 use super::*;
-use exact_kernel::{BlockAxis, HostBlock, NodeKey};
+use exact_kernel::{position_try::anchor, BlockAxis, HostBlock, NodeKey, PopoverKind};
 use std::collections::BTreeSet;
+
+#[path = "alert_anchor.rs"]
+mod anchor_probe;
+mod hint;
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Kind {
@@ -23,7 +27,7 @@ impl Kind {
 pub(super) struct Open {
     kind: Kind,
     pub(super) modal: bool,
-    invoker: Option<ViewId>,
+    invoker: Option<NodeKey>,
     anchor: Option<Rect4>,
     reading_anchor: bool,
     point: Option<(f32, f32)>,
@@ -33,17 +37,20 @@ pub(super) struct Open {
     /// Whether the invoker is a programmatic `source` (it invokes nothing
     /// that targets this box), which stays exempt from light dismiss.
     by_source: bool,
-    /// A popover's untransformed placement in viewport points, as the
-    /// runner's top layer reads it ([`Presenter::alert_popover_frame`]).
+    /// Popover stack on open (`Auto`, `Hint`, or `None`) and owning auto/menu key.
+    stack: Option<PopoverKind>,
+    hint_owner: Option<NodeKey>,
+    /// The top-layer box's untransformed placement in viewport points.
     placed: Option<[f64; 4]>,
     title: Option<(String, Rect4)>,
     measured: Option<Inputs>,
     placement: top::area::History,
+    /// Remembered `flip-block` side for a block-`anchor()` card (LLP 1021 D2).
+    anchor_flip: Option<bool>,
 }
 #[derive(PartialEq)]
 struct Inputs {
     epoch: u64,
-    document_direction: exact_kernel::Direction,
     env: exact_kernel::Env,
     frame: exact_kernel::Frame,
     viewport: (f32, f32),
@@ -51,10 +58,18 @@ struct Inputs {
     scale: f32,
     fonts: usize,
     dark: bool,
+    direction: exact_kernel::Direction,
     scroll: (f32, f32),
     anchor: Option<Rect4>,
+    source: Option<Rect4>,
+    stack: Option<PopoverKind>,
 }
 impl<D: DataSource> Presenter<D> {
+    fn invoker_id(&self, open: &Open) -> Option<ViewId> {
+        open.invoker
+            .and_then(|key| self.host.kernel().node_by_key(key).map(|n| n.id))
+    }
+
     fn alert_anchor_scroll(&self, invoker: ViewId) -> (f32, f32) {
         let k = self.host.kernel();
         let mut at = k.node(invoker);
@@ -108,12 +123,14 @@ impl<D: DataSource> Presenter<D> {
             .or_else(|| self.dismissible_alert())
             .or_else(|| self.alerts.last())
     }
+    fn is_dismissible(&self, open: &Open) -> bool {
+        self.host.kernel().node_by_key(open.key).is_some() && !self.manual_popover(open)
+    }
     pub(super) fn dismissible_alert(&self) -> Option<&Open> {
-        let k = self.host.kernel();
-        self.alerts
-            .iter()
-            .rev()
-            .find(|a| k.node_by_key(a.key).is_some() && !self.manual_popover(a))
+        self.alerts.iter().rev().find(|a| self.is_dismissible(a))
+    }
+    pub(super) fn first_dismissible_alert(&self) -> Option<&Open> {
+        self.alerts.iter().find(|a| self.is_dismissible(a))
     }
     pub(super) fn alert_root(&self) -> Option<ViewId> {
         self.active_alert()
@@ -133,11 +150,12 @@ impl<D: DataSource> Presenter<D> {
     pub(crate) fn page_inert(&self) -> bool {
         self.shape_surface_open() || self.alert_inert()
     }
-    /// Whether `id` is inert under an open top-layer surface: either a native
-    /// shape surface covers the whole view, or a modal box covers the page and
-    /// `id` lies outside the topmost modal box.
+    /// Whether `id` is inert under an open top-layer surface: either a covering
+    /// shape surface blocks it, or a modal box covers the page outside the
+    /// topmost modal box.
     pub(crate) fn top_inert(&self, id: ViewId) -> bool {
-        self.shape_surface_open() || !self.alert_allows(id)
+        (self.shape_surface_open() && (self.modal_surface_open() || !self.hint_holds(id)))
+            || !self.alert_allows(id)
     }
     /// Whether an alert or modal dialog is open, in the window slot or page.
     pub(super) fn alert_or_modal_open(&self) -> bool {
@@ -212,13 +230,11 @@ impl<D: DataSource> Presenter<D> {
     fn alert_kind(&self, id: ViewId, modal: bool) -> Option<Kind> {
         let k = self.host.kernel();
         let n = k.node(id)?;
-        if n.props.bool(PropId::Inert) == Some(true)
-            || n.parent.is_some_and(|p| self.host.route_visibility(p).1)
-        {
+        if n.props.bool(PropId::Inert) == Some(true) || self.parent_inert(id) {
             return None;
         }
         if !modal {
-            return (n.props.str(PropId::Popover).is_some()
+            return (PopoverKind::of(&n).is_some()
                 && (!self.neutral_alerts()
                     || n.props.str(PropId::AccessibilityRole) != Some("menu")))
             .then_some(Kind::Popover);
@@ -236,28 +252,32 @@ impl<D: DataSource> Presenter<D> {
             },
         )
     }
+    /// Open `target` as a dialog or popover. `invoker_key` is its invoker or
+    /// source, read before any handler of this opening ran.
     pub(super) fn alert_present(
         &mut self,
         target: Option<NodeKey>,
         name: &str,
-        invoker: Option<ViewId>,
+        invoker_key: Option<NodeKey>,
         point: Option<(f32, f32)>,
         modal: bool,
         now: f64,
     ) -> bool {
+        let invoker = invoker_key.and_then(|key| self.host.kernel().node_by_key(key).map(|n| n.id));
         let node = target.and_then(|key| self.host.kernel().node_by_key(key));
         let Some((id, key, kind)) =
             node.and_then(|n| self.alert_kind(n.id, modal).map(|kind| (n.id, n.key, kind)))
         else {
             if !modal && self.neutral_alerts() {
                 self.host.log(crate::navigation::POPOVER_UNSUPPORTED);
-            } else if modal {
-                self.host.log(format!(
-                    "showModal {name:?} refused: no available dialog has that id"
-                ));
             } else {
+                let (what, box_) = if modal {
+                    ("showModal", "dialog")
+                } else {
+                    ("popover", "popover")
+                };
                 self.host.log(format!(
-                    "popover {name:?} refused: no available popover has that id"
+                    "{what} {name:?} refused: no available {box_} has that id"
                 ));
             }
             return false;
@@ -278,19 +298,31 @@ impl<D: DataSource> Presenter<D> {
                 .log("showModal refused: dialog already has a host container");
             return false;
         }
-        let anchor = invoker.and_then(|id| self.box_of(id)).map(|b| b.rect);
-        let dismissible = modal
-            || self
-                .host
-                .kernel()
-                .node(id)
-                .is_some_and(|n| n.props.str(PropId::Popover) != Some("manual"));
-        let request = if dismissible {
-            self.request_back_layer(3)
-        } else {
-            None
+        let anchor = invoker.and_then(|id| self.anchor_rect(id));
+        let pointer = point;
+        let point = point.or_else(|| self.popover_inset_point(Some(key), modal));
+        let pop_kind = (!modal).then(|| self.popover_kind(key)).flatten();
+        debug_assert!(modal || pop_kind.is_some());
+        let hint_anc = matches!(pop_kind, Some(PopoverKind::Hint | PopoverKind::Auto))
+            .then(|| self.popover_ancestor(PopoverKind::Hint, id, invoker))
+            .flatten();
+        let stack = match pop_kind {
+            Some(PopoverKind::Hint) => Some(PopoverKind::Hint),
+            Some(PopoverKind::Auto) if hint_anc.is_some() => Some(PopoverKind::Hint),
+            Some(PopoverKind::Auto) => Some(PopoverKind::Auto),
+            _ => None,
         };
-        let restore = if dismissible {
+        let hint_owner = (stack == Some(PopoverKind::Hint))
+            .then(|| self.hint_owner_for(hint_anc, id, invoker))
+            .flatten();
+        let dismissible = modal || stack.is_some();
+        let request = dismissible.then(|| self.request_back_layer(3)).flatten();
+        let restore = if stack == Some(PopoverKind::Hint) {
+            self.alert_close_stack_after(hint_anc, PopoverKind::Hint, now);
+            self.focus
+                .or(invoker)
+                .and_then(|id| self.host.kernel().node(id).map(|n| n.key))
+        } else if dismissible {
             self.replace_surface(invoker, now)
         } else {
             None
@@ -311,9 +343,18 @@ impl<D: DataSource> Presenter<D> {
             self.resolve_back_layer(request);
             return false;
         }
-        // A blur handler can destroy or replace the dialog.
-        if self.host.kernel().node_by_key(key).is_none() || self.alert_kind(id, modal) != Some(kind)
-        {
+        // A blur or pointercancel handler can destroy, replace, or already open the
+        // box. An anchored card whose source a handler of this opening removed does
+        // not open: `alert_sync` would close it, after a frame showed it unanchored.
+        let k = self.host.kernel();
+        let gone = k.node_by_key(key).is_none()
+            || self.alert_kind(id, modal) != Some(kind)
+            || self.alerts.iter().any(|a| a.key == key);
+        let form = !gone && !modal && pointer.is_none() && k.is_top_layer(id);
+        let form = form
+            && k.node(id)
+                .is_some_and(|n| anchor::card_form(n.style, &k.env_of(id)));
+        if gone || (form && !self.source_live(invoker_key)) {
             let restore = restore
                 .and_then(|key| self.host.kernel().node_by_key(key))
                 .map(|node| node.id)
@@ -334,21 +375,37 @@ impl<D: DataSource> Presenter<D> {
         // HTML runs the dialog focusing steps for a `dialog`, modal or a popover.
         let dialog =
             modal || node.is_some_and(|n| n.props.str(PropId::SemanticTag) == Some("dialog"));
+        debug_assert!(!self.alerts.iter().any(|a| a.key == key));
+        let invoker_live =
+            invoker_key.and_then(|key| self.host.kernel().node_by_key(key).map(|n| n.id));
+        let self_anchor = invoker_live.is_some_and(|s| self.open_holds_key(key, s));
+        let source = invoker_live.filter(|_| form && !self_anchor).and_then(|s| {
+            match self.display.attached() {
+                false => {
+                    self.boxes();
+                    self.anchor_rect_live(s)
+                }
+                true => self.probe_anchor_source(s),
+            }
+        });
         self.alerts.push(Open {
             kind,
             modal,
-            invoker,
+            invoker: invoker_key,
             anchor,
             reading_anchor: false,
-            point,
+            point: if form { None } else { point },
             serial,
             key,
             restore,
             by_source,
+            stack,
+            hint_owner,
             placed: None,
             title: None,
             measured: None,
             placement: top::area::History::default(),
+            anchor_flip: form.then_some(false),
         });
         self.resolve_back_layer(request);
         if !modal {
@@ -367,7 +424,7 @@ impl<D: DataSource> Presenter<D> {
                 return false;
             }
         }
-        if let Err(e) = self.alert_layout_key(key) {
+        if let Err(e) = self.alert_layout_key(key, self_anchor, source) {
             self.host.log(e);
             self.alert_close_key(key, now);
             return false;
@@ -404,7 +461,8 @@ impl<D: DataSource> Presenter<D> {
                 // HTML's focus delegate of a dialog: its first sequentially
                 // focusable descendant in tree order. A positive `tabindex`,
                 // the focus and a fragment's starting point do not move it.
-                let first = (inside.iter().copied()).find(|id| self.tabbable(*id, &boxed));
+                let first = (inside.iter().copied())
+                    .find(|id| self.tabbable(*id, &boxed) && self.focus_refusal(*id).is_none());
                 first.and_then(|first| self.set_focus(Some(first), now))
             }
             None => None,
@@ -414,6 +472,7 @@ impl<D: DataSource> Presenter<D> {
         }
         // HTML's dialog focusing steps fall back to the dialog itself.
         if dialog
+            && self.focus_refusal(id).is_none()
             && self.focus.is_none_or(|f| !self.open_holds_key(key, f))
             && self.alerts.iter().any(|a| a.serial == serial)
         {
@@ -436,16 +495,7 @@ impl<D: DataSource> Presenter<D> {
         }
     }
     pub(super) fn alert_close_non_manual(&mut self, now: f64) {
-        let keys: Vec<NodeKey> = self
-            .alerts
-            .iter()
-            .rev()
-            .filter(|a| !self.manual_popover(a))
-            .map(|a| a.key)
-            .collect();
-        for key in keys {
-            self.alert_close_key(key, now);
-        }
+        self.alert_close_where(|p, a| !p.manual_popover(a), now);
     }
     pub(super) fn alert_close_key(&mut self, key: NodeKey, now: f64) {
         // Removed before the cancel: a `pointercancel` handler can remove, replace
@@ -455,14 +505,22 @@ impl<D: DataSource> Presenter<D> {
         let Some(pos) = self.alerts.iter().position(|a| a.key == key) else {
             return;
         };
+        match self.alert_stack(&self.alerts[pos]) {
+            Some(PopoverKind::Hint) => {
+                self.alert_close_stack_after(Some(key), PopoverKind::Hint, now);
+            }
+            Some(PopoverKind::Auto) => self.alert_close_hints_of(key, 0, now),
+            _ => {}
+        }
+        let Some(pos) = self.alerts.iter().position(|a| a.key == key) else {
+            return;
+        };
         let open = self.alerts.remove(pos);
         self.retire_select_list_in(key, now);
         let mark_before_cancel = self.surface_mark();
         self.update_hosted_back();
         self.queue_surface_closed(open.key, open.modal);
-        if !open.modal {
-            self.report_top_layer();
-        }
+        self.report_top_layer();
         if let Err(e) = self.pointer_cancel(now) {
             self.host.log(e);
         }
@@ -520,7 +578,11 @@ impl<D: DataSource> Presenter<D> {
             .restore
             .and_then(|key| self.host.kernel().node_by_key(key))
             .map(|n| n.id)
-            .filter(|id| self.focusable(*id) && !self.host.route_visibility(*id).1);
+            .filter(|id| {
+                self.focusable(*id)
+                    && self.focus_refusal(*id).is_none()
+                    && !self.host.route_visibility(*id).1
+            });
         if let Some(e) = self.set_focus(restore, now) {
             self.host.log(e);
         }
@@ -543,7 +605,7 @@ impl<D: DataSource> Presenter<D> {
             if modal {
                 node.props.str(PropId::Closedby) != Some("none")
             } else {
-                node.props.str(PropId::Popover) != Some("manual")
+                PopoverKind::of(&node).is_some_and(|kind| kind != PopoverKind::Manual)
             }
         }) && (!modal || !self.dialog_close_prevented(root, now))
             && self.alerts.iter().any(|a| a.serial == serial)
@@ -559,60 +621,114 @@ impl<D: DataSource> Presenter<D> {
         let snapshot: Vec<_> = self
             .alerts
             .iter()
-            .map(|a| (a.key, a.modal, a.kind))
+            .map(|a| (a.key, a.modal, a.kind, a.anchor_flip.is_some(), a.invoker))
             .collect();
-        for (key, modal, kind) in snapshot {
-            let valid = self
-                .host
-                .kernel()
-                .node_by_key(key)
-                .is_some_and(|n| self.alert_kind(n.id, modal) == Some(kind));
+        for (key, modal, kind, anchored, invoker) in snapshot {
+            let k = self.host.kernel();
+            let valid = (!anchored || self.source_live(invoker))
+                && k.node_by_key(key)
+                    .is_some_and(|n| self.alert_kind(n.id, modal) == Some(kind));
             if !valid {
                 self.alert_close_key(key, self.host.now());
             }
         }
-        let keys: Vec<_> = self.alerts.iter().map(|a| a.key).collect();
-        for key in keys {
-            if let Err(e) = self.alert_layout_key(key) {
+        // CSS Anchor Positioning §3.3: an open alert can only anchor to an
+        // earlier top-layer entry (`v < u`), so open order is already topological
+        // and any edge into the same or a later top-layer entry is unavailable.
+        let plan: Vec<_> = self
+            .alerts
+            .iter()
+            .enumerate()
+            .map(|(u, a)| {
+                let tracks = !a.modal && (a.anchor_flip.is_some() || a.point.is_none());
+                let blocked = self
+                    .invoker_id(a)
+                    .filter(|_| tracks)
+                    .and_then(|id| self.enclosing_alert(id))
+                    .is_some_and(|v| v >= u);
+                (a.key, blocked)
+            })
+            .collect();
+        for (key, blocked) in plan {
+            if let Err(e) = self.alert_layout_key(key, blocked, None) {
                 self.host.log(e);
                 self.alert_close_key(key, self.host.now());
             }
         }
     }
-    fn alert_layout_key(&mut self, key: NodeKey) -> Result<(), String> {
+    /// Whether an anchored card's source, if it named one, is still on the
+    /// page: live, attached to a root, and not on an inactive route or tab
+    /// (LLP 1021 D2).
+    fn source_live(&self, source: Option<NodeKey>) -> bool {
+        let k = self.host.kernel();
+        source.is_none_or(|key| {
+            k.node_by_key(key)
+                .is_some_and(|s| attached(k, s.id) && !self.host.navigation.route_inactive(k, s.id))
+        })
+    }
+    fn alert_layout_key(
+        &mut self,
+        key: NodeKey,
+        blocked: bool,
+        initial_source: Option<Rect4>,
+    ) -> Result<(), String> {
         let Some(idx) = self.alerts.iter().position(|a| a.key == key) else {
             return Ok(());
         };
         let Some(id) = self.host.kernel().node_by_key(key).map(|n| n.id) else {
             return Ok(());
         };
-        if self.alerts[idx].reading_anchor {
+        // A source read may paint a frame, which syncs every card; none is placed inside it.
+        if self.alerts.iter().any(|a| a.reading_anchor) {
             return Ok(());
         }
-        if let Some(invoker) = self.alerts[idx]
-            .invoker
-            .filter(|_| !self.alerts[idx].modal && self.alerts[idx].point.is_none())
+        let fresh = !self.display.attached() || self.display.submitting();
+        let invoker = self.invoker_id(&self.alerts[idx]);
+        let open = &mut self.alerts[idx];
+        let follows = open.anchor_flip.is_some();
+        if follows && !fresh && open.placed.is_some() {
+            open.measured = None;
+            return Ok(());
+        }
+        let mut source = initial_source;
+        let wants_anchor = !follows && open.point.is_none();
+        if let Some(invoker) =
+            invoker.filter(|_| !blocked && !open.modal && (follows && fresh || wants_anchor))
         {
             // box_of may paint fresh geometry, which synchronizes this surface again.
-            self.alerts[idx].reading_anchor = true;
+            open.reading_anchor = true;
             // An attached display keeps its old hit boxes until acknowledgement.
             // During submission, place against the page being painted instead.
             if self.display.submitting() {
                 let _ = self.frame_for(crate::paint::FrameTarget::Geometry);
             }
-            let anchor = self.box_of(invoker).map(|b| b.rect);
+            let direct = follows && self.display.submitting();
+            let box_rect = wants_anchor.then(|| self.anchor_rect(invoker)).flatten();
+            let fresh_source = if follows && fresh {
+                if !self.display.attached() {
+                    self.boxes();
+                }
+                self.anchor_rect_live(invoker)
+            } else {
+                source
+            };
             let Some(open) = self.alerts.iter_mut().find(|a| a.key == key) else {
                 return Ok(());
             };
             open.reading_anchor = false;
-            open.anchor = anchor.or(open.anchor);
+            if direct && !self.last_frame_succeeded {
+                return Ok(());
+            }
+            if wants_anchor {
+                open.anchor = box_rect.or(open.anchor);
+            }
+            source = fresh_source;
         }
         let Some(idx) = self.alerts.iter().position(|a| a.key == key) else {
             return Ok(());
         };
-        if self.alerts[idx].measured.as_ref()
-            == self.alert_inputs(id, self.alerts[idx].anchor).as_ref()
-        {
+        let (a, block_src) = (self.alerts[idx].anchor, follows.then_some(source).flatten());
+        if self.alerts[idx].measured.as_ref() == self.alert_inputs(id, a, block_src).as_ref() {
             return Ok(());
         }
         let (kind, modal) = (self.alerts[idx].kind, self.alerts[idx].modal);
@@ -644,12 +760,11 @@ impl<D: DataSource> Presenter<D> {
                 .set_alert_prefix(id, label.is_some())
                 .map_err(|e| format!("alert title: {e:?}"))?;
         }
-        let anchor = self
-            .alerts
-            .iter()
-            .find(|a| a.key == key)
-            .and_then(|open| open.anchor.filter(|_| !modal && open.point.is_none()));
-        if !modal && (anchor.is_none() || !self.host.kernel().is_top_layer(id)) {
+        let anchor = self.alerts.iter().find(|a| a.key == key).and_then(|open| {
+            open.anchor
+                .filter(|_| !modal && !follows && open.point.is_none())
+        });
+        if !modal && !follows && (anchor.is_none() || !self.host.kernel().is_top_layer(id)) {
             self.host
                 .runner_mut()
                 .kernel_mut()
@@ -657,7 +772,38 @@ impl<D: DataSource> Presenter<D> {
                 .map_err(|e| format!("top-layer block: {e:?}"))?;
         }
         self.host.layout()?;
-        let placement = if let Some(anchor) = anchor {
+        let (placement, anchor_placed) = if follows {
+            let Some(flipped) = self
+                .alerts
+                .iter()
+                .find(|a| a.key == key)
+                .and_then(|a| a.anchor_flip)
+            else {
+                return Ok(());
+            };
+            let k = self.host.kernel();
+            let style = k
+                .node(id)
+                .ok_or("popover removed during layout")?
+                .style
+                .clone();
+            let env = k.env_of(id);
+            let placed = anchor::place(&style, &env, source, self.viewport, flipped, |block| {
+                self.measure_anchor_card(id, block)
+            })?;
+            let want_block = placed.map(|p| p.block);
+            let k = self.host.kernel();
+            if k.host_block(id) != want_block && (want_block.is_some() || !k.host_block_implied(id))
+            {
+                self.host
+                    .runner_mut()
+                    .kernel_mut()
+                    .set_host_block(id, want_block)
+                    .map_err(|e| format!("popover anchor block: {e:?}"))?;
+                self.host.layout()?;
+            }
+            (None, placed)
+        } else if let Some(anchor) = anchor {
             let k = self.host.kernel();
             // The placement reads its margins as physical.
             let style = k
@@ -670,7 +816,7 @@ impl<D: DataSource> Presenter<D> {
                 .alerts
                 .iter()
                 .find(|a| a.key == key)
-                .and_then(|a| a.invoker)
+                .and_then(|a| self.invoker_id(a))
                 .map_or((0., 0.), |invoker| self.alert_anchor_scroll(invoker));
             let Some(pos) = self.alerts.iter().position(|a| a.key == key) else {
                 return Ok(());
@@ -713,9 +859,9 @@ impl<D: DataSource> Presenter<D> {
                     .map_err(|e| format!("popover region: {e:?}"))?;
                 self.host.layout()?;
             }
-            Some(placement)
+            (Some(placement), None)
         } else {
-            None
+            (None, None)
         };
         let k = self.host.kernel();
         let node = k.node(id).ok_or("alert removed during layout")?;
@@ -739,7 +885,22 @@ impl<D: DataSource> Presenter<D> {
         let Some(open) = self.alerts.iter().find(|a| a.key == key) else {
             return Ok(());
         };
-        let origin = if let Some(point) = open.point {
+        let (serial, above_surface, open_point) = (
+            open.serial,
+            self.alert_stack(open) == Some(PopoverKind::Hint),
+            open.point,
+        );
+        let origin = if let Some(placed) = anchor_placed {
+            let x = self
+                .host
+                .kernel()
+                .viewport_origin(id, self.viewport)
+                .map_or(0., |p| p.0);
+            if let Some(open) = self.alerts.iter_mut().find(|a| a.key == key) {
+                open.anchor_flip = Some(fresh && placed.flipped);
+            }
+            (x, placed.y)
+        } else if let Some(point) = open_point {
             top::area::at_point(point, (f.width, f.height), self.viewport)
         } else if let Some(placement) = placement {
             placement.origin
@@ -787,6 +948,8 @@ impl<D: DataSource> Presenter<D> {
         });
         let picture = crate::paint::AlertPicture {
             key,
+            serial,
+            above_surface,
             offset,
             title,
             scrim,
@@ -805,12 +968,7 @@ impl<D: DataSource> Presenter<D> {
         self.brush
             .alerts
             .sort_by_key(|p| order.iter().position(|k| *k == p.key).unwrap_or(usize::MAX));
-        let anchor_now = self
-            .alerts
-            .iter()
-            .find(|a| a.key == key)
-            .and_then(|a| a.anchor);
-        let measured = self.alert_inputs(id, anchor_now);
+        let measured = self.alert_inputs(id, a, block_src);
         // The runner takes a block root's rectangle as its block, the root
         // sitting in it by its frame (margins included): the border box
         // then lands where it is drawn, before its own transform.
@@ -822,9 +980,9 @@ impl<D: DataSource> Presenter<D> {
         let Some(open) = self.alerts.iter_mut().find(|a| a.key == key) else {
             return Ok(());
         };
-        open.measured = measured;
-        // Reads see a popover where it is placed, before its own transform.
-        let moved = !modal && open.placed.replace(placed) != Some(placed);
+        open.measured = measured.filter(|_| !follows || fresh);
+        // Reads see an open top-layer box where it is placed, before its own transform.
+        let moved = open.placed.replace(placed) != Some(placed);
         self.dirty = true;
         if moved {
             self.report_top_layer();
@@ -848,20 +1006,33 @@ impl<D: DataSource> Presenter<D> {
         let alpha = crate::paint::look::number(exact_kernel::generated::metric::SCRIM_ALPHA);
         [0, 0, 0, (255. * alpha).round() as u8]
     }
-    fn alert_inputs(&self, id: ViewId, anchor: Option<Rect4>) -> Option<Inputs> {
+    fn alert_inputs(
+        &self,
+        id: ViewId,
+        anchor: Option<Rect4>,
+        source: Option<Rect4>,
+    ) -> Option<Inputs> {
         let k = self.host.kernel();
+        let node = k.node(id)?;
+        let stack = self
+            .alerts
+            .iter()
+            .find(|a| a.key == node.key)
+            .and_then(|a| self.alert_stack(a));
         Some(Inputs {
             epoch: k.epoch(),
-            document_direction: k.document_direction(),
             env: k.env_of(id),
-            frame: k.node(id)?.frame,
+            frame: node.frame,
             viewport: self.viewport,
             root_font: k.root_font_size(),
             scale: self.brush.scale,
             fonts: self.host.runner().runtime_font_count(),
             dark: self.dark_at(id),
+            direction: k.document_direction(),
             scroll: self.alert_scroll(id),
             anchor,
+            source,
+            stack,
         })
     }
     pub(crate) fn alert_message(&self, id: ViewId) -> bool {
@@ -883,7 +1054,7 @@ impl<D: DataSource> Presenter<D> {
                     &node,
                     None,
                     &|id| self.host.presented(id),
-                    self.host.scaled_presented(),
+                    self.host.transformed_presented(),
                 );
                 bounds.min.0 < 0. || bounds.min.1 < 0. || bounds.max.0 > 0. || bounds.max.1 > 0.
             })
@@ -923,7 +1094,7 @@ impl<D: DataSource> Presenter<D> {
             &node,
             None,
             &|id| self.host.presented(id),
-            self.host.scaled_presented(),
+            self.host.transformed_presented(),
         );
         let border = node
             .computed_style(exact_kernel::StyleMask::EMPTY)
@@ -948,10 +1119,18 @@ impl<D: DataSource> Presenter<D> {
     }
 
     pub(super) fn alert_key(&mut self, name: &str, code: &str, repeat: bool, now: f64) -> bool {
-        let Some(open) = self.dismissible_alert() else {
+        let Some(dismissible) = self.dismissible_alert() else {
             return false;
         };
-        let (opening, kind) = (open.serial, open.kind);
+        let active = self.active_alert().unwrap_or(dismissible);
+        let (opening, kind) = (
+            if name == "Escape" {
+                dismissible.serial
+            } else {
+                active.serial
+            },
+            active.kind,
+        );
         // Under a popover the page is live: only Escape is the popover's
         // (its close request); every other key takes the page's own path,
         // shortcuts and Back included.
@@ -1033,43 +1212,56 @@ impl<D: DataSource> Presenter<D> {
             if open.modal {
                 n.props.str(PropId::Closedby) == Some("any")
             } else {
-                n.props.str(PropId::Popover) != Some("manual")
+                PopoverKind::of(&n).is_some_and(|kind| kind != PopoverKind::Manual)
             }
         })
     }
     pub(super) fn alert_pointer(&mut self, x: f32, y: f32, now: f64) -> bool {
-        let Some(open) = self.dismissible_alert() else {
+        let Some(top) = self.dismissible_alert() else {
             return false;
         };
-        let (key, modal) = (open.key, open.modal);
+        let (top_key, top_modal) = (top.key, top.modal);
         let hit = self.hit(x, y);
-        if hit.is_some_and(|id| self.open_holds_key(key, id)) {
-            return false;
+        if top_modal {
+            if hit.is_some_and(|id| self.open_holds_key(top_key, id)) {
+                return false;
+            }
+            if self.alert_light_dismiss() {
+                self.alert_close_request(now);
+            }
+            return true;
         }
-        // A popover's press outside it reaches the live page: one on its
-        // invoker leaves it to the invoker's toggle, any other dismisses it
-        // first (HTML's light dismiss), where an absorbed press would need a
-        // second one.
-        if !modal && hit.is_some_and(|id| self.open_invoker_holds(key, id)) {
-            return false;
-        }
+        let target = hit.and_then(|id| self.popover_hit(id, false, 0, true));
         if self.alert_light_dismiss() {
-            self.alert_close_request(now);
+            self.close_popovers_until(target, now);
         }
-        modal
+        self.alert_inert() && !hit.is_some_and(|id| self.alert_holds(id))
     }
-    /// Every open popover's root and placement, in open order, for the runner's
-    /// top layer (structural reads); empty while a modal box is open.
-    pub(super) fn alert_popover_frames(&self) -> Vec<exact_runner::geometry::TopLayerFrame> {
-        if self.alert_inert() {
-            return Vec::new();
-        }
+    /// Every open top-layer box's root and placement, in open order, split into
+    /// those painted below and above the open non-modal shell surface `over`,
+    /// plus the index of the frontmost modal dialog.
+    pub(super) fn alert_top_layer_frames(
+        &self,
+        over: Option<u32>,
+    ) -> (
+        [Vec<exact_runner::geometry::TopLayerFrame>; 2],
+        Option<usize>,
+    ) {
+        let mut frames = [Vec::new(), Vec::new()];
+        let mut modal = None;
+        let inert = self.alert_inert();
         let k = self.host.kernel();
-        self.alerts
-            .iter()
-            .filter(|a| !a.modal)
-            .filter_map(|a| Some((k.node_by_key(a.key)?.id, a.placed?, None)))
-            .collect()
+        for a in &self.alerts {
+            let (Some(node), Some(placed)) = (k.node_by_key(a.key), a.placed) else {
+                continue;
+            };
+            let above = !inert && !a.modal && over.is_some_and(|s| self.alert_over_surface(a, s));
+            if a.modal {
+                modal = Some(frames[0].len());
+            }
+            frames[usize::from(above)].push((node.id, placed, None));
+        }
+        (frames, modal)
     }
     /// Whether `id` is inside an open popover (a non-modal box).
     pub(super) fn in_popover(&self, id: ViewId) -> bool {
@@ -1083,12 +1275,31 @@ impl<D: DataSource> Presenter<D> {
     pub(crate) fn alert_takes_back(&self) -> bool {
         self.dismissible_alert().is_some()
     }
-    /// Whether `open` is a manual popover: no light dismiss, no close
-    /// request, no focus back. Read as its node is now.
+    pub(super) fn popover_kind(&self, key: NodeKey) -> Option<PopoverKind> {
+        self.host
+            .kernel()
+            .node_by_key(key)
+            .and_then(|n| PopoverKind::of(&n))
+    }
+    /// Whether `open` is a manual popover: no light dismiss, no close request, no focus back.
     pub(super) fn manual_popover(&self, open: &Open) -> bool {
-        !open.modal
-            && (self.host.kernel().node_by_key(open.key))
-                .is_some_and(|n| n.props.str(PropId::Popover) == Some("manual"))
+        !open.modal && self.popover_kind(open.key) == Some(PopoverKind::Manual)
+    }
+    /// HTML popover stack for `open` (`Hint`, `Auto`, or `None`; LLP 1021 D2).
+    pub(super) fn alert_stack(&self, open: &Open) -> Option<PopoverKind> {
+        (!open.modal)
+            .then(|| match self.popover_kind(open.key) {
+                Some(PopoverKind::Auto) if open.stack == Some(PopoverKind::Hint) => {
+                    Some(PopoverKind::Hint)
+                }
+                Some(PopoverKind::Manual) => None,
+                other => other.or(open.stack),
+            })
+            .flatten()
+    }
+    fn anchor_rect(&mut self, id: ViewId) -> Option<Rect4> {
+        self.surface_row_rect(id)
+            .or_else(|| self.box_of(id).map(|b| b.rect))
     }
     /// The sequential focus order, `(tabindex rank, tree position, view)`
     /// entries already sorted, with an open popover's stops, in their own
@@ -1118,8 +1329,8 @@ impl<D: DataSource> Presenter<D> {
         order
     }
     fn open_tab_scope(&self, open: &Open) -> Option<(i64, usize)> {
-        let invoker = open
-            .invoker
+        let invoker = self
+            .invoker_id(open)
             .filter(|i| !self.open_holds_key(open.key, *i))?;
         let at = self.host.preorder().iter().position(|id| *id == invoker)?;
         let rank = (self.host.kernel().node(invoker))
@@ -1145,7 +1356,7 @@ impl<D: DataSource> Presenter<D> {
         // The button's current target, not what opened it; a programmatic
         // `source` stays its invoker.
         std::iter::successors(k.node(id), |n| n.parent.and_then(|p| k.node(p))).any(|n| {
-            open.by_source && Some(n.id) == open.invoker
+            open.by_source && Some(n.key) == open.invoker
                 || exact_kernel::Invocation::of(k, &n).is_some_and(|i| {
                     i.target == open.key
                         && matches!(i.action, Action::Show | Action::Hide | Action::Toggle)
@@ -1157,17 +1368,19 @@ impl<D: DataSource> Presenter<D> {
     /// presses nothing; under a popover it goes on to the page.
     pub(super) fn alert_outside_tap(&mut self, id: ViewId) -> Option<Result<String, String>> {
         let open = self.dismissible_alert()?;
-        let (key, serial, modal) = (open.key, open.serial, open.modal);
-        if self.open_holds_key(key, id) || !self.alert_light_dismiss() {
+        let (serial, modal) = (open.serial, open.modal);
+        if self.alert_allows(id) || !self.alert_light_dismiss() {
             return None;
         }
-        // Under a popover the tap goes on to the live page: its press
-        // dismisses it where it lands outside it ([`Self::alert_pointer`]),
-        // and a page control the popover covers is not reached.
-        if !modal {
-            return None;
+        // When a modal box makes the page inert, `id` lies outside it and
+        // cannot be pressed; dismiss the topmost light-dismissible stack (all
+        // hints above the modal, or the modal itself).
+        debug_assert!(self.alert_inert());
+        if modal {
+            self.alert_close_request(self.host.now());
+        } else {
+            self.alert_close_hints(None, 0, self.host.now());
         }
-        self.alert_close_request(self.host.now());
         let dismissed = (!self.alerts.iter().any(|a| a.serial == serial)).then_some(serial);
         Some(Ok(
             serde_json::json!({"tapped": id, "dismissed": dismissed}).to_string(),
@@ -1220,8 +1433,32 @@ mod input_tests;
 mod popover_tests;
 
 #[cfg(test)]
+#[path = "alert_hint_tests.rs"]
+mod hint_tests;
+
+#[cfg(test)]
+#[path = "alert_hint_surface_tests.rs"]
+mod hint_surface_tests;
+
+#[cfg(test)]
+#[path = "alert_hint_interaction_tests.rs"]
+mod hint_interaction_tests;
+
+#[cfg(test)]
+#[path = "alert_hint_shell_tests.rs"]
+mod hint_shell_tests;
+
+#[cfg(test)]
+#[path = "alert_hint_press_tests.rs"]
+mod hint_press_tests;
+
+#[cfg(test)]
 #[path = "press_point_tests.rs"]
 mod press_point_tests;
+
+#[cfg(test)]
+#[path = "alert_anchor_tests.rs"]
+mod anchor_tests;
 
 #[cfg(test)]
 #[path = "painted_popover_tests.rs"]

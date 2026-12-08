@@ -7,7 +7,7 @@
 //!
 //! The shape rule (`top/shape.rs`) reads the subtree's title, message, buttons
 //! or menu items, `top/look.rs` paints Material's component into an op stream,
-//! and `requests.rs` (kind 7) sends it to the shell; [`Presenter::surface_event`]
+//! and `requests.rs` (kind 7) sends it to the shell; [`Presenter::surface_tool`]
 //! receives pointer, key and dismissal events back. While open, modal surfaces
 //! make the page inert and restore focus on close; Back/Escape fire `cancel` on
 //! modal dialogs before closing unless prevented, and system Back checks open
@@ -24,11 +24,13 @@ mod inspect;
 mod invoke;
 pub(super) mod look;
 mod overlay;
+mod present;
 mod select;
 pub(crate) mod shape;
 mod status;
 pub use look::Target;
 use look::{Inputs, Layout};
+pub(in crate::presenter) use select::SurfaceOpen;
 pub use shape::{Entry, Opens, Plan, Row};
 pub use status::{StatusItem, StatusMenu, StatusMenuAction, StatusMenuEntry, EXIT};
 
@@ -90,7 +92,7 @@ impl Surface {
 }
 
 /// What the shell says happened in a surface's window, beside a touch
-/// (0 down, 1 up, 2 move, 3 cancel): the numbers [`Presenter::surface_event`]
+/// (0 down, 1 up, 2 move, 3 cancel): the numbers [`Presenter::surface_tool`]
 /// takes.
 pub mod event {
     /// The system dismissed the window: a tap outside a menu, Back, Escape.
@@ -113,11 +115,20 @@ pub mod event {
     pub const RIGHT: i32 = 22;
     /// Space.
     pub const SPACE: i32 = 23;
+    /// Escape, on a hardware keyboard.
+    pub const ESCAPE: i32 = 24;
 }
+
+use pointer::{Click, Press};
 
 /// The surface that is open.
 pub(super) struct Open {
     serial: u32,
+    /// Its place in the top layer, which a box's serial is compared with to
+    /// paint and take input above it: the serial it first opened with. A
+    /// manual select that waited aside opens again under a new serial in
+    /// its old place, as HTML's top layer keeps it showing there.
+    order: u32,
     /// Moved on whenever its picture or its place changes.
     revision: u32,
     /// The revision at which the layout was last measured.
@@ -130,6 +141,12 @@ pub(super) struct Open {
     pub(super) modal: bool,
     /// Opened as a `<select>` control's option list (not authored `showPopover`).
     select_list: bool,
+    /// The `popover` state it opened in, when opened as a popover: a change
+    /// of state hides it (HTML's popover attribute change steps).
+    popover: Option<exact_kernel::PopoverKind>,
+    /// Opened in the `hint` state: the `auto` popover or surface that owns
+    /// the hint stack it joined (`alert::Open::hint_owner`).
+    hint_owner: Option<NodeKey>,
     /// What opened it: where a menu hangs.
     invoker: Option<ViewId>,
     /// Where a context menu was asked for, viewport points.
@@ -145,8 +162,8 @@ pub(super) struct Open {
     frame: [i32; 4],
     scale: f32,
     origin: u32,
-    /// The row under the finger, and the row a keyboard focused.
-    pressed: Option<usize>,
+    /// The row under the finger (with its click count and device), and the row a keyboard focused.
+    pressed: Option<(usize, Click)>,
     /// The ripple of the last row a finger held (LLP 1115.001 D9), and the
     /// clock the shell was last told it at.
     ripple: Option<(usize, Ripple)>,
@@ -164,9 +181,19 @@ pub(super) struct Open {
 }
 
 impl Open {
+    /// How it was opened.
+    fn mode(&self) -> SurfaceOpen {
+        match (self.modal, self.detached, self.select_list) {
+            (true, ..) => SurfaceOpen::Modal,
+            (_, true, _) => SurfaceOpen::Status,
+            (_, _, true) => SurfaceOpen::SelectList,
+            _ => SurfaceOpen::Popover,
+        }
+    }
+
     /// Whether a tap outside dismisses it: a menu always, an alert when its
     /// `closedby` is `any`.
-    fn outside(&self) -> bool {
+    pub(super) fn outside(&self) -> bool {
         match &self.plan {
             Plan::Alert { outside, .. } => *outside,
             Plan::Menu { .. } => true,
@@ -174,10 +201,23 @@ impl Open {
     }
 }
 
+/// The open surface when it is a `<select>` shown as a popover in the
+/// `hint` state: HTML's hint stack holds it.
+#[derive(Clone, Copy)]
+pub(super) struct HintList {
+    pub(super) key: NodeKey,
+    /// Its place in the top layer.
+    pub(super) order: u32,
+    /// The `auto` popover or surface that owns the hint stack it joined.
+    pub(super) owner: Option<NodeKey>,
+    pub(super) invoker: Option<ViewId>,
+}
+
 /// What the presenter keeps of the top layer.
 #[derive(Default)]
 pub(super) struct State {
-    overlay: overlay::State,
+    pub(super) overlay: overlay::State,
+    pub(in crate::presenter) menu_serial: u32,
     /// The shell's painter: `Some` on a host whose shell makes windows.
     painter: Option<Box<dyn SurfacePainter>>,
     pub(super) open: Option<Open>,
@@ -195,6 +235,8 @@ pub(super) struct State {
     pub(super) lift: Option<(ViewId, f32, f32)>,
     /// The status item's menu that is open or opening (`top/status.rs`).
     status: Option<status::Menu>,
+    /// A manual select waiting for the window another surface holds.
+    aside: Option<present::Aside>,
     /// Its Exit was chosen, and the host has not yet taken it.
     exited: bool,
 }
@@ -266,7 +308,7 @@ impl<D: DataSource> Presenter<D> {
             clip: open.layout.menu_clip(),
             scroll: open.layout.menu_scroll(),
             targets: &open.layout.targets,
-            pressed: open.pressed,
+            pressed: open.pressed.map(|p| p.0),
             texts: open.layout.texts(),
         })
     }
@@ -279,7 +321,7 @@ impl<D: DataSource> Presenter<D> {
     /// Whether a surface is open: the page is then inert.
     #[cfg(test)]
     pub(crate) fn top_open(&self) -> bool {
-        self.shape_surface_open() || !self.alerts.is_empty()
+        self.top.open.is_some() || !self.alerts.is_empty()
     }
 
     pub(super) fn surface_mark(&self) -> (Option<u32>, Option<u32>) {
@@ -289,8 +331,17 @@ impl<D: DataSource> Presenter<D> {
         )
     }
 
+    /// Whether a covering shape surface is open (excludes manual `<select>` popovers).
     pub(super) fn shape_surface_open(&self) -> bool {
-        self.top.open.is_some()
+        self.top.open.is_some() && !self.manual_surface()
+    }
+
+    pub(super) fn modal_surface_open(&self) -> bool {
+        self.top.open.as_ref().is_some_and(|o| o.modal)
+    }
+
+    pub(super) fn detached_surface_open(&self) -> bool {
+        self.top.open.as_ref().is_some_and(|o| o.detached)
     }
 
     /// The host was replaced (a reload): its tree is another, and the new
@@ -300,6 +351,9 @@ impl<D: DataSource> Presenter<D> {
         self.brush.alerts.clear();
         self.host.top_layer(self.has_windows());
         self.top.status = None;
+        self.top.overlay.pressed = None;
+        self.clear_painted_menu_pointer();
+        self.top.aside = None;
         if self.top.open.take().is_some() {
             self.surface_changed();
         }
@@ -319,21 +373,47 @@ impl<D: DataSource> Presenter<D> {
         self.executor.notify();
     }
 
-    /// What `pop` is to the top layer, shown modally or as a popover: an
-    /// alert, a menu, or nothing it shows. A select is its options' menu.
-    pub(in crate::presenter) fn surface_plan(&self, pop: ViewId, modal: bool) -> Option<Plan> {
+    /// What `pop` is to the top layer, opened as `mode` asks: an alert, a
+    /// menu, or nothing it shows. A select is its options' menu.
+    pub(in crate::presenter) fn surface_plan(
+        &self,
+        pop: ViewId,
+        mode: SurfaceOpen,
+    ) -> Option<Plan> {
+        if !self.shell_presents(pop, mode) {
+            return None;
+        }
+        // A row opens its submenu as its menu was opened: a status item's in its window.
+        let opens = match mode {
+            SurfaceOpen::Status => SurfaceOpen::Status,
+            _ => SurfaceOpen::Popover,
+        };
         let targets = RefCell::new(BTreeMap::new());
-        self.surface_plan_with(pop, modal, &|key| {
+        self.surface_plan_with(pop, mode == SurfaceOpen::Modal, &|key| {
             *targets.borrow_mut().entry(key).or_insert_with(|| {
                 let target = self.host.kernel().node_by_key(key);
-                let plan = target.and_then(|target| self.surface_shape(target.id));
+                let plan = target
+                    .filter(|target| self.shell_presents(target.id, opens))
+                    .and_then(|target| self.surface_shape(target.id));
                 matches!(plan, Some(Plan::Menu { .. }))
             })
         })
     }
 
-    /// `pop`'s plan as a popover for a reader of no row's
-    /// [`shape::Opens::menu`]: no target is read, and each `menu` is false.
+    /// Whether the shell may present `pop` as its alert or menu: shown
+    /// modally, a select, a status item's menu (the host's own), or a page
+    /// popover in HTML's `auto` state. A `hint` or `manual` popover keeps
+    /// its own dismissal rules, so the page paints it (LLP 1021 D2).
+    fn shell_presents(&self, pop: ViewId, mode: SurfaceOpen) -> bool {
+        mode != SurfaceOpen::Popover
+            || self.is_select(pop)
+            || (self.host.kernel().node(pop)).and_then(|n| exact_kernel::PopoverKind::of(&n))
+                == Some(exact_kernel::PopoverKind::Auto)
+    }
+
+    /// `pop`'s shape as a popover, whatever its `popover` state, for a
+    /// reader of no row's [`shape::Opens::menu`]: no target is read, and
+    /// each `menu` is false.
     fn surface_shape(&self, pop: ViewId) -> Option<Plan> {
         self.surface_plan_with(pop, false, &|_| false)
     }
@@ -470,11 +550,13 @@ impl<D: DataSource> Presenter<D> {
     /// How `target` is open: `Some(true)` modally, `Some(false)` as a
     /// popover, `None` when it is not the open surface.
     fn open_mode(&self, target: NodeKey) -> Option<bool> {
-        self.alert_mode(target).or_else(|| {
-            (self.top.open.as_ref())
-                .filter(|open| open.key == target)
-                .map(|open| open.modal)
-        })
+        self.alert_mode(target)
+            .or_else(|| {
+                (self.top.open.as_ref())
+                    .filter(|open| open.key == target)
+                    .map(|open| open.modal)
+            })
+            .or_else(|| self.aside_is(target).then_some(false))
     }
 
     /// The element an action's command names by `id`, by a button's rule
@@ -483,188 +565,23 @@ impl<D: DataSource> Presenter<D> {
         exact_kernel::invocation::element(self.host.kernel(), name)
     }
 
-    /// Present `target`, the dialog or popover `name` names, modally or as a
-    /// popover: whether it was. A menu is never presented modally.
-    pub(super) fn present(
-        &mut self,
-        target: Option<NodeKey>,
-        name: &str,
-        invoker: Option<ViewId>,
-        point: Option<(f32, f32)>,
-        modal: bool,
-        now_ms: f64,
-    ) -> bool {
-        // Its session's roles (LLP 1121 stage 5): the surface's look resolves them.
-        let _roles = self.host.runner().bind_roles();
-        if self.neutral_alerts() {
-            let point = point.or_else(|| self.popover_inset_point(target, modal));
-            return self.alert_present(target, name, invoker, point, modal, now_ms);
-        }
-        let mut pop = (target.and_then(|key| self.host.kernel().node_by_key(key)))
-            .map(|node| (node.id, node.key, node.parent));
-        let mut plan = pop.and_then(|(id, ..)| self.surface_plan(id, modal));
-        let blocked = !modal && self.alert_or_modal_open();
-        let id = pop.map(|(id, ..)| id);
-        if blocked && plan.is_none() && !self.menu_role(id) && self.block_painted(id, name, true) {
-            return false;
-        }
-        let (toggled, replaced) = if !modal && plan.is_none() {
-            self.eager_open_popover_toggle(target, invoker, now_ms)
-        } else {
-            (false, None)
-        };
-        if toggled {
-            pop = (target.and_then(|key| self.host.kernel().node_by_key(key)))
-                .map(|node| (node.id, node.key, node.parent));
-            plan = pop.and_then(|(id, ..)| self.surface_plan(id, modal));
-        }
-        let point = point.or_else(|| self.popover_inset_point(target, modal));
-        let painted = self.painted_surface(pop.map(|(id, ..)| id), modal);
-        if plan.is_none() && (self.top.overlay.enabled || (painted && self.has_windows())) {
-            if !modal && self.block_painted(pop.map(|(id, ..)| id), name, blocked) {
-                if toggled {
-                    self.settle_eager_toggle(target, false);
-                }
-                return false;
-            }
-            let clear = !blocked && !self.alert_or_modal_open();
-            debug_assert!(modal || self.top.overlay.enabled || !painted || clear);
-            return self.present_overlay(
-                target,
-                name,
-                (invoker, point),
-                modal,
-                now_ms,
-                (toggled, replaced),
-            );
-        }
-        let shows =
-            |parent: Option<ViewId>| !parent.is_some_and(|p| self.host.route_visibility(p).1);
-        let refusal = match (pop, &plan) {
-            (None, _) => Some("no live node has that id"),
-            (Some((_, _, parent)), _) if !shows(parent) => Some("it is on a route that does not show"),
-            (_, Some(Plan::Menu { .. })) if modal => Some("it is a menu, which its invoker opens"),
-            (_, None) => Some("this host presents an alert-shaped alertdialog (text, one cancel, at most three buttons) and a menu popover (button rows); this host presents an authored dialog or popover only when its author painted its surface (a background colour or image, LLP 1035.001 D11); a chooser, a plain dialog and an unpainted popover that is no menu are not built (LLP 1115.001 D10)"),
-            _ => None,
-        };
-        let (Some((id, key, _)), Some(_), None) = (pop, plan, refusal) else {
-            let what = if modal { "showModal" } else { "popover" };
-            let why = refusal.unwrap_or_default();
-            self.host.log(format!("{what} \"{name}\" refused: {why}"));
-            if toggled {
-                self.settle_eager_toggle(target, false);
-            }
-            return false;
-        };
-        let mode = if modal {
-            select::SurfaceOpen::Modal
-        } else {
-            select::SurfaceOpen::Popover
-        };
-        if !self.open_surface((id, key), mode, (invoker, point), replaced, now_ms) {
-            if toggled {
-                self.settle_eager_toggle(Some(key), false);
-            }
-            return false;
-        }
-        self.finish_surface_open(key, toggled);
-        true
-    }
-
-    /// Open `plan` for `id`/`key`: closes any prior surface, clears pointer/focus,
-    /// revalidates after blur handlers, then measures and places the surface.
-    fn open_surface(
-        &mut self,
-        (id, key): (ViewId, NodeKey),
-        mode: select::SurfaceOpen,
-        (invoker, point): (Option<ViewId>, Option<(f32, f32)>),
-        replaced: Option<NodeKey>,
-        now_ms: f64,
-    ) -> bool {
-        let modal = mode == select::SurfaceOpen::Modal;
-        let request = self.request_back_layer(5);
-        let restore_key = self
-            .replace_for_open(id, key, mode, invoker, now_ms)
-            .or(replaced);
-        let mark = self.surface_mark();
-        self.report_top_layer();
-        if let Err(e) = self.pointer_cancel(now_ms) {
-            self.host.log(e);
-        }
-        if !self.is_select(id) {
-            if let Some(e) = self.set_focus(None, now_ms) {
-                self.host.log(e);
-            }
-        }
-        let Some((id, plan)) =
-            self.revalidate_surface(key, mode, restore_key, request, mark, now_ms)
-        else {
-            return false;
-        };
-        let restore = restore_key.and_then(|k| self.host.kernel().node_by_key(k).map(|n| n.id));
-        let serial = request.unwrap_or_else(|| self.next_surface_serial());
-        let inputs = self.surface_inputs(id);
-        let layout = self.measure_surface(&plan, id, &inputs);
-        if layout.non_uniform_radius {
-            self.host.log("menu border-radius: Android PopupWindow honors only one uniform circular radius; keeping 4 dp");
-        }
-        self.top.open = Some(Open {
-            serial,
-            revision: 0,
-            measured: 0,
-            key,
-            node: id,
-            modal,
-            select_list: mode == select::SurfaceOpen::SelectList,
-            kind: match plan {
-                Plan::Alert { .. } => SurfaceKind::Alert,
-                Plan::Menu { .. } => SurfaceKind::Menu,
-            },
-            invoker,
-            point,
-            restore,
-            plan,
-            inputs,
-            anchor: (0.0, 0.0, 0.0, 0.0),
-            layout,
-            frame: [0; 4],
-            scale: self.brush.scale,
-            origin: 0,
-            pressed: None,
-            ripple: None,
-            rippled: None,
-            drag: None,
-            focused: None,
-            hovered: None,
-            epoch: self.host.kernel().epoch(),
-            palette: self.colors.revision(),
-            detached: self.top.status.is_some(),
-        });
-        self.resolve_back_layer(request);
-        let anchor = self.surface_anchor();
-        if let Some(open) = self.top.open.as_mut() {
-            open.anchor = anchor;
-        }
-        self.place_surface();
-        true
-    }
-
     /// Close any previous non-manual surface and carry its original focus return target.
     /// Open `popover="manual"` surfaces stay open (HTML popover rules; #2311).
     pub(super) fn replace_surface(&mut self, invoker: Option<ViewId>, now: f64) -> Option<NodeKey> {
         let key = |id| self.host.kernel().node(id).map(|n| n.key);
-        let restore = if let Some(open) = self.top.open.as_ref() {
+        let restore = if let Some(open) = self.top.open.as_ref().filter(|_| !self.manual_surface())
+        {
             match self.select_holder_to_replace(open.node) {
                 Some(holder) => holder.restore,
                 None => open.restore.and_then(key),
             }
-        } else if let Some(open) = self.dismissible_alert() {
+        } else if let Some(open) = self.first_dismissible_alert() {
             open.restore
         } else {
             self.focus.or(invoker).and_then(key)
         };
         let select_list = self.top.open.as_ref().is_some_and(|o| o.select_list);
-        if self.top.open.is_some() {
+        if self.top.open.is_some() && !self.manual_surface() {
             self.close_shape_surface(now, !select_list);
         }
         if self.menu.is_some() {
@@ -678,6 +595,9 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn close_target(&mut self, target: NodeKey, now_ms: f64) {
         if self.top.open.as_ref().is_some_and(|o| o.key == target) {
             self.close_shape_surface(now_ms, true);
+            return;
+        }
+        if self.close_aside(target) {
             return;
         }
         self.alert_close_key(target, now_ms);
@@ -694,12 +614,25 @@ impl<D: DataSource> Presenter<D> {
     }
 
     pub(super) fn close_shape_surface(&mut self, now_ms: f64, restore_focus: bool) {
+        self.close_shape_surface_above(0, now_ms, restore_focus);
+    }
+
+    /// [`Self::close_shape_surface`], leaving open the hints opened up to
+    /// `above` that depend on it.
+    pub(super) fn close_shape_surface_above(
+        &mut self,
+        above: u32,
+        now_ms: f64,
+        restore_focus: bool,
+    ) {
         let Some(open) = self.top.open.take() else {
             return;
         };
+        self.alert_close_hints_of(open.key, above, now_ms);
         self.update_hosted_back();
         if open.detached {
             self.top.status = None;
+            self.top.overlay.pressed = None;
         }
         self.report_top_layer();
         self.queue_surface_closed(open.key, open.modal);
@@ -716,19 +649,62 @@ impl<D: DataSource> Presenter<D> {
             }
         }
         self.surface_changed();
+        self.restore_aside(now_ms);
     }
 
     /// Back, Escape or a tap outside, where the surface's own rule lets it
     /// go: a menu always, an alert unless its `closedby` is `none`. Whether
     /// a surface was open to take it.
     pub(super) fn dismiss_surface(&mut self, now_ms: f64) -> bool {
-        self.defer_role_recovery(|p| p.dismiss_surface_inner(now_ms))
+        self.defer_role_recovery(|p| {
+            if p.alert_above_surface() {
+                return p.alert_close_request(now_ms);
+            }
+            p.dismiss_shape_surface_inner(now_ms)
+        })
     }
 
-    fn dismiss_surface_inner(&mut self, now_ms: f64) -> bool {
+    /// The node of the open surface and what opened it.
+    pub(super) fn surface_node_invoker(&self) -> Option<(ViewId, Option<ViewId>)> {
+        (self.top.open.as_ref()).map(|o| (o.node, o.invoker))
+    }
+
+    /// The open surface when it is a `<select>` shown as a popover in the
+    /// `hint` state.
+    pub(super) fn hint_surface(&self) -> Option<HintList> {
+        (self.top.open.as_ref())
+            .filter(|o| o.popover == Some(exact_kernel::PopoverKind::Hint))
+            .map(|o| HintList {
+                key: o.key,
+                order: o.order,
+                owner: o.hint_owner,
+                invoker: o.invoker,
+            })
+    }
+
+    /// Whether the open surface is a `<select>` shown as a popover in the
+    /// `manual` state: it takes no light dismiss, Back or Escape, and the
+    /// page beside it stays live.
+    pub(super) fn manual_surface(&self) -> bool {
+        (self.top.open.as_ref())
+            .is_some_and(|o| !o.detached && o.popover == Some(exact_kernel::PopoverKind::Manual))
+    }
+
+    pub(super) fn surface_outside(&self) -> bool {
+        self.top.open.as_ref().is_some_and(Open::outside) && !self.manual_surface()
+    }
+
+    pub(super) fn dismiss_shape_surface(&mut self, now_ms: f64) -> bool {
+        self.defer_role_recovery(|p| p.dismiss_shape_surface_inner(now_ms))
+    }
+
+    fn dismiss_shape_surface_inner(&mut self, now_ms: f64) -> bool {
         let Some(open) = &self.top.open else {
             return self.alert_close_request(now_ms);
         };
+        if self.manual_surface() {
+            return self.alert_close_request(now_ms);
+        }
         let may = match &open.plan {
             Plan::Alert { cancellable, .. } => *cancellable,
             Plan::Menu { .. } => true,
@@ -760,7 +736,7 @@ impl<D: DataSource> Presenter<D> {
     /// A point of the open surface's own space in the page's, where its
     /// row's `MouseEvent` has `clientX`/`clientY` (LLP 1021 D2).
     /// Its frame is in the window's pixels, the rest in points.
-    fn surface_client(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
+    pub(super) fn surface_client(&self, (x, y): (f32, f32)) -> Option<(f32, f32)> {
         let open = self.top.open.as_ref()?;
         let [px, py, ..] = self.chrome().frame;
         Some((
@@ -769,12 +745,12 @@ impl<D: DataSource> Presenter<D> {
         ))
     }
 
-    /// Row `index` chosen; `pressed`, where a pointer chose it, in the page.
-    fn choose(&mut self, index: usize, now_ms: f64, pressed: Option<(f32, f32)>) {
+    /// Row `index` chosen; `pressed`, the pointer sample that chose it.
+    pub(super) fn choose(&mut self, index: usize, now_ms: f64, pressed: Option<Press>) {
         self.defer_role_recovery(|p| p.choose_inner(index, now_ms, pressed));
     }
 
-    fn choose_inner(&mut self, index: usize, now_ms: f64, pressed: Option<(f32, f32)>) {
+    fn choose_inner(&mut self, index: usize, now_ms: f64, pressed: Option<Press>) {
         if let Some(select) = self.select_surface() {
             self.choose_option(select, index, now_ms);
             return;
@@ -797,10 +773,7 @@ impl<D: DataSource> Presenter<D> {
             .contains(&EventKind::Press)
             && !row.cancel
         {
-            let press = Event::pressed(exact_runner::MouseEvent::from_point(
-                pressed.map(|(x, y)| (x.into(), y.into())),
-                self.modifiers(),
-            ));
+            let press = pointer::press_event(pressed, self.modifiers());
             let error = self.host.dispatch_at(row.node, press, now_ms);
             if let Some(e) = error.or(self.after_commit()) {
                 eprintln!("exact: {e}");
@@ -822,75 +795,15 @@ impl<D: DataSource> Presenter<D> {
                 status.parents.push((menu, row.node));
                 status
             });
-            self.present(Some(i.target), &name, invoker, point, modal, now_ms);
+            let mode = match (modal, &self.top.status) {
+                (true, _) => SurfaceOpen::Modal,
+                (false, Some(_)) => SurfaceOpen::Status,
+                (false, None) => SurfaceOpen::Popover,
+            };
+            self.present(Some(i.target), &name, invoker, point, mode, now_ms);
             if self.top.open.as_ref().is_none_or(|open| !open.detached) {
                 self.top.status = None;
             }
-        }
-    }
-
-    /// A touch in the surface: a row ripples while a finger holds it, and
-    /// chosen when the finger lifts in it. A finger that leaves its row
-    /// lets go of it. In a menu taller than its window, a finger that moves
-    /// past the touch slop scrolls the rows instead, and chooses none.
-    fn surface_touch(&mut self, action: i32, x: f32, y: f32, now_ms: f64) {
-        // Material's surfaces ripple; WinUI's do not.
-        let ripples = !self.top.overlay.enabled;
-        let now = now_ms.max(self.host.now());
-        let Some(open) = self.top.open.as_mut() else {
-            return;
-        };
-        let at = (open.layout.target_at(x, y)).filter(|i| open.layout.targets[*i].enabled);
-        let before = open.pressed;
-        let mut chosen = None;
-        let mut scrolled = false;
-        match action {
-            0 => {
-                open.pressed = at;
-                open.drag = open.layout.menu_scroll().map(|_| (y, y, false));
-                if let Some(index) = at.filter(|_| ripples) {
-                    let point = open.layout.targets[index].held_at(x, y);
-                    open.ripple = Some((index, Ripple::new(Some(point), now)));
-                    open.rippled = None;
-                }
-            }
-            2 if open.drag.is_some() => {
-                let (start, last, moving) = open.drag.unwrap();
-                // Android's touch slop (`ViewConfiguration`), 8 dp.
-                let moving = moving || (y - start).abs() > 8.0;
-                if moving {
-                    open.pressed = None;
-                    scrolled = open.layout.scroll_content(last - y);
-                }
-                open.drag = Some((start, if moving { y } else { last }, moving));
-            }
-            2 if open.pressed != at => open.pressed = None,
-            2 => {}
-            1 => {
-                chosen = open.pressed.take().filter(|pressed| Some(*pressed) == at);
-                open.drag = None;
-            }
-            _ => {
-                open.pressed = None;
-                open.drag = None;
-            }
-        }
-        if before.is_some() && open.pressed.is_none() {
-            // A finger that scrolled the rows, or was taken, pressed none.
-            let cancelled = scrolled || action == 3;
-            if let Some((_, ripple)) = &mut open.ripple {
-                if !ripple.release(now, cancelled) {
-                    open.ripple = None;
-                }
-            }
-        }
-        if open.pressed != before || scrolled {
-            open.revision += 1;
-            self.executor.notify();
-        }
-        if let Some(index) = chosen {
-            let point = self.surface_client((x, y));
-            self.choose(index, now_ms, point);
         }
     }
 
@@ -943,6 +856,12 @@ impl<D: DataSource> Presenter<D> {
         if self.top.open.is_none() {
             return false;
         }
+        let manual = self.manual_surface();
+        if self.surface_leaves_keys()
+            || manual && (name == "Escape" || self.back_key(name) || self.forward_key(name))
+        {
+            return false;
+        }
         if self.overlay_scroll_key(name) {
             return true;
         }
@@ -956,7 +875,7 @@ impl<D: DataSource> Presenter<D> {
             "Escape" => {
                 self.dismiss_surface(now_ms);
             }
-            "Tab" => self.surface_step(self.modifiers().shift),
+            "Tab" if !manual => self.surface_step(self.modifiers().shift),
             "ArrowDown" => self.surface_step(false),
             "ArrowUp" => self.surface_step(true),
             "ArrowLeft" | "ArrowRight" => self.surface_horizontal(name == "ArrowLeft", now_ms),
@@ -964,11 +883,23 @@ impl<D: DataSource> Presenter<D> {
             "Enter" | " " => {
                 if let Some(index) = self.top.open.as_ref().and_then(|open| open.focused) {
                     self.choose_with_keyboard(index, now_ms);
+                } else if manual {
+                    return false;
                 }
             }
+            _ if manual => return false,
             _ => {}
         }
         true
+    }
+
+    /// Whether the open surface leaves the keys to the page's focus: a
+    /// control focused in a hint above it, or beside a manual select, or a
+    /// manual select a modal box makes inert.
+    pub(super) fn surface_leaves_keys(&self) -> bool {
+        self.surface_order()
+            .is_some_and(|order| self.focus_in_hint_above(order))
+            || self.manual_surface() && (self.focus.is_some() || self.manual_surface_inert())
     }
 
     /// Move between alert buttons, or open a submenu to the right.
@@ -1008,20 +939,34 @@ impl<D: DataSource> Presenter<D> {
     }
 
     /// An authored focus command selects the row in its shell window,
-    /// leaving the page's focus set aside until the surface closes.
-    pub(super) fn surface_focus(&mut self, id: ViewId) -> bool {
-        let Some(open) = self.top.open.as_mut() else {
+    /// leaving the page's focus set aside until the surface closes. A
+    /// control focused where the surface left it the keys (beside a manual
+    /// select, or in a hint above the surface) gives them up to the row.
+    pub(super) fn surface_focus(&mut self, id: ViewId, reveal: bool) -> bool {
+        if self.manual_surface_inert() {
             return false;
-        };
-        let Some(index) = open
-            .layout
-            .targets
-            .iter()
-            .position(|row| row.node == id && row.enabled)
+        }
+        let row =
+            |open: &Open| (open.layout.targets.iter()).position(|r| r.node == id && r.enabled);
+        let Some((serial, order)) = (self.top.open.as_ref())
+            .filter(|o| row(o).is_some())
+            .map(|o| (o.serial, o.order))
         else {
             return false;
         };
-        let revealed = open.layout.reveal_menu_target(index);
+        if self.focus.is_some() && (self.manual_surface() || self.focus_in_hint_above(order)) {
+            if let Some(e) = self.set_focus(None, self.host.now()) {
+                self.host.log(e);
+            }
+        }
+        // A blur handler may have closed or changed the surface.
+        let Some((open, index)) = (self.top.open.as_mut())
+            .filter(|o| o.serial == serial)
+            .and_then(|o| row(o).map(|index| (o, index)))
+        else {
+            return false;
+        };
+        let revealed = reveal && open.layout.reveal_menu_target(index);
         if open.focused != Some(index) || revealed {
             open.focused = Some(index);
             open.revision += 1;
@@ -1108,22 +1053,6 @@ impl<D: DataSource> Presenter<D> {
         true
     }
 
-    /// A touch reached the page while a surface is open: it is outside the
-    /// surface, since the page is inert under it. A menu closes (the
-    /// platform's own popup does this itself and the touch never arrives),
-    /// and so does an alert whose `closedby` is `any`; any other alert has
-    /// no outside. Whether the touch was taken from the page.
-    pub(super) fn top_takes_pointer(&mut self, now_ms: f64) -> bool {
-        match self.top.open.as_ref().map(|open| open.outside()) {
-            Some(true) => {
-                self.dismiss_surface(now_ms);
-            }
-            Some(false) => {}
-            None => return false,
-        }
-        true
-    }
-
     /// Whether a surface of the top layer (a popover's, a menu's) is open over the page: nothing under it is the
     /// agent's to scroll clear of a sticky box (`clear_of_sticky`).
     pub(super) fn surface_open(&self) -> bool {
@@ -1136,44 +1065,6 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn surface_row(&self, id: ViewId) -> bool {
         (self.top.open.as_ref())
             .is_some_and(|open| open.layout.targets.iter().any(|t| t.node == id))
-    }
-
-    /// The agent's `tap` while a surface is open: a row of the surface is
-    /// chosen, by its authored node; any other node is under the surface,
-    /// where a tap closes a menu and does nothing through an alert.
-    pub(super) fn surface_tap(&mut self, id: ViewId) -> Option<Result<String, String>> {
-        if self.top.open.is_none() && !self.alerts.is_empty() {
-            return self.alert_outside_tap(id);
-        }
-        let open = self.top.open.as_ref()?;
-        let (serial, pop, kind, outside) = (open.serial, open.node, open.kind, open.outside());
-        let row = open.layout.targets.iter().position(|t| t.node == id);
-        let enabled = row.is_some_and(|index| open.layout.targets[index].enabled);
-        let now = self.host.now();
-        Some(match (row, kind) {
-            (Some(_), _) if !enabled => Err(format!(
-                "view {id} is disabled in the open surface (view {pop})"
-            )),
-            (Some(index), _) => {
-                // The agent's tap is a pointer's, at the row's middle.
-                let (x, y, w, h) = open.layout.targets[index].rect;
-                let point = self.surface_client((x + w / 2., y + h / 2.));
-                self.choose(index, now, point);
-                Ok(format!("{{\"tapped\":{id},\"surface\":{serial}}}"))
-            }
-            (None, _) if outside => {
-                self.dismiss_surface(now);
-                let dismissed = if self.top.open.as_ref().is_some_and(|o| o.serial == serial) {
-                    "null".into()
-                } else {
-                    serial.to_string()
-                };
-                Ok(format!("{{\"tapped\":{id},\"dismissed\":{dismissed}}}"))
-            }
-            (None, _) => Err(format!(
-                "view {id} is under the open alert (view {pop}): the page is inert until it closes"
-            )),
-        })
     }
 
     pub(super) fn queue_surface_closed(&mut self, key: NodeKey, modal: bool) {
@@ -1237,13 +1128,21 @@ impl<D: DataSource> Presenter<D> {
     /// Before the shell is told: an open surface whose node is gone, whose
     /// route no longer shows or whose rows are no longer its shape closes,
     /// running nothing; one that says something else, or is shown under
-    /// another colour or type preference or window, is measured again.
+    /// another colour or type preference or window, is measured again. A
+    /// manual select waiting aside is checked too (`sync_aside`).
     pub(super) fn sync_surface(&mut self) {
+        self.sync_aside();
         let Some(open) = &self.top.open else {
             return;
         };
-        let (key, pop, kind, read, select_list) =
-            (open.key, open.node, open.kind, open.epoch, open.select_list);
+        let (key, pop, kind, read, select_list, popover) = (
+            open.key,
+            open.node,
+            open.kind,
+            open.epoch,
+            open.select_list,
+            open.popover,
+        );
         let kernel = self.host.kernel();
         let epoch = kernel.epoch();
         let node = kernel.node_by_key(key).filter(|node| node.id == pop);
@@ -1254,13 +1153,14 @@ impl<D: DataSource> Presenter<D> {
                 !node
                     .parent
                     .is_some_and(|parent| self.host.route_visibility(parent).1)
+                    && (popover.is_none() || exact_kernel::PopoverKind::of(&node) == popover)
             }
         });
         let plan = match (shows, epoch == read) {
             (false, _) => None,
             (true, true) => Some(open.plan.clone()),
             (true, false) => self
-                .surface_plan(pop, open.modal)
+                .surface_plan(pop, open.mode())
                 .filter(|plan| matches!(plan, Plan::Alert { .. }) == (kind == SurfaceKind::Alert)),
         };
         let Some(plan) = plan else {
@@ -1356,9 +1256,10 @@ impl<D: DataSource> Presenter<D> {
     /// modally. A popover leaves the document reachable to structural reads.
     /// Native alerts, as on Apple, report no authored geometry, and a
     /// select's menu is no authored node's.
+    /// Frames go in the order they paint and are hit, the topmost last.
     pub(super) fn report_top_layer(&mut self) {
-        let mut frames = self.alert_popover_frames();
-        let mut modal = None;
+        let over = (self.top.open.as_ref()).filter(|o| !o.modal && !o.detached);
+        let ([mut frames, above], mut modal) = self.alert_top_layer_frames(over.map(|o| o.order));
         if let Some(open) = self.top.open.as_ref().filter(|o| !self.is_select(o.node)) {
             let rect = match open.kind {
                 SurfaceKind::Alert => [0.0; 4],
@@ -1375,6 +1276,7 @@ impl<D: DataSource> Presenter<D> {
             }
             frames.push((open.node, rect, None));
         }
+        frames.extend(above);
         self.host.runner_mut().top_layer_frames(&frames, modal);
     }
 
@@ -1387,7 +1289,7 @@ impl<D: DataSource> Presenter<D> {
         let layout = &open.layout;
         let (now, still) = self.surface_clock();
         let feedback = look::Feedback {
-            pressed: open.pressed,
+            pressed: open.pressed.map(|p| p.0),
             focused: open.focused,
             hovered: open.hovered,
             ripple: open
@@ -1398,14 +1300,17 @@ impl<D: DataSource> Presenter<D> {
         let stream = painter.record(layout.size, scale, &mut |backend| {
             layout.paint(backend, &mut text.borrow_mut(), feedback)
         });
+        let manual = self.manual_surface();
         let cancellable = match &open.plan {
             Plan::Alert { cancellable, .. } => *cancellable,
-            Plan::Menu { .. } => true,
+            Plan::Menu { .. } => !manual,
         };
         Some(Surface {
             serial: open.serial,
             kind: Some(open.kind),
-            flags: u32::from(cancellable) | u32::from(open.outside()) << 1 | open.origin << 2,
+            flags: u32::from(cancellable)
+                | u32::from(open.outside() && !manual) << 1
+                | open.origin << 2,
             frame: open.frame,
             shape: (layout.radius * scale, layout.elevation * scale),
             stream,

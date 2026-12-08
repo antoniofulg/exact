@@ -248,6 +248,16 @@ extension ExactSession {
         return batch
     }
 
+    /// Dispatches kind 38 (`drop`) under reveal tracking: whether it reached the runner. It did not when the
+    /// session does not admit it, the call reached no runtime (`busy`, `held`), or the bridge refused it
+    /// (`refused`: malformed, or none of its files could be sized, `src/documents.rs`). An error the batch carries
+    /// beside it, from work due before it or from its own action, leaves it taken, as a DOM `drop` whose listener
+    /// throws is followed by no `dragleave`.
+    func deliverDrop(_ id: UInt32, _ line: String) -> Bool {
+        guard let batch = withRevealSource(.drop, { applyInput(at: id) { runtime.clipboard(id, 38, line, now: now()) } }) else { return false }
+        return !batch.refused && !batch.busy && !batch.held
+    }
+
     /// The row of a split's list the press being sent is, which its batch carries (`Batch.splitPress`,
     /// SplitMac.swift); iOS's split leaves its selection to UIKit.
     var pressSplitRow: (row: UInt32, list: UInt32)? {

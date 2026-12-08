@@ -65,7 +65,7 @@ impl Kernel {
                 let now = crate::control::mark_key(&self.arena, slot);
                 if self.arena.mark_reports.get(&slot).copied() != now {
                     self.mark_withdrawn(slot);
-                    self.note_mark_report(slot, Some(size));
+                    self.note_mark_report(slot, now);
                     if now.is_some() {
                         self.mark_reported(slot, size);
                     }
@@ -102,10 +102,17 @@ impl Kernel {
         if self.measures_symbol(slot) {
             return Ok(false);
         }
-        if size.is_none() {
+        let next_key = size.and_then(|_| crate::control::mark_key(&self.arena, slot));
+        if size.is_none()
+            || self
+                .arena
+                .mark_reports
+                .get(&slot)
+                .is_some_and(|&prev| Some(prev) != next_key)
+        {
             self.mark_withdrawn(slot);
         }
-        self.note_mark_report(slot, size);
+        self.note_mark_report(slot, next_key);
         if size.is_some_and(|size| self.mark_reported(slot, size)) {
             self.arena.set_intrinsic(slot, size);
             return Ok(false);
@@ -147,9 +154,8 @@ impl Kernel {
 
     /// The key a mark's report is made under, kept while it stands; none for
     /// a withdrawn report or one of a node that is no mark.
-    fn note_mark_report(&mut self, slot: u32, size: Option<(f32, f32)>) {
-        // (the key only for a report: a host's repeated withdrawals resolve no font size)
-        match size.and_then(|_| crate::control::mark_key(&self.arena, slot)) {
+    fn note_mark_report(&mut self, slot: u32, key: Option<crate::control::MarkSizeKey>) {
+        match key {
             Some(key) => self.arena.mark_reports.insert(slot, key),
             None => self.arena.mark_reports.remove(&slot),
         };

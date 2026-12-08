@@ -117,6 +117,7 @@ const darwin = test.skipIf(process.platform !== 'darwin');
 const missingSwift = probe(['swiftc', '--version']);
 const check = need('swift', missingSwift, { test: darwin });
 const missingIosSdk = missingSwift ? null : probe(['--sdk', 'iphonesimulator', '--show-sdk-path']);
+const missingTvosSdk = missingSwift ? null : probe(['--sdk', 'appletvsimulator', '--show-sdk-path']);
 const simPick = process.env.EXACT_SIM?.trim() || '';
 const defaultSim = process.platform === 'darwin' && !missingSwift && !missingIosSdk && !simPick
   ? availableIosSim()
@@ -128,12 +129,27 @@ const iosCheck = missingSwift
     : defaultSim?.missing
       ? need('iOS simulator', defaultSim.missing, { test: darwin })
       : darwin;
+const tvosCheck = missingSwift
+  ? check
+  : missingTvosSdk
+    ? need('tvOS Simulator SDK', missingTvosSdk, { test: darwin })
+    : darwin;
 
-test('@exact/maps declares style words, chooses an iOS simulator, and reports subprocess timeouts', () => {
+test('@exact/maps declares style words, marker image shapes, chooses an iOS simulator, and reports subprocess timeouts', () => {
   const manifest = JSON.parse(readFileSync(resolve(root, 'packages/maps/exact.json'), 'utf8'));
+  expect(manifest.version).toBe('1.4.0');
   const props = manifest.views['exact-map'].props;
   expect(props['apple.mapType']).toBe('option<enum<standard|satellite|hybrid|mutedStandard>>');
   expect(props['apple.emphasisStyle']).toBe('option<enum<default|muted>>');
+  expect(manifest.shapes.MapMarkerAnchor).toEqual({ x: 'number', y: 'number' });
+  expect(manifest.shapes.MapMarkerImage).toEqual({
+    src: 'string',
+    width: 'number',
+    height: 'number',
+    anchor: 'option<MapMarkerAnchor>',
+    selected: 'option<string>',
+  });
+  expect(manifest.shapes.MapMarker.image).toBe('option<MapMarkerImage>');
 
   const sim = (udid, state, { os = 'iOS', ver = '27-0', name = 'iPhone 18 Pro', type = 'iPhone-18-Pro' } = {}) => ({
     udid,
@@ -218,3 +234,24 @@ iosCheck('MapsModule applies apple.mapType and apple.emphasisStyle before hatch,
     }
   });
 }, 180_000);
+
+tvosCheck('Maps.swift compiles cleanly for tvOS simulator', () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-maps-tvos-'));
+  const arch = process.arch === 'arm64' ? 'arm64' : 'x86_64';
+  const flags = ['--sdk', 'appletvsimulator', 'swiftc', '-target', `${arch}-apple-tvos17.0-simulator`];
+  try {
+    run('xcrun', [
+      ...flags, '-emit-library', '-static', '-emit-module', '-parse-as-library',
+      '-module-name', 'ExactPackage',
+      '-emit-module-path', resolve(dir, 'ExactPackage.swiftmodule'),
+      resolve(root, 'host/apple/modules/ExactPackage.swift'),
+      '-o', resolve(dir, 'libExactPackage.a'),
+    ]);
+    run('xcrun', [
+      ...flags, '-typecheck', '-parse-as-library', '-I', dir,
+      resolve(root, 'packages/maps/apple/Maps.swift'),
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}, 60_000);

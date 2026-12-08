@@ -246,6 +246,19 @@ extension LineInsets {
         return 0
     }
 
+    /// Cloned end inset on the line the forced break at UTF-16 `range` ends.
+    /// Blink keeps the close tags after a forced break on its line, so at
+    /// its run's end only the boxes that go on into the next run clone
+    /// their end (`joinEnd`); its own run's end room is the kern on it.
+    package func cloneEnd(afterBreak range: NSRange, length: Int) -> CGFloat {
+        let end = NSMaxRange(range)
+        guard end < length, !cloneSpans.isEmpty else { return 0 }
+        for span in cloneSpans where NSLocationInRange(range.location, span.range) {
+            return end >= NSMaxRange(span.range) ? span.edges.joinEnd : span.edges.end
+        }
+        return 0
+    }
+
     /// Cloned end inset on a line ending at UTF-16 `end` (`< length`, or at a
     /// hard newline inside a cloned span).
     package func cloneEnd(endingAt end: Int, text: NSString, length: Int) -> CGFloat {

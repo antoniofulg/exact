@@ -1,9 +1,89 @@
-//! `scrollIntoView` (LLP 1070.000): the command an action states, and the
-//! agent's `tap … into`, both run here, never by a host.
+//! Keyed `scrollIntoView` (LLP 1070.000) and the agent's `tap … into`.
 use super::*;
 use crate::list_api::{Align, IntoView, IntoViewStatus};
 
 impl<D: DataSource> Runner<D> {
+    pub(super) fn collect_into_views(&mut self, first_command: usize) -> Vec<(usize, IntoView)> {
+        let browser = self
+            .links
+            .lists
+            .is_some_and(|link| link.browser_into_view_target.is_some());
+        let mut after_relative_scroll = None;
+        let mut deferred = Vec::new();
+        let stated: Vec<_> = self.commands.drain(first_command..).collect();
+        for command in stated {
+            if browser && command.name == "scrollBy" {
+                after_relative_scroll = Some(true);
+            }
+            if command.name != "scrollIntoView" || command.args.len() != 7 {
+                self.commands.push(command);
+                continue;
+            }
+            // A timer advance can commit several actions before the host takes their commands.
+            let defer = browser
+                && *after_relative_scroll.get_or_insert_with(|| {
+                    self.commands[..first_command]
+                        .iter()
+                        .any(|command| command.name == "scrollBy")
+                });
+            match IntoView::from_command(&command.args) {
+                Ok(request) if defer => {
+                    deferred.push((self.commands.len(), request));
+                    self.commands.push(command);
+                }
+                Ok(request) => self.into_view.push(request),
+                Err(why) => self.log(format!("scrollIntoView refused: {why}")),
+            }
+        }
+        deferred
+    }
+
+    pub(super) fn bind_deferred_into_views(&mut self, deferred: Vec<(usize, IntoView)>) {
+        if deferred.is_empty() {
+            return;
+        }
+        // Resolve names against this action's committed tree. A later action in
+        // the browser's batch may rename a list before its offset comes back.
+        let resolve = self
+            .links
+            .lists
+            .and_then(|link| link.browser_into_view_target)
+            .expect("deferred browser reveal");
+        let mut tree = self.tree.take().expect("booted");
+        let mut ids = Ids::default();
+        let mut refused = Vec::new();
+        for (index, request) in deferred {
+            let target = resolve(&mut tree, &self.instance_update(&mut ids), &request)
+                .unwrap_or_else(|error| Err(format!("{error:?}")));
+            match target {
+                Ok(view) => {
+                    debug_assert_ne!(view, 0);
+                    let command = &mut self.commands[index];
+                    debug_assert_eq!(command.name, "scrollIntoView");
+                    // Keep the keys typed across the browser round trip.
+                    for index in [1, 5] {
+                        if !command.args[index].fits_codec() {
+                            command.args[index] = Value::list(Vec::new());
+                        }
+                    }
+                    let mut args = std::mem::take(&mut command.args);
+                    args.push(Value::Number(f64::from(view)));
+                    let bytes = Value::list(args).to_bytes();
+                    command.name = "scrollIntoViewRow".into();
+                    command.args = vec![Value::str(&crate::agent::base64(&bytes))];
+                }
+                Err(why) => {
+                    self.record_refusal(&request.list, why);
+                    refused.push(index);
+                }
+            }
+        }
+        self.tree = Some(tree);
+        for index in refused.into_iter().rev() {
+            self.commands.remove(index);
+        }
+    }
+
     /// Materialize a logical row for a host's keyboard focus traversal, using
     /// the same nearest alignment as `scrollIntoView`. The host can inspect
     /// the mounted row, focus a descendant, then send its measurement/pin

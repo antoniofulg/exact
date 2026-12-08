@@ -225,6 +225,7 @@ impl<D: DataSource> Runner<D> {
         self.clock.admission = None;
         self.clock.frame_turn = None;
         self.clock.sample = sample;
+        self.announced.read_live(None);
     }
 
     /// Whether a host's live clock owns the runner's (none is a seek clock).
@@ -233,12 +234,26 @@ impl<D: DataSource> Runner<D> {
     }
 
     /// On a live clock, move the clock to a fresh sample; a sample that is no
-    /// clock time (not finite, or past [`MAX_CLOCK_MS`]) moves nothing.
+    /// clock time (not finite, or past [`MAX_CLOCK_MS`]) moves nothing. What
+    /// waits announced arrived by then (`AnnouncedQueue::receive`). The
+    /// host's clock is read on this thread only, so an arrival on another is
+    /// dated from this reading (`AnnouncedQueue::read_live`).
     pub(super) fn sample(&mut self) {
         if let Some(t) = self.clock.sample.as_mut().map(|sample| sample()) {
             if t.is_finite() && t <= MAX_CLOCK_MS {
                 self.now_ms = self.now_ms.max(t);
             }
+            self.announced.receive(self.now_ms);
+            self.announced.read_live(Some(self.now_ms));
+        }
+    }
+
+    /// Before a seek clock moves: what waits announced was received now
+    /// (`AnnouncedQueue::receive`). A live clock dates it at its next
+    /// sample.
+    pub(super) fn receive_announced(&self) {
+        if !self.clock_live() {
+            self.announced.receive(self.now_ms);
         }
     }
 
@@ -337,6 +352,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn frame_tasks_with_limit(&mut self, now_ms: f64, limit: usize) -> Advanced {
+        self.receive_announced();
         let mut a = Advanced {
             receipts: Vec::new(),
             now_ms: self.now_ms,
@@ -445,25 +461,7 @@ impl<D: DataSource> Runner<D> {
     /// a wall-clock host runs them at once by itself (`timer_due_ms`).
     /// trivia F3, kanban F19.
     pub fn land_then(&mut self) -> Advanced {
-        let mark = self.focus_yield_mark();
-        let (applied, error) = self.apply_announced_sources();
-        let at_ms = self.now_ms;
-        let mut receipts: Vec<Timed> = applied
-            .into_iter()
-            .map(|receipt| Timed { at_ms, receipt })
-            .collect();
-        if let Some(error) = error {
-            return Advanced::stopped(receipts, self.now_ms, Some(error));
-        }
-        if self.focus_yield(mark) {
-            return Advanced::yielded(receipts, self.now_ms, false);
-        }
-        let mut a = self.advance_within(self.now_ms, false, false);
-        if !receipts.is_empty() {
-            receipts.append(&mut a.receipts);
-            a.receipts = receipts;
-        }
-        a
+        self.advance_within(self.now_ms, false, false)
     }
 
     /// Run due work selected by `mode` with the clock unmoved.
@@ -517,6 +515,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn run_due_queues(&mut self) -> Advanced {
+        self.receive_announced();
         let mut receipts = Vec::new();
         self.queues.stopped_on_next = false;
         loop {
@@ -635,26 +634,59 @@ impl<D: DataSource> Runner<D> {
     /// timer fires while a wake runs unseen.
     fn advance_within(&mut self, now_ms: f64, until_request: bool, timers: bool) -> Advanced {
         self.clock.contextmenu_prevented.set(None);
-        if self.clock.held.is_empty() {
-            return self.advance_due(now_ms, until_request, timers, true);
+        let mut sources = Vec::new();
+        if !self.poisoned
+            && self.announced.has_source()
+            && now_ms.is_finite()
+            && (now_ms >= self.now_ms || self.clock.sample.is_some())
+            && now_ms <= MAX_CLOCK_MS
+        {
+            let mark = self.focus_yield_mark();
+            let (applied, error, stopped_on_request) =
+                self.apply_announced_sources_within(until_request);
+            let at_ms = self.now_ms;
+            sources = applied
+                .into_iter()
+                .map(|receipt| Timed { at_ms, receipt })
+                .collect();
+            let needs_apply = error.is_none()
+                && ((!sources.is_empty() && self.change_due_by(now_ms)) || self.focus_yield(mark));
+            if error.is_some() || stopped_on_request || needs_apply {
+                return Advanced {
+                    receipts: sources,
+                    now_ms: self.now_ms,
+                    error,
+                    stopped_on_request,
+                    needs_apply,
+                };
+            }
         }
-        let mark = self.focus_yield_mark();
-        let mut a = self.run_held(now_ms, until_request, timers, None);
-        if a.error.is_some() || a.stopped_on_request || a.needs_apply {
-            return a;
+        let mut a = if self.clock.held.is_empty() {
+            self.advance_due(now_ms, until_request, timers, true)
+        } else {
+            let mark = self.focus_yield_mark();
+            let mut a = self.run_held(now_ms, until_request, timers, None);
+            if a.error.is_none() && !a.stopped_on_request && !a.needs_apply {
+                // An input's receipt is applied before a change action it made due
+                // or when it removed watched focus or issued a focus command.
+                if (!a.receipts.is_empty() && self.change_due_by(now_ms)) || self.focus_yield(mark)
+                {
+                    a.needs_apply = true;
+                } else {
+                    let rest = self.advance_due(now_ms, until_request, timers, true);
+                    a.receipts.extend(rest.receipts);
+                    a.now_ms = rest.now_ms;
+                    a.error = rest.error;
+                    a.stopped_on_request = rest.stopped_on_request;
+                    a.needs_apply = rest.needs_apply;
+                }
+            }
+            a
+        };
+        if !sources.is_empty() {
+            sources.append(&mut a.receipts);
+            a.receipts = sources;
         }
-        // An input's receipt is applied before a change action it made due
-        // or when it removed watched focus or issued a focus command.
-        if (!a.receipts.is_empty() && self.change_due_by(now_ms)) || self.focus_yield(mark) {
-            a.needs_apply = true;
-            return a;
-        }
-        let rest = self.advance_due(now_ms, until_request, timers, true);
-        a.receipts.extend(rest.receipts);
-        a.now_ms = rest.now_ms;
-        a.error = rest.error;
-        a.stopped_on_request = rest.stopped_on_request;
-        a.needs_apply = rest.needs_apply;
         a
     }
 
@@ -741,6 +773,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     fn advance_steps(&mut self, now_ms: f64, until_request: bool, timers: bool) -> Advanced {
+        self.receive_announced();
         let live = self.clock.sample.is_some();
         // A host that presents frames fires frame tasks at `frame`; else
         // their virtual frames are timers (LLP 1073 D3).

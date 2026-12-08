@@ -897,7 +897,16 @@ internal class Root(context: Context) : FrameLayout(context) {
 
     override fun onDragEvent(event: android.view.DragEvent): Boolean = drags.heard(event)
 
-    override fun dispatchHoverEvent(event: MotionEvent): Boolean = (accessible && access.hover(event)) || super.dispatchHoverEvent(event)
+    /** While TalkBack explores, a finger over a node it reads is TalkBack's alone ([Access.hover]). A mouse or a pen is
+     * the page's too: exact2 and the views under it hover there ([Hover]), as a hand-built view does under a mouse
+     * while it tells the service what is under it. The service is told last, so it hears the node under the pointer
+     * entered after the root's own hover, and ends on the node. */
+    override fun dispatchHoverEvent(event: MotionEvent): Boolean {
+        val finger = Hover.pointer(event) == Hover.NONE
+        if (finger) return (accessible && access.hover(event)) || super.dispatchHoverEvent(event)
+        val handled = super.dispatchHoverEvent(event)
+        return (accessible && access.hover(event)) || handled
+    }
 }
 
 /** One visible view hosted in [Natives] (`kind`: 1 WebView, 2 NativeView, 5 Hatch) for `tree --ax` coverage. */

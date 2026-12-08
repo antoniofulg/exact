@@ -81,79 +81,87 @@ class AgentDrive(name: String, private val waitSeed: Boolean = false) : Drive {
             while (true) {
                 val line = lines.readLine() ?: return
                 if (line.isBlank()) continue
-                val request = runCatching { JSONObject(line) }.getOrNull()
-                if (request?.optString("op") == "clean_store") {
-                    val appId = request.optString("appId")
-                    val store = request.optString("store")
-                    val reader = Exact.reader?.get()
-                    val cache = reader?.cacheDir
-                    if (cache != null && store.isNotEmpty()
-                        && !store.contains('/') && !store.contains("..")) {
-                        // On Android, storage keys by installed package name (LLP 1211.001 D1);
-                        // also clean the caller's appId in case a run used the baked id.
-                        for (id in linkedSetOf(reader.packageName.orEmpty(), appId)) {
-                            if (id.isNotEmpty() && !id.contains('/') && !id.contains("..")) {
-                                java.io.File(cache, "exact/$id/agent/$store").deleteRecursively()
+                val (route, request) = carrierRoute(line, finger != null)
+                val held = finger
+                when (route) {
+                    CarrierRoute.SourceHold -> say(Exact.agent(line))
+                    CarrierRoute.CleanStore -> {
+                        val req = request!!
+                        val appId = req.optString("appId")
+                        val store = req.optString("store")
+                        val reader = Exact.reader?.get()
+                        val cache = reader?.cacheDir
+                        if (cache != null && store.isNotEmpty()
+                            && !store.contains('/') && !store.contains("..")) {
+                            // On Android, storage keys by installed package name (LLP 1211.001 D1);
+                            // also clean the caller's appId in case a run used the baked id.
+                            for (id in linkedSetOf(reader.packageName.orEmpty(), appId)) {
+                                if (id.isNotEmpty() && !id.contains('/') && !id.contains("..")) {
+                                    java.io.File(cache, "exact/$id/agent/$store").deleteRecursively()
+                                }
+                            }
+                        }
+                        say("{\"ok\":true}")
+                    }
+                    CarrierRoute.ModuleMotion -> {
+                        val reply = main { held?.confirm(request!!.optString("error")) ?: problem("no pending module touch") }
+                        if (reply.has("error") || held?.finished == true) { main { held?.close() }; finger = null }
+                        say(tagged(reply))
+                    }
+                    CarrierRoute.FingerTap -> {
+                        val req = request!!
+                        val phase = req.optString("phase")
+                        if (phase !in setOf("move", "hold", "up", "cancel")) { say(tagged(problem("a contact is already down"))); continue }
+                        val reply = main { held!!.phase(phase, req) }
+                        if (reply.has("error")) { main { held!!.close() }; finger = null }
+                        say(tagged(reply))
+                    }
+                    CarrierRoute.Ax -> say(ax(line))
+                    CarrierRoute.KeyboardAwait -> {
+                        val req = request!!
+                        val want = req.optString("await")
+                        if (want != "overlap" && want != "no-overlap") {
+                            say(tagged(problem("await keyboard expects `overlap` or `no-overlap`").put("malformed", true)))
+                        } else if (android.os.Build.VERSION.SDK_INT < 31) {
+                            val label = if (want == "overlap") "overlap" else "no overlap"
+                            say(tagged(problem("await keyboard $label: Android before API 31 has no keyboard resting samples; use `keyboard height <points>`")))
+                        } else {
+                            val owner = Exact.owner
+                            if (owner == null) {
+                                say(tagged(problem("await keyboard: requires exact2 on its own owner thread")))
+                            } else {
+                                val timeoutMs = req.optLong("timeoutMs", 5_000L).coerceAtLeast(10L)
+                                say(tagged(owner.awaitKeyboard(wantOverlap = want == "overlap", timeoutMs = timeoutMs)))
                             }
                         }
                     }
-                    say("{\"ok\":true}")
-                    continue
-                }
-                val phase = request?.optString("phase").orEmpty()
-                val held = finger
-                if (request?.optString("op") == "moduleMotion") {
-                    val reply = main { held?.confirm(request.optString("error")) ?: problem("no pending module touch") }
-                    if (reply.has("error") || held?.finished == true) { main { held?.close() }; finger = null }
-                    say(tagged(reply))
-                } else if (request?.optString("op") == "tap" && held != null) {
-                    if (phase !in setOf("move", "hold", "up", "cancel")) { say(tagged(problem("a contact is already down"))); continue }
-                    val reply = main { held.phase(phase, request) }
-                    if (reply.has("error")) { main { held.close() }; finger = null }
-                    say(tagged(reply))
-                } else if (AX.containsMatchIn(line)) say(ax(line))
-                else if (request?.optString("op") == "keyboard" && request.has("await")) {
-                    val want = request.optString("await")
-                    if (want != "overlap" && want != "no-overlap") {
-                        say(tagged(problem("await keyboard expects `overlap` or `no-overlap`").put("malformed", true)))
-                    } else if (android.os.Build.VERSION.SDK_INT < 31) {
-                        val label = if (want == "overlap") "overlap" else "no overlap"
-                        say(tagged(problem("await keyboard $label: Android before API 31 has no keyboard resting samples; use `keyboard height <points>`")))
-                    } else {
-                        val owner = Exact.owner
-                        if (owner == null) {
-                            say(tagged(problem("await keyboard: requires exact2 on its own owner thread")))
-                        } else {
-                            val timeoutMs = request.optLong("timeoutMs", 5_000L).coerceAtLeast(10L)
-                            say(tagged(owner.awaitKeyboard(wantOverlap = want == "overlap", timeoutMs = timeoutMs)))
+                    CarrierRoute.ScrollDragProbe ->
+                        say(Exact.agent(request!!.put("longPressMs", android.view.ViewConfiguration.getLongPressTimeout()).toString()))
+                    CarrierRoute.Agent -> {
+                        val answer = Exact.agent(line)
+                        val aim = if (request?.optString("op") == "tap") JSONObject(answer) else null
+                        val binding = aim?.optJSONObject("moduleContact")
+                        if (binding == null || request == null) {
+                            say(answer); continue
                         }
+                        // The window manager transforms input coordinates during the activity's entrance.
+                        if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
+                            say(tagged(problem("the activity has not finished entering its window"))); continue
+                        }
+                        val reply = main {
+                            val activity = Exact.reader?.get() ?: return@main problem("module view has no activity")
+                            val allocation = ModuleBinding(binding.getInt("id"), binding.getInt("slot"),
+                                binding.getInt("generation"), binding.getLong("session"))
+                            val target = activity.view.natives?.taker(allocation.id, allocation.slot, allocation.generation, allocation.session)
+                                ?: return@main problem("module view is detached, disabled or replaced")
+                            val contact = AgentModuleFinger(activity.view, allocation, target, aim.getJSONArray("at"),
+                                request.getInt("id"), plain = !request.has("phase"))
+                            val result = contact.start()
+                            if (!result.has("error")) finger = contact
+                            result
+                        }
+                        say(tagged(reply))
                     }
-                } else if (request?.has("scrollDrag") == true && request.has("probe")) {
-                    say(Exact.agent(request.put("longPressMs", android.view.ViewConfiguration.getLongPressTimeout()).toString()))
-                } else {
-                    val answer = Exact.agent(line)
-                    val aim = if (request?.optString("op") == "tap") JSONObject(answer) else null
-                    val binding = aim?.optJSONObject("moduleContact")
-                    if (binding == null || request == null) {
-                        say(answer); continue
-                    }
-                    // The window manager transforms input coordinates during the activity's entrance.
-                    if (!entered.await(5, java.util.concurrent.TimeUnit.SECONDS)) {
-                        say(tagged(problem("the activity has not finished entering its window"))); continue
-                    }
-                    val reply = main {
-                        val activity = Exact.reader?.get() ?: return@main problem("module view has no activity")
-                        val allocation = ModuleBinding(binding.getInt("id"), binding.getInt("slot"),
-                            binding.getInt("generation"), binding.getLong("session"))
-                        val target = activity.view.natives?.taker(allocation.id, allocation.slot, allocation.generation, allocation.session)
-                            ?: return@main problem("module view is detached, disabled or replaced")
-                        val contact = AgentModuleFinger(activity.view, allocation, target, aim.getJSONArray("at"),
-                            request.getInt("id"), plain = !request.has("phase"))
-                        val result = contact.start()
-                        if (!result.has("error")) finger = contact
-                        result
-                    }
-                    say(tagged(reply))
                 }
             }
         } finally { finger?.let { main { it.close() } } }
@@ -226,10 +234,137 @@ class AgentDrive(name: String, private val waitSeed: Boolean = false) : Drive {
         return task.get()
     }
 
-    private companion object {
-        /** A request for the platform's accessibility tree: `{"op":"tree","ax":true,…}`. */
-        val AX = Regex("""^\s*\{(?=.*"op"\s*:\s*"tree")(?=.*"ax"\s*:\s*true)""")
+}
+
+internal enum class CarrierRoute {
+    SourceHold, CleanStore, ModuleMotion, FingerTap, Ax, KeyboardAwait, ScrollDragProbe, Agent
+}
+
+/** A request for the platform's accessibility tree: `{"op":"tree","ax":true,…}`. */
+private val AGENT_AX = Regex("""^\s*\{(?=.*"op"\s*:\s*"tree")(?=.*"ax"\s*:\s*true)""")
+
+internal fun carrierRoute(line: String, hasFinger: Boolean): Pair<CarrierRoute, JSONObject?> {
+    if (isSourceHoldOp(line)) return CarrierRoute.SourceHold to null
+    val request = runCatching { JSONObject(line) }.getOrNull()
+    val route = when {
+        request?.optString("op") == "clean_store" -> CarrierRoute.CleanStore
+        request?.optString("op") == "moduleMotion" -> CarrierRoute.ModuleMotion
+        request?.optString("op") == "tap" && hasFinger -> CarrierRoute.FingerTap
+        AGENT_AX.containsMatchIn(line) -> CarrierRoute.Ax
+        request?.optString("op") == "keyboard" && request.has("await") -> CarrierRoute.KeyboardAwait
+        request?.has("scrollDrag") == true && request.has("probe") -> CarrierRoute.ScrollDragProbe
+        else -> CarrierRoute.Agent
     }
+    return route to request
+}
+
+/**
+ * Whether [line] is a recognized source hold or release (`prefer` with `faults` naming
+ * `releaseSource` or `holdSource`), matching the runner's `hold_op` rule: decoded JSON
+ * member names, first occurrence of a repeated name wins.
+ */
+internal fun isSourceHoldOp(line: String): Boolean {
+    val op = afterJsonMember(line, "op")?.let { decodeJsonString(it, 0) }
+    if (op != "prefer") return false
+    val faults = afterJsonMember(line, "faults") ?: return false
+    return afterJsonMember(faults, "releaseSource") != null || afterJsonMember(faults, "holdSource") != null
+}
+
+private fun afterJsonMember(json: String, key: String): String? {
+    val trimmed = json.trimStart()
+    if (!trimmed.startsWith('{')) return null
+    var i = 1
+    var depth = 1
+    while (i < trimmed.length) {
+        when (trimmed[i]) {
+            '"' -> {
+                val start = i + 1
+                var j = start
+                while (true) {
+                    if (j >= trimmed.length) return null
+                    when (trimmed[j]) {
+                        '\\' -> j += 2
+                        '"' -> break
+                        else -> j += 1
+                    }
+                }
+                val token = trimmed.substring(start, j)
+                i = j + 1
+                val matches = depth == 1 && (token == key || ('\\' in token && decodeJsonString(trimmed, start - 1) == key))
+                if (matches) {
+                    val rest = trimmed.substring(i).trimStart()
+                    if (rest.startsWith(':')) return rest.substring(1).trimStart()
+                }
+            }
+            '{', '[' -> { depth += 1; i += 1 }
+            '}', ']' -> {
+                if (depth == 1) return null
+                depth -= 1; i += 1
+            }
+            else -> i += 1
+        }
+    }
+    return null
+}
+
+private fun decodeJsonString(s: String, start: Int): String? {
+    if (start >= s.length || s[start] != '"') return null
+    val out = StringBuilder()
+    var i = start + 1
+    while (i < s.length) {
+        when (val c = s[i++]) {
+            '"' -> return out.toString()
+            '\\' -> {
+                if (i >= s.length) return null
+                when (s[i++]) {
+                    '"' -> out.append('"')
+                    '\\' -> out.append('\\')
+                    '/' -> out.append('/')
+                    'b' -> out.append('\b')
+                    'f' -> out.append('\u000C')
+                    'n' -> out.append('\n')
+                    'r' -> out.append('\r')
+                    't' -> out.append('\t')
+                    'u' -> {
+                        val code = hex4(s, i) ?: return null
+                        i += 4
+                        if (code in 0xD800..0xDBFF) {
+                            if (i + 6 > s.length || s[i] != '\\' || s[i + 1] != 'u') return null
+                            val low = hex4(s, i + 2) ?: return null
+                            if (low !in 0xDC00..0xDFFF) return null
+                            i += 6
+                            out.append(code.toChar()).append(low.toChar())
+                        } else if (code in 0xDC00..0xDFFF) {
+                            return null
+                        } else {
+                            out.append(code.toChar())
+                        }
+                    }
+                    else -> return null
+                }
+            }
+            else -> {
+                if (c.code < 0x20) return null
+                out.append(c)
+            }
+        }
+    }
+    return null
+}
+
+private fun hex4(s: String, i: Int): Int? {
+    if (i + 4 > s.length) return null
+    var v = 0
+    for (k in 0 until 4) {
+        val d = when (val c = s[i + k]) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> c - 'a' + 10
+            in 'A'..'F' -> c - 'A' + 10
+            else -> return null
+        }
+        v = (v shl 4) or d
+    }
+    return v
 }
 
 private fun problem(why: String) = JSONObject().put("error", why)

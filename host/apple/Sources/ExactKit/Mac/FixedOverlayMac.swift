@@ -145,7 +145,7 @@ package final class FixedOverlay {
         }
         if let holder = cbHolders[key] {
             let container = parent.container
-            let frame = container.bounds
+            let frame = parent.scroll == nil ? parent.laidOutBox : CGRect(origin: .zero, size: container.bounds.size)
             if holder.frame != frame { holder.frame = frame }
             if container.subviews.last !== holder { container.addSubview(holder, positioned: .above, relativeTo: nil) }
         }
@@ -191,7 +191,7 @@ package final class FixedOverlay {
             let key = ObjectIdentifier(owner)
             if let existing = cbHolders[key] { raise(in: owner); return (existing, parent) }
             let container = owner.container
-            let made = FixedHolder(frame: container.bounds)
+            let made = FixedHolder(frame: owner.scroll == nil ? owner.laidOutBox : CGRect(origin: .zero, size: container.bounds.size))
             made.clipsToBounds = false
             container.addSubview(made)
             cbHolders[key] = made

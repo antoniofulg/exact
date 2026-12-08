@@ -1159,6 +1159,68 @@ fn a_parent_with_a_ratio_and_hairline_borders_keeps_its_content_floor() {
     assert!(frame(&k, 3).3 > 350.0, "{:?}", frame(&k, 3));
 }
 
+#[test]
+fn relative_and_sticky_bars_place_in_slots_with_z_index_and_no_sticky_constraint() {
+    let mut ops = create(3..=5);
+    ops.push(style(
+        3,
+        vec![],
+        &[
+            bar("top"),
+            (StyleId::PositionType, "relative"),
+            (StyleId::Top, "6"),
+            (StyleId::Left, "4"),
+            (StyleId::Height, "50"),
+        ],
+    ));
+    ops.push(style(
+        4,
+        vec![],
+        &[
+            bar("bottom"),
+            (StyleId::PositionType, "sticky"),
+            (StyleId::Bottom, "0"),
+            (StyleId::Height, "40"),
+        ],
+    ));
+    ops.push(style(5, vec![], &[(StyleId::Height, "100")]));
+    ops.extend([children(1, &[2]), children(2, &[3, 4, 5])]);
+    let k = root(&[], ops);
+    // Relative bar shifts visually by (4, 6) without moving the reserved slot for in-flow child 5
+    assert_eq!(frame(&k, 3), (4.0, 53.0, 390.0, 50.0));
+    assert_eq!(frame(&k, 5), (0.0, 97.0, 390.0, 100.0));
+    // Sticky bar lands in its bottom slot and emits no StickyConstraint
+    assert_eq!(frame(&k, 4), (0.0, 810.0 - 40.0, 390.0, 40.0));
+    let key4 = k.arena.key(slot(&k, 4));
+    assert_eq!(k.sticky_constraint(key4), None);
+    // Both relative and sticky bars receive default z-index 1 in paint order
+    let own3 = crate::paint_order::own(&k.arena, slot(&k, 3));
+    let own4 = crate::paint_order::own(&k.arena, slot(&k, 4));
+    assert_eq!(own3.z, Some(1));
+    assert_eq!(own4.z, Some(1));
+}
+
+#[test]
+fn bar_depth_reading_raw_observation_zeroes_in_kernel() {
+    let mut ops = create(3..=4);
+    ops.push(style(
+        3,
+        vec![],
+        &[
+            bar("top"),
+            (
+                StyleId::Height,
+                "var(--exact-owner-safe-area-inset-top, 44px)",
+            ),
+        ],
+    ));
+    ops.push(style(4, vec![], &[(StyleId::Height, "100")]));
+    ops.extend([children(1, &[2]), children(2, &[3, 4])]);
+    let k = root(&[], ops);
+    assert_eq!(frame(&k, 3).3, 0.0);
+    assert_eq!(frame(&k, 4).1, 47.0);
+}
+
 // A scroller beside bars takes them in D14's `reserved` term (D12)
 #[path = "scroll_terms_tests.rs"]
 mod scroll_terms;

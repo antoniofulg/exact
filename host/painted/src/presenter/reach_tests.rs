@@ -840,3 +840,51 @@ fn sync_reach_prunes_dead_nodes_and_bumps_generation_with_surviving_boxes() {
     assert!(p.host.safe_area.generation() > gen_before_last);
     assert_eq!(p.host.safe_area.reach_keys().count(), 0);
 }
+
+#[test]
+fn set_scroll_claims_does_not_snap_held_follower_to_end() {
+    let source = r##"component App
+  view
+    box width="100%" height="100%"
+      scroll testId="feed" width=300 height=200 scrollFollowEnd=true
+        box width=300 height=400
+"##;
+    let (mut p, error) = Presenter::boot_with(
+        &crate::test_plan(source),
+        (),
+        (300., 200.),
+        1.,
+        PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    let feed = id(&p, "feed");
+    p.scroll_to(feed, (0., 200.));
+    assert_eq!(p.scroll_of(feed), (0., 200.));
+
+    // While the reader holds the scroller during drag or fling, a claim change must not snap to the new end
+    p.scroll_end_hold(feed);
+    let claim = crate::safe_area::ScrollClaim {
+        reach: [0.; 4],
+        insets: [0., 0., 40., 0.],
+        pinned_depth: 0.,
+    };
+    assert!(p.set_scroll_claims(vec![(feed, Some(claim))]));
+    assert_eq!(
+        p.scroll_of(feed),
+        (0., 200.),
+        "held follower keeps reader offset"
+    );
+
+    // Once released and resting at end, a further claim change follows to the new end
+    p.scroll_end_release(feed);
+    p.scroll_to(feed, (0., 240.));
+    let deeper = crate::safe_area::ScrollClaim {
+        reach: [0.; 4],
+        insets: [0., 0., 80., 0.],
+        pinned_depth: 0.,
+    };
+    assert!(p.set_scroll_claims(vec![(feed, Some(deeper))]));
+    assert_eq!(p.scroll_of(feed), (0., 280.), "unheld follower tracks end");
+}

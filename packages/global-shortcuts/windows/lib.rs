@@ -8,6 +8,7 @@
 //! Tool's setting reserves, the host asks its readings again when that
 //! setting changes (#503).
 
+use exact_painted::desktop::HotkeyEvent;
 use exact_painted::package::{json, Context, Json, Package, Reply};
 
 pub struct GlobalShortcuts {
@@ -54,8 +55,13 @@ impl Package for GlobalShortcuts {
                     host.watch_reserved(&session, Box::new(move || notifier.changed(&topic)));
                     self.watching = true;
                 }
-                let outcome =
-                    host.register_hotkey(&session, id, keys, repeat, extension, "globalshortcut");
+                // A press names the registration this read installed it for.
+                let raises = HotkeyEvent {
+                    extension,
+                    event: "globalshortcut",
+                    registration: self.context.registration(),
+                };
+                let outcome = host.register_hotkey(&session, id, keys, repeat, raises);
                 let reading = (id.to_owned(), keys.to_owned());
                 if outcome.is_err() {
                     // Asked again after the system took the chord, the host

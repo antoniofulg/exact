@@ -215,4 +215,42 @@ component App
     let n = bridge.dispatch(1, 72, n, 10.0);
     let reply = String::from_utf8_lossy(bridge.output_bytes(n as usize));
     assert!(reply.contains("route `secret`"), "{reply}");
+
+    // Each router change says whether an external entry there opens its
+    // visit as it is, which a push's quiet check reads (LLP 1133.004 §9 P5):
+    // not where the policy refuses or redirects that entry.
+    let n = cold.input_write(b"/notifications/item/42");
+    let n = cold.dispatch(1, 14, n, 40.0);
+    assert_batch(
+        &cold,
+        n,
+        r#""url":"/notifications/item/42","external":true,"#,
+    );
+    let n = cold.input_write(b"/transfer");
+    let n = cold.dispatch(1, 14, n, 50.0);
+    assert_batch(&cold, n, r#""url":"/transfer","fragment""#);
+
+    // At a location only `notfound` takes, the table admits the entry too;
+    // the empty `pattern` tells a host whose tap goes to a declared route
+    // alone, for want of a navigation root, that the tap is refused there
+    // (LLP 1038 §7).
+    let rootless = r#"routes nav
+  home "/"
+  chat "/conversations/:id"
+  notfound
+component App
+  view
+    main
+      text top(nav).url
+"#;
+    let rootless_plan = contract::compile(rootless).unwrap().encode();
+    let mut bridge = Bridge::new();
+    let n = bridge.input_write(b"/missing");
+    bridge.set_launch_location(n);
+    let n = bridge.boot(&rootless_plan, NoData, Hooks::none(), 390.0, 844.0);
+    assert_batch(&bridge, n, r#""url":"/missing","external":true,"#);
+    assert_batch(&bridge, n, r#""pattern":"","#);
+    let n = bridge.input_write(b"/conversations/c1");
+    let n = bridge.dispatch(0, 72, n, 10.0);
+    assert_batch(&bridge, n, r#""url":"/conversations/c1","external":true,"#);
 }

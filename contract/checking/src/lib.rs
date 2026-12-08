@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 mod values;
-pub use values::value_leaves;
+pub use values::{always_blank_text, always_empty_text, optional_value_leaves, value_leaves};
 #[cfg(test)]
 mod census;
 #[cfg(test)]
@@ -375,10 +375,21 @@ impl<'a> Structure<'a> {
         context: C,
         mut descend: impl FnMut(Visit<'a>, &C) -> Option<C>,
     ) -> impl Iterator<Item = (Visit<'a>, C, bool)> {
+        self.events_regions_with(context, move |visit, context| {
+            let child = descend(visit, context);
+            [child.clone(), child]
+        })
+    }
+
+    /// Enter and leave each node, with separate facts and pruning per direct region.
+    pub fn events_regions_with<C: Clone>(
+        self,
+        context: C,
+        mut descend: impl FnMut(Visit<'a>, &C) -> [Option<C>; 2],
+    ) -> impl Iterator<Item = (Visit<'a>, C, bool)> {
         let declarations = self.declarations;
         Node::walk_events_with(self.nodes, context, move |node, context| {
-            let child = descend(Visit { node, declarations }, context);
-            [child.clone(), child]
+            descend(Visit { node, declarations }, context)
         })
         .map(|(node, context, entering)| (Visit { node, declarations }, context, entering))
     }
@@ -464,6 +475,15 @@ impl<'a> Visit<'a> {
     pub fn instance(self) -> Option<u32> {
         match self.node {
             Node::Element { instance, .. } => Some(*instance),
+            _ => None,
+        }
+    }
+
+    /// The innermost `children` mount an element was expanded under, an index into
+    /// `Expanded::slots`.
+    pub fn slot_mount(self) -> Option<u32> {
+        match self.node {
+            Node::Element { place, .. } => (*place)?.1,
             _ => None,
         }
     }

@@ -29,11 +29,14 @@ extension NodeView {
                 t.insert(.button); t.remove(.link); t.remove(.selected)
                 accessibilityTraits = t
                 setAccessibilityToggle(nil)
-                if #available(iOS 18, tvOS 18, *) {
-                    if (a11yDirty & A11yDirty.expanded) != 0 { accessibilityExpandedStatus = .unsupported }
-                }
             } else if kind == "image" {
                 updateImageAccessibility()
+            }
+            if #available(iOS 18, tvOS 18, *) {
+                if (a11yDirty & A11yDirty.expanded) != 0 {
+                    accessibilityExpandedStatus = .unsupported
+                    a11yDirty &= ~A11yDirty.expanded
+                }
             }
             if kind == "image", imageSource != nil {
                 loadGeneration += 1; presenter?.session?.rasters?.cancel(id)
@@ -166,13 +169,6 @@ extension NodeView {
             accessibilityTraits = t
             setAccessibilityToggle(pressedState)
             if let checked = checkedRole { setAccessibilityChecked(checked.role, checked.checked) }
-            if #available(iOS 18, tvOS 18, *) {
-                let expanded = storedProps["accessibilityExpanded"]
-                if expanded != nil || (a11yDirty & A11yDirty.expanded) != 0 {
-                    if expanded != nil { a11yDirty |= A11yDirty.expanded }
-                    accessibilityExpandedStatus = expanded.map { $0 == "true" ? .expanded : .collapsed } ?? .unsupported
-                }
-            }
         } else if rangeRole != nil {
             if !heldAccessibilityElement { isAccessibilityElement = true }
             if heldAccessibilityTraits.contains(.image) {
@@ -181,6 +177,13 @@ extension NodeView {
             accessibilityValue = rangeValueText
         } else if kind == "image" || storedProps["accessibilityRole"] == "img" {
             updateImageAccessibility()
+        }
+        if #available(iOS 18, tvOS 18, *) {
+            let expanded = storedProps["accessibilityExpanded"]
+            if expanded != nil || (a11yDirty & A11yDirty.expanded) != 0 {
+                if expanded != nil { a11yDirty |= A11yDirty.expanded } else { a11yDirty &= ~A11yDirty.expanded }
+                accessibilityExpandedStatus = expanded.map { $0 == "true" ? .expanded : .collapsed } ?? .unsupported
+            }
         }
         let adj = adjustsRange && !actsAsButton
         if (a11yDirty & A11yDirty.traits) != 0 || adj {

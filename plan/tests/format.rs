@@ -5,8 +5,8 @@ use exact_plan::asm::Asm;
 use exact_plan::builder::{Face, PlanBuilder};
 use exact_plan::bytes::Reader;
 use exact_plan::{
-    BindingKind, BindingsRow, Code, CodeError, EventKind, Opcode, Plan, PlanError, RegionKind,
-    StackMemberKind, Stdlib, TypeKind, Value, FORMAT_DIGEST, HOST_FONT_STACK,
+    BindingKind, BindingsRow, Code, CodeError, EventKind, MutationMode, Opcode, Plan, PlanError,
+    RegionKind, StackMemberKind, Stdlib, TypeKind, Value, FORMAT_DIGEST, HOST_FONT_STACK,
 };
 
 /// A small but complete plan: a counter slot, a derive, a resource, an
@@ -645,11 +645,19 @@ fn a_mutations_then_signature_matches_its_captures_and_reply() {
     wrong_arity.mutations[0].then_args.len = 0;
     let mut no_reply_flag = valid.clone();
     no_reply_flag.mutations[0].then_reply = false;
+    let mut parallel_reply = valid.clone();
+    parallel_reply.mutations[0].mode = MutationMode::Parallel;
+    let mut parallel_plain = parallel_reply.clone();
+    parallel_plain.mutations[0].then = Some(no_params);
+    parallel_plain.mutations[0].then_args.len = 0;
+    parallel_plain.mutations[0].then_reply = false;
     let mut wrong_type = valid;
     wrong_type.params[1].ty = string;
     for (bad, field) in [
         (wrong_arity, "then"),
         (no_reply_flag, "then"),
+        (parallel_reply, "then"),
+        (parallel_plain, "then"),
         (wrong_type, "then_reply"),
     ] {
         assert_eq!(
@@ -1131,6 +1139,7 @@ fn router_format_round_trips_and_checks_semantic_links() {
         ("endsWith", vec!["string", "string"], "bool"),
         ("cbrt", vec!["number"], "number"),
         ("atan2", vec!["number", "number"], "number"),
+        ("foldAccents", vec!["string"], "string"),
     ] {
         let f = Stdlib::from_name(name).unwrap();
         assert_eq!(f.params(), params);

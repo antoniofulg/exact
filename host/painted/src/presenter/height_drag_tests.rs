@@ -335,7 +335,8 @@ fn reader_height_release_uses_the_batched_moves_and_the_lifts_input_time() {
                 let age = 400. - event;
                 assert!((before - start as f64..=uptime() - start as f64).contains(&age));
             }
-            p.reader_touch(action, 200., y, 400., event).unwrap();
+            p.reader_touch_device(action, (200., y), "touch", (400., event))
+                .unwrap();
         }
         assert_eq!(text(&p, "count"), "1");
         let velocity: f64 = text(&p, "velocity").parse().unwrap();
@@ -356,7 +357,8 @@ fn a_live_driver_lifting_a_delayed_reader_move_counts_the_time_since_input() {
         (2, 320., 20.),
         (2, 310., 30.),
     ] {
-        p.reader_touch(action, 200., y, 400., at).unwrap();
+        p.reader_touch_device(action, (200., y), "touch", (400., at))
+            .unwrap();
     }
     assert_eq!(p.pump(400.), None);
     assert_eq!(p.contact_event_ms(None), Some(30.));
@@ -495,7 +497,8 @@ fn one_contact_shares_growth_scroll_and_reversals() {
             p.pointer_move(180., y, t).unwrap();
             assert_eq!(sheet_state(&p), expected, "move to {y}");
         }
-        p.reader_touch(1, 180., 220., 190., 190.).unwrap();
+        p.reader_touch_device(1, (180., 220.), "touch", (190., 190.))
+            .unwrap();
         assert_eq!(sheet_state(&p), (480., 65.));
         assert_eq!(release_state(&mut p), (1., 0.));
         let (port, velocity, _) = p.take_height_scroll_release().unwrap();
@@ -526,7 +529,8 @@ fn downward_release_belongs_to_the_last_box_that_moved() {
         p.pointer_down(180., 230., 0.).unwrap();
         p.pointer_move(180., 245., 10.).unwrap();
         p.pointer_move(180., 245. + distance * 0.5, 30.).unwrap();
-        p.reader_touch(1, 180., 245. + distance, 50., 50.).unwrap();
+        p.reader_touch_device(1, (180., 245. + distance), "touch", (50., 50.))
+            .unwrap();
         assert_eq!(sheet_state(&p), expected);
         let (releases, sheet_velocity) = release_state(&mut p);
         if expected.1 == 0. {
@@ -608,11 +612,13 @@ fn the_next_reader_contact_closes_an_undelivered_list_release() {
         (2, 380., 35.),
         (1, 350., 60.),
     ] {
-        p.reader_touch(action, 180., y, time, time).unwrap();
+        p.reader_touch_device(action, (180., y), "touch", (time, time))
+            .unwrap();
     }
     assert!(p.take_height_scroll_release().is_some());
     assert!(p.scroll_held(port));
-    p.reader_touch(0, 180., 350., 80., 80.).unwrap();
+    p.reader_touch_device(0, (180., 350.), "touch", (80., 80.))
+        .unwrap();
     assert!(!p.scroll_held(port));
 }
 
@@ -641,10 +647,14 @@ fn a_list_only_contact_leaves_a_settling_sheet_to_its_spring() {
 fn a_lift_that_crosses_the_top_gives_its_velocity_to_the_list() {
     let mut p = boot(&READING.replace("state px = 320", "state px = 460"));
     p.reader_under(180., 420., 1.);
-    p.reader_touch(0, 180., 420., 0., 0.).unwrap();
-    p.reader_touch(2, 180., 410., 10., 10.).unwrap();
-    p.reader_touch(2, 180., 400., 20., 20.).unwrap();
-    p.reader_touch(1, 180., 389., 30., 30.).unwrap();
+    p.reader_touch_device(0, (180., 420.), "touch", (0., 0.))
+        .unwrap();
+    p.reader_touch_device(2, (180., 410.), "touch", (10., 10.))
+        .unwrap();
+    p.reader_touch_device(2, (180., 400.), "touch", (20., 20.))
+        .unwrap();
+    p.reader_touch_device(1, (180., 389.), "touch", (30., 30.))
+        .unwrap();
     assert_eq!(sheet_state(&p), (480., 1.));
     assert_eq!(release_state(&mut p), (1., 0.));
     assert!(p.take_height_scroll_release().unwrap().1 > 0.);
@@ -709,10 +719,14 @@ fn removing_the_list_at_release_retires_its_drag_and_velocity() {
     let mut p = boot(&source);
     let port = id(&p, "port");
     p.reader_under(180., 430., 1.);
-    p.reader_touch(0, 180., 430., 0., 0.).unwrap();
-    p.reader_touch(2, 180., 410., 10., 10.).unwrap();
-    p.reader_touch(2, 180., 210., 50., 50.).unwrap();
-    p.reader_touch(1, 180., 190., 60., 60.).unwrap();
+    p.reader_touch_device(0, (180., 430.), "touch", (0., 0.))
+        .unwrap();
+    p.reader_touch_device(2, (180., 410.), "touch", (10., 10.))
+        .unwrap();
+    p.reader_touch_device(2, (180., 210.), "touch", (50., 50.))
+        .unwrap();
+    p.reader_touch_device(1, (180., 190.), "touch", (60., 60.))
+        .unwrap();
     assert!(p.host.kernel().node(port).is_none());
     assert!(!p.scroll_held(port));
     assert!(p.take_height_scroll_release().is_none());

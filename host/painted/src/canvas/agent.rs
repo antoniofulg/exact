@@ -178,7 +178,9 @@ impl<D: DataSource + Default> CanvasHost<D> {
         if !live && !DRIVEN.swap(true, Ordering::Relaxed) {
             self.p.set_live_clock(None);
         }
-        match field_str(line, "op").as_deref() {
+        let source_hold = exact_runner::agent::source_hold_refusal(line).is_some();
+        let op = (!source_hold).then(|| field_str(line, "op")).flatten();
+        match op.as_deref() {
             Some("ready") => {
                 return format!(
                     "{{\"ready\":true,\"boot\":null,\"views\":{},\"error\":null}}",
@@ -204,7 +206,11 @@ impl<D: DataSource + Default> CanvasHost<D> {
             }
             _ => {}
         }
-        let request = serde_json::from_str::<serde_json::Value>(line).unwrap_or_default();
+        let request = if source_hold {
+            serde_json::Value::Null
+        } else {
+            serde_json::from_str::<serde_json::Value>(line).unwrap_or_default()
+        };
         if let Some(aim) = self.p.reader_agent_tap(&request, self.scale) {
             return aim.map_or_else(|e| error(&e), |contact| contact.to_string());
         }

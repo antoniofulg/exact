@@ -228,6 +228,27 @@ pub struct Facts<'a> {
 
 /// A node's own facts from its rows, props and structure (§2.1, D2, D3).
 pub fn own_from(f: Facts<'_>) -> Own {
+    let position = crate::style::top_layer::of(f.style, f.props);
+    let edges = [
+        SafeAreaBar::Top,
+        SafeAreaBar::Right,
+        SafeAreaBar::Bottom,
+        SafeAreaBar::Left,
+        SafeAreaBar::Start,
+        SafeAreaBar::End,
+    ];
+    let bar = !f.root
+        && !position.is_out_of_flow()
+        && f.style.display != Display::None
+        && edges
+            .iter()
+            .filter(|e| f.style.rare.safe_area_bar & e.keyword_bits() != 0)
+            .count()
+            == 1;
+    own_from_bar(f, bar)
+}
+
+fn own_from_bar(f: Facts<'_>, bar: bool) -> Own {
     let s = f.style;
     let m = &s.mask;
     let props = f.props;
@@ -242,20 +263,6 @@ pub fn own_from(f: Facts<'_>) -> Own {
     // (D13): it paints over that content, at z-index 1 unless authored, as a UIKit bar pinned over
     // its content and SwiftUI's `safeAreaInset` content draw above it, a scroller that traps its
     // positioned rows at level 0 included
-    let edges = [
-        SafeAreaBar::Top,
-        SafeAreaBar::Right,
-        SafeAreaBar::Bottom,
-        SafeAreaBar::Left,
-        SafeAreaBar::Start,
-        SafeAreaBar::End,
-    ];
-    let bar = position == PositionType::Static
-        && edges
-            .iter()
-            .filter(|e| s.rare.safe_area_bar & e.keyword_bits() != 0)
-            .count()
-            == 1;
     let positioned = position != PositionType::Static || f.root || bar;
     let item = matches!(f.parent_display, Some(Display::Flex | Display::Grid));
     let z = (m.has(StyleId::ZIndex) && (positioned || item))
@@ -330,18 +337,21 @@ fn beside_exclusion(arena: &NodeArena, parent: u32) -> bool {
 
 fn own_beside(arena: &NodeArena, slot: u32, beside_exclusion: bool) -> Own {
     let style = arena.effective_style(slot);
-    own_from(Facts {
-        style: &style,
-        props: arena.props(slot),
-        kind: arena.node_type(slot),
-        root: arena.is_root(slot),
-        parent_display: arena.parent(slot).map(|p| arena.style(p).display),
-        beside_exclusion,
-        holds_layout_transition: arena
-            .children(slot)
-            .iter()
-            .any(|&c| arena.style(c).mask.has(StyleId::LayoutTransition)),
-    })
+    own_from_bar(
+        Facts {
+            style: &style,
+            props: arena.props(slot),
+            kind: arena.node_type(slot),
+            root: arena.is_root(slot),
+            parent_display: arena.parent(slot).map(|p| arena.style(p).display),
+            beside_exclusion,
+            holds_layout_transition: arena
+                .children(slot)
+                .iter()
+                .any(|&c| arena.style(c).mask.has(StyleId::LayoutTransition)),
+        },
+        crate::kernel::bar::edge(arena, slot).is_some(),
+    )
 }
 
 impl Kernel {

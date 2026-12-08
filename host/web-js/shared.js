@@ -464,8 +464,106 @@ function defer(tails, inflight, run, isFade = false, initialAfter = []) {
     (globalThis.exact ??= {}).viewTransition = () => latestReady;
   };
   const abort = () => { try { drain(); } finally { readyDone = true; releaseInflight(); } };
+  ownPending.finishNow = abort;
   const fallback = () => { try { drain(); } catch (e) { console.error(e); } };
   return { drain, onHandoff, settleReady, abort, fallback, pending: ownPending };
+}
+
+/** A DOM default can only be canceled during dispatch. Publish the waiting tree without its animation. */
+function finishPending() {
+  const tree = pending;
+  if (!tree?.finishNow || tree.draining) return false;
+  ++transitionId;
+  const transition = running;
+  running = null;
+  transition?.skipTransition();
+  tree.finishNow();
+  return true;
+}
+
+let Runtime;
+export function installContinuations(runtime) {
+  Runtime = runtime;
+}
+
+const INPUT_LIMIT = 4096;
+const heldInputs = [];
+let drainingInputs = false, drainScheduled = false;
+export let replayCutoff = null;
+
+export function forgetInputs() {
+  for (const item of heldInputs.splice(0)) {
+    Runtime.inflight.n--;
+    item.pressed?.release();
+  }
+}
+export function wakeInputs() {
+  if (!heldInputs.length || drainScheduled || drainingInputs || Link.poisoned() || Link.mutationHeld?.(heldInputs[0].to)) return;
+  drainScheduled = true;
+  queueMicrotask(() => {
+    drainScheduled = false;
+    drainInputs(false);
+  });
+}
+function readyInput(to, advance, synchronous) {
+  for (let steps = 0; steps < INPUT_LIMIT && !Link.poisoned(); steps++) {
+    advance();
+    if (Link.poisoned()) return false;
+    if (!Link.mutationHeld?.(to)) return true;
+    if (!synchronous || !finishPending()) return false;
+  }
+  return false;
+}
+function drainInputs(synchronous) {
+  if (!heldInputs.length) return true;
+  if (drainingInputs || Runtime.busy()) return false;
+  drainingInputs = true;
+  try {
+    // Work due for an older input cannot cancel the event that caused this drain.
+    Runtime.withoutEvent(() => {
+      for (let steps = 0; steps < INPUT_LIMIT && heldInputs.length && !Link.poisoned(); steps++) {
+        const item = heldInputs[0];
+        const { to, advance, deliver, after, pressed } = item;
+        if (!readyInput(to, advance, synchronous) || heldInputs[0] !== item) break;
+        heldInputs.shift();
+        Runtime.inflight.n--;
+        replayCutoff = to;
+        try {
+          within(pressed, () => {
+            const result = deliver(true);
+            after?.(result);
+          });
+        } finally {
+          replayCutoff = null;
+        }
+      }
+    });
+  } finally {
+    drainingInputs = false;
+    wakeInputs();
+  }
+  return !heldInputs.length && !Link.poisoned();
+}
+
+/** A cancellable handler needs its DOM dispatch; older inputs must finish first. */
+export function dispatchInput(to, synchronous, advance, deliver, after) {
+  if (Link.poisoned()) return deliver(false);
+  const nested = replayCutoff != null;
+  if (synchronous) {
+    if ((nested || drainInputs(true)) && readyInput(to, advance, true)) return deliver(false);
+    if (!Link.poisoned()) Runtime.say('refused input: a mutation awaits a deferred tree update');
+    return false;
+  }
+  if ((nested || !heldInputs.length) && readyInput(to, advance, false)) return deliver(false);
+  if (Link.poisoned()) return false;
+  if (heldInputs.length >= INPUT_LIMIT) {
+    Runtime.say('refused input: held input queue is full (4096)');
+    return false;
+  }
+  heldInputs.push({ to, advance, deliver, after, pressed: hold() });
+  Runtime.inflight.n++;
+  wakeInputs();
+  return Runtime.deferred;
 }
 
 /** Whether `owner` is still the visible active top route of a shown stack under `root`. */

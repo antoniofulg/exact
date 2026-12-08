@@ -3,7 +3,7 @@
 use contract_syntax::{
     PropertyDecl, PropertyForm as F, PropertyKind as K, PropertyTest as T, PropertyValue as V,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Count {
@@ -59,28 +59,54 @@ pub(crate) struct Step<'a> {
     pub(crate) ran: Vec<(&'a str, &'a str, &'a str)>,
     pub(crate) config: bool,
     pub(crate) omitted: bool,
+    values: HashMap<&'a str, &'a str>,
+    slots: HashMap<&'a str, &'a str>,
 }
 impl<'a> Step<'a> {
     pub(crate) fn new(lines: &'a [String]) -> Self {
+        let label = lines
+            .first()
+            .and_then(|l| l.strip_prefix("== "))
+            .unwrap_or("");
+        let mut ran = Vec::new();
+        let mut config = false;
+        let mut omitted = false;
+        let mut values = HashMap::new();
+        let mut slots = HashMap::new();
+        for l in lines {
+            if let Some(rest) = l.strip_prefix("slot ") {
+                config = true;
+                if let Some((name, val)) = rest.split_once(' ') {
+                    values.entry(name).or_insert(val);
+                    slots.insert(name, val);
+                }
+            } else if let Some(rest) = l.strip_prefix("derive ") {
+                config = true;
+                if let Some((name, val)) = rest.split_once(' ') {
+                    values.entry(name).or_insert(val);
+                }
+            } else if let Some(rest) = l.strip_prefix("ran ") {
+                let mut w = rest.split_whitespace();
+                if let (Some(kind), Some(name), Some(outcome)) = (w.next(), w.next(), w.next()) {
+                    ran.push((kind, name, outcome));
+                }
+            } else if l.starts_with("resource ")
+                || l.starts_with("command ")
+                || l.starts_with("view ")
+            {
+                config = true;
+            } else if l == crate::observe::OMITTED_COMMIT {
+                omitted = true;
+            }
+        }
         Self {
             lines,
-            label: lines
-                .first()
-                .and_then(|l| l.strip_prefix("== "))
-                .unwrap_or(""),
-            ran: lines
-                .iter()
-                .filter_map(|l| {
-                    let mut w = l.strip_prefix("ran ")?.split_whitespace();
-                    Some((w.next()?, w.next()?, w.next()?))
-                })
-                .collect(),
-            config: lines.iter().any(|l| {
-                ["slot ", "derive ", "resource ", "command ", "view "]
-                    .iter()
-                    .any(|p| l.starts_with(p))
-            }),
-            omitted: lines.iter().any(|l| l == crate::observe::OMITTED_COMMIT),
+            label,
+            ran,
+            config,
+            omitted,
+            values,
+            slots,
         }
     }
     pub(crate) fn input(&self) -> bool {
@@ -96,17 +122,17 @@ impl<'a> Step<'a> {
                     s.input() && s.ran.iter().any(|(kind, _, _)| *kind == "handler")
                 }))
     }
-    pub(crate) fn value(&self, name: &str) -> Option<&str> {
-        self.lines.iter().find_map(|l| {
-            l.strip_prefix(&format!("slot {name} "))
-                .or_else(|| l.strip_prefix(&format!("derive {name} ")))
-        })
+    pub(crate) fn value(&self, name: &str) -> Option<&'a str> {
+        self.values.get(name).copied()
     }
     fn line(&self, name: &str) -> String {
         self.lines
             .iter()
             .find(|l| {
-                l.starts_with(&format!("slot {name} ")) || l.starts_with(&format!("derive {name} "))
+                l.strip_prefix("slot ")
+                    .or_else(|| l.strip_prefix("derive "))
+                    .and_then(|rest| rest.split_once(' '))
+                    .is_some_and(|(n, _)| n == name)
             })
             .cloned()
             .unwrap_or_else(|| format!("slot {name} <not printed>"))
@@ -114,6 +140,9 @@ impl<'a> Step<'a> {
 }
 
 pub(crate) fn evaluate(properties: &[PropertyDecl], observation: &[String]) -> Report {
+    if properties.is_empty() {
+        return Report::default();
+    }
     let steps: Vec<_> = crate::chunks(observation)
         .into_iter()
         .map(Step::new)
@@ -268,23 +297,14 @@ pub(crate) fn number(value: &str) -> Option<f64> {
         .flatten()
 }
 pub(crate) fn changed(old: Option<&Step<'_>>, current: &Step<'_>) -> BTreeSet<String> {
-    let slots = |s: &Step<'_>| -> BTreeMap<String, String> {
-        s.lines
-            .iter()
-            .filter_map(|l| {
-                l.strip_prefix("slot ")?
-                    .split_once(' ')
-                    .map(|(n, v)| (n.into(), v.into()))
-            })
-            .collect()
-    };
-    let before = old.map(slots).unwrap_or_default();
-    let after = slots(current);
+    let empty = HashMap::new();
+    let before = old.map_or(&empty, |s| &s.slots);
+    let after = &current.slots;
     before
         .keys()
         .chain(after.keys())
         .filter(|n| before.get(*n) != after.get(*n))
-        .cloned()
+        .map(|n| (*n).to_string())
         .collect()
 }
 fn holds(form: &F, old: Option<&Step<'_>>, current: &Step<'_>, commands: &[&Step<'_>]) -> bool {
@@ -619,5 +639,41 @@ mod tests {
         assert_eq!(root[0].actions, ["count"]);
         assert_eq!(root[1].actions, ["count"]);
         assert_eq!(root[2].actions, ["nothing"]);
+    }
+
+    #[test]
+    fn step_index_avoids_prefix_collisions_and_tracks_slot_changes() {
+        let before_lines = [
+            "== boot",
+            "outcome ok",
+            "slot ab \"longer\"",
+            "slot a \"first\"",
+            "derive a \"shadowed\"",
+            "slot removed true",
+            "derive d \"old\"",
+        ]
+        .map(str::to_string);
+        let after_lines = [
+            "== clock +1",
+            "outcome ok",
+            "slot ab \"longer\"",
+            "slot a \"second\"",
+            "slot added false",
+            "derive d \"new\"",
+        ]
+        .map(str::to_string);
+        let before = Step::new(&before_lines);
+        let after = Step::new(&after_lines);
+        assert_eq!(before.value("a"), Some("\"first\""));
+        assert_eq!(before.value("ab"), Some("\"longer\""));
+        assert_eq!(before.value("d"), Some("\"old\""));
+        assert_eq!(before.value("missing"), None);
+        assert_eq!(
+            changed(Some(&before), &after),
+            ["a", "added", "removed"]
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        );
     }
 }

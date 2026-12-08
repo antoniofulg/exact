@@ -212,6 +212,54 @@ final class DialogBarIOSTests: XCTestCase {
         XCTAssertTrue(nav.topViewController?.navigationItem.rightBarButtonItems?.first === item)
     }
 
+    /// LLP 1080.002 D5: the bar hides the heading it shows as its title, and UIKit's title is the heading's element,
+    /// so `tree --ax` scoped to the heading (what `expect name` reads) finds the title UIKit draws: the whole of a
+    /// title UIKit cuts to the bar's width, a title that changed, nothing once the sheet closes, and a large title.
+    /// Its role is UIKit's, which iOS 27.2 can make static text.
+    func testTheBarsTitleIsItsHeadingsAccessibleElement() throws {
+        guard let scene = Self.scene else { throw missing("scene", "a sheet presents only in a scene's window") }
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit exposes the bar's title through its accessibility runtime") }
+        let (p, controller) = try page(in: scene)
+        p.apply(wireBatch([["op": "props", "id": 32, "set": ["testId": "invite-title"]]]))
+        func open() throws -> UINavigationController {
+            p.dialogCommand("showModal", "invite")
+            spin { controller.presentedViewController?.viewIfLoaded?.window != nil && !p.menus.inTransition }
+            return try XCTUnwrap(controller.presentedViewController as? UINavigationController)
+        }
+        func title(_ words: String, file: StaticString = #filePath, line: UInt = #line) {
+            waitFor("UIKit shows the title \(words)") {
+                p.navigation.drawnTitles().contains { entry in
+                    guard entry.id == 32, case .success(let view) = entry.title else { return false }
+                    return (view as? UILabel)?.text == words
+                }
+            }
+            let ax = p.axElements(roots: p.accessibilitySurfaces, scope: [32])
+            let elements = ax["elements"] as? [[String: Any]] ?? []
+            XCTAssertEqual((ax["coverage"] as? [String: Any])?["complete"] as? Bool, true, "\(ax)", file: file, line: line)
+            XCTAssertEqual(elements.count, 1, "\(elements)", file: file, line: line)
+            let element = elements.first
+            XCTAssertEqual(element?["id"] as? UInt32, 32, file: file, line: line)
+            XCTAssertEqual(element?["via"] as? String, "owner", file: file, line: line)
+            XCTAssertEqual(element?["name"] as? String, words, file: file, line: line)
+            XCTAssertEqual(element?["testId"] as? String, "invite-title", file: file, line: line)
+        }
+        _ = try open()
+        title("Invite people")
+        let long = "Invite people to the planning review for the whole team this quarter"
+        p.apply(wireBatch([["op": "props", "id": 32, "set": ["text": long]]]))
+        title(long)
+
+        p.dialogCommand("close", "invite")
+        spin { controller.presentedViewController == nil && !p.menus.inTransition }
+        XCTAssertTrue(p.navigation.drawnTitles().isEmpty, "a closed sheet's bar shows no title")
+        XCTAssertTrue((p.axElements(roots: p.accessibilitySurfaces, scope: [32])["elements"] as? [[String: Any]] ?? []).isEmpty)
+
+        p.apply(wireBatch([["op": "props", "id": 32, "set": ["accessibilityHeadingLevel": "1"]]]))
+        let nav = try open()
+        XCTAssertEqual(nav.topViewController?.navigationItem.largeTitleDisplayMode, .always)
+        title(long)
+    }
+
     func testScopedAccessibilityCoverageIgnoresTheSheetsModalGapOutsideItsSiblings() throws {
         guard let scene = Self.scene else { throw missing("scene", "a sheet presents only in a scene's window") }
         let (p, controller) = try page(in: scene)

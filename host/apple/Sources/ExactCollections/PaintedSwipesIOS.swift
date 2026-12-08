@@ -129,7 +129,9 @@ final class PaintedSwipes {
         // offset unanimated first ends a deceleration still moving it.
         sv.setContentOffset(sv.contentOffset, animated: false)
         UIView.animate(withDuration: ExactEnv.agentFreezes ? 0 : 0.3, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
-            sv.contentOffset = PixelGrid.offset(CGPoint(x: x, y: sv.contentOffset.y), in: sv, clamped: false)
+            ScrollView.writingOffset {
+                sv.contentOffset = PixelGrid.offset(CGPoint(x: x, y: sv.contentOffset.y), in: sv, clamped: true)
+            }
         }
     }
 
@@ -138,24 +140,28 @@ final class PaintedSwipes {
     }
     /// Where `row` rests closed: its content at the scroll's start edge.
     private func rest(_ row: Row, _ sv: UIScrollView) -> CGFloat {
-        guard let body = row.body else { return 0 }
-        return max(0, min(body.convert(body.bounds, to: sv).minX, sv.contentSize.width - sv.bounds.width))
+        let insets = sv.adjustedContentInset
+        let low = -insets.left, high = max(low, sv.contentSize.width + insets.right - sv.bounds.width)
+        guard let body = row.body else { return low }
+        return max(low, min(body.convert(body.laidOutBox, to: sv).minX - insets.left, high))
     }
     /// The action at the edge a full swipe reaches, when the drag is past it.
     private func full(_ row: Row, _ sv: UIScrollView) -> NodeView? {
         // Dragged on past its actions: the scroll's rubber band holds the row
         // 15% of its width past the edge when the finger has gone about half
         // the row beyond it.
-        let maximum = max(0, sv.contentSize.width - sv.bounds.width), far = sv.bounds.width * 0.15
+        let insets = sv.adjustedContentInset
+        let minimum = -insets.left, maximum = max(minimum, sv.contentSize.width + insets.right - sv.bounds.width)
+        let far = sv.bounds.width * 0.15
         // The actions at the right edge are the trailing ones, unless the row
         // is laid out right to left, as UIKit's swipe sides follow it.
         let rtl = row.owner?.effectiveUserInterfaceLayoutDirection == .rightToLeft
         let (right, left) = rtl ? (row.leading, row.trailing) : (row.trailing, row.leading)
         if sv.contentOffset.x > maximum + far {
-            return right.compactMap(\.node).max { $0.convert($0.bounds, to: sv).maxX < $1.convert($1.bounds, to: sv).maxX }
+            return right.compactMap(\.node).max { $0.convert($0.laidOutBox, to: sv).maxX < $1.convert($1.laidOutBox, to: sv).maxX }
         }
-        if sv.contentOffset.x < -far {
-            return left.compactMap(\.node).min { $0.convert($0.bounds, to: sv).minX < $1.convert($1.bounds, to: sv).minX }
+        if sv.contentOffset.x < minimum - far {
+            return left.compactMap(\.node).min { $0.convert($0.laidOutBox, to: sv).minX < $1.convert($1.laidOutBox, to: sv).minX }
         }
         return nil
     }

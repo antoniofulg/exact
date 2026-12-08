@@ -197,12 +197,14 @@ extension Presenter {
         }
         #endif
         #if os(iOS) || os(tvOS)
-        /// Whether the walk's rules leave `start` exposed: no view at or above it is hidden, transparent or hidden
-        /// from accessibility, and none `stops` it.
+        /// Whether UIKit's `hitTest(_:with:)` considers `start` and its ancestry visible (no view hidden or below
+        /// UIKit's `0.01` hit-test alpha cutoff, matching `RouteGeometry.shownBar`), not hidden from accessibility,
+        /// and not stopped by `stops`. This uses hit-test visibility to decide whether a native bar control is still
+        /// shown on screen and owes an accessibility element (excluding fading platters whose spring overshoots
+        /// negative or rings near zero after `transitionCoordinator` clears on iOS 27.1), distinct from `visit`'s
+        /// `<= 0` transparency rule (UIKit exposes faint positive subtrees such as `alpha = 0.001` to accessibility).
         func exposed(_ start: UIView, unless stops: (UIView) -> Bool) -> Bool {
-            sequence(first: start, next: \.superview).allSatisfy { view in
-                !view.isHidden && view.alpha != 0 && !view.accessibilityElementsHidden && !stops(view)
-            }
+            start.isHitTestVisibleInAncestry { $0.accessibilityElementsHidden || stops($0) }
         }
         w.nativeTabBar = navigation.tabController.flatMap { tabs -> UIView? in
             guard let owner = tabs.viewIfLoaded,
@@ -227,6 +229,19 @@ extension Presenter {
                exposed(control, unless: { $0.clipsToBounds && $0.bounds.isEmpty }),
                roots.contains(where: { ($0 as? UIView).map { control.isDescendant(of: $0) } ?? false }) {
                 w.shownBarControls.append((id, control))
+            }
+        }
+        // A navigation bar's title is the element of the heading it shows (a route header's or a dialog sheet's, whose
+        // own view the bar hides) or of the group its title view presses. UIKit's title label is found by its text
+        // (`drawnTitles`), as no public API names it.
+        for (id, title) in navigation.drawnTitles() {
+            switch title {
+            case .success(let view):
+                assert(w.projections[ObjectIdentifier(view)] == nil, "a bar's title is no bar button item's control")
+                w.projections[ObjectIdentifier(view)] = id
+            case .failure(let limit):
+                w.gaps.append(.init(root: "bar-title", reason: "the lookup for UIKit's title stopped: it would read more than \(TitleLookupLimit.limit) views of \(limit.place)",
+                                    affects: .nodes([id])))
             }
         }
         if w.nativeTabBar is UITabBar, let items = navigation.tabController?.tabBar.items {
@@ -367,7 +382,7 @@ extension Presenter {
                 #endif
                 if !entered { exclusion.append(geometry) }
             }
-            if v.alpha == 0, !exclusion.contains("transparent") { exclusion.append("transparent") }
+            if v.alpha <= 0, !exclusion.contains("transparent") { exclusion.append("transparent") }
             if v === w.nativeTabBar, !exclusion.isEmpty { w.nativeTabBarExcluded = true }
         }
         if !exclusion.isEmpty && !w.excluded { return }

@@ -1061,6 +1061,35 @@ fn canvas_pointer_carries_motion_hover_and_the_other_buttons() {
     done(p, path);
 }
 
+/// A pen is a pen to a canvas, above the screen (Android's hover) and on
+/// it, as the web's `pointerType` is; the mouse is the mouse.
+#[test]
+fn a_pen_is_a_pen_to_a_canvas_above_the_screen_and_on_it() {
+    use crate::presenter::PointerKind;
+    let (mut p, path) = fixture();
+    let raw = find(&p, "raw");
+    let (ox, oy, _, _) = p.rect_of(raw).unwrap();
+    let heard = |p: &Presenter<()>| {
+        let (_, _, e) = last_input(p);
+        (
+            e["phase"].as_str().unwrap().to_string(),
+            e["kind"].as_str().unwrap().to_string(),
+        )
+    };
+    let at = Some((ox + 10., oy + 60.));
+    p.pointer_hover(PointerKind::Pen, at, 0.).unwrap();
+    assert_eq!(heard(&p), ("move".into(), "pen".into()));
+    p.set_pointer_kind(PointerKind::Pen);
+    assert!(p.pointer_down(ox + 10., oy + 60., 1.).unwrap());
+    assert_eq!(heard(&p), ("down".into(), "pen".into()));
+    p.pointer_up(ox + 10., oy + 60., 2.).unwrap();
+    assert_eq!(heard(&p), ("up".into(), "pen".into()));
+    p.pointer_hover(PointerKind::Mouse, Some((ox + 12., oy + 60.)), 3.)
+        .unwrap();
+    assert_eq!(heard(&p), ("move".into(), "mouse".into()));
+    done(p, path);
+}
+
 /// A lost pointer (Escape, a dropped evdev report) holds no button, and a
 /// secondary press on the canvas is released to it wherever the pointer is
 /// (pointer capture). Before: a stale secondary bit turned the next primary
@@ -1254,6 +1283,7 @@ fn agent_primary_mouse_after_touch_preserves_device_identity_and_refusal_atomici
     let raw = find(&p, "raw");
     crate::agent::answer(&mut p, &format!(r#"{{"op":"tap","id":{raw}}}"#));
     assert_eq!(last_input(&p).2["kind"], "touch");
+    p.set_pointer_kind(crate::presenter::PointerKind::Touch);
     for (mode, buttons) in [("mouse", 1), ("contextmenu", 2)] {
         let reply: Value = serde_json::from_str(&crate::agent::answer(
             &mut p,
@@ -1261,6 +1291,7 @@ fn agent_primary_mouse_after_touch_preserves_device_identity_and_refusal_atomici
         ))
         .unwrap();
         assert_eq!(reply["delivery"], "presenter", "{reply}");
+        assert_eq!(p.pointer_kind(), crate::presenter::PointerKind::Touch);
         let (_, _, up) = last_input(&p);
         let down: Value = unsafe {
             let abi = &p.surfaces.abis[""];

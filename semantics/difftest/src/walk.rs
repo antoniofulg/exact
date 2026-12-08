@@ -132,11 +132,13 @@ pub(crate) fn generate(
     let interval = plan
         .timers
         .iter()
-        .map(|t| {
+        .filter_map(|t| {
             if t.frame {
-                1000.0 / 60.0
+                Some(1000.0 / 60.0)
+            } else if t.computed_delay {
+                None
             } else {
-                f64::from(t.interval_ms)
+                Some(f64::from(t.interval_ms))
             }
         })
         .filter(|n| *n >= 0.0)

@@ -616,6 +616,7 @@ pub(in crate::window) enum Pointed {
     Moved((f32, f32)),
     Button {
         serial: u32,
+        time: u32,
         button: u32,
         pressed: bool,
     },
@@ -1154,9 +1155,9 @@ impl Dispatch<WlPointer, u32> for Listener {
                 .then(|| Pointed::Moved(point(surface_x, surface_y))),
             wl_pointer::Event::Button {
                 serial,
+                time,
                 button,
                 state: WEnum::Value(pressed),
-                ..
             } => {
                 let pressed = pressed == wl_pointer::ButtonState::Pressed;
                 pointer.held.retain(|&b| b != button);
@@ -1183,6 +1184,7 @@ impl Dispatch<WlPointer, u32> for Listener {
                 state.refused(seat);
                 told.then_some(Pointed::Button {
                     serial,
+                    time,
                     button,
                     pressed,
                 })

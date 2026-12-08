@@ -1487,3 +1487,5 @@ fn resident_wasm_compiler_refuses_listed_input_and_keeps_previous_plan() {
         String::from_utf8_lossy(&snapshot.stderr)
     );
 }
+
+mod inputs;

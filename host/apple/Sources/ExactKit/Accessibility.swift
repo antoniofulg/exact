@@ -515,7 +515,6 @@ extension NodeView {
             let url = role == "link" ? linkDestination.flatMap { URL(string: $0) } : nil
             if accessibilityURL() != url { setAccessibilityURL(url) }
             setAccessibilitySelected(props["accessibilitySelected"] == "true")
-            if let expanded = props["accessibilityExpanded"] { setAccessibilityExpanded(expanded == "true") }
         } else if kind == "image" || role == "img" { lastAccessibilityWrite.text = nil
             let labelled = authoredLabel != nil
             setAccessibilityElement(labelled)
@@ -1352,7 +1351,7 @@ extension Presenter {
         if let v = obj as? NSView {
             var f = AxFacts(role: v.accessibilityRole()?.rawValue, subrole: v.accessibilitySubrole()?.rawValue, label: v.accessibilityLabel(), title: v.accessibilityTitle(),
                            help: v.accessibilityHelp(), value: v.accessibilityValue(), enabled: v.accessibilityAttributeValue(.enabled) as? Bool ?? true, focused: v.isAccessibilityFocused(),
-                           selected: v.isAccessibilitySelected(), element: v.isAccessibilityElement(), expanded: v.isAccessibilityExpanded(), frame: v.accessibilityFrame(), identifier: v.accessibilityIdentifier(),
+                           selected: v.isAccessibilitySelected(), element: v.isAccessibilityElement(), expanded: v.accessibilityAttributeValue(.expanded) as? Bool ?? v.isAccessibilityExpanded(), frame: v.accessibilityFrame(), identifier: v.accessibilityIdentifier(),
                            children: navigationOrder(v) ?? v.accessibilityChildren() ?? [], required: v.isAccessibilityRequired())
             f.aria { v.accessibilityAttributeValue(NSAccessibility.Attribute(rawValue: $0)) }
             return f

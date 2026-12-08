@@ -8,7 +8,7 @@ component Combobox
   state open = false
   state chosen = 0
   state picked = ""
-  derive hits = ["Apricot", "Apple", "Pear", "Plum"].filter(name => name.toLowerCase().includes(query.toLowerCase()))
+  derive hits = ["Apricot", "Apple", "Pear", "Plum"].filter(name => foldAccents(name.toLowerCase()).includes(foldAccents(query.toLowerCase())))
   action edit(value: string)
     query = value
     chosen = 0

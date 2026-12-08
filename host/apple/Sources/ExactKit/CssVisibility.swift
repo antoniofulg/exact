@@ -24,6 +24,15 @@ extension NodeView {
         return inlineText.contains { $0.paints && !$0.run(dark: drawsDark).hidden }
     }
 
+    /// Whether this paragraph paints no text or inline box of its own: either
+    /// its own visibility hides it with no visible inline run, or every inline
+    /// run it holds computes `visibility: hidden` or `collapse`.
+    var hidesAllParagraphText: Bool {
+        if cssVisibilityHidden { return !paintsVisibleInlineRun }
+        guard props["text"] == nil, !inlineText.isEmpty else { return false }
+        return !inlineText.contains { !$0.hidden && ($0.paints || $0.lightRun.background != nil || $0.backgroundRef != nil || $0.lightRun.border != nil) }
+    }
+
     /// In the accessibility tree when this element paints, or when a run inside
     /// a hidden paragraph still computes `visible` (the web keeps that span).
     package var accessibilityExposed: Bool { !cssVisibilityHidden || paintsVisibleInlineRun }
@@ -125,6 +134,7 @@ extension NodeView {
     func retireHiddenText() {
         dropTextRaster()
         #if os(macOS)
+        readerParagraph?.retireHiddenPixels()
         layer?.contents = nil
         needsDisplay = true
         #else
@@ -152,6 +162,7 @@ extension NodeView {
         var owner: NSView? = hit
         while let view = owner, !(view is NodeView) { owner = view.superview }
         guard owner === self else { return false }
+        if !outsideOwn, kind == "svg", presenter?.svg?.hits(id, at: local) == true { return false }
         return events || outsideOwn || !inlineRunShows(at: local)
     }
     #endif

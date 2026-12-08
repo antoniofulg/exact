@@ -193,11 +193,9 @@ extension Presenter {
         let place = PixelGrid.place(rect, in: origin, scale: gridScale(under: origin))
         let moved = place.origin != v.grid?.origin
         v.grid = place
-        // Defer native frame/origin updates for views currently holding ancestor cover or managed
-        // scroller terms during a batch so a moved container and its updated reach land together once
-        // in `owners.writeScrollers()` without transient intermediate positions (LLP 1123 D13).
+        // Defer frame updates for views holding outsets or managed scroller terms so reach and cover settle once in `owners.writeScrollers()` (LLP 1123 D13)
         let deferCover = applying && v.field == nil && v.textArea == nil && v.surface == nil && v.kind != "native"
-            && (v.cover != .zero || (v.scrollView != nil && v.extras?.scrollTerms != nil))
+            && (v.hasFrameOutset || (v.scrollView != nil && v.extras?.scrollTerms != nil))
         var reached: (frame: CGRect, origin: CGPoint)?
         if deferCover {
             owners.noteCoverDirty(v.id)
@@ -217,6 +215,10 @@ extension Presenter {
             let nextOrigin = reached?.origin ?? .zero
             let originChanged = v.laidOutOrigin != nextOrigin
             if originChanged, nextOrigin != .zero || v.extras != nil { v.more.laidOutOrigin = nextOrigin }
+            let nextParentOrigin = v.parentLaidOutOrigin
+            if nextParentOrigin != v.appliedParentOrigin, nextParentOrigin != .zero || v.extras != nil {
+                v.more.appliedParentOrigin = nextParentOrigin
+            }
             if originChanged { v.repositionChildrenForOriginChange() }
             if let parent = v.parentNode, v.hasFrameOutset || parent.cover != .zero {
                 if applying { owners.noteCoverDirty(parent.id) } else { v.syncAncestorsCover() }
@@ -236,18 +238,20 @@ extension Presenter {
         if v.fieldWaits, rect.width > 0 || rect.height > 0 { v.makeWaitingField() } // its box laid out (MenuHost.waitingFields)
         if v.field != nil { v.layoutField() }
         if v.textArea != nil { v.layoutTextArea() }
-        if let m = v.metal, m.frame != v.laidOutBox { m.frame = v.laidOutBox }
-        if let o = v.overlay, o.frame != v.laidOutBox { o.frame = v.laidOutBox }
-        if v.scrollportHolder != nil { ScrollportBars.raise(in: v) }
-        if v.boxExtension != nil { v.placeExtension() }
-        if let w = v.web, w.frame != v.ownBox { w.frame = v.ownBox }
-        if v.reach != .zero || reached != nil { v.fitArrangement() }
+        if !deferCover {
+            if let m = v.metal, m.frame != v.laidOutBox { m.frame = v.laidOutBox }
+            if let o = v.overlay, o.frame != v.laidOutBox { o.frame = v.laidOutBox }
+            if v.scrollportHolder != nil { ScrollportBars.raise(in: v) }
+            if v.boxExtension != nil { v.placeExtension() }
+            if let w = v.web, w.frame != v.ownBox { w.frame = v.ownBox }
+            if v.reach != .zero || reached != nil { v.fitArrangement() }
+            v.applyTransform()
+            menus.framed(v)
+            fixedOverlay.raise(in: v)
+            stickies.regridded(v.id)
+        }
         if v.scroll != nil { if applying { scrollFitOwed.insert(v.id) } else { v.fitScroll() } }
-        if !deferCover { v.applyTransform() }
         if v.surface != nil { v.applySurface() } // its size is the laid-out one plus `layoutResize`
-        menus.framed(v)
-        fixedOverlay.raise(in: v)
-        stickies.regridded(v.id)
         if moved, v.hasChildNodes || v.scrollportHolder != nil || flats.hasChildren(of: v.id) {
             if applying { gridMoved.append(v) } else { regridChildren(of: v) }
         }
@@ -342,10 +346,11 @@ extension Presenter {
         for id in scrollers {
             guard let v = views[id], let sv = v.scrollView, !flying(v) else { continue }
             v.fitScroll()
+            guard !sv.scrollsItself else { continue }
             let i = sv.adjustedContentInset
             let offset = CGPoint(x: PixelGrid.clamp(sv.contentOffset.x, -i.left, sv.contentSize.width + i.right - sv.bounds.width, scale: s),
                                  y: PixelGrid.clamp(sv.contentOffset.y, -i.top, sv.contentSize.height + i.bottom - sv.bounds.height, scale: s))
-            if sv.contentOffset != offset { ScrollView.writingOffset { sv.contentOffset = offset } }
+            if !PixelGrid.same(sv.contentOffset, offset, in: sv) { ScrollView.writingOffset { sv.contentOffset = offset } }
         }
         flats.flush()
         // Carry the rows into their cells again in the same work, as a
@@ -361,7 +366,7 @@ extension Presenter {
         let origin = gridOrigin(above: view)
         guard let old = view.grid else { return }
         let placed = PixelGrid.place(old.layout, in: origin, scale: gridScale(under: origin))
-        if placed != old || view.parentLaidOutOrigin != .zero { applyFrame(view, old.layout) }
+        if placed != old || view.parentLaidOutOrigin != view.appliedParentOrigin { applyFrame(view, old.layout) }
     }
 }
 #endif

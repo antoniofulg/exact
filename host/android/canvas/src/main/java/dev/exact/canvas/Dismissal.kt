@@ -20,13 +20,16 @@ import android.os.Build
 internal class Dismissal(private val view: ExactView) {
     /** The drag that is down follows the keyboard. */
     private var following = false
+    /** Extra pixels above the keyboard top that trigger and lead interactive dismissal (`-exact-keyboard-dismiss-padding`). */
+    private var padding = 0f
     /** From Android 11, the platform's control of the keyboard's inset (a class an older release never loads). */
     private val control = if (Build.VERSION.SDK_INT >= 30) Control(view) else null
 
-    /** A drag of a scroller whose [mode] is [Scrolling.Scroller.dismiss]'s began. */
-    fun began(mode: Int) {
+    /** A drag of a scroller whose [mode] is [Scrolling.Scroller.dismiss]'s began with [paddingPx] above the keyboard. */
+    fun began(mode: Int, paddingPx: Float = 0f) {
         if (following) lifted(0f)
         following = mode == INTERACTIVE
+        padding = if (following && paddingPx.isFinite() && paddingPx > 0f) paddingPx else 0f
         if (mode == ON_DRAG) view.fields?.dismiss()
     }
 
@@ -36,12 +39,12 @@ internal class Dismissal(private val view: ExactView) {
         val at = IntArray(2).also { view.getLocationInWindow(it) }
         val finger = y + at[1]
         val c = control
-        if (c != null) { c.moved(finger); return }
+        if (c != null) { c.moved(finger, padding); return }
         val insets = view.rootWindowInsets ?: return
         @Suppress("DEPRECATION")
         val bottom = insets.systemWindowInsetBottom
         @Suppress("DEPRECATION")
-        if (bottom > insets.stableInsetBottom && finger >= view.rootView.height - bottom) {
+        if (bottom > insets.stableInsetBottom && finger >= view.rootView.height - bottom - padding) {
             following = false
             view.fields?.dismiss()
         }
@@ -51,6 +54,7 @@ internal class Dismissal(private val view: ExactView) {
     fun lifted(velocity: Float) {
         if (!following) return
         following = false
+        padding = 0f
         control?.lifted(velocity)
     }
 
@@ -61,12 +65,14 @@ internal class Dismissal(private val view: ExactView) {
         private var active: android.view.WindowInsetsAnimationController? = null
         private var finishingAway = false
         private var finger = 0f
+        private var padding = 0f
 
-        fun moved(y: Float) {
+        fun moved(y: Float, paddingPx: Float) {
             finger = y
+            padding = paddingPx
             held?.let { follow(it); return }
             val ime = view.rootWindowInsets?.getInsets(android.view.WindowInsets.Type.ime())?.bottom ?: return
-            if (ime > 0 && asking == null && finger >= view.rootView.height - ime) ask()
+            if (ime > 0 && asking == null && finger >= view.rootView.height - ime - padding) ask()
         }
 
         /** Finish the controlled animation; clears focus in `onFinished` rather than issuing a second hide (LLP 1039 D11). */
@@ -116,12 +122,12 @@ internal class Dismissal(private val view: ExactView) {
                 })
         }
 
-        /** The keyboard's top where the finger is, between shown and hidden. */
+        /** The keyboard's top where the finger is (offset by dismiss padding), between shown and hidden. */
         private fun follow(c: android.view.WindowInsetsAnimationController) {
             if (!c.isReady) return
             val shown = c.shownStateInsets.bottom
             val hidden = c.hiddenStateInsets.bottom
-            val bottom = (view.rootView.height - finger).toInt().coerceIn(hidden, shown)
+            val bottom = (view.rootView.height - (finger + padding)).toInt().coerceIn(hidden, shown)
             val progress = if (shown == hidden) 1f else (bottom - hidden).toFloat() / (shown - hidden)
             c.setInsetsAndAlpha(android.graphics.Insets.of(0, 0, 0, bottom), 1f, progress)
         }

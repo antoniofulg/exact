@@ -395,3 +395,126 @@ test('a JS development render refuses unknown launch entries directly and over H
     rmSync(dist, { recursive: true, force: true });
   }
 });
+
+test('holdSource entries round-trip on native hosts and stay refused on the web', async () => {
+  const { DRIVEN_NATIVE_HOSTS, agentPage, faultSpec, launchFacts, withFaults } = await import('../../scripts/agent-launch-facts.mjs');
+  const { open } = await import('../../scripts/agent-session.mjs');
+  const { reloadWeb } = await import('../../scripts/agent-test.mjs');
+  const armed = {
+    prefix: 'feedWindow',
+    family: 'holdSource',
+    times: null,
+    left: null,
+    hits: 3,
+    armed: true,
+    failureHits: 0,
+  };
+  const disarmed = {
+    prefix: 'otherFeed',
+    family: 'holdSource',
+    times: null,
+    left: null,
+    hits: 1,
+    armed: false,
+    failureHits: 0,
+  };
+  const spec = faultSpecOf([armed, disarmed], { allowHoldSource: true });
+  expect(spec).toBe('feedWindow\t-\t-\t3\t1\t{"holdSource":true}\t0\notherFeed\t-\t-\t1\t0\t{"holdSource":true}\t0');
+  expect(parseFaults(spec, { allowHoldSource: true })).toEqual([armed, disarmed]);
+  expect(faultSpecOf(parseFaults(spec, { allowHoldSource: true }), { allowHoldSource: true })).toBe(spec);
+  // Missing failureHits column defaults to 0 (a hold is not a failure).
+  expect(parseFaults('feedWindow\t-\t-\t4\t1\t{"holdSource":true}', { allowHoldSource: true })).toEqual([
+    { ...armed, hits: 4 },
+  ]);
+
+  for (const host of DRIVEN_NATIVE_HOSTS) {
+    expect(faultSpec(spec, host)).toBe(spec);
+    expect(launchFacts({ failFetch: spec }, host).failFetch).toBe(spec);
+  }
+  // Native validation matches runner/src/runner/faults.rs refusals.
+  expect(() => faultSpec('feed\t2\t2\t0\t1\t{"holdSource":true}\t0', 'linux')).toThrow('hold source does not take a count');
+  expect(() => faultSpec('feed\t-\t2\t0\t1\t{"holdSource":true}\t0', 'linux')).toThrow('hold source does not take a count');
+  expect(() => faultSpec('feed\t-\t-\t0\t1\t{"holdSource":true}\t0\tGET', 'linux')).toThrow('answer fetch: invalid method in launch fixture');
+  expect(() => faultSpec('feed\t-\t-\t0\t1\t{"holdSource":false}\t0', 'linux')).toThrow('hold source: invalid launch fixture');
+  expect(() => faultSpec('feed\t-\t-\t0\t1\t{"hold":true,"holdSource":true}\t0', 'linux')).toThrow('hold source: invalid launch fixture');
+  expect(() => faultSpec('feed\0x\t-\t-\t0\t1\t{"holdSource":true}\t0', 'linux')).toThrow('hold source needs a source name without NUL, tabs or newlines');
+  expect(() => faultSpec('feed\t-\t-\t0\t1\t{"holdSource":true,"bogus":true}\t0', 'linux')).toThrow(/^fault entry kind `bogus` is unavailable$/);
+  expect(() => faultSpecOf([{ ...armed, times: 1 }], { allowHoldSource: true })).toThrow('hold source does not take a count');
+  expect(() => faultSpecOf([{ ...armed, method: 'GET' }], { allowHoldSource: true })).toThrow('answer fetch: invalid method in launch fixture');
+
+  // Web and non-driven hosts still refuse `holdSource` by entry kind.
+  const webRefusal = /^fault entry kind `holdSource` is unavailable$/;
+  expect(() => faultSpecOf([armed])).toThrow(webRefusal);
+  expect(() => parseFaults(spec)).toThrow(webRefusal);
+  expect(() => faultSpec(spec)).toThrow(webRefusal);
+  expect(() => faultSpec(spec, 'web')).toThrow(webRefusal);
+  expect(() => faultSpec(spec, 'tvos')).toThrow(webRefusal);
+  expect(() => faultSpec(spec, 'unknown-host')).toThrow(webRefusal);
+  expect(() => launchFacts({ failFetch: spec })).toThrow(webRefusal);
+  expect(() => launchFacts({ failFetch: spec, platform: 'ios' }, 'web')).toThrow(webRefusal);
+  expect(() => withFaults('http://127.0.0.1:9/?agent=1', spec)).toThrow(webRefusal);
+  expect(() => agentPage(new URL('http://127.0.0.1:9/'), { facts: launchFacts({ failFetch: spec }, 'ios'), env: {} })).toThrow(webRefusal);
+  await expect(open({ host: 'web', failFetch: spec })).rejects.toThrow(webRefusal);
+  await expect(open({ host: 'tvos', failFetch: spec })).rejects.toThrow(webRefusal);
+  await expect(reloadWeb({
+    host: 'web',
+    state: async () => ({ faults: [armed] }),
+    carrier: { reset: async () => { throw new Error('must not reset'); } },
+  })).rejects.toThrow(webRefusal);
+});
+
+test('JS drop stream matches canonical HTTP(S)/WS(S) origins (mixed case, default port, IPv6) with case-sensitive paths', async () => {
+  const saved = new Map(['document', 'location'].map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
+  mkdirSync(resolve(ROOT, 'target'), { recursive: true });
+  const dir = mkdtempSync(resolve(ROOT, 'target/fault-drop-'));
+  try {
+    stageRuntime(dir, ['agent.js'], {
+      'navigation.js': { animationClock: '() => ({ register() {}, seek() {} })' },
+      'held.js': { Open: 'new Set()' },
+      'perf.js': {},
+    });
+    writeFileSync(resolve(dir, 'names.js'), 'export default {}; export const types = {}; export const sourceTypes = {};');
+    writeFileSync(resolve(dir, 'faults.js'), 'export * from ' + JSON.stringify(new URL('./faults.js', import.meta.url).href));
+    const { Open } = await import(resolve(dir, 'held.js'));
+    const dropped = [];
+    const openStream = (streamUrl) => {
+      const ctl = { signal: { aborted: false }, active: () => !ctl.signal.aborted, streamUrl, abort() { ctl.signal.aborted = true; dropped.push(streamUrl); } };
+      Open.add({ ctl });
+    };
+    openStream('https://api.example.com/stream/1');
+    openStream('http://[0:0:0:0:0:0:0:1]:9/stream/2');
+    openStream('wss://api.example.com/live/3');
+    globalThis.document = { querySelector: () => null, querySelectorAll: () => [], addEventListener() {} };
+    const exact = { clock: { now: 0 }, After: [], resources: [], commit: fn => fn() };
+    const { install } = await import(resolve(dir, 'agent.js'));
+    install(exact);
+    const send = faults => exact.agentSettled({ op: 'prefer', faults });
+
+    // Path prefix stays case-sensitive.
+    expect((await send({ dropStream: 'https://Api.Example.com:443/Stream' })).error).toMatch(/matched no open stream/);
+    expect(dropped).toEqual([]);
+
+    expect((await send({ dropStream: 'https://Api.Example.com:443/stream' })).error).toBeUndefined();
+    expect((await send({ dropStream: 'http://[::1]:9/stream' })).error).toBeUndefined();
+    expect((await send({ dropStream: 'WSS://API.EXAMPLE.COM:443/live' })).error).toBeUndefined();
+    expect(dropped).toEqual([
+      'https://api.example.com/stream/1',
+      'http://[0:0:0:0:0:0:0:1]:9/stream/2',
+      'wss://api.example.com/live/3',
+    ]);
+
+    // Parity with web wasm (`Runner::drop_streams`): a rooted path prefix must not prepend `location.origin`.
+    globalThis.location = { origin: 'https://app.example' };
+    openStream('https://app.example/events');
+    expect((await send({ dropStream: '/events' })).error).toMatch(/matched no open stream/);
+    expect(dropped).not.toContain('https://app.example/events');
+    expect((await send({ dropStream: 'https://app.example/events' })).error).toBeUndefined();
+    expect(dropped).toContain('https://app.example/events');
+  } finally {
+    for (const [key, desc] of saved) {
+      if (desc) Object.defineProperty(globalThis, key, desc);
+      else delete globalThis[key];
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

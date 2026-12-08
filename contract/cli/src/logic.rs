@@ -161,7 +161,7 @@ fn entry(
 }
 
 /// Register SQL storage only from a native shell whose composition links it.
-/// Refuse a grant beyond that composition while generating the entry.
+/// Refuse a `sqlite.open` grant beyond that composition while generating the entry.
 pub fn native_storage_constructor(
     constructor: &str,
     inputs: &serde_json::Value,
@@ -169,9 +169,7 @@ pub fn native_storage_constructor(
     if inputs["platform"] == "web" {
         return Ok(constructor.to_owned());
     }
-    let linked = inputs["linked"]
-        .as_array()
-        .is_none_or(|names| names.iter().any(|name| name == "sqlite"));
+    let linked = linked_uses(inputs).has(exact_runner::Capability::Sqlite);
     let required =
         exact_runner::Uses::NONE.with_grants(inputs["grantCeiling"].as_str().unwrap_or(""));
     if !linked && required.has(exact_runner::Capability::Sqlite) {
@@ -181,12 +179,12 @@ pub fn native_storage_constructor(
         if let Some(refused) = shell_without_sqlite() {
             return Err(refused);
         }
-    }
-    Ok(if linked {
-        format!("{{ #[cfg(not(target_arch = \"wasm32\"))] ibex2_sqlite::link(); {constructor} }}")
+        Ok(format!(
+            "{{ #[cfg(not(target_arch = \"wasm32\"))] ibex2_sqlite::link(); {constructor} }}"
+        ))
     } else {
-        constructor.to_owned()
-    })
+        Ok(constructor.to_owned())
+    }
 }
 
 /// The build script's own crate, when the entry it generates calls `ibex2_sqlite::link()` and the crate depends on a
@@ -345,6 +343,41 @@ fn declared_source(
     Err(format!(
         "app.json's rust.data names the source `{source}` (`{ty}`), and this build passes `{constructor}` (`{data}`): pass the source the manifest names, which the web build also runs"
     ))
+}
+
+/// The capability set `inputs["linked"]` names; every capability when absent.
+pub fn linked_uses(inputs: &serde_json::Value) -> exact_runner::Uses {
+    use exact_runner::{Capability, Uses};
+    inputs["linked"].as_array().map_or(Uses::ALL, |names| {
+        names
+            .iter()
+            .filter_map(|n| n.as_str().and_then(Capability::from_name))
+            .fold(Uses::NONE, Uses::with)
+    })
+}
+
+/// Whether `inputs` links `fold_accents`: checks `inputs["androidLinked"]["uses"]`
+/// when `androidLinked` is present, else `inputs["linked"]` (defaulting to linked
+/// when absent), matching `exact_painted::delivery::compat_links_fold_accents`.
+pub(crate) fn inputs_link_fold_accents(inputs: &serde_json::Value) -> bool {
+    if !inputs["androidLinked"].is_null() {
+        inputs["androidLinked"]["uses"]
+            .as_array()
+            .is_some_and(|names| names.iter().any(|n| n == "fold_accents"))
+    } else {
+        linked_uses(inputs).has(exact_runner::Capability::FoldAccents)
+    }
+}
+
+/// Suffix chaining `.with_fold_accents()` onto painted `Services` when
+/// `inputs` links `fold_accents` (`androidLinked.uses` when present, else
+/// `linked`).
+pub fn fold_service(inputs: &serde_json::Value) -> &'static str {
+    if inputs_link_fold_accents(inputs) {
+        ".with_fold_accents()"
+    } else {
+        ""
+    }
 }
 
 /// A Linux app's whole `entry.rs`: [`rust_entry`], its `launch_parts()`, its
@@ -535,7 +568,7 @@ pub fn web_linked(plan: &exact_plan::Plan, inputs: &serde_json::Value) -> String
     println!("cargo:rerun-if-env-changed=EXACT_WEB_LINK");
     let all = std::env::var_os("EXACT_WEB_LINK").is_some_and(|v| v == "all");
     let uses = if all {
-        Capability::ALL.into_iter().fold(Uses::NONE, Uses::with)
+        Uses::ALL
     } else {
         exact_runner::uses(plan)
     };
@@ -571,6 +604,9 @@ pub fn web_linked(plan: &exact_plan::Plan, inputs: &serde_json::Value) -> String
                     | Capability::Sqlite
                     | Capability::Tips
                     | Capability::DragOut
+                    // No wasm artifact links `fold_accents`; a wasm boot refuses a plan
+                    // that calls `foldAccents` by name (LLP 1047 D6).
+                    | Capability::FoldAccents
             )
         })
         .map(|c| c.name())
@@ -657,7 +693,8 @@ pub fn web_linked(plan: &exact_plan::Plan, inputs: &serde_json::Value) -> String
             | Capability::DragOut
             | Capability::DragIn
             | Capability::Calls
-            | Capability::ShowFile => {}
+            | Capability::ShowFile
+            | Capability::FoldAccents => {}
         }
     }
     entry
@@ -720,6 +757,43 @@ mod tests {
         assert!(super::rust_entry("Data", "data()", "off", &inputs)
             .unwrap()
             .contains("ibex2_sqlite::link();"));
+    }
+
+    #[test]
+    fn desktop_entries_link_fold_accents_only_from_the_baked_linked_set() {
+        let without =
+            serde_json::json!({ "platform": "linux", "rustMode": "off", "linked": ["format"] });
+        let with = serde_json::json!({ "platform": "linux", "rustMode": "off", "linked": ["format", "fold_accents"] });
+        // Registration passes through host startup Services, never the data constructor.
+        for inputs in [&without, &with] {
+            assert!(!super::rust_entry("Data", "data()", "off", inputs)
+                .unwrap()
+                .contains("fold_accents"));
+        }
+        assert!(!super::linked_uses(&without).has(exact_runner::Capability::FoldAccents));
+        assert!(super::linked_uses(&with).has(exact_runner::Capability::FoldAccents));
+        assert_eq!(
+            super::linked_uses(&serde_json::json!({})),
+            exact_runner::Uses::ALL
+        );
+        assert_eq!(super::fold_service(&without), "");
+        assert_eq!(super::fold_service(&with), ".with_fold_accents()");
+        // An Android headless development build carries every capability in `linked`
+        // while `androidLinked.uses` tracks the plan; `androidLinked.uses` governs.
+        let android_dev_without = serde_json::json!({
+            "platform": "android",
+            "rustMode": "off",
+            "linked": ["format", "fold_accents"],
+            "androidLinked": { "uses": ["format"], "permissions": [], "extensions": [] },
+        });
+        let android_with = serde_json::json!({
+            "platform": "android",
+            "rustMode": "off",
+            "linked": ["format"],
+            "androidLinked": { "uses": ["format", "fold_accents"], "permissions": [], "extensions": [] },
+        });
+        assert_eq!(super::fold_service(&android_dev_without), "");
+        assert_eq!(super::fold_service(&android_with), ".with_fold_accents()");
     }
 
     /// LLP 1027.002: a Rust-only app's entry places its source as `rust.placement` says, natively; `main`, a mixed

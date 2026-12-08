@@ -11,9 +11,15 @@
 //!   platform's own UI that only the host raises, runs its action with a
 //!   person's origin; an event a package emits runs with the device's, so a
 //!   request it leads to while `prompt` fails, reason `person-required`.
+//! - **Registrations** (LLP 1133.002 D14): an event naming the
+//!   registration that raised it is judged again when heard. A press of
+//!   one closed, or one whose installation was refused, is dropped, and
+//!   carries its input only once an answer said it is installed; a
+//!   release is heard once for each press heard (`declared/desktop.rs`).
 
 use super::super::provenance::Cause;
 use super::super::{CommitReceipt, DataSource, Runner, RunnerError};
+use super::declared::Registrar;
 use super::{CallOrigin, Json, ModulesRow};
 use std::collections::VecDeque;
 
@@ -34,6 +40,9 @@ struct Raised {
     args: Vec<Json>,
     origin: CallOrigin,
     cause: Cause,
+    /// The registration it is a press or release of, where it names one,
+    /// which decides again when it is heard (LLP 1133.002 D14).
+    registrar: Option<Registrar>,
 }
 
 impl<D: DataSource> Runner<D> {
@@ -42,17 +51,34 @@ impl<D: DataSource> Runner<D> {
     /// activation the host's own platform callback reported. Queued for
     /// [`Runner::apply_announced`]; `Err` for an event the plan does not
     /// know or arguments that are not an array.
+    ///
+    /// `registration` is the number of the registration whose platform
+    /// callback raised it (LLP 1133.023 D7a); one not open, but for a
+    /// release owed to a press heard, is dropped and journaled.
+    /// `received_ms` is when an emitted event arrived on the runner's
+    /// clock, where the runner dated it while it waited
+    /// (`AnnouncedQueue::receive`).
     pub(super) fn raise_module_event_linked(
         &mut self,
         extension: &str,
         name: &str,
         args: &str,
         origin: CallOrigin,
+        registration: Option<u64>,
+        received_ms: Option<f64>,
     ) -> Result<(), String> {
         let args: Vec<Json> = serde_json::from_str(args)
             .map_err(|_| format!("{extension}.{name}: the arguments are a JSON array"))?;
-        let registrar = self.native_shortcut_cause(extension, name, &args);
-        self.queue_module_event(extension, name, args, origin, false, registrar)
+        match self.native_registrar(extension, name, &args, registration) {
+            Ok(registrar) => {
+                let received = (origin, received_ms);
+                self.queue_module_event(extension, name, args, received, false, registrar)
+            }
+            Err(why) => {
+                self.log(format!("{extension}.{name}: dropped, {why}"));
+                Ok(())
+            }
+        }
     }
 
     pub(super) fn queue_module_event(
@@ -60,9 +86,9 @@ impl<D: DataSource> Runner<D> {
         extension: &str,
         name: &str,
         args: Vec<Json>,
-        origin: CallOrigin,
+        (origin, received_ms): (CallOrigin, Option<f64>),
         presentation: bool,
-        registered_by: Option<Cause>,
+        registered: Option<Registrar>,
     ) -> Result<(), String> {
         let key = format!("{extension}.{name}");
         let Some(row) = (self.plan.module_events.iter()).position(|e| {
@@ -85,8 +111,25 @@ impl<D: DataSource> Runner<D> {
         };
         // Each event's own bound: past it, its own oldest is dropped.
         let hold = declared.hold.max(1) as usize;
-        let raised = Cause::raised(origin);
-        let cause = registered_by
+        let mut raised = Cause::raised(origin);
+        // A press heard from a live registration carries the input its
+        // registrar names, from when the runner received it, unless a cause
+        // other than the app's own traced work was admitted to that
+        // registration: a join keeps evidence only where every contributor
+        // has it (LLP 1133.023 D7a).
+        let heard = registered.filter(|r| {
+            r.kinds != 0
+                && matches!(origin, CallOrigin::App | CallOrigin::Device)
+                && r.cause.only(CallOrigin::App)
+                && !r.cause.is_data()
+        });
+        if let Some(registrar) = heard {
+            self.sample();
+            // No later than now: a sample may not have dated it yet.
+            let at_ms = received_ms.map_or(self.now_ms, |at| at.min(self.now_ms));
+            raised = raised.heard(registrar.kinds, at_ms);
+        }
+        let cause = (registered.map(|r| r.cause))
             .filter(|c| c.hidden_show_reason().is_some())
             .map_or(raised, |c| self.join_causes(raised, c));
         let queued = &mut self.extensions.events.queued;
@@ -96,6 +139,7 @@ impl<D: DataSource> Runner<D> {
             origin,
             presentation,
             cause,
+            registrar: registered.filter(|r| r.number.is_some()),
         });
         let mut dropped = Vec::new();
         while queued.iter().filter(|r| r.row == row).count() > hold {
@@ -118,17 +162,40 @@ impl<D: DataSource> Runner<D> {
         Ok(())
     }
 
-    /// An event a bound implementation emitted: the device's origin, whatever
-    /// it claims.
-    pub(super) fn raise_emitted_linked(&mut self, body: &str) {
+    /// An event a bound implementation emitted, dated `received_ms`, its
+    /// arrival on the runner's clock where the runner dated it: the
+    /// device's origin, whatever it claims, and the registration it names
+    /// (LLP 1133.023 D7a).
+    pub(super) fn raise_emitted_linked(&mut self, body: &str, received_ms: Option<f64>) {
         let v: Json = serde_json::from_str(body).unwrap_or_default();
         let (Some(extension), Some(event)) = (v["extension"].as_str(), v["event"].as_str()) else {
             self.log(format!("an emitted event is unreadable: {body}"));
             return;
         };
-        if let Err(e) =
-            self.raise_module_event(extension, event, &v["args"].to_string(), CallOrigin::Device)
-        {
+        // A number no host would send names no registration the runner holds.
+        let registration = match v.get("registration") {
+            None => None,
+            Some(n) => match n.as_u64().filter(|n| (1..1 << 53).contains(n)) {
+                Some(n) => Some(n),
+                None => {
+                    self.log(format!(
+                        "{extension}.{event}: dropped, registration {n} is no number"
+                    ));
+                    return;
+                }
+            },
+        };
+        let args = v["args"].to_string();
+        let origin = CallOrigin::Device;
+        let raised = self.raise_module_event_linked(
+            extension,
+            event,
+            &args,
+            origin,
+            registration,
+            received_ms,
+        );
+        if let Err(e) = raised {
             self.log(e);
         }
     }
@@ -164,7 +231,7 @@ impl<D: DataSource> Runner<D> {
     }
 
     pub(super) fn hear_module_event(&mut self) -> Result<Option<CommitReceipt>, RunnerError> {
-        let Some(raised) = self.extensions.events.queued.pop_front() else {
+        let Some(mut raised) = self.extensions.events.queued.pop_front() else {
             return Ok(None);
         };
         let row = self.plan.module_events[raised.row].clone();
@@ -187,6 +254,18 @@ impl<D: DataSource> Runner<D> {
         if let Some(why) = refused {
             self.log(format!("{key}: refused: {why}"));
             return Ok(None);
+        }
+        // What its registration decided while it waited: closed, refused
+        // its installation, or not yet confirmed it.
+        if let Some(registrar) = raised.registrar {
+            match self.registration_hears(&registrar) {
+                Ok(true) => (),
+                Ok(false) => raised.cause = raised.cause.without_input(),
+                Err(why) => {
+                    self.log(format!("{key}: dropped, {why}"));
+                    return Ok(None);
+                }
+            }
         }
         let action_name = self.plan.str(action.name).to_owned();
         self.log(format!("{key}: heard by {action_name}"));

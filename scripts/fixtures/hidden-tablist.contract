@@ -1,0 +1,44 @@
+// A drawer app's tabs: the tablist is never shown and the roots draw no bar, while Detail has
+// UIKit's bar and goes back by the app's own action (TabStacksIOSTests). Back removes Detail;
+// Root keeps it declared and names the root instead.
+routes nav
+  tab home "/"
+    detail "/detail"
+  tab second "/second"
+
+component HiddenTablist
+  state rooted = false
+  action pick(name: string)
+    nav = select(nav, name)
+  action open
+    nav = push(nav, "/detail")
+  action back
+    nav = back(nav)
+  action root
+    rooted = true
+  action follow(url: string)
+    nav = go(nav, url)
+  view
+    main navigationKey=(rooted ? (match first(stack(nav)) { case some(e) => `${e.id}`, case none => "" }) : `${top(nav).id}`) navigationBack="back" navigate=follow testId="app" width="100%" height="100%" display="flex" flex-direction="column"
+      column flex=1 min-height=0 position="relative"
+        for t in nav.tabs key=t.name
+          column role="tabpanel" id=`panel-${t.name}` position="absolute" inset=0
+            for e in t.stack key=e.id
+              if e.name == "detail"
+                column navigationKey=`${e.id}` testId="route-detail" position="absolute" inset=0 display="flex" flex-direction="column"
+                  header
+                    button id="back" press=back testId="back-detail" aria-label="Back"
+                      image "symbol:back"
+                    text "Detail" role="heading" aria-level=2
+                  scroll flex=1 min-height=0
+                    button press=root testId="root-detail"
+                      text "Root"
+              else
+                column navigationKey=`${e.id}` navigationBar="none" testId=`route-${e.name}` position="absolute" inset=0 display="flex" flex-direction="column"
+                  button press=open testId="open"
+                    text "Open"
+      row role="tablist" display="none"
+        button role="tab" aria-controls="panel-home" aria-selected=(nav.tab == "home") press=pick("home") testId="tab-home"
+          text "Home"
+        button role="tab" aria-controls="panel-second" aria-selected=(nav.tab == "second") press=pick("second") testId="tab-second"
+          text "Second"

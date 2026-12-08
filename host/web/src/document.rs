@@ -26,7 +26,7 @@ use super::element::{
     svg_props_of, tag_of,
 };
 use super::fonts::font_names_for_runner;
-use super::roles::{list_item_role, menu_for_children, virtual_row, RowProjection};
+use super::roles::{list_item_role, menu_for_children, menu_item, virtual_row, RowProjection};
 use super::{layers, Host};
 
 #[path = "document_assets.rs"]
@@ -332,11 +332,6 @@ pub fn project_tree<D: DataSource>(
             exact_runner::press_writes_router(runner.plan(), n.site?).map(|writes| (n.id, writes))
         })
         .collect();
-    let lazy = |id: ViewId| {
-        tree.node(id)
-            .and_then(|n| n.site)
-            .is_some_and(|site| exact_runner::rows::repeated(runner.plan(), site))
-    };
     let site_of = |id: ViewId| tree.node(id).and_then(|n| n.site);
     let anchors = (writing.js_target || writing.tables.is_some()).then(|| runner.anchors());
     let writing = Writing { anchors, ..writing };
@@ -345,7 +340,7 @@ pub fn project_tree<D: DataSource>(
         tree.roots(),
         handlers,
         presses,
-        &lazy,
+        runner.plan(),
         &site_of,
         runner.waiting_routes(),
         font_names_for_runner(runner),
@@ -434,15 +429,12 @@ fn walk<D: DataSource>(
         .filter_map(|id| runner.press_writes_router(*id).map(|writes| (*id, writes)))
         .collect();
     let site_of = |id: ViewId| runner.plan_site_of(id);
-    let lazy = |id: ViewId| {
-        site_of(id).is_some_and(|site| exact_runner::rows::repeated(runner.plan(), site))
-    };
     let (out, keyframes, scroll_document, computed, _, hero_image, controls) = write(
         &src,
         &roots,
         handlers,
         presses,
-        &lazy,
+        runner.plan(),
         &site_of,
         runner.waiting_routes(),
         font_names_for_runner(runner),
@@ -481,7 +473,7 @@ fn write<S: Source>(
     roots: &[ViewId],
     handlers: SortedMap<ViewId, Vec<EventKind>>,
     presses: SortedMap<ViewId, bool>,
-    lazy: &dyn Fn(ViewId) -> bool,
+    plan: &exact_plan::Plan,
     site_of: &dyn Fn(ViewId) -> Option<exact_plan::NodesId>,
     unbuilt: &[ViewId],
     fonts: Vec<String>,
@@ -500,11 +492,12 @@ fn write<S: Source>(
     ),
     DocumentError,
 > {
+    let lazy = |id: ViewId| site_of(id).is_some_and(|s| exact_runner::rows::repeated(plan, s));
     let before = Before::new(
         src,
         roots,
         &handlers,
-        lazy,
+        &lazy,
         writing.tables.map(|t| &t.media_assets),
     );
     let mut walk = Walk {
@@ -515,8 +508,9 @@ fn write<S: Source>(
         handlers,
         first_root: roots.first().copied(),
         presses,
-        lazy,
+        plan,
         site_of,
+        js_target: writing.js_target,
         unbuilt,
         routes: before.routes,
         bars: before.bars,
@@ -660,10 +654,9 @@ struct Walk<'r, 'w, S: Source> {
     /// The first root, which hears keys with nothing focused (`tab_stop`).
     first_root: Option<ViewId>,
     presses: SortedMap<ViewId, bool>,
-    /// Whether an image's view is a row's, which loads as the row comes into
-    /// view (`loading="lazy"`, LLP 1048.007 D5, as the JS build writes it).
-    lazy: &'r dyn Fn(ViewId) -> bool,
+    plan: &'r exact_plan::Plan,
     site_of: &'r dyn Fn(ViewId) -> Option<exact_plan::NodesId>,
+    js_target: bool,
     unbuilt: &'r [ViewId],
     routes: SortedMap<ViewId, Route>,
     /// The headers marked as their route's bar ([`bar_header`]).
@@ -798,6 +791,9 @@ impl<S: Source> Walk<'_, '_, S> {
                     .is_some_and(|k| !k.is_empty());
                 folds(&c, &node, above.as_ref(), true, handled)
             });
+        let control_size = self.js_target
+            && (self.site_of)(id)
+                .is_some_and(|s| css::control_size::has_control_size(self.plan, s));
         let css = blocks(
             contents(
                 host_css_with_assets(
@@ -806,6 +802,7 @@ impl<S: Source> Walk<'_, '_, S> {
                     text,
                     tag,
                     self.tables.map(|t| &t.media_assets),
+                    control_size,
                 ),
                 folded,
                 self.touch > 0,
@@ -859,7 +856,9 @@ impl<S: Source> Walk<'_, '_, S> {
             let decoding =
                 super::element::image_decoding(props.get("decoding").map(String::as_str));
             attrs.push(("decoding".into(), Some(decoding.into())));
-            if decoding != "sync" && (self.lazy)(id) {
+            if decoding != "sync"
+                && (self.site_of)(id).is_some_and(|s| exact_runner::rows::repeated(self.plan, s))
+            {
                 attrs.push(("loading".into(), Some("lazy".into())));
             }
         }
@@ -970,6 +969,11 @@ impl<S: Source> Walk<'_, '_, S> {
             row
         };
         let row = row.and_then(|projection| projection.apply(id, &mut attrs));
+        if menu_item(&node, tag, in_menu) {
+            debug_assert!(!attrs.iter().any(|(name, _)| name == "role"));
+            attrs.push(("role".into(), Some("menuitem".into())));
+            attrs.push(("data-exact-menuitem".into(), None));
+        }
         // `navigation.project`: routes other than the selected one (and the
         // one under a selected modal) are hidden; every route but the
         // selected one is inert.
@@ -1018,6 +1022,11 @@ impl<S: Source> Walk<'_, '_, S> {
             self.controls.push(id);
             let names: Vec<&str> = kinds.iter().map(|kind| kind.name()).collect();
             own("data-exact-on", names.join(" "));
+        }
+        if let Some(replay) =
+            (self.site_of)(id).and_then(|site| self.keys.control_site(id, site.0, &self.anchors))
+        {
+            own("data-exact-replay", replay);
         }
         let hears = self.handlers.get(&id).map_or(&[][..], Vec::as_slice);
         // An authored `tabindex` is explicit and wins, a negative one

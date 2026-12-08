@@ -198,6 +198,26 @@ impl<D: DataSource> Runner<D> {
         self.extensions.samples.landing.clear();
     }
 
+    /// Takes (`None`) or re-stages (`Some`) resource `i`'s landing cursor so a
+    /// kept answer advances its cursor only when its publication stands.
+    pub(super) fn sample_cursor_linked(&mut self, i: usize, stage: Option<f64>) -> Option<f64> {
+        let landing = &mut self.extensions.samples.landing;
+        if let Some(seq) = stage {
+            landing.push((Reader::Resource(i), seq));
+            return None;
+        }
+        let mut last = None;
+        landing.retain(|(r, seq)| {
+            if *r == Reader::Resource(i) {
+                last = Some(*seq);
+                false
+            } else {
+                true
+            }
+        });
+        last
+    }
+
     /// The page was hidden or shown at the session clock's now.
     pub(super) fn samples_visibility_linked(&mut self, hidden: bool) {
         let now = self.now_ms;

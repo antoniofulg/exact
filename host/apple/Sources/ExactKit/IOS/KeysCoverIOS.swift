@@ -181,7 +181,7 @@ final class KeysCover {
     /// Whether `view` shows: in a window of an active scene, with no hidden or clear ancestor.
     static func shows(_ view: UIView) -> Bool {
         guard let window = view.window, window.windowScene?.activationState == .foregroundActive else { return false }
-        return sequence(first: view, next: { $0.superview }).allSatisfy { !$0.isHidden && $0.alpha > 0.01 }
+        return view.isHitTestVisibleInAncestry()
     }
 
     /// Whether a touch at `point` (the window's points) that hits `hit` in the

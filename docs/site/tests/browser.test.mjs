@@ -10,6 +10,12 @@ import { serveBuildTree } from '../../../host/web/serve.mjs';
 import { releaseStatePrefix } from '../../../host/web-js/glue.mjs';
 import { site } from '../constants/site.ts';
 import { markdownHeadings } from '../tools/markdown-headings.ts';
+import { registerFragmentLinkTests } from './fragment-links.mjs';
+import { registerAgentPillTests } from './agent-pill.mjs';
+import { registerArticleLayoutTests } from './article-layout.mjs';
+import { registerBottomDividerTests } from './bottom-dividers.mjs';
+import { registerSidebarShadowTests } from './sidebar-shadow.mjs';
+import { registerSidebarWidthTests } from './sidebar-width.mjs';
 
 const dist = resolve(import.meta.dir, '../dist');
 let browser, server, origin;
@@ -55,6 +61,8 @@ test('a table-of-contents link scrolls the article to its heading', () => withPa
   await headingInView(page);
   expect(new URL(page.url()).hash).toBe('#a-deep-link');
 }));
+
+registerFragmentLinkTests({ visit, withPage });
 
 test('a fragment survives initial page activation', () => withPage({}, async page => {
   await page.clock.install();
@@ -410,6 +418,10 @@ test('the sidebar divider sits centered between the section tabs and the navigat
   });
 });
 
+registerBottomDividerTests({ visit, withPage });
+registerSidebarShadowTests({ visit, withPage });
+registerSidebarWidthTests({ visit });
+
 // The sidebar shows from `WIDE` and "On this page" beside the article from `ROOMY` (components/widths.contract)
 const widths = readFileSync(resolve(import.meta.dir, '../components/widths.contract'), 'utf8');
 const [WIDE, ROOMY] = ['wideFrom', 'roomyFrom'].map(name => Number(new RegExp(`^fn ${name}\\(\\): number = (\\d+)$`, 'm').exec(widths)?.[1]));
@@ -533,7 +545,7 @@ test('small labels have at least 4.5:1 contrast in light and dark (WCAG 1.4.3)',
       const leaf = (scope, text) => [...document.querySelectorAll(`${scope} *`)].find(node => !node.childElementCount && node.textContent.trim() === text);
       return labels.map(([scope, text]) => [text, leaf(scope, text) ? contrast(leaf(scope, text)) : 'missing']);
     }, labels);
-    const onPage = await ratios([['body', 'Previous'], ['body', 'Next'], ['body', 'Is this helpful'], ['body', 'On this page'], ['[data-testid="search-open"]', '⌘K'], ['[data-testid="sidebar-shown"]', 'Get started']]);
+    const onPage = await ratios([['body', 'Previous'], ['body', 'Next'], ['body', 'Is this helpful?'], ['body', 'On this page'], ['[data-testid="search-open"]', '⌘K'], ['[data-testid="sidebar-shown"]', 'Get started']]);
     await page.getByTestId('search-open').click();
     await page.getByTestId('search-section-Get started').waitFor();
     const inDialog = await ratios(['Home › Get started', 'to select', 'to navigate', 'to close', 'Search by'].map(text => ['dialog', text]));
@@ -669,7 +681,7 @@ test('the home page copies the instruction to read the repository guide, and the
     });
   });
   await visit(page, '/');
-  await page.getByTestId('agent-pill').getByRole('button').click();
+  await page.getByTestId('agent-pill').click();
   await page.waitForFunction(() => typeof window.copiedText === 'string');
   const guide = await page.evaluate(() => window.copiedText);
   expect(guide).toContain('https://github.com/expo/exact/blob/main/docs/start-here.md');
@@ -681,6 +693,9 @@ test('the home page copies the instruction to read the repository guide, and the
   await page.waitForFunction(previous => window.copiedText !== previous, guide);
   expect(await page.evaluate(() => window.copiedText)).toBe(readSetupPrompt());
 }));
+
+registerAgentPillTests({ visit, withPage });
+registerArticleLayoutTests({ visit, withPage });
 
 test('without JavaScript the setup prompt links to the home page\'s Markdown, which holds all of it', () => withPage({ javaScriptEnabled: false }, async page => {
   await visit(page, '/', false);

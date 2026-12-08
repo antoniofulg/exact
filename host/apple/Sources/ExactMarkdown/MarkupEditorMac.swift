@@ -4,13 +4,14 @@ import AppKit
 import ExactKit
 
 extension NodeView {
-    func markdownRestyle() {
+    func markdownRestyle(selectionMoved: Bool = false) {
         guard props["markup"] == "markdown", let f = textArea as? TextArea, let editor = f.markup as? MarkupEditor, let t = text,
               !f.hasMarkedText(), let storage = f.textStorage else { return }
         var look = MarkupEditor.Look(
             font: { size, weight, family, italic in t.font(size: size, weight: weight, family: family, italic: italic) },
             size: number("font_size", PageFacts.defaultRootFontSize), weight: Int(number("font_weight", 400)), family: Int(number("font_family")),
             italic: (style["font_style"]?.string) == "italic", lineHeight: usedLineHeight, ink: color("text_color", .textColor))
+        look.letterSpacing = number("letter_spacing")
         f.effectiveAppearance.performAsCurrentDrawingAppearance { look.secondaryOpacity = NSColor.secondaryLabelColor.alphaComponent }
         look.accent = channels("accent_color").map(TextEngine.color) ?? .controlAccentColor
         look.atoms = markdownAtoms
@@ -21,8 +22,16 @@ extension NodeView {
         look.paragraphDirs = props["paragraphDirs"] ?? ""
         look.rtl = markdownRTL
         if let content = f.textContentStorage, content.delegate !== editor { content.delegate = editor }
-        editor.restyle(storage, selection: f.selectedRange(), look: look, undo: f.undoManager)
-        f.typingAttributes = editor.typingAttributes(look, caret: f.selectedRange().location)
+        // A field without the focus shows no block's syntax, while keeping
+        // its selection for inline-atom `:checked` styling.
+        let selection = f.selectedRange()
+        let layoutChanged = editor.restyle(storage, selection: selection, focused: f.focused, look: look, undo: f.undoManager, selectionMoved: selectionMoved)
+        (f.textContainer as? TextAreaContainer)?.syncRectangularLayout()
+        let reveal: NSRange? = editor.pressing ? editor.frozenReveal : (f.focused ? selection : nil)
+        if updateEditorReveal(reveal, layoutChanged: layoutChanged), style["field_sizing"]?.string == "content" {
+            presenter?.session?.remeasureEditor(id)
+        }
+        f.typingAttributes = editor.typingAttributes(look, caret: selection.location)
         if storage.length == 0 { f.needsDisplay = true }
         DispatchQueue.main.async { [weak f] in f?.atomsChanged() }
     }
@@ -36,18 +45,45 @@ extension NodeView {
         // before insertText so the command gets the editor's undo transaction.
         editor.applying = true
         if f.window?.firstResponder !== f, f.window?.makeFirstResponder(f) != true { editor.applying = false; return false }
-        guard let result = MarkupCommands.edit(f.string, selection: selection, command: command, argument: argument) else { editor.applying = false; return false }
-        let edit = minimalTextEdit(from: f.string, to: result.source)
+        var source = f.string, at = selection
+        // Return keeps the hidden source the selection holds, as typing does.
+        if command == "newline", let storage = f.textStorage, NSMaxRange(selection) <= storage.length,
+           let kept = editor.newline(over: selection, in: storage) { (source, at) = kept }
+        guard let result = MarkupCommands.edit(source, selection: at, command: command, argument: argument) else { editor.applying = false; return false }
+        let before = f.string
+        let edit = minimalTextEdit(from: before, to: result.source)
+        if let edit, presenter?.fieldSelections.replacing.contains(id) != true,
+           !TextInputLimit.allows(before, range: edit.range, replacement: edit.text, props: props) {
+            editor.applying = false
+            presenter?.fieldSelections.clearInputDetails(id)
+            return false
+        }
         f.breakUndoCoalescing()
+        var changed = false
         if let edit {
+            let previousReveal = editor.frozenReveal
             f.undoManager?.beginUndoGrouping()
-            f.insertText(edit.text, replacementRange: edit.range)
-            f.setSelectedRange(result.selection)
+            editor.carryingFrozenReveal(through: edit, filtered: false) { f.insertText(edit.text, replacementRange: edit.range) }
+            changed = !f.string.utf16.elementsEqual(before.utf16)
+            if changed {
+                if f.string.utf16.elementsEqual(result.source.utf16) {
+                    assert(NSMaxRange(result.selection) <= (f.string as NSString).length)
+                    f.setSelectedRange(result.selection)
+                }
+            } else {
+                editor.restoreFrozenReveal(previousReveal)
+            }
             f.undoManager?.endUndoGrouping()
-            f.undoManager?.setActionName(command == "newline" ? "Typing" : "Markdown \(command)")
-        } else { f.setSelectedRange(result.selection) }
+            if changed { f.undoManager?.setActionName(command == "newline" ? "Typing" : "Markdown \(command)") }
+        } else if NSMaxRange(result.selection) <= (before as NSString).length {
+            f.setSelectedRange(result.selection)
+        }
         editor.bookmark = f.selectedRange()
         editor.applying = false
+        if edit != nil, !changed {
+            presenter?.fieldSelections.clearInputDetails(id)
+            return false
+        }
         presenter?.fieldSelections.changed(self)
         f.breakUndoCoalescing()
         if edit != nil { textDidChange(Notification(name: NSText.didChangeNotification, object: f)) }
@@ -68,7 +104,7 @@ extension NodeView {
         editor.applying = true
         f.breakUndoCoalescing()
         f.undoManager?.beginUndoGrouping()
-        f.insertText(edit.text, replacementRange: edit.range)
+        editor.carryingFrozenReveal(through: edit, filtered: false) { f.insertText(edit.text, replacementRange: edit.range) }
         f.setSelectedRange(prior)
         f.undoManager?.endUndoGrouping()
         f.undoManager?.setActionName("Toggle Task")

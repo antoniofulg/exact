@@ -35,6 +35,135 @@ async function builtPages(source, data, check) {
   } finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
+test('a public module POST settles during render and stays closed at adoption', async () => {
+  const requests = [];
+  const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    requests.push([request.method, await request.text()]);
+    return new Response('public result');
+  } });
+  try {
+    await builtPages(`routes nav
+  home "/" render=request
+component App
+  resource publicResult = publicQuery() as shape string
+  resource flag = regionFlag() as shape bool
+  resource callback = register() as shape string
+  view
+    column
+      text publicResult
+      text callback
+      if flag
+        if false
+          text "other arm"
+        else
+          Conditional()
+source postOrder(tag: string) as shape string
+  url "${api.url.origin}/order"
+  method "POST"
+  body json
+component Conditional
+  resource order = postOrder("conditional") as shape string
+  view
+    column
+      text "mounted in render"
+      text order
+`, `
+export const grants = ${JSON.stringify(`net.fetch ${api.url.origin}\nauth.session https://login.invalid`)};
+export async function answer(name: string) {
+  if (name === 'regionFlag') {
+    try { exactProcess(); }
+    catch { return true; }
+    return false;
+  }
+  if (name === 'register') {
+    await Promise.resolve();
+    const body = authCallback();
+    return (await fetch('${api.url.origin}/register', { method: 'POST', credentials: 'omit', body })).text();
+  }
+  const response = await fetch('${api.url.origin}/graphql', { method: 'POST', credentials: 'omit', body: 'query' });
+  return response.text();
+}
+`, async ({ status, output, dist }) => {
+      expect(status, output).toBe(0);
+      const { renderer } = await import('./render.mjs');
+      const page = await renderer(dist)('/');
+      expect(page.html).toContain('>public result<');
+      expect(page.html).toContain('>mounted in render<');
+      const checkpoint = JSON.parse(/data-entry="[^"]+">([^<]+)<\/script>/.exec(page.html)[1]);
+      expect(checkpoint.answers).toContainEqual(['publicResult', 'publicQuery', [], 'public result']);
+      expect(checkpoint.effects).toEqual([0]);
+      expect(requests).toEqual([['POST', 'query']]);
+    });
+  } finally { api.stop(true); }
+}, { timeout: 60000 });
+
+test('a child state initializer retains device facts after its source settles again', async () => {
+  const requests = [];
+  const api = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    if (request.method === 'GET') return Response.json(true);
+    requests.push(new URL(request.url).pathname);
+    return Response.json('created');
+  } });
+  try {
+    await builtPages(`routes nav
+  home "/" render=request
+source getGate() as shape bool
+  url "${api.url.origin}/gate"
+source postOrder(kind: string, value: string) as shape string
+  url "${api.url.origin}/{kind}/{value}"
+  method "POST"
+  body json
+component App
+  state shown = true
+  resource gate = getGate() as shape bool
+  resource flag = maybeFact(gate) as shape string
+  resource visitor = maybeFact(false) as shape string
+  resource direct = postOrder("direct", visitor) as shape string
+  resource control = postOrder("public", "safe") as shape string
+  view
+    column
+      text control
+      text direct
+      Child(kind="inline", flag=flag)
+      if shown
+        Child(kind="conditional", flag=flag)
+      for route in stack(nav) key=visitor
+        Child(kind="route row", flag="safe")
+component Child
+  props
+    kind: string
+    flag: string
+  state remembered = flag
+  resource order = postOrder(kind, remembered) as shape string
+  view
+    column
+      text kind
+      text remembered
+      text order
+`, `
+export const grants = '';
+export function answer(_name: string, [safe]: [boolean]) {
+  if (safe) return 'safe';
+  try { return exactProcess().id; }
+  catch (error) {
+    if (!(error instanceof Error) || !error.message.includes('unavailable during render')) throw error;
+    return 'visitor';
+  }
+}
+`, async ({ status, output, dist }) => {
+      expect(status, output).toBe(0);
+      const { renderer } = await import('./render.mjs');
+      const page = await renderer(dist)('/');
+      expect(page.html).toContain('>created<');
+      expect(page.html).toContain('>inline<');
+      expect(page.html).toContain('>conditional<');
+      expect(page.html).toContain('>route row<');
+      expect(page.html.match(/>visitor</g)).toHaveLength(2);
+      expect(requests).toEqual(['/public/safe']);
+    });
+  } finally { api.stop(true); }
+}, { timeout: 60000 });
+
 test('the JS build enumerates its only build route with the source arguments and renders encoded parameters', async () => {
   const samples = [
     ['plain', 'plain'], ['plain/', 'plain%2F'], ['plain/index.html', 'plain%2Findex.html'],
@@ -569,7 +698,27 @@ component App
   state sqrtZoom = "sqrt(4)"
   state badZoom = "2 3 4 5"
   state offset = "4px 6px"
+  state remOffset = "calc(1rem - 4px) 25%"
+  state zeroRemOffset = "0 1rem"
+  state minRemOffset = "calc(min(1rem, 2rem) - 4px) 0px"
+  state clampNoneRemOffset = "clamp(none, 1rem, 2rem) 0px"
+  state eofRemOffset = "calc(1rem - 4px"
+  state escRemOffset = "calc(1r\\\\65m - 4px) 0px"
+  state lhRemPos = "calc(1rem + 1lh) 0px"
+  state infPos = "calc(1px / 0) 0px"
+  state unclosedAxisPos = "calc(1rem - 4px)/*x 10px"
+  state unclosedTailPos = "calc(1rem - 4px)/*unclosed"
+  state boxW = 40
   state badOffset = "none 2px"
+  state bad3dOffset = "1rem 0px 8px"
+  state badEmOffset = "2em 0px"
+  state badVwOffset = "10vw 0px"
+  state badInheritOffset = "inherit"
+  state badCommentNoneOffset = "/* a */ none"
+  state badMixedMinOffset = "min(1rem, 20px) 0px"
+  state badInheritPos = "inherit"
+  state badCommentNonePos = "/* a */ none"
+  state badInheritZoom = "inherit"
   state filtered = true
   action noop
     let x = 1
@@ -630,6 +779,53 @@ component App
         :active
           translate = offset
           -exact-press-scale = 0.96
+      view press=noop testId="rem-moved" translate="calc(1rem - 4px) 0px"
+        :active
+          translate = remOffset
+      view press=noop testId="zero-rem-press" translate="0px 0px"
+        :active
+          translate = zeroRemOffset
+      view press=noop testId="min-rem-press" translate="0px 0px"
+        :active
+          translate = minRemOffset
+      view press=noop testId="clamp-none-rem-press" translate="0px 0px"
+        :active
+          translate = clampNoneRemOffset
+      view press=noop testId="eof-rem-press" translate="0px 0px"
+        :active
+          translate = eofRemOffset
+      view press=noop testId="esc-rem-press" translate="0px 0px"
+        :active
+          translate = escRemOffset
+      view testId="lh-rem-bound" translate=lhRemPos
+      view testId="inf-bound" translate=infPos
+      view testId="unclosed-axis-bound" translate=unclosedAxisPos width=boxW height=40
+      view testId="unclosed-tail-bound" translate=unclosedTailPos width=boxW height=40
+      view press=noop testId="unclosed-axis-press" translate="0px 0px" width=boxW height=40
+        :active
+          translate = unclosedAxisPos
+      view press=noop testId="unclosed-tail-press" translate="0px 0px" width=boxW height=40
+        :active
+          translate = unclosedTailPos
+      view press=noop testId="invalid-3d-press" translate="0px 0px"
+        :active
+          translate = bad3dOffset
+      view press=noop testId="invalid-em-press" translate="0px 0px"
+        :active
+          translate = badEmOffset
+      view press=noop testId="invalid-vw-press" translate="0px 0px"
+        :active
+          translate = badVwOffset
+      view press=noop testId="invalid-inherit-press" translate=badInheritPos scale=badInheritZoom
+        :active
+          translate = badInheritOffset
+          -exact-press-scale = 0.96
+      view press=noop testId="invalid-comment-none-press" translate=badCommentNonePos
+        :active
+          translate = badCommentNoneOffset
+      view press=noop testId="invalid-mixed-min-press" translate="0px 0px"
+        :active
+          translate = badMixedMinOffset
       view press=noop testId="invalid" translate=badPos scale=badZoom
         :active
           translate = badOffset
@@ -671,6 +867,44 @@ component App
     expect(styleOf('moved')).toContain('--exact-scale:1.25');
     expect(styleOf('moved')).toContain('--exact-scale-y:0.5');
     expect(styleOf('moved')).toContain('--exact-press-translate:4px 6px');
+    expect(styleOf('rem-moved')).toContain('--exact-press-translate:calc(1rem - 4px) 25%');
+    expect(styleOf('rem-moved')).toContain('--exact-press-x:calc(1rem - 4px)');
+    expect(styleOf('rem-moved')).toContain('--exact-press-y:25%');
+    expect(styleOf('zero-rem-press')).toContain('--exact-press-translate:0px 1rem');
+    expect(styleOf('zero-rem-press')).toContain('--exact-press-x:0px');
+    expect(styleOf('zero-rem-press')).toContain('--exact-press-y:1rem');
+    expect(styleOf('min-rem-press')).toContain('--exact-press-translate:calc(min(1rem, 2rem) - 4px) 0px');
+    expect(styleOf('clamp-none-rem-press')).toContain('--exact-press-translate:1rem 0px');
+    expect(styleOf('eof-rem-press')).toContain('--exact-press-translate:calc(1rem + -4px)');
+    expect(styleOf('esc-rem-press')).toContain('--exact-press-translate:calc(1rem + -4px) 0px');
+    expect(styleOf('lh-rem-bound')).toContain('translate:calc(1rem + 16px) 0px');
+    expect(styleOf('inf-bound')).toContain('translate:33554432px 0px');
+    expect(styleOf('unclosed-axis-bound')).toContain('translate:calc(1rem + -4px) 10px');
+    expect(styleOf('unclosed-axis-bound')).not.toContain('/*');
+    expect(styleOf('unclosed-axis-bound')).toContain('width:40px');
+    expect(styleOf('unclosed-tail-bound')).toContain('translate:calc(1rem + -4px)');
+    expect(styleOf('unclosed-tail-bound')).not.toContain('/*');
+    expect(styleOf('unclosed-tail-bound')).toContain('width:40px');
+    expect(styleOf('unclosed-axis-press')).toContain('--exact-press-translate:calc(1rem + -4px) 10px');
+    expect(styleOf('unclosed-axis-press')).toContain('--exact-press-x:calc(1rem + -4px)');
+    expect(styleOf('unclosed-axis-press')).toContain('--exact-press-y:10px');
+    expect(styleOf('unclosed-axis-press')).not.toContain('/*');
+    expect(styleOf('unclosed-tail-press')).toContain('--exact-press-translate:calc(1rem + -4px)');
+    expect(styleOf('unclosed-tail-press')).toContain('--exact-press-x:calc(1rem + -4px)');
+    expect(styleOf('unclosed-tail-press')).not.toContain('/*');
+    for (const id of [
+      'invalid-3d-press',
+      'invalid-em-press',
+      'invalid-vw-press',
+      'invalid-inherit-press',
+      'invalid-comment-none-press',
+      'invalid-mixed-min-press',
+    ]) {
+      expect(styleOf(id), id).not.toContain('--exact-press-translate:');
+    }
+    expect(styleOf('invalid-inherit-press')).not.toContain('--exact-base-translated:1');
+    expect(styleOf('invalid-inherit-press')).toContain('--exact-scale:1');
+    expect(styleOf('invalid-comment-none-press')).not.toContain('--exact-base-translated:1');
     expect(styleOf('math-moved')).toContain('--exact-translate-x:calc(10px + 20px)');
     expect(styleOf('math-moved')).toContain('--exact-translate-y:5px');
     expect(styleOf('math-moved')).toContain('--exact-base-translated:1');

@@ -500,11 +500,11 @@ test('drop anchoring preserves visible rows and cancellation in the DOM', async 
       port.style.cssText = 'height:100px;width:320px;overflow:auto';
       document.getElementById('exact-root').append(port);
       const rows = rt.sig(Array.from({length:30}, (_, i) => String(i)));
-      port.$reorderdrop = (item, before) => {
+      rt.onDrop(port, (item, before) => {
         const next = rows().filter(k => k !== item);
         next.splice(before === null ? next.length : next.indexOf(before), 0, item);
         rt.W(rows, next);
-      };
+      });
       const own = rt.scope(() => list.vl(port, rows, i => i(), (w, i) => {
         const row = document.createElement('div'); row.textContent = i();
         row.dataset.reorderfor = 'arrange'; row.dataset.view = rt.viewId(row); row.style.height = '20px'; w.append(row);
@@ -525,7 +525,7 @@ test('drop anchoring preserves visible rows and cancellation in the DOM', async 
       const preview = reorder.preview(token, geometry, y);
       let dropped;
       rt.commit(() => {
-        if (cancel) { reorder.cancel(token); port.$reorderdrop(String(item), '15'); dropped = false; }
+        if (cancel) { reorder.cancel(token); port.$reorderdrop(action => action(String(item), '15')); dropped = false; }
         else dropped = grouped ? reorder.dropGroup(token, geometry, 0) : reorder.drop(token, geometry);
       });
       const corrected = port.$list.geometry.offset, moved = rows().indexOf(String(item));
@@ -577,11 +577,11 @@ test('relative corrections and drop eligibility survive later commits', async ()
         rt.W(rows, next);
       };
       const invalid = rt.sig(0, 'n');
-      port.$reorderdrop = (item, before) => {
+      rt.onDrop(port, (item, before) => {
         if (mode.startsWith('refuse-write')) { rt.W(invalid, 'wrong'); return; }
         if (mode.startsWith('refuse')) throw new rt.Refusal('refused drop');
         if (!mode.startsWith('pending')) move(item, before);
-      };
+      });
       const own = rt.scope(() => list.vl(port, rows, i => i(), (w, i) => {
         const row = document.createElement('div'); row.textContent = i();
         row.dataset.reorderfor = 'arrange'; row.dataset.view = rt.viewId(row); row.style.height = '20px'; w.append(row);

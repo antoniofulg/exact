@@ -6,7 +6,7 @@
 //! host heard raised on the next turn, and the displays' status read from
 //! the display service. Compiled here, on every host, because no app in the
 //! tree composes them all for Windows.
-use crate::desktop::{FullScreen, Login, Refusal, Services};
+use crate::desktop::{FullScreen, HotkeyEvent, Login, Refusal, Services};
 use crate::package::{json, Entry, Json};
 use crate::presenter::PainterChoice;
 use crate::Presenter;
@@ -42,11 +42,15 @@ impl Services for Fake {
         id: &str,
         keys: &str,
         repeat: bool,
-        extension: &'static str,
-        event: &'static str,
+        raises: HotkeyEvent,
     ) -> Result<(), Refusal> {
+        let HotkeyEvent {
+            extension,
+            event,
+            registration,
+        } = raises;
         self.said.borrow_mut().push(format!(
-            "register {session} {id} {keys} repeat={repeat} {extension}.{event}"
+            "register {session} {id} {keys} repeat={repeat} {extension}.{event} {registration:?}"
         ));
         if keys == "Control+Alt+Delete" || (keys == "PrintScreen" && !self.print_screen.get()) {
             Err("reserved")
@@ -187,6 +191,10 @@ fn the_windows_implementations_use_the_hosts_services() {
             json!({"extension": "global-shortcuts", "source": "globalShortcut", "args": args});
         assert_eq!(call(&mut p, read)["registered"], true);
     }
+    // A numbered read's chord raises its press for that registration.
+    let numbered = json!({"extension": "global-shortcuts", "source": "globalShortcut",
+        "registration": 7, "args": {"id": "num", "keys": "Control+Alt+N"}});
+    assert_eq!(call(&mut p, numbered)["registered"], true);
 
     let status = call(
         &mut p,
@@ -241,12 +249,13 @@ fn the_windows_implementations_use_the_hosts_services() {
     assert_eq!(
         *fake.said.borrow(),
         [
-            "register 1 snap Meta+Shift+2 repeat=false global-shortcuts.globalshortcut",
-            "register 1 snap Control+Alt+Delete repeat=false global-shortcuts.globalshortcut",
+            "register 1 snap Meta+Shift+2 repeat=false global-shortcuts.globalshortcut None",
+            "register 1 snap Control+Alt+Delete repeat=false global-shortcuts.globalshortcut None",
             "check Meta+K",
             "unregister 1 snap Meta+Shift+2",
-            "register 1 volume Control+K repeat=true global-shortcuts.globalshortcut",
-            "register 1 volume Control+K repeat=false global-shortcuts.globalshortcut",
+            "register 1 volume Control+K repeat=true global-shortcuts.globalshortcut None",
+            "register 1 volume Control+K repeat=false global-shortcuts.globalshortcut None",
+            "register 1 num Control+Alt+N repeat=false global-shortcuts.globalshortcut Some(7)",
             "settings",
             "attention true None",
             "attention false Some(1)",
@@ -255,18 +264,23 @@ fn the_windows_implementations_use_the_hosts_services() {
         ]
     );
 
-    // A press the host heard is raised on the next turn, as a person's act.
+    // A press the host heard is raised on the next turn, as a person's act,
+    // and one a registration's callback heard names that registration.
     crate::desktop::activate(
         "global-shortcuts",
         "globalshortcut",
         json!(["snap", {"id": "snap", "keys": "Meta+Shift+2"}]).to_string(),
     );
+    crate::desktop::activate_for(
+        7,
+        "global-shortcuts",
+        "globalshortcut",
+        json!(["num", {"id": "num", "keys": "Control+Alt+N"}]).to_string(),
+    );
     p.run_commands(Nothing::default);
     let journal = p.host().runner().journal().collect::<Vec<_>>().join("\n");
-    assert!(
-        journal.contains("global-shortcuts.globalshortcut: no handler hears it"),
-        "{journal}"
-    );
+    let heard = "global-shortcuts.globalshortcut: no handler hears it";
+    assert_eq!(journal.matches(heard).count(), 2, "{journal}");
     assert!(
         journal.contains("requestAttention: the window is in front"),
         "{journal}"
@@ -313,10 +327,10 @@ fn a_print_screen_reader_is_asked_again_as_the_system_takes_it() {
         *fake.said.borrow(),
         [
             "watch 1",
-            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut",
-            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut",
-            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut",
-            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut",
+            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut None",
+            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut None",
+            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut None",
+            "register 1 snap PrintScreen repeat=false global-shortcuts.globalshortcut None",
             "unregister 1 snap PrintScreen",
         ]
     );

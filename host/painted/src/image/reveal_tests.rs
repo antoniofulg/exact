@@ -175,6 +175,7 @@ fn discrete_press_reveal_waits_and_paints_sync_thumbnail_in_same_frame() {
             on_screen: true,
             rank: 1,
             zoom: 1.0,
+            on_pixel_grid: true,
             decoding_sync: true,
             depends_on_natural_size: false,
         }],
@@ -375,6 +376,7 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
             on_screen: true,
             rank: id,
             zoom: 1.0,
+            on_pixel_grid: true,
             decoding_sync: true,
             depends_on_natural_size: dep_nat,
         });
@@ -409,6 +411,7 @@ fn exclusions_caps_shared_allowance_and_expired_reserve_release() {
             on_screen: true,
             rank: id,
             zoom: 1.0,
+            on_pixel_grid: true,
             decoding_sync: true,
             depends_on_natural_size: false,
         });

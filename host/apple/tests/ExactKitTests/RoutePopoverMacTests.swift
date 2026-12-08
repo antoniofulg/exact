@@ -80,6 +80,7 @@ final class RoutePopoverMacTests: XCTestCase {
         XCTAssertNil(f.window.attachedSheet, "no window sheet")
         XCTAssertTrue(route.isDescendant(of: shown.content), "the route's own subtree in the popover")
         XCTAssertFalse(route.window === f.window, "in the popover's window")
+        XCTAssertTrue(f.presenter.hosts(route.window), "a window of the session's, as a dialog's sheet is")
         XCTAssertTrue(shown.content.isFlipped, "the owner's container")
         XCTAssertEqual(shown.popover.behavior, .transient)
         XCTAssertTrue(shown.popover.hasFullSizeContent, "its content under the arrow, as the route says")

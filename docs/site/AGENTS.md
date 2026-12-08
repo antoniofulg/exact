@@ -205,7 +205,10 @@ section of a split guide. A page with none takes its first sentence of 40 charac
 section with no such sentence takes the first sentence of each item of its list, as many as fit in
 180 characters. A sentence over 180 characters ends at its last full stop that fits, or is cut.
 `bun run build` stops when two pages share a description, or when one is under 40 characters or
-ends with a colon. It names each page whose description is cut and carries on.
+ends with a colon. It also stops when the text under a page's title repeats its description: every
+sentence of it is in the page's first paragraph or list, or in what follows up to the next heading. A
+description taken from that text always repeats it, so such a page needs a written one. The build
+names each page whose description is cut and carries on.
 
 ## Titles
 
@@ -216,6 +219,10 @@ long, so `bun run build` stops when a `<title>` is wider. Write a shorter title 
 heading, the path and the JSON-LD headline keep the heading. The build also stops when a key names
 no page, and when two pages share a `<title>`, as two guides' sections with one heading do: give one
 of them its own title in `headTitles`, and its own description in its guide's `sectionDescriptions`.
+
+A recipe's heading is "Recipe: " and a phrase in lower case, as "Recipe: a remembered setting". A
+phrase that starts with a name, as "Recipe: Android push through Expo" does, keeps the name's capital
+once `RECIPE_TITLE_NAMES` in `tools/gen.ts` lists it. `bun run build` stops on any other recipe heading.
 
 ## Head tags
 

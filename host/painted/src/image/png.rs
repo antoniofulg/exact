@@ -34,6 +34,8 @@ pub(super) struct Header {
     format: PlatformFormat,
     #[cfg(windows)]
     pub(super) icon: Option<super::windows_bitmap::IconEntry>,
+    #[cfg(test)]
+    pub(super) force_snap: bool,
 }
 
 /// A format whose pixels come from the platform's decoder.
@@ -50,6 +52,10 @@ impl Header {
     /// photos in a 433-pixel square: an 896-pixel bucket, so a full decode
     /// where a half-size one covers it).
     pub(super) fn snaps(&self) -> bool {
+        #[cfg(test)]
+        if self.force_snap {
+            return true;
+        }
         // Read once: a plan is made at every poll, for every picture.
         static EXACT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         cfg!(target_os = "android")
@@ -75,6 +81,8 @@ impl Header {
             format: _format,
             #[cfg(windows)]
             icon: None,
+            #[cfg(test)]
+            force_snap: false,
         }
     }
 
@@ -265,6 +273,8 @@ pub(super) fn inspect_png(
                 format: PlatformFormat::None,
                 #[cfg(windows)]
                 icon: None,
+                #[cfg(test)]
+                force_snap: false,
             });
         }
         if end > MAX_HEADER_BYTES {
@@ -357,7 +367,8 @@ impl DecodePlan {
         let scratch = scratch
             .checked_add(area_scratch(header, pixels))
             .ok_or(Refusal::Overflow)?;
-        // A WIC flip/rotation may keep the scaled frame for out-of-order rows.
+        // A WIC flip or rotation keeps what it turns, read out of order
+        // (`windows.rs`): the scaled frame, or a part of it (`part`).
         #[cfg(windows)]
         let scratch = if header.orientation != 1 {
             scratch
@@ -499,7 +510,8 @@ impl DecodePlan {
     }
     /// This plan cut to `pixels` of it from (`x`, `y`): the same decode,
     /// which keeps only that part (what a box that clips the picture
-    /// shows). The scratch is the whole decode's; the output is the part.
+    /// shows). The scratch is the whole decode's, but for a WIC turn, which
+    /// holds only the part; the output is the part.
     pub fn part(self, x: u32, y: u32, pixels: (u32, u32)) -> Result<Self, Refusal> {
         let full = self.pixels;
         if !self.crop.whole()
@@ -513,12 +525,17 @@ impl DecodePlan {
         if (pixels.0, pixels.1) == (full.width, full.height) {
             return Ok(self);
         }
-        let cost = DecodeCost::checked(
-            u64::from(pixels.0) * 4,
-            pixels.1,
-            self.cost.scratch_bytes,
-            0,
-        )?;
+        let scratch = self.cost.scratch_bytes;
+        // WIC turns the part alone, cut from the stored pixels (`windows.rs`).
+        #[cfg(windows)]
+        let scratch = if self.header.orientation != 1 {
+            let area = |w: u32, h: u32| u64::from(w) * u64::from(h) * 4;
+            let whole = scratch.checked_sub(area(full.width, full.height));
+            whole.expect("a turned plan holds its frame's turn") + area(pixels.0, pixels.1)
+        } else {
+            scratch
+        };
+        let cost = DecodeCost::checked(u64::from(pixels.0) * 4, pixels.1, scratch, 0)?;
         Ok(Self {
             pixels: PixelSize {
                 width: pixels.0,

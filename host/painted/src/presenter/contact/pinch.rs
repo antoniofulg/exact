@@ -12,6 +12,7 @@ pub(super) struct Pinch {
     binding: TransformDragBinding,
     revision: u64,
     began: f64,
+    kept: policy::PanSet,
     scroll: [Option<ViewId>; 2],
     scrolling: Option<(ViewId, usize)>,
     starts: [Point; 2],
@@ -48,6 +49,16 @@ impl Pinch {
         let mut p = tiny_skia::Point::from_xy(p.0, p.1);
         self.plane.map_point(&mut p);
         (p.x - self.centre.0, p.y - self.centre.1)
+    }
+
+    fn drop_finger(&mut self, id: u64) -> bool {
+        let Some(other) = self.second.take() else {
+            return false;
+        };
+        if id == self.first.0 {
+            self.first = other;
+        }
+        true
     }
 }
 
@@ -210,16 +221,8 @@ impl<D: DataSource> Presenter<D> {
         };
         let under = self.scrollers_at(origin.0, origin.1);
         let scroll = [
-            under
-                .chain
-                .iter()
-                .find(|s| !kept.0 && s.axes.0)
-                .map(|s| s.id),
-            under
-                .chain
-                .iter()
-                .find(|s| !kept.1 && s.axes.1)
-                .map(|s| s.id),
+            under.chain.iter().find(|s| s.axes.0).map(|s| s.id),
+            under.chain.iter().find(|s| s.axes.1).map(|s| s.id),
         ];
         let c = self.contact.as_mut().unwrap();
         let values = c
@@ -243,6 +246,7 @@ impl<D: DataSource> Presenter<D> {
             binding,
             revision,
             began: event,
+            kept,
             plane,
             scroll,
             scrolling: None,
@@ -321,6 +325,12 @@ impl<D: DataSource> Presenter<D> {
         self.reader.pair.take()
     }
 
+    fn cancel_pinch(&mut self, now: f64) -> Result<bool, String> {
+        self.pointer_released();
+        self.pointer_cancel(now)?;
+        Ok(true)
+    }
+
     /// A finger in a paired hold moved, lifted or was cancelled. One finger left down pans
     /// from its own position. Only the last lift dispatches the release.
     pub fn transform_finger(
@@ -331,12 +341,27 @@ impl<D: DataSource> Presenter<D> {
         now: f64,
         event: f64,
     ) -> Result<bool, String> {
-        let Some(c) = self.contact.as_mut() else {
+        let Some(owner) = self
+            .contact
+            .as_ref()
+            .and_then(|c| c.pinch.and(Some(c.press.0)))
+        else {
             return Ok(false);
         };
-        let Some(mut p) = c.pinch else {
-            return Ok(false);
-        };
+        self.with_pointer(owner, |p| {
+            p.step_pinch(finger, companion, action, (now, event))
+        })
+    }
+
+    fn step_pinch(
+        &mut self,
+        finger: Finger,
+        companion: Option<Finger>,
+        action: i32,
+        (now, event): (f64, f64),
+    ) -> Result<bool, String> {
+        let c = self.contact.as_mut().unwrap();
+        let mut p = c.pinch.unwrap();
         let previous = p;
         let pending = c.hold.is_none();
         let (id, at) = finger;
@@ -361,9 +386,7 @@ impl<D: DataSource> Presenter<D> {
             return Ok(true);
         }
         if action == 3 {
-            self.pointer_released();
-            self.pointer_cancel(now)?;
-            return Ok(true);
+            return self.cancel_pinch(now);
         }
         let (focus, span) = p.measure();
         if pending {
@@ -377,6 +400,9 @@ impl<D: DataSource> Presenter<D> {
             let spread = (span - distance).abs();
             c.pinch = Some(p);
             let axis = usize::from(dy.abs() >= dx.abs());
+            let dir = policy::PanSet::from_delta(axis == 0, dx as f64, dy as f64);
+            let scroll_target =
+                p.scroll[axis].filter(|_| !dir.is_empty() && !p.kept.intersects(dir));
             let past_slop = travel > self.slop || spread > self.slop;
             // Windows reports the two positions separately. A single moving finger
             // on a scrollable axis can be the first half of either gesture.
@@ -384,22 +410,17 @@ impl<D: DataSource> Presenter<D> {
                 && companion.is_none()
                 && previous.first.1 == p.starts[0]
                 && previous.second.is_some_and(|s| s.1 == p.starts[1])
-                && p.scroll[axis].is_some()
+                && scroll_target.is_some()
                 && p.second
                     .is_some_and(|s| (p.first.1 == p.starts[0]) != (s.1 == p.starts[1]));
             if p.scrolling.is_none() && (!past_slop || ambiguous) {
                 if action == 1 {
-                    if let Some(other) = p.second.take() {
-                        if id == p.first.0 {
-                            p.first = other;
-                        }
-                        p.anchor = p.measure();
-                        p.began = event;
-                        c.pinch = Some(p);
-                    } else {
-                        self.pointer_released();
-                        self.pointer_cancel(now)?;
+                    if !p.drop_finger(id) {
+                        return self.cancel_pinch(now);
                     }
+                    p.anchor = p.measure();
+                    p.began = event;
+                    c.pinch = Some(p);
                 }
                 return Ok(true);
             }
@@ -411,7 +432,7 @@ impl<D: DataSource> Presenter<D> {
                 && travel > self.slop
                 && (spread <= self.slop || parallel && 2. * travel >= spread)
             {
-                p.scrolling = p.scroll[axis].map(|id| (id, axis));
+                p.scrolling = scroll_target.map(|id| (id, axis));
             }
             if let Some((target, axis)) = p.scrolling {
                 if self.zooms.shell_taps {
@@ -423,21 +444,12 @@ impl<D: DataSource> Presenter<D> {
                         fingers: [Some(p.first.0), p.second.map(|s| s.0)],
                         origin: self.contact.as_ref().unwrap().origin,
                     });
-                    self.pointer_released();
-                    self.pointer_cancel(now)?;
+                    self.cancel_pinch(now)?;
                 } else {
                     let (x, y) = self.scroll_of(target);
                     self.scroll_to(target, if axis == 0 { (x - dx, y) } else { (x, y - dy) });
-                    if action == 1 {
-                        if let Some(other) = p.second.take() {
-                            if id == p.first.0 {
-                                p.first = other;
-                            }
-                        } else {
-                            self.pointer_released();
-                            self.pointer_cancel(now)?;
-                            return Ok(true);
-                        }
+                    if action == 1 && !p.drop_finger(id) {
+                        return self.cancel_pinch(now);
                     }
                     p.anchor = p.measure();
                     self.contact.as_mut().unwrap().pinch = Some(p);
@@ -445,14 +457,10 @@ impl<D: DataSource> Presenter<D> {
                 return Ok(true);
             }
             if self.transform_revision(p.binding) != Some(p.revision) {
-                self.pointer_released();
-                self.pointer_cancel(now)?;
-                return Ok(true);
+                return self.cancel_pinch(now);
             }
             let Some(held) = self.begin_transform_drag(p.binding, now, p.began)? else {
-                self.pointer_released();
-                self.pointer_cancel(now)?;
-                return Ok(true);
+                return self.cancel_pinch(now);
             };
             let HeldKind::Transform { pair, .. } = held.kind else {
                 unreachable!()
@@ -469,10 +477,7 @@ impl<D: DataSource> Presenter<D> {
             // Membership changes the centroid. Only motion at the lift adds a sample.
             let moved = pending || previous.position() != p.position();
             p.values = p.position();
-            let other = p.second.take().unwrap();
-            if id == p.first.0 {
-                p.first = other;
-            }
+            p.drop_finger(id);
             p.anchor = p.measure();
             c.position = p.first.1;
             c.pinch = Some(p);

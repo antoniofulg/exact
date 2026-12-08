@@ -8,9 +8,9 @@ import { fileURLToPath } from 'node:url';
 import { appleRunBinary, appleArtifacts, assertAppleIdentity } from '../host/apple/build.mjs';
 import { noWindowsHost } from '../host/windows/build.mjs';
 import { phone, phoneBridge, phoneStartupFailure, phoneLaunch, crashReports, displayPictureReply } from '../host/apple/devices.mjs';
-import { resolveApp, executableName, linuxBinary, bakeOutput, bakeTarget } from './app.mjs';
+import { resolveApp, executableName, linuxBinary, bakeOutput, bakeTarget, scopeAppTarget } from './app.mjs';
 import { linuxRebuild, macSandboxed, nativeBuild, ownVerb, planOverride, rebuildCommand, refuseBuild } from './agent-build.mjs';
-import { refuseStale, refuseBackendOrigin, refuseBinaryBackend, proofProductChanges, unchecked, packagedBuildChanges, depInfoChanges, depInfoNewer, newerThan, shown, bakedSettingChanges, watchedNewer } from './agent-launch.mjs';
+import { refuseStale, refuseBackendOrigin, refuseBinaryBackend, proofProductChanges, unchecked, packagedBuildChanges, depInfoChanges, depInfoNewer, newerThan, shown, bakedSettingChanges, watchedNewer, linuxPlanBinary } from './agent-launch.mjs';
 import { androidBinary, androidDeploy, apkRecord } from './agent-android.mjs';
 import { iosTouchInput, openTouches, realTap } from '../host/apple/touches.mjs';
 import { nativeKey, mouseContact } from './agent-keys.mjs';
@@ -102,24 +102,25 @@ export async function phoneScreenshot({ ask, udid, appId, container, path, windo
 /** One JSON-lines protocol over stdio on desktop hosts, or a phone's outbound socket. `reader`: on Android, the app
  * on the Canvas reader (its APK), not the Linux host headless; unsaid, EXACT_ANDROID_READER decides (how a script
  * that opens a drive says it). */
-export async function openStdio({ host, plan, world, size, app, appServerUrl, env: extra = {}, session, documents = [], device = false, phone: pick, touch = 'agent', reader = !!process.env.EXACT_ANDROID_READER, onProcess }) {
-  const a = resolveApp(app);
+export async function openStdio({ host, plan, world, size, app, appServerUrl, env: extra = {}, session, documents = [], device = false, phone: pick, touch = 'agent', reader, bin: selectedBin, onProcess }) {
+  const childEnv = { ...process.env, ...extra };
+  reader ??= Boolean(childEnv.EXACT_ANDROID_BIN ? childEnv.EXACT_ANDROID_BIN.endsWith('.apk') : childEnv.EXACT_ANDROID_READER);
+  const a = scopeAppTarget(resolveApp(app), childEnv);
   const linux = host === 'linux', android = host === 'android'; // @ref LLP 1107 — Android: the Linux host on a phone, under adb
   const windows = host === 'windows', portable = linux || windows || android;
   const sample = host === 'host';
-  const artifacts = portable ? null : appleArtifacts(a, { destination: device ? 'ios' : 'macos', host: sample });
-  const deviceBundle = artifacts?.bundle;
-  const bin = windows ? (process.env.EXACT_WINDOWS_BIN ?? resolve(process.env.EXACT_WINDOWS_OUTPUT ?? resolve(a.dir, 'dist-windows'), `${executableName(a)}.exe`))
-    : android ? (process.env.EXACT_ANDROID_BIN ?? androidBinary(a, undefined, reader)) : linux ? (process.env.EXACT_LINUX_BIN ?? linuxBinary(a)) : (process.env.EXACT_MAC_BIN ?? appleRunBinary(a, sample));
+  const artifacts = portable ? null : appleArtifacts(a, { destination: device ? 'ios' : 'macos', host: sample, env: childEnv });
+  const deviceBundle = device && selectedBin ? resolve(selectedBin) : artifacts?.bundle;
+  const bin = selectedBin ?? (windows ? (childEnv.EXACT_WINDOWS_BIN ?? resolve(childEnv.EXACT_WINDOWS_OUTPUT ?? resolve(a.dir, 'dist-windows'), `${executableName(a)}.exe`))
+    : android ? (childEnv.EXACT_ANDROID_BIN ?? androidBinary(a, undefined, reader)) : linux ? (childEnv.EXACT_LINUX_BIN ?? linuxBinary(a)) : (childEnv.EXACT_MAC_BIN ?? appleRunBinary(a, sample, childEnv)));
   // The macOS build by its own record (agent-build.mjs, which an app's exact.mjs runs first to build it, or bakes its plan-only edit).
   // What a desktop app is started with, where a launch gives a marked setting (LLP 1153.002 D2): what its freshness reads.
-  const childEnv = { ...process.env, ...extra };
-  const macBuild = !portable && !device && !process.env.EXACT_MAC_BIN ? nativeBuild('macos', a, { sample, checked: process.env.EXACT_BUILD_CHECKED, launch: childEnv }) : null;
+  const macBuild = !portable && !device && !childEnv.EXACT_MAC_BIN ? nativeBuild('macos', a, { sample, checked: childEnv.EXACT_BUILD_CHECKED, launch: childEnv, env: childEnv, built: selectedBin }) : null;
   if (macBuild && !macBuild.missing) refuseBackendOrigin(macBuild, a);
-  const macPlan = macBuild && !plan && !Object.hasOwn(extra, 'EXACT_PLAN') && !sample ? planOverride('macos', a, macBuild) : null;
+  const macPlan = macBuild && !plan && !Object.hasOwn(extra, 'EXACT_PLAN') && !sample ? planOverride('macos', a, macBuild, undefined, childEnv) : null;
   if (macPlan) plan = macPlan.plan; else if (macBuild) refuseBuild('macos', macBuild, a, { sample });
   const windowsRebuild = () => ownVerb(a, 'windows') ?? `bun host/windows/build.mjs ${a.crate('windows')}`;
-  if (windows && !process.env.EXACT_WINDOWS_BIN && !ownVerb(a, 'windows') && noWindowsHost(a)) throw new Error(noWindowsHost(a));
+  if (windows && !childEnv.EXACT_WINDOWS_BIN && !ownVerb(a, 'windows') && noWindowsHost(a)) throw new Error(noWindowsHost(a));
   const rebuild = device ? 'bun host/apple/build.mjs --device' : windows ? windowsRebuild() : android ? androidRebuild(a, reader) : linux ? linuxRebuild(a) : null;
   // `missingBuild`: every test of a run would fail on it alike, so a test run stops at the first (LLP 1156.006.000 D8).
   if (!existsSync(device ? deviceBundle : bin)) throw Object.assign(new Error(rebuild ? `run ${rebuild} first` : `EXACT_MAC_BIN names no file: ${bin}`), { missingBuild: !!rebuild });
@@ -127,18 +128,19 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
   if (!macBuild) {
     const receipt = portable ? undefined : device ? resolve(deviceBundle, 'receipt.json')
       : /\.app\/Contents\/MacOS\/[^/]+$/.test(resolve(bin)) ? resolve(bin, '../../Resources/receipt.json') : resolve(dirname(bin), 'receipt.json');
-    backend = refuseBinaryBackend(bin, a, { receipt, packaged: windows, command: rebuild });
+    const ordinary = linux && (selectedBin || childEnv.EXACT_LINUX_BIN) ? linuxPlanBinary(a, {}) : null;
+    backend = refuseBinaryBackend(device ? resolve(deviceBundle, artifacts.executable) : bin, a, { receipt, ordinary: ordinary === bin ? null : ordinary, packaged: windows, command: rebuild });
   }
   if (!portable) assertAppleIdentity(a, device ? resolve(deviceBundle, artifacts.executable) : bin);
-  if (portable && process.env.EXACT_PROOF_PRODUCTS) refuseStale(host, bin, proofProductChanges(process.env.EXACT_PROOF_PRODUCTS, bin, a), 'rerun the proof'); else if (windows && process.env.EXACT_WINDOWS_BIN) unchecked('windows', 'EXACT_WINDOWS_BIN');
+  if (portable && childEnv.EXACT_PROOF_PRODUCTS) refuseStale(host, bin, proofProductChanges(childEnv.EXACT_PROOF_PRODUCTS, bin, a), 'rerun the proof'); else if (windows && childEnv.EXACT_WINDOWS_BIN) unchecked('windows', 'EXACT_WINDOWS_BIN');
   else if (windows) {
-    const receipt = resolve(bakeOutput(a), `windows-${bakeTarget('windows')}.build.json`);
+    const receipt = resolve(bakeOutput(a, childEnv), `windows-${bakeTarget('windows')}.build.json`);
     refuseStale('windows', bin, packagedBuildChanges(receipt, dirname(bin), a, { launch: childEnv }), windowsRebuild());
   }
-  else if ((linux && process.env.EXACT_LINUX_BIN) || (android && process.env.EXACT_ANDROID_BIN)) unchecked(host, android ? 'EXACT_ANDROID_BIN' : 'EXACT_LINUX_BIN');
+  else if ((linux && childEnv.EXACT_LINUX_BIN) || (android && childEnv.EXACT_ANDROID_BIN)) unchecked(host, android ? 'EXACT_ANDROID_BIN' : 'EXACT_LINUX_BIN');
   else if (android && bin.endsWith('.apk')) refuseStale(host, bin, [...apkChanges(a, bin), ...bakedSettingChanges(bin, a)], androidRebuild(a, true));
-  else if (linux || android) refuseStale(host, bin, [...(linux ? linuxDevStaleChanges(depInfoChanges(bin, a), !!(extra.EXACT_DEV_PLAN || process.env.EXACT_DEV_PLAN)) : depInfoChanges(bin, a)), ...bakedSettingChanges(bin, a, { launch: linux ? childEnv : null })], android ? androidRebuild(a, false) : linuxRebuild(a));
-  else if (!device && process.env.EXACT_MAC_BIN) unchecked(host, 'EXACT_MAC_BIN');
+  else if (linux || android) refuseStale(host, bin, [...(linux ? linuxDevStaleChanges(depInfoChanges(bin, a), !!childEnv.EXACT_DEV_PLAN) : depInfoChanges(bin, a)), ...bakedSettingChanges(bin, a, { launch: linux ? childEnv : null })], android ? androidRebuild(a, false) : linuxRebuild(a));
+  else if (!device && childEnv.EXACT_MAC_BIN) unchecked(host, 'EXACT_MAC_BIN');
   if (device && (plan || extra.EXACT_PLAN || extra.EXACT_ASSETS)) throw new Error('a phone cannot read host-local plan/assets paths; use --url or its embedded app');
   const ph = device ? phone(pick) : null;
   const installPhoneApp = () => {
@@ -164,9 +166,9 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
   // A Mac bundle carries its own assets (bundle.mjs copies the capture into Contents/Resources); a bare binary
   // reads the capture of this target directory, which another one's build did not write.
   const assets = windows ? dirname(bin) : linux || android ? a.dir
-    : !device && process.env.EXACT_MAC_BIN && /\.app\/Contents\/MacOS\/[^/]+$/.test(resolve(bin)) ? resolve(bin, '../../Resources') : artifacts.capture;
-  if (!portable && !device && !process.env.EXACT_ASSETS && !extra.EXACT_ASSETS && !existsSync(assets))
-    throw new Error(`${bin}'s assets are not at ${assets}: ${process.env.EXACT_MAC_BIN ? 'export the CARGO_TARGET_DIR it was built with, or name its assets with EXACT_ASSETS' : `run ${sample ? `bun host/apple/build.mjs ${a.crate('apple')} --host` : rebuildCommand(a, 'mac')}`}`);
+    : !device && childEnv.EXACT_MAC_BIN && /\.app\/Contents\/MacOS\/[^/]+$/.test(resolve(bin)) ? resolve(bin, '../../Resources') : artifacts.capture;
+  if (!portable && !device && !childEnv.EXACT_ASSETS && !existsSync(assets))
+    throw new Error(`${bin}'s assets are not at ${assets}: ${childEnv.EXACT_MAC_BIN ? 'export the CARGO_TARGET_DIR it was built with, or name its assets with EXACT_ASSETS' : `run ${sample ? `bun host/apple/build.mjs ${a.crate('apple')} --host` : rebuildCommand(a, 'mac')}`}`);
   const env = { EXACT_ASSETS: assets, ...process.env, EXACT_AGENT: '1' };
   if (plan) env.EXACT_PLAN = plan;
   if (portable && size) env.EXACT_SIZE = `${size[0]}x${size[1]}`;
@@ -280,7 +282,7 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
         // A contact that went down with `mouse` (a drag's) holds the left button through its phases (review A1).
         // A button's point and the modifiers held, as the request says them.
         const at = opts.at !== undefined ? { at: opts.at } : {}, held = opts.modifiers ? { modifiers: opts.modifiers } : {};
-        const r = phase ? await heldButton.ask(kind, opts, (button) => ask({ op: 'tap', phase: kind, ...(id != null ? { id } : {}), x: opts.x, y: opts.y, dx: opts.dx, dy: opts.dy, ms: opts.ms, ...(opts.virtual ? { virtual: true } : {}), ...held, ...button })) : ['contextmenu', 'dblclick', 'mouse', 'auxclick'].includes(kind) ? await ask({ op: 'tap', id, [kind]: true, ...(kind === 'dblclick' && opts.touch ? { touch: true } : {}), ...at, ...held }) : kind === 'clicks' ? await ask({ op: 'tap', id, clicks: opts.clicks, ...at, ...held }) : kind === 'pinch' ? await ask({ op: 'tap', id, pinch: opts.pinch, at: opts.at }) : kind === 'wheel' && (opts.fling || opts.hold || opts.release) ? await platformWheel(ask, id, opts, heldWheel) : kind === 'wheel' ? await ask({ op: 'tap', id, wheel: opts.wheel, ...(opts.gesture ? { gesture: true } : {}), ...(opts.paced ? { paced: true, ...(opts.plan ? { plan: opts.plan } : {}) } : {}), ...at, ...held }) : ['drop', 'dragenter', 'dragleave'].includes(kind) ? await ask({ op: 'tap', id, [kind]: opts[kind], text: opts.text, url: opts.url, ...(opts.items ? { items: opts.items } : {}), ...(kind === 'dragleave' ? {} : at) }) : kind === 'hover' ? await ask({ op: 'tap', id, hover: true }) : kind === 'press' ? await ask({ op: 'tap', id, ...guest, ...at, ...(opts.modifiers ? { modifiers: opts.modifiers } : {}) }) : kind === 'mediasession' ? await ask({ op: 'tap', id, mediaSession: opts.mediaSession, ...(opts.seconds != null ? { seconds: opts.seconds } : {}) }) : await ask({ op: 'type', id, text: opts.text, ...(opts.clipboard ? { clipboard: opts.clipboard } : {}), ...(opts.files ? { files: opts.files } : {}), ...(opts.image ? { image: opts.image } : {}), ...guest });
+        const r = phase ? await heldButton.ask(kind, opts, (button) => ask({ op: 'tap', phase: kind, ...(id != null ? { id } : {}), x: opts.x, y: opts.y, dx: opts.dx, dy: opts.dy, ms: opts.ms, ...(opts.virtual ? { virtual: true } : {}), ...held, ...button })) : ['contextmenu', 'dblclick', 'mouse', 'auxclick'].includes(kind) ? await ask({ op: 'tap', id, [kind]: true, ...(kind === 'dblclick' && opts.touch ? { touch: true } : {}), ...at, ...held }) : kind === 'clicks' ? await ask({ op: 'tap', id, clicks: opts.clicks, ...at, ...held }) : kind === 'pinch' ? await ask({ op: 'tap', id, pinch: opts.pinch, at: opts.at }) : kind === 'wheel' && (opts.fling || opts.hold || opts.release) ? await platformWheel(ask, id, opts, heldWheel) : kind === 'wheel' ? await ask({ op: 'tap', id, wheel: opts.wheel, ...(opts.gesture ? { gesture: true } : {}), ...(opts.paced ? { paced: true, ...(opts.plan ? { plan: opts.plan } : {}) } : {}), ...at, ...held }) : ['drop', 'dragenter', 'dragleave'].includes(kind) ? await ask({ op: 'tap', id, [kind]: opts[kind], text: opts.text, url: opts.url, ...(opts.items ? { items: opts.items } : {}), ...(kind === 'dragleave' ? {} : at) }) : kind === 'hover' ? await ask({ op: 'tap', id, hover: true, ...at }) : kind === 'press' ? await ask({ op: 'tap', id, ...guest, ...at, ...(opts.modifiers ? { modifiers: opts.modifiers } : {}) }) : kind === 'mediasession' ? await ask({ op: 'tap', id, mediaSession: opts.mediaSession, ...(opts.seconds != null ? { seconds: opts.seconds } : {}) }) : await ask({ op: 'type', id, text: opts.text, ...(opts.clipboard ? { clipboard: opts.clipboard } : {}), ...(opts.files ? { files: opts.files } : {}), ...(opts.image ? { image: opts.image } : {}), ...guest });
         if (kind === 'press' && r.nativeView && touches) return realTap({ ask, touches, id, rel: opts.at, abandon: why => lines.fail(why) });
         // A host's drop refusal stays marked, so that a test step that expects one can tell it from a failure (LLP 1094.002 D6)
         if (r.error) throw Object.assign(new Error(r.error), r.refused === true ? { refused: true } : {});
@@ -290,7 +292,7 @@ export async function openStdio({ host, plan, world, size, app, appServerUrl, en
         if (device) return phoneScreenshot({ ask: (req, optionalMs) => ask(req, state.session, optionalMs),
           udid: ph.udid, appId: a.id, container: ready.container, path, window, film, own, skipMotion, checkCapture });
         // A sandboxed Mac app writes only in its container (`mac --sandbox`, LLP 1030.005 D4); the driver moves the file out.
-        const contained = macBuild && macSandboxed(a) ? resolve(homedir(), 'Library/Containers', a.id, 'Data/tmp', `exact-agent-${process.pid}${extname(path)}`) : null;
+        const contained = macBuild && macSandboxed(a, childEnv) ? resolve(homedir(), 'Library/Containers', a.id, 'Data/tmp', `exact-agent-${process.pid}${extname(path)}`) : null;
         const remote = droid ? droid.shot : contained ?? path;
         const r = await ask({ op: 'screenshot', path: remote, window, ...(film ? { film } : {}) });
         if (r.error) throw new Error(r.error);

@@ -48,6 +48,35 @@ pub struct Session<D: DataSource> {
     text: Shared,
 }
 
+fn boot_widget<D: DataSource>(
+    kind: &str,
+    plan: Plan,
+    data: D,
+    kernel: Kernel,
+    carried: Option<&exact_runner::Carried>,
+    size: (f32, f32),
+    fold_accents: Option<exact_runner::AccentFold>,
+) -> Result<Runner<D>, String> {
+    let links = crate::runner_links(&plan, fold_accents)
+        .map_err(|e| format!("widget {kind}: boot: {e:?}"))?;
+    let mut runner = Runner::boot_with_delivery_linked(
+        links,
+        exact_runner::ModuleLinks::ALL,
+        plan,
+        data,
+        kernel,
+        carried,
+        Vec::new(),
+        Default::default(),
+        exact_runner::Viewport::sized(size.0 as f64, size.1 as f64),
+        "/",
+    )
+    .map_err(|e| format!("widget {kind}: boot: {e:?}"))?;
+    runner.set_device_links(exact_runner::DeviceLinks::ALL);
+    runner.set_install_id(crate::package_install_id());
+    Ok(runner)
+}
+
 impl<D: DataSource> Session<D> {
     /// Boot `entry` at `size` (points, Android's dp) at `now` (ms since
     /// the epoch) under `font_scale`, with `assets` the app's asset
@@ -60,6 +89,7 @@ impl<D: DataSource> Session<D> {
         size: (f32, f32),
         now: f64,
         font_scale: f32,
+        fold_accents: Option<exact_runner::AccentFold>,
     ) -> Result<Self, String> {
         let plan = Plan::decode_snapshot(entry.plan, entry.kind)
             .map_err(|e| format!("widget {}: plan: {e}", entry.kind))?;
@@ -76,17 +106,16 @@ impl<D: DataSource> Session<D> {
             ..exact_runner::time::Launch::NONE
         };
         let mut runner = exact_runner::time::launching_with(launch, || {
-            Runner::boot_carrying(
+            boot_widget(
+                entry.kind,
                 plan,
                 data,
                 kernel,
-                &carried,
-                exact_runner::Viewport::sized(size.0 as f64, size.1 as f64),
-                "/",
+                Some(&carried),
+                size,
+                fold_accents,
             )
-        })
-        .map_err(|e| format!("widget {}: boot: {e:?}", entry.kind))?;
-        runner.set_install_id(crate::package_install_id());
+        })?;
         if font_scale.is_finite() && font_scale > 0.0 && font_scale != 1.0 {
             runner
                 .set_root_font_size(ROOT_FONT_SIZE * f64::from(font_scale))
@@ -116,10 +145,19 @@ pub fn render<D: DataSource>(
     sizes: &[(f32, f32)],
     now: f64,
     font_scale: f32,
+    fold_accents: Option<exact_runner::AccentFold>,
 ) -> Result<String, String> {
     let mut out = Vec::with_capacity(sizes.len());
     for &(width, height) in sizes {
-        let session = Session::boot(entry, data(), assets, (width, height), now, font_scale)?;
+        let session = Session::boot(
+            entry,
+            data(),
+            assets,
+            (width, height),
+            now,
+            font_scale,
+            fold_accents,
+        )?;
         out.push(serde_json::json!({ "width": width, "height": height, "root": session.tree() }));
     }
     Ok(serde_json::json!({ "sizes": out }).to_string())
@@ -153,6 +191,7 @@ pub fn timeline<D: DataSource>(
     module: Option<Module<'_>>,
     now: f64,
     deadline: Instant,
+    fold_accents: Option<exact_runner::AccentFold>,
 ) -> Result<String, String> {
     if Instant::now() >= deadline {
         return Err("widget refresh timed out".into());
@@ -161,16 +200,16 @@ pub fn timeline<D: DataSource>(
         .map_err(|e| format!("widget {}: plan: {e}", entry.kind))?;
     link_grammars();
     let kernel = Kernel::new(Box::new(exact_kernel::MonospaceMeasurer::default()));
-    let mut runner = Runner::boot(
+    // The refresh lays nothing out; a viewport must still be valid.
+    let mut runner = boot_widget(
+        entry.kind,
         plan,
         data,
         kernel,
-        // The refresh lays nothing out; a viewport must still be valid.
-        exact_runner::Viewport::sized(1.0, 1.0),
-        "/",
-    )
-    .map_err(|e| format!("widget {}: boot: {e:?}", entry.kind))?;
-    runner.set_install_id(crate::package_install_id());
+        None,
+        (1.0, 1.0),
+        fold_accents,
+    )?;
     let encoded = runner.plan().encode();
     let kind = runner.plan().snapshot_entry.clone();
     let data = runner.data();

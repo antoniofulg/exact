@@ -99,3 +99,69 @@ fn the_push_subscription_shape_is_a_compatibility_input() {
     let plain = compat("ios", "aarch64-apple-ios");
     assert!(plain.inputs.get("pushSubscription").is_none());
 }
+
+/// `quiet_push_when_shown: true` is baked into Info.plist and AndroidManifest.xml,
+/// so enabling it changes the binary compatibility cohort on iOS, macOS and Android
+/// while `false` matches absence and other targets are untouched (LLP 1133.004 §9 P5).
+#[test]
+fn quiet_push_when_shown_is_a_compatibility_input_on_supported_hosts() {
+    let dir = std::env::temp_dir().join(format!("exact-compat-quiet-push-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let dir = crate::TempDir(dir);
+    std::fs::create_dir_all(&dir.0).unwrap();
+    std::fs::write(
+        dir.0.join("app.contract"),
+        "component App\n  view\n    text \"hello\"\n",
+    )
+    .unwrap();
+    let write_manifest = |extra: Option<bool>| {
+        let mut obj = json!({
+            "app": { "id": "com.example.quietpush", "name": "QuietPush" },
+            "deploy": { "store": { "ios": "A", "macos": "A", "android": "A", "windows": "0" } },
+        });
+        if let Some(flag) = extra {
+            obj["quiet_push_when_shown"] = Value::Bool(flag);
+        }
+        std::fs::write(dir.0.join("app.json"), obj.to_string()).unwrap();
+        Manifest::read(&dir.0).unwrap()
+    };
+    let absent = write_manifest(None);
+    let disabled = write_manifest(Some(false));
+    let enabled = write_manifest(Some(true));
+    let compat = |platform: &str, target: &str, manifest: &Manifest| {
+        super::compatibility_id(&dir.0, platform, target, manifest, None, false).unwrap()
+    };
+    for (platform, target) in [
+        ("ios", "aarch64-apple-ios"),
+        ("macos", "aarch64-apple-darwin"),
+        ("android", "aarch64-linux-android"),
+    ] {
+        let a = compat(platform, target, &absent);
+        let d = compat(platform, target, &disabled);
+        let e = compat(platform, target, &enabled);
+        assert_eq!(a.id, d.id, "{platform}: false matches absence");
+        assert_eq!(a.inputs, d.inputs, "{platform}: false matches absence");
+        assert!(a.inputs.get("quietPushWhenShown").is_none(), "{platform}");
+        assert_ne!(a.id, e.id, "{platform}: true moves compatibility");
+        assert_eq!(
+            e.inputs["quietPushWhenShown"],
+            Value::Bool(true),
+            "{platform}"
+        );
+    }
+    for (platform, target) in [
+        ("ios", "aarch64-apple-tvos"),
+        ("ios", "arm64_32-apple-watchos"),
+        ("web", "wasm32-unknown-unknown"),
+        ("linux", "x86_64-unknown-linux-gnu"),
+        ("windows", "x86_64-pc-windows-msvc"),
+    ] {
+        let a = compat(platform, target, &absent);
+        let e = compat(platform, target, &enabled);
+        assert_eq!(a.id, e.id, "{platform}/{target}: unaffected");
+        assert!(
+            e.inputs.get("quietPushWhenShown").is_none(),
+            "{platform}/{target}"
+        );
+    }
+}

@@ -40,6 +40,15 @@ impl Context {
         {
             return None;
         }
+        let cols = values[6] as u8;
+        let rows = values[7] as u8;
+        let seg_count = usize::from(cols) * usize::from(rows);
+        let seg_floats = if seg_count > 1 { seg_count * 4 } else { 0 };
+        let tail = values.len().checked_sub(segments)?;
+        // Optional trailing 4 floats carry a non-empty `keyboard_inset` rect after segments.
+        if tail != seg_floats && tail != seg_floats + 4 {
+            return None;
+        }
         let mut env = Env::new(
             values[0] as f32,
             values[1] as f32,
@@ -49,8 +58,8 @@ impl Context {
         env.root_font_size = root_font_size as f32;
         env.viewport_width = values[4] as f32;
         env.viewport_height = values[5] as f32;
-        env.cols = values[6] as u8;
-        env.rows = values[7] as u8;
+        env.cols = cols;
+        env.rows = rows;
         let regions = &values[9..9 + regions];
         env.regions = (regions.len() == 20)
             .then(|| std::array::from_fn(|r| std::array::from_fn(|e| regions[r * 4 + e] as f32)));
@@ -60,7 +69,8 @@ impl Context {
             )),
             _ => None,
         };
-        env.segments = values[segments..]
+        let seg_end = segments + seg_floats;
+        env.segments = values[segments..seg_end]
             .as_chunks::<4>()
             .0
             .iter()
@@ -73,6 +83,13 @@ impl Context {
                 )
             })
             .collect();
+        if let [x, y, w, h] = values[seg_end..] {
+            if w < 0.0 || h < 0.0 {
+                return None;
+            }
+            env.keyboard_inset =
+                exact_kernel::style::env::Rect::new(x as f32, y as f32, w as f32, h as f32);
+        }
         env.segments_consistent()
             .then(|| Box::new(Self { calculation, env }))
     }
@@ -115,6 +132,10 @@ pub fn write(out: &mut String, c: Comparison, env: &Env) {
     for r in &env.segments {
         let _ = write!(out, ",{},{},{},{}", r.x, r.y, r.width, r.height);
     }
+    if env.keyboard_inset.width > 0.0 && env.keyboard_inset.height > 0.0 {
+        let r = env.keyboard_inset;
+        let _ = write!(out, ",{},{},{},{}", r.x, r.y, r.width, r.height);
+    }
     let _ = write!(out, ",{}]}}", env.root_font_size);
 }
 
@@ -133,8 +154,10 @@ macro_rules! calc_exports {
             count: usize,
         ) -> *mut ::std::ffi::c_void {
             // Eight values, the regions' count and twenty regions, the title-bar
-            // area's count and its four values, up to 255×255 segments, then the root font size
-            if text.is_null() || values.is_null() || count > 9 + 20 + 1 + 4 + 4 * 255 * 255 + 1 {
+            // area's count and its four values, up to 255×255 segments, an optional
+            // keyboard-inset rect, then the root font size
+            if text.is_null() || values.is_null() || count > 9 + 20 + 1 + 4 + 4 * 255 * 255 + 4 + 1
+            {
                 return ::std::ptr::null_mut();
             }
             // SAFETY: the caller supplies count readable, aligned doubles.
@@ -363,6 +386,38 @@ mod tests {
         let mut count = values(&area);
         count[9] = 3.;
         assert!(super::Context::new(n, &count).is_none(), "a count of 3");
+    }
+
+    /// A deferred calculation reads the document keyboard-inset rectangle the snapshot carries.
+    #[test]
+    fn a_snapshot_carries_the_keyboard_inset() {
+        let text = "max(25%, calc(env(keyboard-inset-height) + env(keyboard-inset-bottom)))";
+        let exact_kernel::Dimension::Compare(c) =
+            exact_kernel::Dimension::parse_calc(text).unwrap()
+        else {
+            panic!("expected comparison");
+        };
+        let values = |env: &exact_kernel::Env| -> Vec<f64> {
+            let mut json = String::new();
+            super::write(&mut json, c.clone(), env);
+            let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            value["env"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v.as_f64().unwrap())
+                .collect()
+        };
+        let mut env = exact_kernel::Env::default();
+        env.viewport_width = 800.;
+        env.viewport_height = 900.;
+        let shown = env.with_keyboard_inset(exact_kernel::Rect::new(100., 500., 320., 260.));
+        // keyboard-inset-height = 260, keyboard-inset-bottom = 900 - 760 = 140 => 400
+        let with = super::Context::new(text, &values(&shown)).unwrap();
+        assert_eq!(with.length(1000.), 400.);
+        assert_eq!(with.length(2000.), 500.);
+        let dismissed = super::Context::new(text, &values(&env)).unwrap();
+        assert_eq!(dismissed.length(100.), 25.);
     }
 
     #[test]

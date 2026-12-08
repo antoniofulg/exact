@@ -1201,9 +1201,11 @@ fn hold_source_refuses_runner_and_geometry_facts_and_round_trips() {
         "feed\t-\t-\t0\t1\t{\"holdSource\":true}\t0\tGET",
         "feed\t-\t-\t0\t1\t{\"holdSource\":false}\t0",
         "feed\t-\t-\t0\t1\t{\"hold\":true,\"holdSource\":true}\t0",
+        "feed\0x\t-\t-\t0\t1\t{\"holdSource\":true}\t0",
     ] {
         assert!(Faults::parse(bad).is_err(), "{bad}");
     }
+    assert!(f.hold_source("feed\0x").is_err());
     f.hold_source("feedWindow").unwrap();
     assert!(f.source_held("feedWindow") && f.has_source_hold());
     f.count_hold_source_hit("feedWindow");
@@ -1224,4 +1226,223 @@ fn hold_source_refuses_runner_and_geometry_facts_and_round_trips() {
     let full = Faults::parse("feed\t-\t-\t4294967295\t1\t{\"holdSource\":true}\t0").unwrap();
     full.count_hold_source_hit("feed");
     assert!(full.json().contains("\"hits\":4294967295,\"armed\":true"));
+    // Even an unarmed holdSource row refuses a render, matching the web validator.
+    let unarmed = Faults::parse("feed\t-\t-\t0\t0\t{\"holdSource\":true}\t0").unwrap();
+    assert!(!unarmed.source_held("feed") && unarmed.has_source_hold());
+}
+
+#[test]
+fn source_spec_and_parse_source_only_filter_non_source_families() {
+    let fetch_only = Faults::parse("https://api.example/feed\t1\t1\t0\t1\t\t0").unwrap();
+    assert_eq!(fetch_only.source_spec(), None);
+    let mixed = Faults::parse(
+        "https://api.example/feed\t1\t1\t0\t1\t\t0\n\
+         https://api.example/hold\t-\t-\t0\t1\t{\"hold\":true}\t0\n\
+         feed\t1\t0\t1\t1\t{\"source\":true}\t0\n\
+         other\t-\t-\t1\t1\t{\"source\":true,\"answer\":\"OK\"}\t0",
+    )
+    .unwrap();
+    let src = mixed.source_spec().expect("source entries");
+    assert!(
+        !src.contains("https://api.example/"),
+        "non-source leaked: {src}"
+    );
+    let parsed = Faults::parse_source_only(&src).unwrap();
+    assert!(parsed.has_source_rule("feed") && parsed.has_source_rule("other"));
+    for bad in [
+        "",
+        "   \n",
+        "https://api.example/feed\t1\t1\t0\t1\t\t0",
+        "https://api.example/hold\t-\t-\t0\t1\t{\"hold\":true}\t0",
+        "https://api.example/s\t-\t-\t0\t1\t{\"stream\":{\"status\":200,\"headers\":{},\"events\":[]}}\t0",
+        "feed\t-\t-\t0\t1\t{\"holdSource\":true}\t0",
+        "feed\t-\t-\t0\t0\t{\"holdSource\":true}\t0",
+        "feed\t1\t0\t1\t1\t{\"source\":true}\t0\nhttps://api.example/feed\t1\t1\t0\t1\t\t0",
+    ] {
+        assert!(Faults::parse_source_only(bad).is_err(), "{bad}");
+    }
+    // `for_checkpoint` merges carried `Source` rules by name without wiping other launch rules.
+    let launch = "https://api.example/feed\t1\t1\t0\t1\t\t0\n\
+                  feed\t1\t1\t0\t1\t{\"source\":true}\t0\n\
+                  other\t1\t1\t0\t1\t{\"source\":true}\t0";
+    let carried = "feed\t1\t0\t1\t1\t{\"source\":true}\t1\n\
+                   extra\t-\t-\t0\t1\t{\"source\":true,\"answer\":\"X\"}\t0";
+    let merged = crate::time::with_launch_faults(Some(launch.into()), || {
+        Faults::for_checkpoint(Some(carried), 0).unwrap()
+    });
+    let spec = merged.spec();
+    assert!(
+        spec.contains("https://api.example/feed\t1\t1\t0\t1\t")
+            && spec.contains("feed\t1\t0\t1\t1\t")
+            && spec.contains("other\t1\t1\t0\t1\t")
+            && spec.contains("extra\t-\t-\t0\t1\t"),
+        "{spec}"
+    );
+}
+
+#[test]
+fn a_fail_source_message_counts_toward_the_table_bound() {
+    let msg = "x".repeat(35_000);
+    let launch = format!("a\t1\t1\t0\t1\t{{\"source\":true,\"message\":\"{msg}\"}}\t0");
+    let carried = format!("b\t1\t1\t0\t1\t{{\"source\":true,\"message\":\"{msg}\"}}\t0");
+    assert!(Faults::parse(&launch).is_ok());
+    assert!(Faults::parse_source_only(&carried).is_ok());
+    let err = crate::time::with_launch_faults(Some(launch.clone()), || {
+        Faults::for_checkpoint(Some(&carried), 0).unwrap_err()
+    });
+    assert_eq!(err, "answer fetch: launch fixtures exceed 64 KiB");
+    let extra_err = crate::time::with_launch_faults(Some(String::new()), || {
+        Faults::for_checkpoint(Some(&carried), 35_100).unwrap_err()
+    });
+    assert_eq!(extra_err, "answer fetch: launch fixtures exceed 64 KiB");
+
+    // Arming the second rule is refused too, leaving the table.
+    let faults = Faults::parse(&launch).unwrap();
+    let before = faults.json();
+    assert_eq!(
+        faults.arm_source("b", Some(&msg), Some(1)).unwrap_err(),
+        "answer fetch: launch fixtures exceed 64 KiB"
+    );
+    assert_eq!(faults.json(), before);
+
+    // One rule whose line fills the bound exactly leaves no room for its counts to grow.
+    let probe = Faults::default();
+    probe.arm_source("a", Some(""), None).unwrap();
+    let base = probe.spec().len();
+    let full = "y".repeat(65_536 - base);
+    let full_spec = format!("a\t-\t-\t0\t1\t{{\"source\":true,\"message\":\"{full}\"}}\t0\n");
+    assert_eq!(full_spec.len(), 65_536);
+    assert_eq!(
+        Faults::parse(&full_spec).unwrap_err(),
+        "answer fetch: launch fixtures exceed 64 KiB"
+    );
+}
+
+#[test]
+fn source_answer_round_trips_exact_numbers_signed_zero_and_bounds_both_encodings() {
+    // Correctly rounded decimal parsing and signed zero preservation across reload wire.
+    let exact = 3.371967863448407e19_f64.to_bits();
+    let tricky = 985.6906946328695_f64.to_bits();
+    let neg_zero_bits = (-0.0_f64).to_bits();
+    let cases = [
+        ("exact_exp", "3.371967863448407e19", exact),
+        ("browser_int", "33719678634484070000", exact),
+        ("tricky_ulp", "985.6906946328695", tricky),
+        ("neg_zero_float", "-0.0", neg_zero_bits),
+        ("neg_zero_int", "-0", neg_zero_bits),
+    ];
+    let take_bits = |faults: &Faults, name: &str| {
+        let Some(SourceFault::Answer(v)) = faults.take_source(name, true) else {
+            panic!("{name}: missing answer");
+        };
+        v.as_f64().unwrap().to_bits()
+    };
+    for (name, lit, want_bits) in cases {
+        let line = format!("{name}\t-\t-\t0\t1\t{{\"source\":true,\"answer\":{lit}}}\t0\n");
+        let first = Faults::parse(&line).unwrap();
+        let spec1 = first.spec();
+        let second = Faults::parse(&spec1).unwrap();
+        assert_eq!(spec1, second.spec(), "{name}: spec drifted across reload");
+        assert_eq!(take_bits(&first, name), want_bits, "{name}: first parse");
+        assert_eq!(take_bits(&second, name), want_bits, "{name}: reload parse");
+    }
+    let neg_zero = Faults::default();
+    neg_zero
+        .answer_source("z", serde_json::json!(-0.0))
+        .unwrap();
+    assert!(neg_zero.spec().contains(r#""answer":-0.0}"#));
+    assert!(neg_zero.json().contains(r#""answer":-0.0}"#));
+
+    // Mid-drive `answerSource` via the agent wire also rounds correctly and keeps `-0.0`.
+    let num_plan = contract::compile(
+        "component App\n  resource feed = feedNum() when false as shape number\n  view\n    text `${feed}`\n",
+    )
+    .unwrap();
+    let runner = Runner::boot(
+        num_plan,
+        (),
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    for (_, lit, want_bits) in cases {
+        let op =
+            format!(r#"{{"op":"prefer","faults":{{"answerSource":"feedNum","value":{lit}}}}}"#);
+        let reply = crate::agent::handle(&runner, &op);
+        assert!(!reply.contains("error"), "{lit}: {reply}");
+        assert_eq!(take_bits(runner.faults(), "feedNum"), want_bits, "{lit}");
+    }
+
+    // 2,200 copies of `1e20` serialize to 13 KB on the Rust wire, but expand to 48 KB in JS.
+    let over = "answer fetch: launch fixtures exceed 64 KiB";
+    let faults = Faults::default();
+    let expanded = serde_json::Value::Array(vec![serde_json::json!(1e20); 2200]);
+    let raw_spec = format!("feed\t-\t-\t0\t1\t{{\"source\":true,\"answer\":{expanded}}}\t0\n");
+    assert!(raw_spec.len() < 20_000, "raw len {}", raw_spec.len());
+    let err = crate::time::with_launch_faults(Some(String::new()), || {
+        Faults::for_checkpoint(Some(&raw_spec), 30_100).unwrap_err()
+    });
+    assert_eq!(err, over);
+    // 3,200 copies alone exceed 64 KiB once expanded to ECMA-262 decimal integers.
+    let over_alone = serde_json::Value::Array(vec![serde_json::json!(1e20); 3200]);
+    assert_eq!(faults.answer_source("big", over_alone).unwrap_err(), over);
+    // 14,000 copies of `-0.0` fit in JS (~28 KB as `0`) but exceed 64 KiB on the Rust wire (~70 KB as `-0.0`).
+    let neg_zeros = serde_json::Value::Array(vec![serde_json::json!(-0.0); 14_000]);
+    assert_eq!(faults.answer_source("zeros", neg_zeros).unwrap_err(), over);
+}
+
+#[test]
+fn fault_dispatch_skips_requests_with_keepalive_refusal() {
+    struct Granted;
+    impl DataSource for Granted {
+        fn query(
+            &mut self,
+            source: &str,
+            _: &[exact_plan::Value],
+        ) -> Result<exact_plan::Value, crate::DataError> {
+            Err(crate::DataError::UnknownSource(source.into()))
+        }
+        fn grants(&self) -> &str {
+            "net.fetch https://api.test"
+        }
+    }
+    let mut runner = Runner::boot(
+        contract::compile("component App\n  view\n    text \"ok\"\n").unwrap(),
+        Granted,
+        exact_kernel::Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    runner
+        .faults()
+        .answer_method(
+            "https://api.test/over",
+            Some("POST"),
+            &serde_json::json!({"status": 200, "headers": {}, "body": "wrong"}),
+        )
+        .unwrap();
+    runner
+        .faults()
+        .hold_method("https://api.test/hold", Some("POST"))
+        .unwrap();
+    runner.faults().arm("https://api.test/fail", None).unwrap();
+    for url in [
+        "https://api.test/over",
+        "https://api.test/hold",
+        "https://api.test/fail",
+    ] {
+        let mut req = Request::post_json(url, "").keepalive();
+        req.body = vec![b'a'; crate::MAX_KEEPALIVE_BYTES + 1];
+        let out = RequestOut {
+            completion: None,
+            ticket: 1,
+            target: "t".into(),
+            class: crate::RequestClass::Ordered,
+            request: req,
+            forced: false,
+        };
+        assert!(runner.fault_dispatch(&out).is_none(), "{url}");
+    }
 }

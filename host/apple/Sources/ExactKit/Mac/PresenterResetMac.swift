@@ -24,18 +24,21 @@ extension Presenter {
             hoverLink?.invalidate(); hoverLink = nil
             followLink?.invalidate(); followLink = nil
             scrollRestFollow?.cancel(); scrollRestFollow = nil
+            followWake.cancel()
             pointerHeld = nil; pointerPath = []; pointerSource = nil; pointerDrag = nil
             trackedPointerEvent = nil; trackedCanvas = nil
+            agentPointerWindow = nil; pointerWindow = nil
             pointerOverText = false
-            if textCursorSet {
-                textCursorSet = false
-                if NSCursor.current === NSCursor.iBeam { NSCursor.arrow.set() }
+            svgCursorName = nil
+            if let previous = dynamicCursor {
+                dynamicCursor = nil
+                if NSCursor.current === previous { NSCursor.arrow.set() }
             }
             keyCommand = nil; pressSplitRow = nil; lastWheel = nil; composedChord = nil
             pressClick = nil; nativeClick = nil; pressWindowPoint = nil; pressGivenInput = nil; pressHeld = ""
             defaultPrevented = false; propagationStopped = false
             mouseChain.bubbledPress?.cancel()
-            mouseChain.early = nil; mouseChain.reported = []; mouseChain.heldUp = nil; mouseChain.releaseAfterBubbling = false
+            mouseChain.early = nil; mouseChain.earlyArea = nil; mouseChain.reported = []; mouseChain.heldUp = nil; mouseChain.releaseAfterBubbling = false
 
             elements.reset()
             flightHost.reset()
@@ -87,13 +90,15 @@ extension Presenter {
             stickies.reset(); fixedOverlay.reset(); tableGrid.reset(); svg?.reset(); boxAnimations.reset(); boxFilters?.reset(); canvas2d.reset(); glassGroups.reset()
             popoverEvents.reset(); anchorChanges.reset()
 
+            hoverTransition &+= 1; inlineHoverTransition &+= 1
             hoveredInline = nil
+            hoveredSvg = []; hoveredSvgOwner = nil
             hoveredNodes = []; hovered = nil; lookHovered.removeAll()
             chrome = ChromeIndex()
             AriaCarriers.forget(presenter: self)
             scrollers.removeAll()
             subsystemTracked.removeAll()
-            pendingScrolls.removeAll(); snapOwed.removeAll(); oneAxisClips.removeAll()
+            pendingScrolls.removeAll(); scrollFitOwed.removeAll(); snapOwed.removeAll(); oneAxisClips.removeAll()
             pendingTips.removeAll()
             regionsUntold.removeAll()
             regionMeasures = PositionArea.MeasureCache()
@@ -104,14 +109,23 @@ extension Presenter {
             drags.reset()
             videoVisibility?.reset()
             selection.reset()
-            visibleText.removeAll()
+            visibleText.removeAll(); textNamespace = nil
             textViewportIndex = nil
             stopPump()
             listTravel.removeAll()
             listFillCosts.removeAll()
             textPending = false; dirtyCursorRects.removeAll()
+            for (_, _, dropped) in waiting { dropped() }
             waiting.removeAll(); afterBatchWork.removeAll(); intrinsicSizes.removeAll()
         }
+    }
+
+    /// Fits any scroller whose frame or content changed during a batch once covers and reaches stand.
+    func flushScrollFits() {
+        guard !scrollFitOwed.isEmpty else { return }
+        let ids = scrollFitOwed
+        scrollFitOwed.removeAll(keepingCapacity: true)
+        for id in ids { views[id]?.fitScroll() }
     }
 }
 #endif

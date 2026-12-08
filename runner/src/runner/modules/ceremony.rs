@@ -428,7 +428,7 @@ impl<D: DataSource> Runner<D> {
             .filter_map(|(path, _)| at(&answer, path)?.as_str().map(str::to_owned))
             .collect();
         if let (Some(ticket), false) = (held.request, ids.is_empty()) {
-            match self.pending.iter().any(|p| p.ticket == ticket) {
+            match self.pending.contains_ticket(ticket) {
                 true => self.arrive(ticket, extension, ids),
                 // The call ends: whatever still awaits it never has the response.
                 false => {

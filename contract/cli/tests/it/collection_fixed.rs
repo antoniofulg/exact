@@ -813,6 +813,114 @@ fn the_trail_restores_authored_inertness_including_updates_while_gated() {
 }
 
 #[test]
+fn the_trail_restores_authored_optional_aria_hidden_including_empty_list_and_updates() {
+    // Empty virtualized list: fixed trail is visible immediately (`trail_hidden == false`),
+    // so `aria-hidden=some(true)` and `some(false)` must survive `fixed_accessibility`.
+    let empty_source = r#"component App
+  view
+    list virtualized=true appearance="none" height=200 estimated-item-height=100
+      for n in range(0) key=n
+        text `${n}` height=100
+      column aria-hidden=some(true) testId="hid-true"
+        text "Hidden"
+      column aria-hidden=some(false) testId="hid-false"
+        text "Visible"
+      column aria-hidden=none testId="hid-none"
+        text "Unset"
+"#;
+    let mut empty = Runner::boot(
+        contract::compile(empty_source).unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    report(&mut empty, 0., [300., 800.]);
+    let hidden_of = |r: &Runner<Source>, name: &str| {
+        let id = r
+            .kernel()
+            .node_by_key(r.kernel().find_by_test_id(name)[0])
+            .unwrap()
+            .id;
+        r.kernel()
+            .node(id)
+            .unwrap()
+            .props
+            .bool(exact_kernel::PropId::AccessibilityElementsHidden)
+    };
+    assert_eq!(hidden_of(&empty, "hid-true"), Some(true));
+    assert_eq!(hidden_of(&empty, "hid-false"), Some(false));
+    assert_eq!(hidden_of(&empty, "hid-none"), None);
+
+    // Populated virtualized list: updates to dynamic `option<bool>` while gated
+    // must be restored accurately once the trail enters view.
+    let dyn_source = r#"component App
+  state hidden: option<bool> = some(true)
+  action toFalse
+    hidden = some(false)
+  action toNone
+    hidden = none
+  action toTrue
+    hidden = some(true)
+  view
+    list virtualized=true appearance="none" height=200 estimated-item-height=100
+      row
+        button "False" press=toFalse testId="to-false"
+        button "None" press=toNone testId="to-none"
+        button "True" press=toTrue testId="to-true"
+      for n in range(20) key=n
+        text `${n}` height=100
+      column aria-hidden=hidden testId="trail"
+        text "Footer"
+"#;
+    let mut r = Runner::boot(
+        contract::compile(dyn_source).unwrap(),
+        boxed(NoData),
+        Kernel::with_monospace(),
+        Default::default(),
+        "/",
+    )
+    .unwrap();
+    let id = |r: &Runner<Source>, name| {
+        r.kernel()
+            .node_by_key(r.kernel().find_by_test_id(name)[0])
+            .unwrap()
+            .id
+    };
+    let trail = id(&r, "trail");
+    let to_false = id(&r, "to-false");
+    let to_none = id(&r, "to-none");
+    let to_true = id(&r, "to-true");
+    let check = |r: &mut Runner<Source>, want: Option<bool>| {
+        report(r, 0., [300., 800.]);
+        assert_eq!(hidden_of(r, "trail"), Some(true));
+        report(r, 2400., [300., 800.]);
+        assert!(!r.collections()[0].fixed[1].hidden);
+        assert_eq!(hidden_of(r, "trail"), want);
+        assert_eq!(
+            r.document_tree()
+                .unwrap()
+                .node(trail)
+                .unwrap()
+                .props
+                .bool(exact_kernel::PropId::AccessibilityElementsHidden),
+            want
+        );
+    };
+    check(&mut r, Some(true));
+    report(&mut r, 0., [300., 800.]);
+    r.dispatch(to_false, exact_runner::Event::Press).unwrap();
+    check(&mut r, Some(false));
+    report(&mut r, 0., [300., 800.]);
+    r.dispatch(to_none, exact_runner::Event::Press).unwrap();
+    check(&mut r, None);
+    report(&mut r, 0., [300., 800.]);
+    r.dispatch(to_true, exact_runner::Event::Press).unwrap();
+    check(&mut r, Some(true));
+}
+
+#[test]
 fn events_in_fixed_content_reach_their_authored_scope() {
     let source = r#"component App
   state presses = 0

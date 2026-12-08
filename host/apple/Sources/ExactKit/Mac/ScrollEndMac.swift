@@ -25,7 +25,16 @@ extension NodeView {
             NotificationCenter.default.removeObserver(self, name: NSScrollView.didEndLiveScrollNotification, object: old)
             NotificationCenter.default.removeObserver(self, name: NSScrollView.didLiveScrollNotification, object: old)
             scrollEnd?.reset()
-            (old as? ChainingScrollView)?.snap = ScrollSnap.State()
+            if let sv = old as? ChainingScrollView {
+                sv.snap = ScrollSnap.State()
+                sv.snapWheel?.work.cancel()
+                sv.snapWheel = nil
+                sv.liveScrolling = false
+                if ChainingScrollView.latch.owner === sv {
+                    ChainingScrollView.latch = .init()
+                    ChainingScrollView.unsentBegan = nil
+                }
+            }
         }
         guard let sv else { return }
         NotificationCenter.default.addObserver(self, selector: #selector(liveScrollStarted(_:)), name: NSScrollView.willStartLiveScrollNotification, object: sv)
@@ -48,10 +57,19 @@ extension NodeView {
     @objc func liveScrollEnded(_ note: Notification) {
         guard let sv = scroll, note.object as AnyObject? === sv else { return }
         sv.liveScrolling = false
-        scrollEnd?.live = false
+        if ChainingScrollView.latch.owner === sv {
+            ChainingScrollView.latch = .init()
+            ChainingScrollView.unsentBegan = nil
+        }
+        if sv.zoom?.magnifying != true { scrollEnd?.live = false }
+        ScrollInsetsMac.flushDeferred(sv)
         // After the other observers of this end: a collection's knob drag
         // puts back the origin it refused (`KnobDrag.ended`) first.
-        DispatchQueue.main.async { [weak self] in self?.endScroll() }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            if let sv = self.scroll, sv.zoom?.pending != nil, !sv.scrollsItself { self.settleZoom() }
+            self.endScroll()
+        }
     }
 
     /// The clip view's bounds changed (`clipScrolled`): a move of its origin

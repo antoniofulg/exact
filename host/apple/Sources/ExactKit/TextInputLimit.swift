@@ -18,11 +18,19 @@ package enum TextInputLimit {
         }
         return result
     }
-    static func allows(_ text: String, range: NSRange, replacement: String, props: [String: String]) -> Bool {
+    static func allows(length old: Int, replacing removed: Int, with inserted: Int, props: [String: String]) -> Bool {
+        assert(removed >= 0 && removed <= old && inserted >= 0)
         guard let maximum = maximum(props) else { return true }
-        let old = text.utf16.count
-        let next = old - range.length + replacement.utf16.count
+        let next = old - removed + inserted
         return next <= maximum || next <= old
+    }
+    package static func allows(_ text: String, range: NSRange, replacement: String, props: [String: String]) -> Bool {
+        allows(length: text.utf16.count, replacing: range.length, with: replacement.utf16.count, props: props)
+    }
+    static func allows(length old: Int, rewrite: MarkupRewrite, props: [String: String]) -> Bool {
+        let removed = rewrite.edits.reduce(0) { $0 + $1.range.length }
+        let inserted = rewrite.edits.reduce(0) { $0 + $1.text.utf16.count }
+        return allows(length: old, replacing: removed, with: inserted, props: props)
     }
 }
 

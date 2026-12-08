@@ -243,17 +243,21 @@ pub(super) fn route_info(is_route: bool, attrs: &[Attr]) -> RouteInfo {
     let is_popover = pres.as_deref() == Some("popover");
     let computed_pres = computed_attr(attrs, "navigationPresentation");
     let detent = literal_lower(attrs, "navigationDetent");
-    let fitted_y = detent
-        .as_deref()
-        .is_some_and(|d| d.split_whitespace().any(|w| w == "fit-content"));
+    let sizing = literal_lower(attrs, "navigationSizing");
+    let fitted_y = sizing.as_deref() == Some("fitted")
+        || detent
+            .as_deref()
+            .is_some_and(|d| d.split_whitespace().any(|w| w == "fit-content"));
     let computed_detent = computed_attr(attrs, "navigationDetent");
+    let computed_sizing = computed_attr(attrs, "navigationSizing");
     let width_follows = literal_lower(attrs, "navigationWidthFollowsPreferredContentSize")
         .as_deref()
         == Some("true");
     let computed_width_follows = computed_attr(attrs, "navigationWidthFollowsPreferredContentSize");
 
     let definite_x = !is_popover && !computed_pres && !width_follows && !computed_width_follows;
-    let definite_y = !is_popover && !computed_pres && !fitted_y && !computed_detent;
+    let definite_y =
+        !is_popover && !computed_pres && !fitted_y && !computed_detent && !computed_sizing;
     RouteInfo {
         is_route: true,
         fitted_y,

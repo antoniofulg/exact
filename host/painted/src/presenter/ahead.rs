@@ -73,9 +73,10 @@ impl TextMeasurer for Budgeted {
     fn field_text(
         &mut self,
         kind: exact_kernel::FieldKind,
+        stamp: Option<&exact_kernel::ParagraphStamp>,
         request: &TextMeasureRequest<'_>,
     ) -> Option<TextMetrics> {
-        self.inner.field_text(kind, request)
+        self.inner.field_text(kind, stamp, request)
     }
     fn button_measure(&mut self, request: &ButtonMeasureRequest) -> Option<ButtonMeasure> {
         if self.spent() {

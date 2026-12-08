@@ -23,19 +23,39 @@ extension NodeView {
         if scrollView === self.scrollView, !followEndIfOwed() { scrollDelegateEnded(scrollView) }
     }
     package func scrollViewDidEndScrollingAnimation(_ scrollView: UIScrollView) {
-        guard scrollView === self.scrollView, presenter?.elementScrolls.cutting !== scrollView else { return }
+        guard scrollView === self.scrollView, presenter?.elementScrolls.cutting !== scrollView,
+              Self.cuttingScrollAnimation !== scrollView else { return }
         let authored = authoredScrollAnimating
         followingEndAnimated = false; authoredScrollAnimating = false
         if let after = afterScrollAnimation {
+            let token = incarnation
             afterScrollAnimation = nil
             if let next = after() {
+                // Capture after `after()` so bounded fallback re-arming stays valid while any external clear invalidates `gen`.
+                let gen = extras?.afterScrollToken ?? 0
                 // UIKit starts no new animation from inside the callback that ends one (`CollectionHost.animationEnded`):
                 // the scroll goes on next turn, and this end is that one's. A reader who took the list meanwhile ends it.
                 authoredScrollAnimating = authored
                 DispatchQueue.main.async { [weak self, weak scrollView] in
-                    guard let self, let scrollView, scrollView === self.scrollView, !scrollView.scrollsItself else { return }
-                    if scrollView.contentOffset != next { scrollView.setContentOffset(next, animated: true) }
-                    else { self.scrollViewDidEndScrollingAnimation(scrollView) }
+                    guard let self, self.incarnation == token, self.extras?.afterScrollToken == gen,
+                          let scrollView, scrollView === self.scrollView else { return }
+                    guard !scrollView.scrollsItself else {
+                        self.afterScrollAnimation = nil
+                        self.authoredScrollAnimating = false
+                        self.endScrollToTop()
+                        self.scrollDelegateEnded(scrollView)
+                        return
+                    }
+                    if scrollView.window == nil || PixelGrid.same(scrollView.contentOffset, next, in: scrollView) {
+                        self.afterScrollAnimation = nil
+                        self.scrollViewDidEndScrollingAnimation(scrollView)
+                        return
+                    }
+                    ScrollView.writingOffset { scrollView.setContentOffset(next, animated: true) }
+                    if #available(iOS 17.4, tvOS 17.4, *), !scrollView.isScrollAnimating {
+                        self.afterScrollAnimation = nil
+                        self.scrollViewDidEndScrollingAnimation(scrollView)
+                    }
                 }
                 return
             }
@@ -62,23 +82,29 @@ extension NodeView {
     /// Whether it started an animation.
     @discardableResult private func followEndIfOwed() -> Bool {
         guard followsEndAfterInteraction, let sv = scrollView else { return false }
+        // Keep the follow owed when a finger caught the deceleration or a zoom is active
+        guard !sv.isTracking, !sv.isDragging, !sv.isZooming, !sv.isZoomBouncing else { return false }
         followsEndAfterInteraction = false
         let maximum = max(-sv.adjustedContentInset.top, sv.contentSize.height + sv.adjustedContentInset.bottom - sv.bounds.height)
         anchoredScrollTop = maximum
-        guard sv.contentOffset.y >= maximum - 80, abs(sv.contentOffset.y - maximum) > 0.5, !authorOwnsScroll(sv) else { return false }
+        let target = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: maximum), in: sv)
+        guard sv.contentOffset.y >= maximum - 80, abs(sv.contentOffset.y - maximum) > 0.5,
+              !PixelGrid.same(sv.contentOffset, target, in: sv), !authorOwnsScroll(sv) else { return false }
+        let animate = !ExactEnv.agentFreezes && window != nil
         afterScrollAnimation = nil
-        sv.setContentOffset(PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: maximum), in: sv), animated: true)
-        return true
+        followingEndAnimated = animate
+        sv.setContentOffset(target, animated: animate)
+        return animate
     }
 
     func trackIntersections(previous: Presenter? = nil, listening: Bool = true) {
         if let previous, intersectListening {
-            previous.intersectHandlerCount -= 1
+            previous.noteIntersectNode(self, listening: false)
             intersectListening = false
         }
         let current = listening && presenter != nil && handlers.contains("intersect")
         if current != intersectListening {
-            presenter?.intersectHandlerCount += current ? 1 : -1
+            presenter?.noteIntersectNode(self, listening: current)
             intersectListening = current
         }
     }

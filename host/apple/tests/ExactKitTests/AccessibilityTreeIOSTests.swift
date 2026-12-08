@@ -556,6 +556,9 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         box.alpha = 0
         XCTAssertNil(element(p.axElements(roots: [p.viewport]), "inside"))
         XCTAssertEqual(element(p.axElements(roots: [p.viewport], excluded: true), "inside")?["excluded"] as? [String], ["transparent"])
+        box.alpha = -0.01
+        XCTAssertNil(element(p.axElements(roots: [p.viewport]), "inside"))
+        XCTAssertEqual(element(p.axElements(roots: [p.viewport], excluded: true), "inside")?["excluded"] as? [String], ["transparent"])
         box.alpha = 0.001
         XCTAssertNotNil(element(p.axElements(roots: [p.viewport]), "inside"), "UIKit exposes even this faint subtree")
     }
@@ -939,6 +942,35 @@ final class AccessibilityTreeIOSTests: XCTestCase {
         XCTAssertEqual((out["coverage"] as? [String: Any])?["complete"] as? Bool, false)
         if #available(iOS 18, *) { XCTAssertTrue((ax["observes"] as? [String])?.contains("expanded") == true) }
         else { XCTAssertFalse((ax["observes"] as? [String])?.contains("expanded") == true) }
+    }
+
+    func testClearingExpandedResetsStatusEvenWhenRoleLeavesButton() throws {
+        let p = try fixture()
+        let view = try XCTUnwrap(p.views[4])
+        p.apply(wireBatch([["op": "props", "id": 4, "set": [
+            "accessibilityRole": "button", "accessibilityExpanded": "true", "accessibilityLabel": "Disclosure"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .expanded) }
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["accessibilityRole": "img"], "clear": ["accessibilityExpanded"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .unsupported) }
+        p.apply(wireBatch([["op": "props", "id": 4, "set": [
+            "accessibilityRole": "button", "accessibilityExpanded": "false"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .collapsed) }
+        p.apply(wireBatch([["op": "props", "id": 4, "clear": ["accessibilityExpanded"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .unsupported) }
+    }
+
+    func testChangingRoleToTreeitemPreservesAuthoredExpandedStatus() throws {
+        let p = try fixture()
+        let view = try XCTUnwrap(p.views[4])
+        p.apply(wireBatch([["op": "props", "id": 4, "set": [
+            "accessibilityRole": "button", "accessibilityExpanded": "true", "accessibilityLabel": "Folder"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .expanded) }
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["accessibilityRole": "treeitem"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .expanded) }
+        p.apply(wireBatch([["op": "props", "id": 4, "set": ["accessibilityExpanded": "false"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .collapsed) }
+        p.apply(wireBatch([["op": "props", "id": 4, "clear": ["accessibilityExpanded"]]]))
+        if #available(iOS 18, *) { XCTAssertEqual(view.accessibilityExpandedStatus, .unsupported) }
     }
 }
 

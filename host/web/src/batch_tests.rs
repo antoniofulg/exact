@@ -85,6 +85,7 @@ fn cases() -> Vec<(&'static str, String)> {
                 b.router(&exact_runner::RouterChange {
                     top: 5,
                     url: "/tag/\"x\"?q=1".into(),
+                    external: false,
                     fragment: "moves".into(),
                     scroll: true,
                     activation: 3,
@@ -111,6 +112,7 @@ fn cases() -> Vec<(&'static str, String)> {
                 b.router(&exact_runner::RouterChange {
                     top: 18_446_744_073_709_551_615,
                     url: "/".into(),
+                    external: false,
                     fragment: String::new(),
                     scroll: false,
                     activation: 0,
@@ -613,6 +615,45 @@ fn an_idle_timeout_crosses_and_refuses_bad_terms_on_the_wasm_host() {
         crate::batch::request_refusal(&Request::socket("wss://example.test/feed")),
         Some("Request::socket is unavailable on the web's wasm host")
     );
+}
+
+#[test]
+fn keepalive_crosses_and_refuses_invalid_terms_on_the_wasm_host() {
+    let stream = |r: Request| match exact_runner::Answer::stream(r) {
+        exact_runner::Answer::Later(r) => r,
+        _ => unreachable!(),
+    };
+    let mut exact_64k = Request::post_json("https://example.test/beacon", "");
+    exact_64k.body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES];
+    let ok = exact_64k.keepalive().timeout(5_000);
+    assert_eq!(crate::batch::request_refusal(&ok), None);
+    let text = one(|b| b.request(&request(1, ok, false)));
+    assert!(
+        text.contains(r#","timeoutMs":5000,"#) && text.contains(r#","keepalive":true,"#),
+        "{text}"
+    );
+    let mut over_64k = Request::post_json("https://example.test/beacon", "");
+    over_64k.body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES + 1];
+    for bad in [
+        over_64k.keepalive(),
+        stream(Request::get("https://example.test/events")).keepalive(),
+        Request::post_json("https://example.test/b", "")
+            .body_from("app:/a")
+            .keepalive(),
+        Request::get("https://example.test/b")
+            .body_to("app:/a")
+            .keepalive(),
+        Request::storage(b"{}".to_vec()).keepalive(),
+        Request::get("ftp://example.test/x").keepalive(),
+    ] {
+        let why = bad.keepalive_refusal().unwrap();
+        assert_eq!(crate::batch::request_refusal(&bad), Some(why));
+        let text = one(|b| b.request(&request(2, bad, false)));
+        assert!(
+            text.contains(r#""op":"refuse""#) && text.contains(why),
+            "{text}"
+        );
+    }
 }
 
 /// LLP 1016.000 D10 on the web page: an upload's op says so (the page sends

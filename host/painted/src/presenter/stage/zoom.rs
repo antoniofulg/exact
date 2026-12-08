@@ -222,7 +222,7 @@ impl<D: DataSource> Presenter<D> {
                 .node(*id)
                 .is_some_and(|n| Some(n.key) == link.node)
         })?;
-        let boxes = self.return_boxes(beneath);
+        let boxes = self.probe_scene(Some(beneath), None, false).0;
         self.source_rect(&boxes, source).map(|shown| Container {
             source: shown,
             route: link.bounds,
@@ -331,11 +331,62 @@ impl<D: DataSource> Presenter<D> {
         .then_some(r)
     }
 
-    /// Recheck the revealed route on Back: a live source can have scrolled,
-    /// moved, or become clipped while its route was covered. This geometry
-    /// walk draws no pixels and leaves the frame's tapes and hit boxes alone.
-    fn return_boxes(&self, beneath: ViewId) -> Vec<PaintedBox> {
-        self.geometry_probe(&[beneath], true).0
+    /// Walk the current layout for boxes and captured inline paragraphs without
+    /// drawing pixels or changing the frame's tapes and hit boxes. `beneath`
+    /// checks a covered route on Back; `None` walks the current scene, including
+    /// open alerts (or `alerts` override), split panes, zoom, and canvas placements.
+    pub(in crate::presenter) fn probe_scene(
+        &self,
+        beneath: Option<ViewId>,
+        alerts: Option<&[crate::paint::AlertPicture]>,
+        unculled: bool,
+    ) -> (Vec<PaintedBox>, super::super::links::InlineBoxes) {
+        let _roles = self.host.runner().bind_roles();
+        let model = beneath.map_or_else(|| self.collection_paint_scroll(), |_| None);
+        let displaced = self.displaced_scroll(model.as_ref().unwrap_or(&self.scroll));
+        let scroll = displaced.as_ref().or(model.as_ref());
+        let shows = beneath.map_or_else(|| self.stage_shows(), |b| vec![b]);
+        let (host, roots) = (&self.host, self.host.roots());
+        let scene = Scene {
+            kernel: host.kernel(),
+            roots: &roots,
+            hidden: &|id| host.route_hidden_but(id, &shows),
+            presented: &|id| host.presented(id),
+            transformed_presented: host.transformed_presented(),
+            paths: &|id| host.presented_path(id),
+            filters: &|id| host.presented_filter(id),
+            clips: &|id| host.presented_clip(id),
+            scroll: scroll.unwrap_or(&self.scroll),
+            page: beneath.map_or_else(|| self.model_page(), |_| self.page),
+            images: &self.images.bitmaps,
+            focus: None,
+            selection: None,
+            caret_upstream: false,
+            pointer: None,
+            controls: &self.controls,
+            chosen: &self.chosen,
+            menu: None,
+        };
+        let mut painter = Painter::new(
+            self.text.clone(),
+            self.brush.scale,
+            Box::new(crate::raster::Raster::new()),
+        );
+        painter.dark = self.brush.dark;
+        painter.zoom = self.brush.zoom.clone();
+        painter.unculled_geometry = unculled;
+        if beneath.is_none() {
+            painter.set_stage(host.kernel(), self.stage_plan(None));
+            painter.alerts = alerts.unwrap_or(&self.brush.alerts).to_vec();
+            painter.split = self.brush.split.clone();
+            painter.placements = self.surfaces.placements(&self.host, true);
+            painter.composites.canvases = self.surfaces.composites();
+        }
+        let boxes = painter
+            .paint_for(&scene, self.viewport, FrameTarget::Geometry)
+            .map(|f| f.boxes)
+            .unwrap_or_default();
+        (boxes, painter.inline_text)
     }
 
     /// Unpainted geometry walk for the committed tree without altering an
@@ -344,7 +395,7 @@ impl<D: DataSource> Presenter<D> {
         &self,
         shows: &[ViewId],
         use_displaced: bool,
-    ) -> (Vec<PaintedBox>, super::links::InlineBoxes) {
+    ) -> (Vec<PaintedBox>, super::super::links::InlineBoxes) {
         let _roles = self.host.runner().bind_roles();
         let displaced = use_displaced
             .then(|| self.displaced_scroll(&self.scroll))
@@ -360,7 +411,7 @@ impl<D: DataSource> Presenter<D> {
             roots: &roots,
             hidden: &hidden,
             presented: &|id| host.presented(id),
-            scaled_presented: host.scaled_presented(),
+            transformed_presented: host.transformed_presented(),
             paths: &|id| host.presented_path(id),
             filters: &|id| host.presented_filter(id),
             clips: &|id| host.presented_clip(id),

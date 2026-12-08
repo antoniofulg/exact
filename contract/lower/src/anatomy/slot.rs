@@ -362,9 +362,22 @@ fn chain_rows(
                         })
                     });
                 let mut push_attr = |a: &Attr| {
+                    let denied = deny_rows(a);
+                    if denied.is_empty() {
+                        return;
+                    }
+                    let optional = matches!(
+                        tags::attr(contract_syntax::media::base_attr(&a.name)),
+                        Some(tags::AttrTarget::Prop(p))
+                            if p == exact_kernel::PropId::Popover || p.admits_option_bool()
+                    );
                     let mut leaves = Vec::new();
-                    crate::theme::leaves(&a.value, &mut Vec::new(), &mut leaves);
-                    for r in deny_rows(a) {
+                    if optional {
+                        leaves.extend(contract_checking::optional_value_leaves(&a.value));
+                    } else {
+                        crate::theme::leaves(&a.value, &mut Vec::new(), &mut leaves);
+                    }
+                    for r in denied {
                         for leaf in &leaves {
                             let value = match leaf {
                                 Expr::Str(s, _) => s.clone(),

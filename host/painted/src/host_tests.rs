@@ -517,6 +517,87 @@ fn an_app_keeps_a_secret_across_a_relaunch_outside_the_agent() {
         .any(|(name, _)| name == "supabase.session"));
 }
 
+/// A development loop's generation reaches the host without a bake, so boot
+/// and the dev reload, which boots the same way, refuse a written ARIA
+/// number by name, as the bake would (LLP 1166.001 D3).
+#[test]
+fn a_written_aria_number_is_refused_at_boot() {
+    let plan = contract::compile(
+        "component A\n  view\n    column role=\"listbox\"\n      text \"Apple\" role=\"option\" aria-posinset=4 aria-setsize=10\n",
+    )
+    .unwrap()
+    .encode();
+    let refused = Host::boot(
+        &plan,
+        (),
+        Box::new(exact_kernel::MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .map(|_| ());
+    let host = std::env::consts::OS;
+    let says = format!("`aria-posinset`, `aria-setsize` are unavailable on the {host} host: native reporting of a written position or count is not built yet");
+    assert!(
+        matches!(&refused, Err(HostError::Unsupported(why)) if why.starts_with(&says)),
+        "{refused:?}"
+    );
+}
+
+#[test]
+fn select_and_input_control_size_boot_on_painted_hosts_alongside_buttons_and_segments() {
+    let src = r##"component A
+  state n = 1
+  view
+    column
+      select -exact-control-size="small"
+        option "One"
+      input -exact-control-size="mini" value=""
+      input type=(true ? "text" : "color") -exact-control-size="small" value=""
+      input type="color" value="#000000" -exact-control-size=(range(n).length > 0 ? "unset" : "unset")
+      input type="search" -exact-control-size="large" value=""
+      input type="checkbox" -exact-control-size="small" checked=false aria-label="Check"
+      input type="range" -exact-control-size="small" value=50 min=0 max=100 aria-label="Range"
+      button "Go" appearance="auto" -exact-control-size="small"
+      row role="tablist" -exact-control-size="large"
+        button role="tab" "A"
+      list appearance="auto"
+        section
+          row
+            text "Wi-Fi"
+            input type="checkbox" switch checked=false aria-label="Wi-Fi"
+"##;
+    let bytes = contract::compile(src).unwrap().encode();
+    assert!(crate::Host::boot(
+        &bytes,
+        (),
+        Box::new(exact_kernel::MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .is_ok());
+
+    // Painted hosts present no native color well, so `-exact-control-size` on
+    // `input type="color"` is refused at boot.
+    let color_bytes = contract::compile(
+        "component A\n  view\n    input type=\"color\" value=\"#000000\" -exact-control-size=\"small\"\n",
+    )
+    .unwrap()
+    .encode();
+    let refused = crate::Host::boot(
+        &color_bytes,
+        (),
+        Box::new(exact_kernel::MonospaceMeasurer::default()),
+        300.,
+        200.,
+    )
+    .map(|_| ());
+    assert!(
+        matches!(&refused, Err(crate::HostError::Unsupported(why))
+            if why.contains("-exact-control-size") && why.contains("color") && why.contains("painted hosts")),
+        "{refused:?}"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn persisted_state_is_absent_until_changed_and_forget_removes_it() {

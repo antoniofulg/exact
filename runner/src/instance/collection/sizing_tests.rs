@@ -655,7 +655,7 @@ fn traversal_refusals_name_the_collection_being_operated_on() {
                 h.kernel
                     .compute_layout(view, exact_kernel::Offer::definite(640.0, 320.0))
                     .unwrap();
-                h.tree.measure_laid_out(&h.kernel).unwrap_err()
+                h.tree.measure_laid_out(&mut u, &h.kernel).unwrap_err()
             }
             "feedback" => {
                 let mut feedback = h.feedback(1600.0);

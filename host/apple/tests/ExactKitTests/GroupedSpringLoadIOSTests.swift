@@ -80,7 +80,7 @@ final class GroupedSpringLoadIOSTests: GroupedListFixture {
 
         // A drop on the standard row 20 reaches row 20's `drop`
         var droppedOnRow20 = false
-        p.onClipboard = { id, kind, _ in if id == 20 && kind == 38 { droppedOnRow20 = true } }
+        p.onDrop = { id, _ in if id == 20 { droppedOnRow20 = true }; return true }
         drops.dropInteraction(inter, performDrop: activeSession)
         until("performDrop on the standard cell delivers row 20's drop") { droppedOnRow20 }
 

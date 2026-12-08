@@ -19,6 +19,23 @@ impl<P> Frame<P> {
 }
 
 impl Painter {
+    /// The longest side a picture's pixels may have: the backend's texture side.
+    pub(crate) fn max_image_side(&self) -> u32 {
+        self.backend.max_island_side()
+    }
+
+    /// The nodes above a picture drawn from its part (`Images::part_ancestors`).
+    pub(crate) fn set_part_ancestors(&mut self, ids: Vec<ViewId>) {
+        self.rows.part_ancestors.clear();
+        self.rows.part_ancestors.extend(ids);
+    }
+
+    /// Whether `node`'s poster is no longer painted because its video player
+    /// has shown a frame (LLP 1042.001 D5).
+    pub(crate) fn poster_hidden(&self, node: &NodeRef<'_>) -> bool {
+        node.node_type == NodeType::Video && self.media.framed.contains(&node.key)
+    }
+
     pub(crate) fn recycle_frame(&mut self, pixels: Arc<Pixmap>) {
         if let Ok(pixels) = Arc::try_unwrap(pixels) {
             self.backend.recycle_frame(pixels);
@@ -58,7 +75,7 @@ impl Painter {
         self.paint_epoch = None;
         self.discard_rows();
         self.shared = SharedState::default();
-        self.svg_warned.clear();
+        self.warned.clear();
         self.ripples.clear();
         self.symbol_effects.clear();
         self.zoom.clear();

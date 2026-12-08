@@ -173,5 +173,41 @@ final class ScrollAnchoringMacTests: XCTestCase {
         ] + rows(header: 0).filter { ($0["id"] as? Int) != 15 }))
         XCTAssertEqual(clip.bounds.minY, 200)
     }
+
+    /// During a live trackpad scroll or rubber band (`liveScrolling`), `restoreScrollPosition` does
+    /// not yank a `scrollFollowEnd` scroller back to its end, does not clamp overscroll when no
+    /// anchor shifted, and shifts without clamping when an anchor above did shift.
+    func testLiveScrollingPreservesMomentumAndRubberBand() throws {
+        let (p, clip) = fixture(top: 448, followEnd: true)
+        let sv = try XCTUnwrap(p.views[1]?.scroll)
+        sv.liveScrolling = true
+
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["height": 100.0]]] + rows(header: 100)))
+        XCTAssertEqual(clip.bounds.minY, 448, "live scroll leaves offset to AppKit instead of yanking to new end")
+
+        clip.scroll(to: NSPoint(x: 0, y: -30))
+        XCTAssertEqual(clip.bounds.minY, -30)
+        p.apply(wireBatch([["op": "props", "id": 2, "set": ["aria-label": "Header"]]]))
+        XCTAssertEqual(clip.bounds.minY, -30, "live top rubber band is not clamped by unrelated batch")
+
+        // Reuse the same fixture as a plain scroller to verify real anchor shifts still apply during live scroll
+        p.apply(wireBatch([["op": "props", "id": 1, "clear": ["scrollFollowEnd"]]]))
+        clip.scroll(to: NSPoint(x: 0, y: 200))
+        p.apply(wireBatch([["op": "style", "id": 2, "style": ["height": 0.0]]] + rows(header: 0)))
+        XCTAssertEqual(clip.bounds.minY, 100, "live scroll still applies real anchor shift")
+    }
+
+    func testBandOnlyOwnerUpdateSuppressesScrollAnchoringWhileResizedOwnerKeepsIt() {
+        let (p, clip) = fixture(top: 200)
+        p.blocks.applyFromOwners(resizedOwners: []) {
+            p.apply(wireBatch(rows(header: 106)))
+        }
+        XCTAssertEqual(clip.bounds.minY, 200, "band-only owner update skips scroll anchoring")
+
+        p.blocks.applyFromOwners(resizedOwners: [1]) {
+            p.apply(wireBatch(rows(header: 156)))
+        }
+        XCTAssertEqual(clip.bounds.minY, 250, "resized owner keeps scroll anchoring")
+    }
 }
 #endif

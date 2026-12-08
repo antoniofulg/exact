@@ -1,6 +1,7 @@
 //! Known reader sources are compiled with the shared Markdown parser.
 
-use super::{Em, HOST_FACTS};
+use super::resources::HOST_FACTS;
+use super::Em;
 use crate::base_scale::region_at;
 use crate::code::Step;
 use crate::style;

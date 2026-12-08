@@ -501,14 +501,18 @@ pub fn library(app: &AppParams, design: Option<&exact_forma::Design>) -> Value {
                         json!({"tag": tag, "rows": rows.iter().map(|(r, v)| json!([r, v])).collect::<Vec<_>>(), "tokens": tokens})
                     })
                     .collect();
-                json!({
+                let mut entry = json!({
                     "identity": identity,
                     "name": name,
                     "parts": d.parts.iter().map(|(n, g, slot)| json!({"name": n, "groups": g, "slot": slot})).collect::<Vec<_>>(),
                     "variants": d.variants.iter().map(|(p, o)| json!({"prop": p, "options": o})).collect::<Vec<_>>(),
                     "library": d.library,
                     "chain": chain,
-                })
+                });
+                if !d.exposes.is_empty() {
+                    entry["exposes"] = json!(d.exposes);
+                }
+                entry
             })
             .collect(),
     )
@@ -654,6 +658,9 @@ pub fn components(
             .iter()
             .map(|(p, o)| json!({"prop": p, "options": o}))
             .collect::<Vec<_>>());
+        if !d.exposes.is_empty() {
+            out[at]["exposes"] = json!(d.exposes);
+        }
     }
     Value::Array(out)
 }

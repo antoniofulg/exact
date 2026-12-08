@@ -82,7 +82,7 @@ if (cross) {
   // `packages.rs` is what composes `linux/lib.rs`), so the package's Rust is compiled for each target.
   const name = JSON.parse(readFileSync(join(app, 'linux/Cargo.toml'), 'utf8').match(/^name = (".*")$/m)[1]).replace(/-linux$/, '');
   const exact2 = readFileSync(join(app, 'linux/Cargo.toml'), 'utf8').match(/^exact-painted = \{ path = "(.*)\/host\/painted" \}$/m)[1];
-  const run_composed = { linux: 'exact_linux::run_composed::<NoData>(PLAN, COMPAT, composed)', windows: 'exact_windows::run_composed::<NoData>("Fixture", Default::default(), PLAN, COMPAT, composed)' };
+  const run_composed = { linux: 'exact_linux::run_composed::<NoData>(PLAN, COMPAT, composed, Default::default())', windows: 'exact_windows::run_composed::<NoData>("Fixture", Default::default(), PLAN, COMPAT, composed, Default::default())' };
   for (const os of ['linux', 'windows']) {
     const dir = join(app, `check-${os}`);
     mkdirSync(join(dir, 'src'), { recursive: true });

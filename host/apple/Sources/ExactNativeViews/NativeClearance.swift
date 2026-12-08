@@ -44,7 +44,7 @@ extension NativeViews {
         }
         guard owner.window != nil,
               let ownerController = ViewPresentation.controller(for: owner, layout: true),
-              let ownerView = ownerController.viewIfLoaded else { return }
+              let ownerView = (ownerController as? any RouteSurface)?.surface ?? ownerController.viewIfLoaded else { return }
         for (i, lent) in entry.lent.enumerated() {
             let anchor = i < (entry.safeArea?.scrollViews.count ?? 0) ? entry.safeArea?.scrollViews[i].anchor : nil
             let policyNode = anchor.flatMap { id in owner.presenter?.views.values.first { $0.props["id"] == id } } ?? owner
@@ -56,7 +56,8 @@ extension NativeViews {
         }
         if entry.safeArea?.adjustsAdditionalSafeAreaInsets == true,
            let controller = entry.screen, let view = controller.viewIfLoaded, view.window != nil {
-            let band = ScrollInsetsIOS.band(of: view, in: ownerView)
+            let band = ownerView.ordinaryBand.map { ScrollInsetsIOS.band(of: view, in: ownerView, insets: $0) }
+                ?? ScrollInsetsIOS.band(of: view, in: ownerView)
             let containers = terms.container(band: band)
             let ownEffect = ContributionsIOS.existing(on: controller)?.effect(of: Self.clearance(of: entry.id)) ?? .zero
             let inherited = [

@@ -41,6 +41,8 @@ final class DragInIOSTests: XCTestCase {
         window.addSubview(p.viewport)
         window.makeKeyAndVisible()
         p.onClipboard = { [unowned self] id, kind, line in heard.append("\(tag)\(id):\(kind)" + (kind == 38 ? ":" + line.split(separator: "\n").last.map(String.init)! : "")) }
+        // Stands in for the session: each drop is heard as kind 38, and the runner takes it
+        p.onDrop = { [unowned p] id, line in p.onClipboard?(id, 38, line); return true }
         p.apply(wireBatch([
             ["op": "create", "id": 9, "kind": "view"],
             ["op": "create", "id": 1, "kind": "view", "handlers": column],
@@ -423,6 +425,8 @@ final class DragInIOSTests: XCTestCase {
         window.addSubview(p.viewport)
         window.makeKeyAndVisible()
         p.onClipboard = { [unowned self] id, kind, line in heard.append("\(id):\(kind)" + (kind == 38 ? ":" + line.split(separator: "\n").last.map(String.init)! : "")) }
+        // Stands in for the session: each drop is heard as kind 38, and the runner takes it
+        p.onDrop = { [unowned p] id, line in p.onClipboard?(id, 38, line); return true }
         let collections = { (row: Int) -> [String: Any] in
             ["op": "collections", "items": [["view": 1, "revision": 1, "scrollSequence": 0, "count": 50, "totalExtent": 2000,
                 "rows": [["view": row, "root": row, "epoch": 1]], "correction": NSNull()]]]
@@ -757,6 +761,7 @@ final class DragInGroupedIOSTests: GroupedListFixture {
         defer { window.isHidden = true }
         var heard: [String] = []
         p.onClipboard = { id, kind, _ in heard.append("\(id):\(kind)") }
+        p.onDrop = { [unowned p] id, line in p.onClipboard?(id, 38, line); return true }
         // The fixture's sections hear nothing, and handlers come only with a create
         try XCTUnwrap(p.views[3]).handlers = ["drop"]
         let drag = try XCTUnwrap(p.dragIn as? DropTarget)

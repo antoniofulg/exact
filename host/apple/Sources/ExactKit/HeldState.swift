@@ -69,7 +69,7 @@ enum HeldState {
         if let held {
             if state == "active" { if !(held.pressed && !held.pressPaint.outside) { held.showPress(false) }; held.heldHighlight() } else { held.relook() }
             #if os(iOS)
-            if state == "hover" { held.lookHover(NodeView.look("hover", in: held.pressPaint.lookBase ?? [:]) != nil) } // the hold's recognizer off again
+            if state == "hover" { held.lookHover(!held.dropsNativeSelectLooks() && NodeView.look("hover", in: held.pressPaint.lookBase ?? [:]) != nil) } // the hold's recognizer off again
             #endif
         }
         if let reason { told?(reason) }

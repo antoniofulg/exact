@@ -23,6 +23,7 @@ extension ControlHost {
         if let picker = control as? NSDatePicker { configureDate(picker, owner); return }
         guard let popup = control as? NSPopUpButton else { return }
         (popup as? SelectField)?.owner = owner
+        owner.rejectNativeSelectLooks(on: "NSPopUpButton")
         popup.bezelStyle = owner.inGroupedForm ? .inline : .push
         let menu = selectMenu(owner.id)
         let written = writtenValues.remove(owner.id) != nil
@@ -53,6 +54,8 @@ extension ControlHost {
            let copy = cell.copy() as? NSPopUpButtonCell {
             let probe = NSPopUpButton(frame: .zero, pullsDown: false)
             probe.cell = copy
+            probe.controlSize = popup.controlSize
+            probe.font = popup.font
             probe.menu = NSMenu()
             probe.addItem(withTitle: popup.titleOfSelectedItem ?? "")
             return CGSize(width: ceil(probe.intrinsicContentSize.width), height: natural.height)

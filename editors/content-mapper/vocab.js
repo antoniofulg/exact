@@ -34,6 +34,7 @@ const SCALAR = { str: 'string', string: 'string', bool: 'boolean', int: 'number'
 const NUMERIC = new Set(['f32', 'u8', 'u16', 'u32', 'i32']);
 /** A type the vocabulary names, in TypeScript; a name that is not a scalar is declared as an empty interface. */
 function named(type, names) {
+  if (type.includes(' | ')) return [...new Set(type.split(' | ').flatMap(t => named(t, names).split(' | ')))].join(' | ');
   const option = /^option<(.+)>$/.exec(type);
   if (option) return `${named(option[1], names)} | null`;
   if (SCALAR[type]) return SCALAR[type];

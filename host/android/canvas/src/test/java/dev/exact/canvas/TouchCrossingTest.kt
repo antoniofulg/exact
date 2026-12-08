@@ -112,12 +112,98 @@ class TouchCrossingTest {
         assertEquals(1, partialY.dxSign)
         assertEquals(0, partialY.dySign)
 
-        // Scrolling.decide uses !(max(ax, ay) <= slop), which diverges from Crossing.of when one axis is NaN
-        // and the other is sub-slop; decide therefore remains unwired in change 1a.
+        // One-axis NaN with a sub-slop finite axis does not cross slop in Crossing.of or Scrolling.decide.
         assertNull(Crossing.of(Float.NaN, 400f, 220f, 399f, 16f))
-        assertTrue(!(max(abs(220f - Float.NaN), abs(399f - 400f)) <= 16))
         assertNull(Crossing.of(100f, 100f, Float.NaN, 100f, 16f))
-        assertTrue(!(max(abs(Float.NaN - 100f), abs(100f - 100f)) <= 16))
+    }
+
+    @Test fun crossingDirectionMasksAndTouchPolicyWireLayout() {
+        // Wire bit positions match `host/painted/src/presenter/scrollers.rs`.
+        assertEquals(1, TouchPolicy.LEFT)
+        assertEquals(2, TouchPolicy.RIGHT)
+        assertEquals(4, TouchPolicy.UP)
+        assertEquals(8, TouchPolicy.DOWN)
+        assertEquals(3, TouchPolicy.X)
+        assertEquals(12, TouchPolicy.Y)
+        assertEquals(15, TouchPolicy.ALL)
+        assertEquals(4, TouchPolicy.YIELD_SHIFT)
+        assertEquals(256, TouchPolicy.SHEET)
+        assertEquals(512, TouchPolicy.SHEET_UP)
+        assertEquals(1024, TouchPolicy.SHEET_DOWN)
+        assertEquals(2048, TouchPolicy.NESTED_SHEET)
+        assertEquals(4096, TouchPolicy.ARRANGE)
+        assertEquals(8192, TouchPolicy.PINCHES)
+
+        // Pointer Events physical scroll directions: finger right (+dx) = pan-left, left (-dx) = pan-right,
+        // down (+dy) = pan-up, up (-dy) = pan-down; diagonal ties resolve vertically.
+        assertEquals(TouchPolicy.LEFT, Crossing.of(100f, 100f, 140f, 100f, 16f)!!.directionMask())
+        assertEquals(TouchPolicy.RIGHT, Crossing.of(100f, 100f, 60f, 100f, 16f)!!.directionMask())
+        assertEquals(TouchPolicy.UP, Crossing.of(100f, 100f, 100f, 140f, 16f)!!.directionMask())
+        assertEquals(TouchPolicy.DOWN, Crossing.of(100f, 100f, 100f, 60f, 16f)!!.directionMask())
+        val tie = Crossing.of(100f, 100f, 140f, 60f, 16f)!!
+        assertEquals(TouchPolicy.DOWN, tie.directionMask())
+        assertEquals(TouchPolicy.LEFT, tie.onAxes(TouchPolicy.X, 16f)!!.directionMask())
+        val partialY = Crossing.of(100f, 100f, 140f, Float.NaN, 16f)!!
+        assertEquals(0, partialY.directionMask())
+        assertNull(partialY.onAxes(TouchPolicy.X, 16f))
+
+        val policy = TouchPolicy.decode(
+            TouchPolicy.LEFT or TouchPolicy.yieldsOf(TouchPolicy.LEFT) or TouchPolicy.SHEET_DOWN or
+                TouchPolicy.NESTED_SHEET or TouchPolicy.ARRANGE or TouchPolicy.PINCHES,
+        )
+        assertEquals(TouchPolicy.LEFT, policy.claims)
+        assertEquals(TouchPolicy.LEFT, policy.yields)
+        assertFalse(policy.sheet)
+        assertFalse(policy.sheetUp)
+        assertTrue(policy.sheetDown)
+        assertTrue(policy.hasNestedSheet)
+        assertTrue(policy.arrange)
+        assertTrue(policy.pinches)
+        assertTrue(policy.anyClaim)
+        val cleared = policy.withoutClaims()
+        assertFalse(cleared.anyClaim)
+        assertTrue(cleared.hasNestedSheet)
+        assertTrue(cleared.arrange)
+        assertTrue(cleared.pinches)
+    }
+
+    @Test fun touchPolicyDecidesDirectionalClaimsRulePAndHostedYields() {
+        val right = Crossing.of(100f, 100f, 140f, 100f, 16f)!! // finger right -> pan-left
+        val left = Crossing.of(100f, 100f, 60f, 100f, 16f)!!   // finger left -> pan-right
+        val down = Crossing.of(100f, 100f, 100f, 140f, 16f)!!  // finger down -> pan-up
+        val up = Crossing.of(100f, 100f, 100f, 60f, 16f)!!     // finger up -> pan-down
+
+        // `touch-action: pan-right pan-y` claims LEFT (finger right) and allows RIGHT, UP, DOWN.
+        val panRightPanY = TouchPolicy.decode(TouchPolicy.LEFT or TouchPolicy.yieldsOf(TouchPolicy.LEFT))
+        assertEquals(TouchPolicy.DECIDE_THEIRS, panRightPanY.decideScroll(right, true, true, false))
+        assertEquals(TouchPolicy.DECIDE_HORIZONTAL, panRightPanY.decideScroll(left, true, true, false))
+        assertEquals(TouchPolicy.DECIDE_VERTICAL, panRightPanY.decideScroll(down, true, true, false))
+        assertEquals(TouchPolicy.DECIDE_VERTICAL, panRightPanY.decideScroll(up, true, true, false))
+
+        // Rule P: permitted direction with no scroller on that axis stays WATCHING; perpendicular
+        // past slop begins that axis's scroll when permitted and latches Exact when blocked.
+        assertEquals(TouchPolicy.DECIDE_WATCH, panRightPanY.decideScroll(left, false, true, false))
+        val diagUpLeft = Crossing.of(100f, 100f, 60f, 70f, 16f)!! // ax=40 > ay=30 > 16; primary RIGHT, other DOWN
+        assertEquals(TouchPolicy.DECIDE_VERTICAL, panRightPanY.decideScroll(diagUpLeft.onAxes(TouchPolicy.Y, 16f)!!, false, true, false))
+        val panRightPanUp = TouchPolicy.decode(TouchPolicy.LEFT or TouchPolicy.DOWN)
+        assertEquals(TouchPolicy.DECIDE_THEIRS, panRightPanUp.decideScroll(diagUpLeft.onAxes(TouchPolicy.Y, 16f)!!, false, true, false))
+
+        // Shared nested sheet yields sheet-only vertical claims while Exact directional vertical claims still block.
+        val sheetPlusExactDown = TouchPolicy.decode(TouchPolicy.DOWN or TouchPolicy.SHEET_DOWN or TouchPolicy.NESTED_SHEET)
+        assertEquals(TouchPolicy.DECIDE_THEIRS, sheetPlusExactDown.decideScroll(up, false, true, true))
+        assertEquals(TouchPolicy.DECIDE_VERTICAL, sheetPlusExactDown.decideScroll(down, false, true, true))
+        assertEquals(TouchPolicy.DECIDE_THEIRS, sheetPlusExactDown.decideScroll(down, false, true, false))
+
+        // Mixed hard + yieldable claims on X: hard RIGHT beats DRAG_HORIZONTAL, soft LEFT yields to it.
+        val mixedX = TouchPolicy.decode(TouchPolicy.X or TouchPolicy.yieldsOf(TouchPolicy.LEFT))
+        assertFalse(mixedX.claimsHosted(right, true, NativeModule.DRAG_HORIZONTAL))
+        assertTrue(mixedX.claimsHosted(left, true, NativeModule.DRAG_HORIZONTAL))
+        assertTrue(mixedX.claimsHosted(right, false, 0))
+
+        // Non-finite Y crossing never starts a vertical scroll and preserves vertical claims.
+        val nanY = Crossing.of(100f, 100f, 140f, Float.NaN, 16f)!!
+        assertEquals(TouchPolicy.DECIDE_WATCH, TouchPolicy.NONE.decideScroll(nanY, false, true, false))
+        assertEquals(TouchPolicy.DECIDE_THEIRS, TouchPolicy.decode(TouchPolicy.Y).decideScroll(nanY, true, true, false))
     }
 
     private fun point(field: String): Pair<Float, Float> {

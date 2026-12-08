@@ -117,6 +117,9 @@ pub struct LinkSyntax {
     pub open: Range,
     /// Its `](target)`, a title included.
     pub close: Range,
+    /// Whether its syntax hides outside the reveal: false for a closer that
+    /// spans a line break, which stays shown with its opener.
+    pub hides: bool,
 }
 
 /// A footnote of the document: its label, and where it is written.
@@ -427,6 +430,7 @@ pub fn style_with(source: &str, reveal: Option<Range>, atoms: &Atoms) -> Styled 
         .map(|c| LinkSyntax {
             open: offsets.range16(&(c.outer.start..c.inner.start)),
             close: offsets.range16(&(c.inner.end..c.outer.end)),
+            hides: inline::closer_hides(&source[c.inner.end..c.outer.end]),
         })
         .collect();
     links.sort_by_key(|l| l.open.start);

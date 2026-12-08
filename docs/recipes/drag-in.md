@@ -1,20 +1,17 @@
 # Recipe: things dragged into the app
 
-A `drop` node's `DragEvent` has `files` (`doc:` handles), `text` and
-`url`; check `url` before following it. `dragover` says where a drag is,
-to draw where it lands ([grammar](../contract-grammar.md#pointer)).
+A `drop` node's `DragEvent` has `files` (`Picked[]`: `doc:` `path`, `name`,
+`type`, `size`; folders `""` and 0; media `none`), `text` and `url`; check
+`url` before following it. Read `name` and `size` from the record;
+`storage.fs.stat` stays the answer if a lent file changed since. `dragover`
+tracks position ([grammar](../contract-grammar.md#pointer)).
 
-**A dropped file is lent, not given.** Its handle reads the source's file,
-which may change or go (Mac, Windows, Linux, a browser's file handles),
-or a copy (iOS, Android, a Mac promise, other browsers), and ends with the
-session. Keep it one of two ways:
+**A dropped file is lent, not given.** Its handle reads the source's file (which
+may change or go) or a session copy, and ends with the session. Keep it as:
 
-- **As the app's own**: copy it into `app:/data` in a mutation the drop
-  sends, as below.
-- **As the person's document**, in place: declare its type
-  (`file_handlers`) and grant `doc.keep` and `fs.write doc:/`;
-  [the reference](../reference.md#documents-the-person-chose-doc) says which
-  drops reopen.
+- **The app's own**: copy into `app:/data` in a mutation, below.
+- **The person's document**, in place: declare `file_handlers`, grant `doc.keep`
+  and `fs.write doc:/` ([reference](../reference.md#documents-the-person-chose-doc)).
 
 ```contract
 shape Kept
@@ -29,7 +26,7 @@ component Attachments
   resource kept = loadKept() as shape Kept[] else empty()
   mutation copied as shape Reply queue refreshes kept
   action took(e: DragEvent)
-    send copied = keepDropped(e.files)
+    send copied = keepDropped(e.files.map(f => f.path))
   view
     column testId="zone" drop=took flex=1
       text "Drop files here"

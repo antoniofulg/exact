@@ -212,22 +212,27 @@ fn check_test_source_faults(
     let mut known: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
     for s in &plan.sources {
         let name = plan.str(s.name);
-        if !exact_plan::runner_owned_source(name) {
+        if !exact_plan::runner_owned_source(name) && !exact_plan::is_geometry_source(name) {
             known.insert(name);
         }
     }
     for r in &plan.resources {
         let name = plan.str(r.source);
-        if !exact_plan::runner_owned_source(name) {
+        if !exact_plan::runner_owned_source(name) && !exact_plan::is_geometry_source(name) {
             known.insert(name);
         }
     }
     for &(verb, source, span) in steps {
-        if exact_plan::runner_owned_source(source) {
+        if exact_plan::runner_owned_source(source) || exact_plan::is_geometry_source(source) {
+            let kind = if exact_plan::is_geometry_source(source) {
+                "a geometry fact"
+            } else {
+                "a runner-owned source"
+            };
             errors.push(crate::modules::error(
                 "test-source-fault",
                 format!(
-                    "`{verb} {source}`: `{source}` is a runner-owned source and cannot be failed; use `prefer` to control host facts"
+                    "`{verb} {source}`: `{source}` is {kind} and cannot be failed; use `prefer` to control host facts"
                 ),
                 span,
             ));
@@ -916,13 +921,22 @@ pub fn check_suggestions_path(
     properties: &[PropertyDecl],
 ) -> Result<Vec<contract_analyze::SuggestionCheck>, Vec<CompileError>> {
     let (file, expanded) = property_program(path)?;
+    check_suggestions(&file, &expanded, properties)
+}
+
+/// Check observed suggestions against a loaded program before printing them.
+pub fn check_suggestions(
+    file: &contract_syntax::File,
+    expanded: &contract_syntax::Expanded,
+    properties: &[PropertyDecl],
+) -> Result<Vec<contract_analyze::SuggestionCheck>, Vec<CompileError>> {
     let mut resolved = properties.to_vec();
-    let errors = contract_analyze::resolve_actions(&expanded, &mut resolved);
+    let errors = contract_analyze::resolve_actions(expanded, &mut resolved);
     if !errors.is_empty() {
         return Err(errors.into_iter().map(CompileError::from).collect());
     }
     Ok(contract_analyze::check_suggestions(
-        &expanded, &file, &resolved,
+        expanded, file, &resolved,
     ))
 }
 

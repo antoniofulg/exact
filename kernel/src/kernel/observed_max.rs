@@ -39,8 +39,27 @@ impl Kernel {
             (Some(s), None) => drop(observations.max_bands.remove(&s)),
             (None, n) => observations.session_max = n,
         }
-        observations.invalidate_band(slot);
-        self.band_read(slot)
+        if held.map(|(_, m)| m) == next.map(|(_, m)| m) {
+            return false;
+        }
+        let arena = &self.arena;
+        let in_space = |s: u32| match super::area::holder(arena, s) {
+            super::area::Holder::Owner(o) => slot == Some(o),
+            _ => slot.is_none(),
+        };
+        let tracked: Vec<u32> = arena
+            .readers
+            .observers
+            .iter()
+            .filter(|&s| {
+                in_space(s) && arena.style(s).rare.safe_area_track == SafeAreaTrack::ObservedMax
+            })
+            .collect();
+        if tracked.is_empty() {
+            return false;
+        }
+        self.arena.observations.forget_readouts(&tracked);
+        true
     }
 }
 

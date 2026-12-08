@@ -378,6 +378,7 @@ package struct BinaryBatchReader {
         result.requests = flags & (1 << 18) != 0
         result.unsupported = flags & (1 << 20) != 0
         result.waitContinue = flags & (1 << 21) != 0
+        result.needsApply = flags & (1 << 22) != 0
 
         result.rides = rides
         result.timerWaits = timerWaits

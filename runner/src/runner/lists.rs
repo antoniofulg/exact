@@ -25,6 +25,13 @@ impl<D: DataSource> Lists<D> for LinkedLists {
     fn collection(&self, tree: &Tree, view: ViewId) -> Option<CollectionSnapshot> {
         tree.collection(view)
     }
+    fn collection_spacers(
+        &self,
+        tree: &Tree,
+        limit: usize,
+    ) -> Result<Vec<(ViewId, crate::ListAxis, f64, f64)>, &'static str> {
+        tree.collection_spacers(limit)
+    }
     fn collection_mounted(&self, tree: &Tree, view: ViewId, out: &mut Vec<(ViewId, u64)>) {
         tree.collection_mounted(view, out)
     }
@@ -58,8 +65,13 @@ impl<D: DataSource> Lists<D> for LinkedLists {
     ) -> Result<(bool, Option<CollectionEdges>), InstanceError> {
         tree.update_collection(u, feedback, fill)
     }
-    fn measure_laid_out(&self, tree: &mut Tree, kernel: &Kernel) -> Result<bool, InstanceError> {
-        tree.measure_laid_out(kernel)
+    fn measure_laid_out(
+        &self,
+        tree: &mut Tree,
+        u: &mut Update<'_>,
+        kernel: &Kernel,
+    ) -> Result<bool, InstanceError> {
+        tree.measure_laid_out(u, kernel)
     }
     fn continue_collection_visible(
         &self,

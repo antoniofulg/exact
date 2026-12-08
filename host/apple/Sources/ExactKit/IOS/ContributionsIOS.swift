@@ -279,6 +279,8 @@ package enum SafeAreaSteps {
 
     nonisolated(unsafe) private static var depth = 0
     nonisolated(unsafe) private static var held: [(Reaction, () -> Void)] = []
+    nonisolated(unsafe) private static var post: [(Reaction, () -> Void)] = []
+    nonisolated(unsafe) private static var drainingPost = false
 
     /// Whether a `stepping` block is currently running Exact's own safe-area writes.
     package static var isStepping: Bool { depth > 0 }
@@ -286,25 +288,36 @@ package enum SafeAreaSteps {
     /// Run `reaction` for `owner` now, or once when the stepping under way ends.
     package static func react(_ owner: AnyObject, file: StaticString = #fileID, line: UInt = #line, _ reaction: @escaping () -> Void) {
         guard depth > 0 else { return reaction() }
+        record(owner, file: file, line: line, reaction, into: &held)
+    }
+
+    /// Run `reaction` for `owner` now, or at depth 0 once the stepping under way and held geometry reactions settle.
+    package static func after(_ owner: AnyObject, file: StaticString = #fileID, line: UInt = #line, _ reaction: @escaping () -> Void) {
+        guard depth > 0 else { return reaction() }
+        record(owner, file: file, line: line, reaction, into: &post)
+    }
+
+    private static func record(_ owner: AnyObject, file: StaticString, line: UInt, _ reaction: @escaping () -> Void, into q: inout [(Reaction, () -> Void)]) {
         let id = Reaction(owner: ObjectIdentifier(owner), file: "\(file)", line: line)
-        if let i = held.firstIndex(where: { $0.0 == id }) {
-            held[i].1 = reaction
-        } else {
-            held.append((id, reaction))
-        }
+        if let i = q.firstIndex(where: { $0.0 == id }) { q[i].1 = reaction } else { q.append((id, reaction)) }
     }
 
     /// Run `steps`, holding the reactions they cause until the outermost stepping ends.
-    package static func stepping(_ steps: () -> Void) {
-        depth += 1
-        steps()
-        depth -= 1
-        guard depth == 0 else { return }
-        // The release runs each held reaction once, one at a time, the depth raised, so a reaction
-        // that steps again holds what its steps raise for this same loop
-        depth += 1
-        defer { depth -= 1 }
-        while !held.isEmpty { held.removeFirst().1() }
+    @discardableResult
+    package static func stepping<T>(_ steps: () -> T) -> T {
+        depth += 1; let result = steps(); depth -= 1
+        guard depth == 0 else { return result }
+        func drainHeld() {
+            guard !held.isEmpty else { return }
+            depth += 1; defer { depth -= 1 }
+            while !held.isEmpty { held.removeFirst().1() }
+        }
+        drainHeld()
+        // Re-entry while draining post loses nothing: the outer loop drains newly appended entries once the current callback returns
+        guard !drainingPost else { return result }
+        drainingPost = true; defer { drainingPost = false }
+        while !post.isEmpty { post.removeFirst().1(); drainHeld() }
+        return result
     }
 }
 #endif

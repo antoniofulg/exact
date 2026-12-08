@@ -152,7 +152,9 @@ impl<D: DataSource> Presenter<D> {
         if self.brush.scrollbars.drag.take().is_some() {
             self.dirty = true;
         }
-        self.brush.scrollbars.pressed = false;
+        if let Some(owner) = self.brush.scrollbars.pressed.take() {
+            self.pointers.cancelled |= self.pressed & owner.press_bit();
+        }
         // A wheel takes over a recognized UI gesture, leaving pending presses
         // and game pointer capture intact (LLP 1015.002, 1057.001 §6).
         if self.contact_canvas().is_none() && self.contact_has_gesture() {
@@ -175,7 +177,7 @@ impl<D: DataSource> Presenter<D> {
                     &node,
                     limits.get(&id).copied(),
                     &|id| self.host.presented(id),
-                    self.host.scaled_presented(),
+                    self.host.transformed_presented(),
                 )
             });
             let (ox, oy) = bounds.axes;
@@ -289,6 +291,7 @@ impl<D: DataSource> Presenter<D> {
         self.retire_for_wheel(id);
         let moved = self.anchor_input(id, off, if take_y { dy } else { 0. }, (nx, ny));
         self.scroll.insert(id, (nx, ny));
+        self.publish_scroll_offset(id);
         if (nx, ny) != off || moved.is_some_and(|dy| dy != 0.) {
             let completion = if wheel_pending {
                 Completion::Wheel

@@ -16,6 +16,22 @@
 #if os(iOS) || os(tvOS)
 import UIKit
 
+extension UIView {
+    /// UIKit's documented `hitTest(_:with:)` alpha floor: views hidden or with `alpha < 0.01` ignore touches.
+    package static let hitTestAlphaFloor: CGFloat = 0.01
+
+    /// Whether UIKit's `hitTest(_:with:)` considers this view itself visible (`!isHidden && alpha >= 0.01`).
+    package var isHitTestVisible: Bool { !isHidden && alpha >= Self.hitTestAlphaFloor }
+
+    /// Whether UIKit's `hitTest(_:with:)` considers `self` and every ancestor visible (no view hidden, below
+    /// `0.01` alpha, or stopped by `stops`).
+    package func isHitTestVisibleInAncestry(unless stops: (UIView) -> Bool = { _ in false }) -> Bool {
+        sequence(first: self, next: \.superview).allSatisfy { view in
+            view.isHitTestVisible && !stops(view)
+        }
+    }
+}
+
 #if os(iOS)
 /// A bar's search, as its field's node reaches it (`HeaderSearch`).
 package protocol BarSearch: AnyObject {
@@ -126,14 +142,9 @@ package enum RouteGeometry {
         v.kind != "head" && laidOut(v) && isInFlowPosition(v.layoutPosition)
     }
 
-    /// A bar visible in its window, including every ancestor's visibility.
+    /// A bar visible in its window, including every ancestor's UIKit hit-test visibility.
     package static func shownBar(_ bar: UIView?) -> UIView? {
-        guard let bar, let window = bar.window else { return nil }
-        var at: UIView? = bar
-        while let view = at {
-            if view.isHidden || view.alpha < 0.01 { return nil }
-            at = view.superview
-        }
+        guard let bar, let window = bar.window, bar.isHitTestVisibleInAncestry() else { return nil }
         let frame = bar.convert(bar.bounds, to: window)
         return frame.width > 1 && frame.height > 1 && frame.intersects(window.bounds) ? bar : nil
     }
@@ -263,7 +274,7 @@ extension UITabBarController {
     private func draws(_ cell: UICollectionViewCell, _ item: UITabBarItem) -> Bool {
         var pending: [UIView] = [cell]
         while let view = pending.popLast() {
-            guard !view.isHidden, view.alpha > 0.01, !(view is NodeView) else { continue }
+            guard view.isHitTestVisible, !(view is NodeView) else { continue }
             if let title = item.title, !title.isEmpty {
                 if (view as? UILabel)?.text == title { return true }
             } else if let image = (view as? UIImageView)?.image, image == item.image || image == item.selectedImage { return true }
@@ -309,7 +320,7 @@ extension UITabBarController {
         var found: [UICollectionView] = [], pending = root.subviews
         while let view = pending.popLast() {
             guard view !== selected, !(view is NodeView), !(view.next is UITabBarController),
-                  hidden || (!view.isHidden && view.alpha > 0.01) else { continue }
+                  hidden || view.isHitTestVisible else { continue }
             if let list = view as? UICollectionView { found.append(list) } else { pending += view.subviews }
         }
         return found
@@ -382,7 +393,7 @@ package struct BarLayoutBox {
 /// scroll-to-top; `resolveStatusBar` and the final focus flush close it.
 package protocol NavigationHosting: AnyObject {
     // Lifecycle.
-    func prepare(_ batch: Batch)
+    func prepare(_ batch: Batch, rowsOnly: Bool)
     func installInitialOwner(_ batch: Batch)
     var syncOwed: Bool { get }
     func batchApplied(_ batch: Batch, rowsOnly: Bool)
@@ -633,6 +644,10 @@ package protocol NavigationHosting: AnyObject {
     /// Every bar button item made for an authored node, with the node's id: each route's navigation bar and bottom
     /// toolbar items, and each dialog bar's.
     func madeBarItems() -> [(id: UInt32, item: UIBarButtonItem)]
+    /// The view (or same-frame copies) UIKit draws each shown navigation bar's title with, a route's or a dialog's
+    /// sheet's, with the id of the node whose element `tree --ax` joins it to: the heading it shows, or the group its
+    /// title view presses. A failure where the title lookup reached its limit.
+    func drawnTitles() -> [(id: UInt32, title: Result<UIView, TitleLookupLimit>)]
     #endif
     /// The tabs a route's search scope control shows, by segment; nil when
     /// `segments` is no route's scope control.
@@ -718,6 +733,7 @@ package protocol ModalHosting: AnyObject {
     /// Re-check fitted sheets after a non-`OwnersIOS.tell()` batch lands (LLP 1123 D7).
     func refreshFittedSheets()
     /// Live routes whose fitted modal retired and need a one-shot `fitUnsettled = false` clear.
+    var hasClearedFitUnsettled: Bool { get }
     func takeClearedFitUnsettled() -> [UInt32]
     func rollbackClearedFitUnsettled()
     func commitClearedFitUnsettled()
@@ -770,7 +786,7 @@ package final class NoNavigation: NavigationHosting {
 
     package init(_ presenter: Presenter) { self.presenter = presenter }
 
-    package func prepare(_ batch: Batch) { presenter.elements.checkOwned() }
+    package func prepare(_ batch: Batch, rowsOnly: Bool) { presenter.elements.checkOwned() }
     /// The first frame's projection finds no route and resets, as a sync does.
     package func installInitialOwner(_ batch: Batch) {
         guard !syncing, presenter.session?.view?.window != nil else { return }
@@ -974,6 +990,7 @@ package final class NoNavigation: NavigationHosting {
     #if os(iOS)
     package func bottomItem(_ id: UInt32) -> (UIBarButtonItem, UINavigationController)? { nil }
     package func madeBarItems() -> [(id: UInt32, item: UIBarButtonItem)] { [] }
+    package func drawnTitles() -> [(id: UInt32, title: Result<UIView, TitleLookupLimit>)] { [] }
     #endif
     package func searchScopeTabs(of segments: UISegmentedControl) -> [UInt32]? { nil }
     #endif
@@ -998,6 +1015,7 @@ package final class NoModals: ModalHosting {
     package func rollbackFittedPublications() {}
     package func commitFittedPublications() {}
     package func refreshFittedSheets() {}
+    package var hasClearedFitUnsettled: Bool { false }
     package func takeClearedFitUnsettled() -> [UInt32] { [] }
     package func rollbackClearedFitUnsettled() {}
     package func commitClearedFitUnsettled() {}

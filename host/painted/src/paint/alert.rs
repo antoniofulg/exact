@@ -4,17 +4,39 @@ use exact_kernel::NodeKey;
 #[derive(Clone)]
 pub(crate) struct Picture {
     pub key: NodeKey,
+    pub serial: u32,
+    pub above_surface: bool,
     pub scrim: Option<[u8; 4]>,
     pub offset: (f32, f32),
     pub title: Option<(Rc<Paragraph>, Rect4, crate::text::RunPaint)>,
 }
 impl Painter {
+    pub(super) fn top_layer_split(&self, menu: Option<&control::MenuPaint>) -> Option<(u32, bool)> {
+        self.top_surface
+            .as_ref()
+            .map(|s| (s.order, s.manual))
+            .or_else(|| menu.map(|m| (m.serial, false)))
+    }
     pub(super) fn paint_alert(&mut self, walk: &mut Walk<'_, '_>) {
-        if self.alerts.is_empty() {
+        self.paint_alerts(walk, None, false);
+    }
+    pub(super) fn paint_alerts(
+        &mut self,
+        walk: &mut Walk<'_, '_>,
+        split: Option<(u32, bool)>,
+        above: bool,
+    ) {
+        if self.alerts.is_empty() || (above && split.is_none()) {
             return;
         }
         self.damage.unsupported = true;
         for alert in self.alerts.clone() {
+            let is_above = split.is_some_and(|(top, manual_surface)| {
+                alert.serial > top && (alert.above_surface || manual_surface)
+            });
+            if is_above != above {
+                continue;
+            }
             let Some(node) = walk.scene.kernel.node_by_key(alert.key) else {
                 continue;
             };

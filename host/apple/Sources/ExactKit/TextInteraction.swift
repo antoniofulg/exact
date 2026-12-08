@@ -21,7 +21,7 @@ extension Presenter {
         guard inlineHoverTransition == generation else { return }
         if let next, inlineEnabled(next) {
             #if !os(macOS)
-            if let old = hovered { hover(old, false) }
+            guard leaveHoverForInline(for: next) else { return }
             #endif
             guard inlineHoverTransition == generation else { return }
             hoveredInline = next

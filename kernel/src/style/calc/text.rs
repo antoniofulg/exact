@@ -177,6 +177,10 @@ pub(super) fn env(term: EnvTerm, out: &mut String) {
             out.push_str(super::super::env::TitleBarVar::PREFIX);
             out.push_str(var.name());
         }
+        EnvTerm::KeyboardInset(var) => {
+            out.push_str(super::super::env::KeyboardInsetVar::PREFIX);
+            out.push_str(var.name());
+        }
     }
     out.push(')');
 }

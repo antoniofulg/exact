@@ -38,6 +38,15 @@ package final class KeyboardSampleIOS {
     /// Whether `view` is one of the two probes this sampler put in its window.
     package func isProbe(_ view: UIView) -> Bool { view === following || view === docked }
 
+    #if DEBUG
+    package static func resetForTesting(in window: UIWindow) {
+        guard let sampler = associated(in: window) else { return }
+        sampler.following.removeFromSuperview()
+        sampler.docked.removeFromSuperview()
+        objc_setAssociatedObject(window, &key, nil, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+    #endif
+
     /// `window`'s sampler, made and put behind its other views on first use.
     @discardableResult
     package static func install(in window: UIWindow) -> KeyboardSampleIOS {
@@ -200,16 +209,54 @@ package final class KeyboardSampleIOS {
         return Sample(frame: following.convert(frame, to: window), docked: docked.keyboardLayoutGuide.layoutFrame.height > 0)
     }
 
+    /// The keyboard's `UITrackingLayoutGuide` near/away edge state in physical order (top, right,
+    /// bottom, left), or `nil` while the sampler is not attached to its window (LLP 1123 D6, D7).
+    package var tracking: OwnerUpdateWire.KeyboardTracking? {
+        guard let window = following.window, isAttached(to: window) else { return nil }
+        let rtl = following.effectiveUserInterfaceLayoutDirection == .rightToLeft
+        let near = [
+            following.nearTop.isActive,
+            rtl ? following.nearLeading.isActive : following.nearTrailing.isActive,
+            following.nearBottom.isActive,
+            rtl ? following.nearTrailing.isActive : following.nearLeading.isActive,
+        ]
+        let away = [
+            following.awayTop.isActive,
+            rtl ? following.awayLeading.isActive : following.awayTrailing.isActive,
+            following.awayBottom.isActive,
+            rtl ? following.awayTrailing.isActive : following.awayLeading.isActive,
+        ]
+        return OwnerUpdateWire.KeyboardTracking(near: near, away: away)
+    }
+
     /// A clear child the size of its window that takes no touches and no accessibility, whose zero-size dependent
     /// keeps its guide in the window's layout, so the guide's frame is UIKit's as it moves.
     private final class Probe: UIView {
+        let nearTop: NSLayoutConstraint
+        let nearBottom: NSLayoutConstraint
+        let nearLeading: NSLayoutConstraint
+        let nearTrailing: NSLayoutConstraint
+        let awayTop: NSLayoutConstraint
+        let awayBottom: NSLayoutConstraint
+        let awayLeading: NSLayoutConstraint
+        let awayTrailing: NSLayoutConstraint
+
         init(followsUndocked: Bool) {
+            let dependent = UIView()
+            let probe = { dependent.widthAnchor.constraint(equalToConstant: 0) }
+            nearTop = probe()
+            nearBottom = probe()
+            nearLeading = probe()
+            nearTrailing = probe()
+            awayTop = probe()
+            awayBottom = probe()
+            awayLeading = probe()
+            awayTrailing = probe()
             super.init(frame: .zero)
             isUserInteractionEnabled = false
             accessibilityElementsHidden = true
             keyboardLayoutGuide.usesBottomSafeArea = false
             keyboardLayoutGuide.followsUndockedKeyboard = followsUndocked
-            let dependent = UIView()
             dependent.isHidden = true
             dependent.translatesAutoresizingMaskIntoConstraints = false
             addSubview(dependent)
@@ -219,6 +266,16 @@ package final class KeyboardSampleIOS {
                 dependent.widthAnchor.constraint(equalToConstant: 0),
                 dependent.heightAnchor.constraint(equalToConstant: 0),
             ])
+            if followsUndocked {
+                keyboardLayoutGuide.setConstraints([nearTop], activeWhenNearEdge: .top)
+                keyboardLayoutGuide.setConstraints([nearBottom], activeWhenNearEdge: .bottom)
+                keyboardLayoutGuide.setConstraints([nearLeading], activeWhenNearEdge: .leading)
+                keyboardLayoutGuide.setConstraints([nearTrailing], activeWhenNearEdge: .trailing)
+                keyboardLayoutGuide.setConstraints([awayTop], activeWhenAwayFrom: .top)
+                keyboardLayoutGuide.setConstraints([awayBottom], activeWhenAwayFrom: .bottom)
+                keyboardLayoutGuide.setConstraints([awayLeading], activeWhenAwayFrom: .leading)
+                keyboardLayoutGuide.setConstraints([awayTrailing], activeWhenAwayFrom: .trailing)
+            }
         }
 
         required init?(coder: NSCoder) { nil }

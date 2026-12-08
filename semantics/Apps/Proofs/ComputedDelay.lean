@@ -117,7 +117,19 @@ private def afterTask (ms : Expr) (gate key : Option Expr := .none)
   check (delayProg (afterTask (.var "ms") (gate := g) (owner := .some (1, 0)))
     [.matchN 0 (.some nowPlus) "ms" [.matchN 1 (.some (Expr.n 100)) "ms" [] []] []]) &&
   check (delayProg (afterTask (Expr.n 100) (gate := g) (owner := .some (0, 1)))
-    [.matchN 0 (.some nowPlus) "ms" [] []])
+    [.matchN 0 (.some nowPlus) "ms" [] []]) &&
+  -- Selecting an independent field of a matched record is allowed; selecting its clock field is not.
+  let rowShape : Shape := { name := "Row", fields := [{ name := "ms", ty := .number }, { name := "stamp", ty := .number }] }
+  let rowSubj : Expr := .some (.record "Row" .none [("ms", Expr.n 250), ("stamp", .call "performanceNow" [])])
+  let rowMatch : List Node := [.matchN 0 rowSubj "r" [] []]
+  let mkRowProg (delay : Expr) : Program :=
+    { delayProg (afterTask delay (gate := g) (owner := .some (0, 0))) rowMatch with shapes := [rowShape] }
+  check (mkRowProg (.member (.var "r") "ms")) &&
+  !check (mkRowProg (.member (.var "r") "stamp")) &&
+  !check { delayProg (afterTask (.member (.var "r") "ms") (gate := g) (owner := .some (0, 0)))
+    [.matchN 0 (.ternary (.binary .gt (.call "performanceNow" []) (Expr.n 0))
+      (.some (.record "Row" .none [("ms", Expr.n 250), ("stamp", Expr.n 0)])) .none) "r" [] []]
+    with shapes := [rowShape] }
 
 #guard
   let p := delayProg (afterTask delayExpr (gate := .some (.var "armed")) (key := .some (.var "key")))
@@ -544,22 +556,22 @@ private def afterTask (ms : Expr) (gate key : Option Expr := .none)
     | .error _ => false
   directAndCalleeOk && forwardedOk && rootCallOk
 
--- Capture pruning reaches the components the compiler selects
--- (`computed_delay_components`): one declaring a computed delay, every `slot` one, and
--- every one whose view uses a selected one. Any other component's action takes every
--- prop, so a trapping prop refuses its press, as the compiler's flat program does. A
--- program without a computed delay selects none.
+-- Capture pruning runs only on component instances whose own view or rendered
+-- slot fill encloses a non-root computed-delay `after` task
+-- (`self_computed_delay_components` + per-instance fill tracking). An unrelated
+-- `slot` instance keeps every prop, so a trapping prop refuses its press, while
+-- a `slot` instance whose fill encloses `Child` prunes unread props.
 #guard
   let trappingMs : Expr :=
     .call "length" [.call "range" [.ternary (.var "trap") (Expr.n (-1)) (Expr.n 25)]]
   let ok (o : Outcome) := match o with | .ok => true | _ => false
   let numAt (c : Config) (x : String) : F64 := match lookup x c.slots with | .some (.num f) => f | _ => F64.nan
-  let pressing (name id : String) (slot : Bool) (more : List CNode) : CComponent := {
+  let pressing (name : String) (slot : Bool) (more : List CNode) : CComponent := {
     name, slot,
-    props := [{ name := "ms", ty := .number }, { name := "go", ty := .unknown, action := true }],
+    props := [{ name := "id", ty := .string }, { name := "ms", ty := .number }, { name := "go", ty := .unknown, action := true }],
     actions := [{ name := "press", params := [], body := [.command "go" []] }],
-    view := .element "button" [] [("testId", .str id)] [("press", "press", [])] [] :: more }
-  let args : List (String × Expr) := [("ms", trappingMs), ("go", .var "bump")]
+    view := .element "button" [] [("testId", .var "id")] [("press", "press", [])] [] :: more }
+  let args (id : String) : List (String × Expr) := [("id", .str id), ("ms", trappingMs), ("go", .var "bump")]
   let cp : CProgram := {
     root := {
       name := "App",
@@ -569,31 +581,44 @@ private def afterTask (ms : Expr) (gate key : Option Expr := .none)
       actions := [
         { name := "setTrap", params := [], body := [.assign "trap" (.bool true)] },
         { name := "bump", params := [], body := [.assign "count" (.binary .add (.var "count") (Expr.n 1))] }],
-      view := [.use 0 "Frame" args [.element "text" [.str "fill"] [] [] []], .use 1 "Wrap" args [],
-        .use 2 "Btn" args []] },
+      view := [
+        .use 0 "Frame" (args "frame-plain") [.element "text" [.str "fill"] [] [] []],
+        .use 1 "Frame" (args "frame-delay") [.use 4 "Child" [("ms", Expr.n 25)] []],
+        .use 2 "Wrap" (args "wrap") [],
+        .use 3 "Btn" (args "btn") []] },
     components := [
-      pressing "Frame" "frame" true [.children 0],
-      pressing "Wrap" "wrap" false [.use 0 "Child" [("ms", Expr.n 25)] []],
-      pressing "Btn" "btn" false [],
+      pressing "Frame" true [.children 0],
+      pressing "Wrap" false [.use 0 "Child" [("ms", Expr.n 25)] []],
+      pressing "Btn" false [],
       { name := "Child",
         props := [{ name := "ms", ty := .number }],
         states := [{ name := "n", ty := .number, init := Expr.n 0 }],
         actions := [{ name := "hit", params := [], body := [.assign "n" (.binary .add (.var "n") (Expr.n 1))] }],
         tasks := [{ name := "t", kind := .after, ms := .var "ms", action := "hit", gate := .some (.bool true) }] }] }
-  let pruned := Expand.pruningComponents cp
-  let selected := ["Child", "Frame", "Wrap", "App"].all pruned.contains && !pruned.contains "Btn"
+  let rendered := Expand.renderedSlots cp
+  let selfHas := Expand.selfComputedDelayComponents cp rendered
+  let selected := ["Child", "Wrap"].all selfHas.contains &&
+    !selfHas.contains "Frame" && !selfHas.contains "Btn" && !selfHas.contains "App"
   let presses := match Expand.expand cp with
     | .ok p =>
       let (c0, o0) := boot p {}
       let (c1, o1) := runAction p {} c0 "setTrap" [] []
       let press (id : String) := dispatch p {} c1 id "press" .none
-      let (cf, of) := press "frame"
+      let (cfPlain, ofPlain) := press "frame-plain"
+      let (cfDelay, ofDelay) := press "frame-delay"
       let (cw, ow) := press "wrap"
       let (cb, ob) := press "btn"
-      check p && ok o0 && ok o1 && ok of && ok ow && !ok ob &&
-        numAt cf "count" == 1 && numAt cw "count" == 1 && numAt cb "count" == 0
+      check p && ok o0 && ok o1 && !ok ofPlain && ok ofDelay && ok ow && !ok ob &&
+        numAt cfPlain "count" == 0 && numAt cfDelay "count" == 1 &&
+        numAt cw "count" == 1 && numAt cb "count" == 0
     | .error _ => false
-  selected && presses && Expand.pruningComponents { cp with components := cp.components.take 3 } == []
+  let rootOnly : CProgram := {
+    cp with
+    root := { cp.root with tasks := [{ name := "rt", kind := .after, ms := .var "count", action := "bump", gate := .some (.bool true) }] },
+    components := cp.components.take 3 }
+  selected && presses &&
+    Expand.selfComputedDelayComponents { cp with components := cp.components.take 3 } rendered == [] &&
+    Expand.selfComputedDelayComponents rootOnly rendered == []
 
 -- A child's delay reads only names the child declares (the compiler's `type-unknown-name`
 -- in the child's scope): a parent's `ms` is not the child's. The app's locale and format
@@ -1007,5 +1032,31 @@ theorem negative_literal_not_wellTyped :
       check p && hOk && ok o0 && ok o1 && numAt c1 "total#1" == 1
     | .error _ => false
   activateOk && propOk && ownOk
+
+-- Owned task gates and keys are checked for clock reads in their arm's clock
+-- environment, and per-field record clock dependencies flow through `fn` returns.
+#guard
+  let rowShape : Shape := { name := "Row", fields := [{ name := "ms", ty := .number }, { name := "stamp", ty := .number }] }
+  let makeFn : FnDecl := {
+    name := "make", params := [], ret := .record "Row",
+    body := .record "Row" .none [("ms", Expr.n 250), ("stamp", .call "performanceNow" [])] }
+  let ownedProgram (subject : Expr) (gate : Option Expr) (key : Option Expr) : Program := {
+    shapes := [rowShape],
+    fns := [makeFn],
+    states := [{ name := "c#1", ty := .number, init := Expr.n 0, owner := .some (1, 0) }],
+    actions := [{ name := "hit#1", params := [], body := [.assign "c#1" (.binary .add (.var "c#1") (Expr.n 1))] }],
+    tasks := [{ name := "t#1", kind := .after, ms := Expr.n 100, action := "hit#1",
+                gate, key, owner := .some (1, 0) }],
+    view := [.element "column" [] [] [] [
+      .matchN 1 subject "r"
+        [.element "text" [.var "c#1"] [] [] []]
+        [.element "text" [.str "no"] [] [] []] ]] }
+  -- Direct clock binding in owned task key or gate is refused even with a literal delay.
+  let directKeyRefused := !check (ownedProgram (.some (.call "performanceNow" [])) (.some (.bool true)) (.some (.var "r")))
+  let directGateRefused := !check (ownedProgram (.some (.call "performanceNow" [])) (.some (.binary .gt (.var "r") (Expr.n 0))) .none)
+  -- Through `fn make()`, `r.ms` is clean while `r.stamp` is clock-dependent.
+  let fnCleanFieldOk := check (ownedProgram (.some (.call "make" [])) (.some (.bool true)) (.some (.member (.var "r") "ms")))
+  let fnClockFieldRefused := !check (ownedProgram (.some (.call "make" [])) (.some (.bool true)) (.some (.member (.var "r") "stamp")))
+  directKeyRefused && directGateRefused && fnCleanFieldOk && fnClockFieldRefused
 
 end ComputedDelay

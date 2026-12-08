@@ -108,7 +108,8 @@ extension NodeView {
     /// content).
     fileprivate var firstText: NodeView? {
         if kind == "text" { return self }
-        for case let child as NodeView in container.subviews where !child.isHidden && child.frame.maxX > 0 && child.frame.minX < bounds.width {
+        let box = laidOutBox
+        for case let child as NodeView in container.subviews where !child.isHidden && child.placedFrame.maxX > box.minX && child.placedFrame.minX < box.maxX {
             if let found = child.firstText { return found }
         }
         return nil
@@ -259,6 +260,7 @@ final class RowCells: RowCellsHosting {
         guard let controller = sequence(first: list as UIResponder, next: \.next).first(where: { $0 is UIViewController }) as? UIViewController else {
             return [Self.margin, Self.margin]
         }
+        guard controller.viewRespectsSystemMinimumLayoutMargins else { return [0, 0] }
         let m = controller.systemMinimumLayoutMargins
         return list.effectiveUserInterfaceLayoutDirection == .rightToLeft ? [m.trailing, m.leading] : [m.leading, m.trailing]
     }
@@ -328,12 +330,12 @@ final class RowCells: RowCellsHosting {
         CATransaction.setDisableActions(true)
         for (index, row) in rows.enumerated() {
             let next = index + 1 < rows.count ? rows[index + 1] : nil
-            let bounds = row.bounds, path = CGMutablePath()
+            let bounds = row.laidOutBox, path = CGMutablePath()
             // From the row's text, as a cell's separator is from its label's
             // leading edge and not under a leading image: where the text's
             // glyphs start, inside any padding of its own (a row that is
             // itself a padded text). A row with no text, from the cell's margin.
-            let lead = row.firstText.map { row.convert(CGPoint(x: $0.contentBox().minX, y: 0), from: $0).x } ?? inset[0]
+            let lead = row.firstText.map { row.convert(CGPoint(x: $0.contentBox().minX, y: 0), from: $0).x - bounds.minX } ?? inset[0]
             let from = max(0, min(lead, bounds.width)), to = bounds.width - inset[1]
             func line(at y: CGFloat) { if to > from { path.addRect(CGRect(x: from, y: y, width: to - from, height: Self.thickness)) } }
             // The first row has one above it too, in its own top point: the
@@ -352,9 +354,9 @@ final class RowCells: RowCellsHosting {
             let layer = rowLines[key]?.layer ?? RowLineLayer()
             if layer.superlayer !== row.layer { row.layer.addSublayer(layer) }
             rowLines[key] = (Weak(row), layer)
-            layer.frame = bounds
-            layer.path = path
-            layer.fillColor = color
+            if layer.frame != bounds { layer.frame = bounds }
+            if layer.path != path { layer.path = path }
+            if layer.fillColor != color { layer.fillColor = color }
         }
         CATransaction.commit()
     }

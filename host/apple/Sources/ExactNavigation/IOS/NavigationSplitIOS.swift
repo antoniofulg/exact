@@ -152,6 +152,7 @@ extension NavigationHost {
         let hidden = !barShows(detail)
         detail.setNavigationBarHidden(hidden, animated: false)
         stacks[ObjectIdentifier(detail)]?.hidBar = hidden
+        split.applyControls(from: first.first?.node)
         split.show(first, animated: false)
         syncSplitPlaceholder(split)
         syncSplitBack(split)
@@ -214,6 +215,7 @@ extension NavigationHost {
             // A move that still holds the columns shows the router's stack in the pass after it (`reconcileSplits`)
             return split.adapting
         }
+        let controlsChanged = split.applyControls(from: stack.first?.node)
         split.paintSidebar()
         syncSplitPlaceholder(split)
         syncSplitBack(split)
@@ -233,11 +235,13 @@ extension NavigationHost {
         // Slices published before a press's batch land ahead of it: only the presses' own batches end them
         if !split.presses.isEmpty, split.presses.allSatisfy(\.landed) { endPress(split, poll: false) }
         if !split.laysOutItself { ApplyProfile.time("nav.layout") { split.controller.view.layoutIfNeeded() } }
+        if controlsChanged { presenter.owners.publish() }
         return false
     }
 
     /// An inactive tab keeps its columns and its row. Read its rule without replacing the active tab's subscription.
     func syncInactiveSplit(_ columns: SplitIOS, _ routes: [RouteController], sequence: UInt64) {
+        columns.applyControls(from: routes.first?.node)
         let changed = !columns.held.elementsEqual(routes, by: ===)
         guard changed || !columns.presses.isEmpty else {
             #if os(iOS)

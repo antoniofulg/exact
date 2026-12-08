@@ -231,9 +231,14 @@ impl<D: DataSource + Default> CanvasHost<D> {
             // Launch modules' services send what they hold (`modules/observe`), as on Apple.
             crate::journal::record("background", Default::default());
         }
-        self.force |= self
-            .p
-            .page_execution(hidden, eligible, super::agent::seekable());
+        let seekable = super::agent::seekable();
+        self.force |= if !hidden && was {
+            let now = self.now();
+            self.p
+                .person_changed(now, |p| p.page_execution(hidden, eligible, seekable))
+        } else {
+            self.p.page_execution(hidden, eligible, seekable)
+        };
     }
 
     /// Whether the data module is active (`Native.dataActive`): 1, 0 while

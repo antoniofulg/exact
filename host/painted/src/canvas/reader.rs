@@ -47,6 +47,7 @@ impl<D: DataSource + Default> CanvasHost<D> {
         layer::ALIVE.with(|a| a.borrow_mut().clear());
         self.tracks = Default::default();
         self.told = None;
+        self.told_visit = None;
         // The last paint is the last reader's: nothing moves it, and the
         // next frame is a paint.
         self.painted = None;
@@ -57,6 +58,7 @@ impl<D: DataSource + Default> CanvasHost<D> {
         self.paint_by = None;
         self.travel = crate::travel::Travel::default();
         self.forget_chrome();
+        self.hovering = Default::default();
         // A keyboard animation the last reader told of is not this one's
         self.p.set_keyboard_progress(None);
         // The pointer, device settings and colours as the new reader read them:

@@ -42,8 +42,7 @@ impl Schedule {
     /// Common item dialogs do not emit WM_ENTERMENULOOP or WM_ENTERSIZEMOVE.
     pub fn enter(&self) -> Entered {
         if let Some(state) = &self.0 {
-            state.depth.set(state.depth.get().saturating_add(1));
-            state.arm();
+            state.enter();
         }
         Entered(self.0.clone())
     }
@@ -76,6 +75,11 @@ impl Schedule {
             state.arm();
         }
     }
+
+    /// Whether a native modal loop runs and its timer's deadline has passed.
+    pub fn due(&self, now: Instant) -> bool {
+        self.0.as_ref().is_some_and(|state| state.due(now))
+    }
 }
 
 fn delay_ms(deadline: Instant, now: Instant) -> u32 {
@@ -89,6 +93,15 @@ fn delay_ms(deadline: Instant, now: Instant) -> u32 {
 }
 
 impl State {
+    /// A turn the outer loop owed when this loop began (worker results whose
+    /// wake its message hook took) runs in this loop, which sends no
+    /// `AboutToWait` (`window/wake.rs`).
+    fn enter(&self) {
+        self.depth.set(self.depth.get().saturating_add(1));
+        self.arm();
+        let _ = self.proxy.send_event(Event::Wake);
+    }
+
     fn cancel(&self) {
         if self.armed.take().is_some() && !self.window.get().is_null() {
             unsafe { KillTimer(self.window.get(), self as *const Self as usize) };
@@ -122,16 +135,18 @@ impl State {
         let _ = self.proxy.send_event(Event::ModalWake);
     }
 
+    fn due(&self, now: Instant) -> bool {
+        self.depth.get() > 0 && self.deadline.get().is_some_and(|due| due <= now)
+    }
+
     fn fire(&self) {
         self.cancel();
         // KillTimer does not remove queued WM_TIMER messages. A message from
         // an earlier deadline must not consume the replacement deadline.
-        if self.depth.get() > 0 {
-            if self.deadline.get().is_some_and(|due| due <= Instant::now()) {
-                self.wake();
-            } else {
-                self.arm();
-            }
+        if self.due(Instant::now()) {
+            self.wake();
+        } else {
+            self.arm();
         }
     }
 }
@@ -147,10 +162,7 @@ unsafe extern "system" fn observe(
     unsafe {
         let state = &*(data as *const State);
         match message {
-            WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => {
-                state.depth.set(state.depth.get().saturating_add(1));
-                state.arm();
-            }
+            WM_ENTERMENULOOP | WM_ENTERSIZEMOVE => state.enter(),
             WM_EXITMENULOOP | WM_EXITSIZEMOVE => {
                 state.depth.set(state.depth.get().saturating_sub(1));
                 state.arm();
@@ -198,12 +210,8 @@ mod tests {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, SendMessageW, HWND_MESSAGE,
         };
-        use winit::{event_loop::EventLoop, platform::windows::EventLoopBuilderExtWindows};
-
-        let event_loop = EventLoop::<Event>::with_user_event()
-            .with_any_thread(true)
-            .build()
-            .unwrap();
+        // The production loop, whose message hook takes the wakes.
+        let event_loop = crate::window::wake::event_loop(|_| false).unwrap();
         let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
         unsafe {
             let window = CreateWindowExW(

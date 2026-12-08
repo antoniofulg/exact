@@ -42,6 +42,7 @@ extension Presenter {
         #if os(iOS)
         if let sampler = KeyboardSampleIOS.existing(in: window) {
             update.keyboard = sampler.sample.map { .shown(frame: documentRect($0.frame, from: window), docked: $0.docked) } ?? .dismissed
+            update.keyboardTracking = sampler.tracking
         }
         #endif
         if let controller {
@@ -49,7 +50,20 @@ extension Presenter {
             update.configuration = OwnerUpdateIOS.configuration(of: controller, view: view, tabs: tabs)
         }
         update.regions = ReservedRegions.all(of: view)?.map { documentRegion($0, of: view) }
+        update.scrollFacts = sessionScrollFacts(in: view, controller: controller)
         return update
+    }
+
+    /// Native insets and guides of mounted box scrollers belonging to `view`'s session space (outside hosted owner blocks).
+    private func sessionScrollFacts(in view: UIView, controller: UIViewController?) -> [OwnerUpdateWire.ScrollFact] {
+        var facts: [OwnerUpdateWire.ScrollFact] = []
+        for (id, node) in views {
+            guard let sv = node.scrollView, sv.window === view.window, sv.isDescendant(of: view) else { continue }
+            if let owner = ViewPresentation.controller(for: node, layout: true), owner !== controller { continue }
+            facts.append(.init(view: id, geometry: OwnerUpdateIOS.scrollGeometry(of: sv)))
+        }
+        facts.sort { $0.view < $1.view }
+        return facts
     }
 
     /// `region`, as `ReservedRegions.all(of: view)` gives it, where a person sees it in the document: its margins

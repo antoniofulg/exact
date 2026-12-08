@@ -87,10 +87,13 @@ fn holds(group: &str, id: StyleId) -> bool {
 }
 
 /// The rows a native control's part takes (the `control` group, LLP 1139
-/// D2, D6): its accent, and on a native `button` the rows a native button's
-/// box carries (`controls::NATIVE_ROWS`).
-fn control_rows(button: bool, id: StyleId) -> bool {
-    id == StyleId::AccentColor || button && crate::controls::native_row(id)
+/// D2, D6): its accent, `-exact-control-size` on controls that admit it
+/// (`select` and single-line `input`), and on a native `button` the rows a
+/// native button's box carries (`controls::NATIVE_ROWS`).
+fn control_rows(button: bool, admits_size: bool, id: StyleId) -> bool {
+    id == StyleId::AccentColor
+        || (id == StyleId::ControlSize && admits_size)
+        || (button && crate::controls::native_row(id))
 }
 
 /// Whether a part's element is a native control (LLP 1139 D6): an `input`
@@ -368,6 +371,11 @@ fn rows(c: &Component, file: &File, decl: &PartDecl, m: &Mark) -> Vec<LowerError
             return out;
         }
         let button = tag == "button";
+        // Ask the shared eligibility predicate with the part's own attributes
+        // (including `type` on `input` so unsupported types like `week` stay refused;
+        // `Deferred` prop-driven `input type=kind` is checked at instance lowering).
+        let admits_size = crate::controls::tag_control_size_support(tag, attrs, button)
+            != crate::controls::ControlSizeSupport::Refused;
         let from = |a: &Attr| {
             styles
                 .iter()
@@ -378,10 +386,20 @@ fn rows(c: &Component, file: &File, decl: &PartDecl, m: &Mark) -> Vec<LowerError
                 )
         };
         for a in &all {
-            if rows_of(a).iter().any(|id| !control_rows(button, *id)) {
+            if rows_of(a)
+                .iter()
+                .any(|id| !control_rows(button, admits_size, *id))
+            {
+                let takes = if button {
+                    "`accent-color` and the rows a native button carries"
+                } else if admits_size {
+                    "`accent-color` and `-exact-control-size`"
+                } else {
+                    "`accent-color` alone"
+                };
                 out.push(LowerError {
                     id: "lower-anatomy-control",
-                    message: format!("`{}` ({}) on part `{part}` of `{comp}`, a native `{tag}`: the `control` group takes {} (LLP 1139 D2, D6)", a.name, from(a), if button { "`accent-color` and the rows a native button carries" } else { "`accent-color` alone" }),
+                    message: format!("`{}` ({}) on part `{part}` of `{comp}`, a native `{tag}`: the `control` group takes {takes} (LLP 1139 D2, D6)", a.name, from(a)),
                     span: a.span,
                 });
             }
@@ -507,11 +525,9 @@ pub(crate) fn unknown_params(
         .collect()
 }
 
-/// Each host read in a component of a library package, and each name one
-/// lists under `slot` (LLP 1139 D6).
-pub(crate) fn platform(file: &File) -> Vec<LowerError> {
-    let components: Vec<(&Component, &str)> = file
-        .components
+/// Each component of a library package, with its package.
+fn members(file: &File) -> Vec<(&Component, &str)> {
+    file.components
         .iter()
         .filter_map(|c| {
             let i = c.params.identity.as_ref()?;
@@ -521,30 +537,20 @@ pub(crate) fn platform(file: &File) -> Vec<LowerError> {
                 .find(|p| i.starts_with(&format!("{p}/")))?;
             Some((c, p.as_str()))
         })
-        .collect();
-    let mut out = platform::check(file, &components);
-    // `platform::check` follows a `provide` line to the injects it reaches,
-    // not yet a `slot` line, so a package lists none.
-    for (c, _) in components {
-        if let Some(first) = c.exposes.first() {
-            out.push(LowerError {
-                id: "lower-library-slot-expose",
-                message: format!(
-                    "`{}` lists `{}` under `slot`, which a library package's component cannot do yet: pass the value to each part as a prop (LLP 1139 D6)",
-                    c.name, first.name
-                ),
-                span: first.span,
-            });
-        }
-    }
-    out
+        .collect()
 }
 
-/// A `button` named as a part (LLP 1139 D6), which lowering judges where it
-/// decides whether the platform draws it.
+/// Each host read in a component of a library package (LLP 1139 D6),
+/// beside an earlier refusal, where the checker's types are not to hand.
+pub(crate) fn platform(file: &File) -> Vec<LowerError> {
+    platform::check(file, None)
+}
+
+/// A `button` or deferred `input` named as a part (LLP 1139 D6), which lowering
+/// judges once instance substitution and native-chrome rules settle.
 #[derive(Debug, Clone)]
 pub(crate) struct ControlPart {
-    /// The button's node, as written (an instance's keeps it).
+    /// The control's node, as written (an instance's keeps it).
     pub node: Span,
     /// Where it is named as the part.
     pub mark: Span,
@@ -553,6 +559,8 @@ pub(crate) struct ControlPart {
     pub component: String,
     /// Whether the part is named for the `control` group (alone).
     pub control: bool,
+    /// `true` for an `input` whose `type` could not be resolved in its declaration.
+    pub input: bool,
 }
 
 impl Lowerer<'_> {
@@ -565,7 +573,7 @@ impl Lowerer<'_> {
         // The written views' swipe rules, judged in every declaration as a part is (LLP 1057.001 §8)
         self.errors
             .extend(crate::handlers::swipe::judge_written(file));
-        for e in platform(file) {
+        for e in platform::check(file, Some(self.types)) {
             self.push(e);
         }
         let design_names = std::cell::LazyCell::new(|| library::design_names(file));
@@ -645,14 +653,30 @@ impl Lowerer<'_> {
                     continue;
                 };
                 let control = decl.groups.iter().all(|(g, _)| g == "control");
-                if let Some(("button", ..)) = element(&c.view, m.node) {
-                    self.control_parts.push(ControlPart {
+                match element(&c.view, m.node) {
+                    Some(("button", ..)) => self.control_parts.push(ControlPart {
                         node: m.node,
                         mark: m.span,
                         part: m.part.clone(),
                         component: c.name.clone(),
                         control,
-                    });
+                        input: false,
+                    }),
+                    Some(("input", attrs, _))
+                        if control
+                            && crate::controls::tag_control_size_support("input", attrs, false)
+                                == crate::controls::ControlSizeSupport::Deferred =>
+                    {
+                        self.control_parts.push(ControlPart {
+                            node: m.node,
+                            mark: m.span,
+                            part: m.part.clone(),
+                            component: c.name.clone(),
+                            control: true,
+                            input: true,
+                        });
+                    }
+                    _ => {}
                 }
             }
             for e in refused {
@@ -676,7 +700,12 @@ impl Lowerer<'_> {
                 self.push(e);
             }
         }
-        let Some(p) = self.control_parts.iter().find(|p| p.node == node).cloned() else {
+        let Some(p) = self
+            .control_parts
+            .iter()
+            .find(|p| !p.input && p.node == node)
+            .cloned()
+        else {
             return;
         };
         let message = match (p.control, native) {
@@ -693,6 +722,37 @@ impl Lowerer<'_> {
             message,
             span: p.mark,
         });
+    }
+
+    /// A deferred `input` `control` part whose `type` was resolved at instance
+    /// lowering: refuse `-exact-control-size` when the resolved kind does not
+    /// admit it (LLP 1139 D2, D6).
+    pub(crate) fn input_control_part(&mut self, node: Span, attrs: &[Attr]) {
+        let Some(p) = self
+            .control_parts
+            .iter()
+            .find(|p| p.input && p.node == node)
+            .cloned()
+        else {
+            return;
+        };
+        if crate::controls::tag_admits_control_size("input", attrs, false) {
+            return;
+        }
+        if let Some(a) = attrs
+            .iter()
+            .find(|a| a.written && rows_of(a).contains(&StyleId::ControlSize))
+        {
+            let name = contract_syntax::media::base_attr(&a.name);
+            self.push(LowerError {
+                id: "lower-anatomy-control",
+                message: format!(
+                    "`{name}` on part `{}` of `{}`, a native `input`: the `control` group takes `accent-color` alone (LLP 1139 D2, D6)",
+                    p.part, p.component
+                ),
+                span: a.span,
+            });
+        }
     }
 }
 
@@ -714,6 +774,9 @@ pub struct Described {
     /// every leaf; `?` for one no literal says). What the design server
     /// asks [`slot::denied`] of on a candidate fold.
     pub chain: Vec<(String, Vec<(String, String)>)>,
+    /// An exported library component's: the names its `slot` section lists,
+    /// in order (LLP 1006 §2).
+    pub exposes: Vec<String>,
 }
 
 /// [`Described`] for `c`, its styles found in `file`.
@@ -763,11 +826,17 @@ pub fn described(c: &Component, file: &File) -> Described {
     } else {
         Vec::new()
     };
+    let exposes = if library {
+        c.exposes.iter().map(|b| b.name.clone()).collect()
+    } else {
+        Vec::new()
+    };
     Described {
         parts,
         variants,
         library,
         chain,
+        exposes,
     }
 }
 

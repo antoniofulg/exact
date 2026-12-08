@@ -557,7 +557,7 @@ fn retained_input_clock_runs_due_timer_before_action_and_arms_from_input() {
     );
     assert_eq!(
         p.host
-            .dispatch_retained(key, &binding, exact_plan::EventKind::Press, None),
+            .dispatch_retained(key, &binding, exact_runner::Event::Press, None),
         Ok(true)
     );
     assert_eq!(p.host.runner().slot("fired"), Some(&Value::Number(1.)));
@@ -695,7 +695,7 @@ fn retained_input_clock_keeps_live_release_time_and_coalesces_missed_beats() {
         p.host.dispatch_retained(
             key,
             &binding,
-            exact_plan::EventKind::Swiperight,
+            exact_runner::Event::Swiperight,
             Some(held.token)
         ),
         Ok(true)
@@ -1373,4 +1373,75 @@ fn android_clock_dispatches_vsync_for_held_frame_waits_and_hatch_tickets() {
     assert_eq!(hp.android_clock(16.0, true, &mut last, 16.0), (false, None));
     assert_eq!(last, 16.0);
     assert_eq!(TICKET_RUNS.with(Cell::get), 1);
+}
+
+#[test]
+fn apply_yield_limits_allow_exact_bound_and_refuse_one_over() {
+    let boot = |src: &str| {
+        let plan = crate::test_plan(src);
+        let (p, err) = Presenter::boot_with(
+            &plan,
+            (),
+            (80., 40.),
+            1.,
+            PathBuf::new(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(err.is_none(), "{err:?}");
+        p
+    };
+    let chain = |steps: usize| {
+        let mut src = String::from("component App\n  state s0 = 1\n");
+        for i in 1..=steps {
+            src.push_str(&format!("  state s{i} = 0\n"));
+        }
+        for i in 1..=steps {
+            let prev = i - 1;
+            src.push_str(&format!(
+                "  action a{i}\n    s{i} = 1\n  task t{i} when s{prev} == 1 key=s{prev}\n    change(a{i})\n"
+            ));
+        }
+        src.push_str(&format!("  view\n    text `${{s{steps}}}`\n"));
+        src
+    };
+
+    // `land_then`: exact 64 apply yields succeed on the 65th non-yielding call; 65th yield fails.
+    let mut exact_land = boot(&chain(64));
+    assert_eq!(exact_land.land_then().1, None);
+    assert_eq!(
+        exact_land.host().runner().slot("s64"),
+        Some(&exact_plan::Value::Number(1.0))
+    );
+    let mut over_land = boot(&chain(65));
+    assert_eq!(
+        over_land.land_then().1.as_deref(),
+        Some("clock land exceeded 64 apply yields")
+    );
+
+    // `clock`: each `every(1)` tick yields once before `change(react)` and once for `change(react)`
+    // (2048 ticks = exact 4096 yields); one extra trailing change makes the 4097th yield fail.
+    let ticks = |extra: bool| {
+        let tail = if extra {
+            "  state done = 0\n  action finish\n    done = 1\n  task tail when seen == 2048 key=seen\n    change(finish)\n"
+        } else {
+            ""
+        };
+        format!(
+            "component App\n  state tick = 0\n  state seen = 0\n  action step\n    tick = tick + 1\n  action react\n    seen = tick\n  task pulse when tick < 2048\n    every(1, step)\n  task sync when tick > 0 key=tick\n    change(react)\n{tail}  view\n    text `${{seen}}`\n"
+        )
+    };
+    let mut exact_seek = boot(&ticks(false));
+    let (landed, err) = exact_seek.clock(3000.0);
+    assert_eq!(err, None);
+    assert_eq!(landed, 3000.0);
+    assert_eq!(
+        exact_seek.host().runner().slot("seen"),
+        Some(&exact_plan::Value::Number(2048.0))
+    );
+    let mut over_seek = boot(&ticks(true));
+    assert_eq!(
+        over_seek.clock(3000.0).1.as_deref(),
+        Some("clock advance exceeded 4096 apply yields")
+    );
 }

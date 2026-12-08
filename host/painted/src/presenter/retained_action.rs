@@ -8,11 +8,22 @@ use exact_motion::{HoldToken, Property, SpringDescriptor, Value};
 use exact_runner::runner::ActionBinding;
 use std::rc::{Rc, Weak};
 
+struct RetainedLink {
+    key: NodeKey,
+    href: Weak<str>,
+}
+enum TargetAction {
+    Binding {
+        binding: Weak<ActionBinding>,
+        enclosing_link: Option<RetainedLink>,
+    },
+    Link(Weak<str>),
+}
 pub(super) struct Target {
     hit: NodeKey,
     pub(super) key: NodeKey,
     pub(super) kind: EventKind,
-    binding: Weak<ActionBinding>,
+    action: TargetAction,
     picture: Weak<()>,
 }
 pub(super) struct RetainedContact {
@@ -88,7 +99,27 @@ impl Target {
             && self.key == other.key
             && self.kind == other.kind
             && Weak::ptr_eq(&self.picture, &other.picture)
-            && Weak::ptr_eq(&self.binding, &other.binding)
+            && match (&self.action, &other.action) {
+                (
+                    TargetAction::Binding {
+                        binding: a,
+                        enclosing_link: la,
+                    },
+                    TargetAction::Binding {
+                        binding: b,
+                        enclosing_link: lb,
+                    },
+                ) => {
+                    Weak::ptr_eq(a, b)
+                        && match (la, lb) {
+                            (None, None) => true,
+                            (Some(x), Some(y)) => x.key == y.key && Weak::ptr_eq(&x.href, &y.href),
+                            _ => false,
+                        }
+                }
+                (TargetAction::Link(a), TargetAction::Link(b)) => Weak::ptr_eq(a, b),
+                _ => false,
+            }
     }
 }
 impl<D: DataSource> Presenter<D> {
@@ -121,7 +152,8 @@ impl<D: DataSource> Presenter<D> {
     }
     fn retained_captured_route(&self, hit: NodeKey, kind: EventKind) -> Result<Option<Target>, ()> {
         let mut key = hit;
-        let mut selected = None;
+        let mut selected: Option<Target> = None;
+        let mut stop_link_search = kind != EventKind::Press;
         for _ in 0..exact_kernel::region::REGION_NODES {
             let (picture, old) = self.retained_node(key).ok_or(())?;
             if selected.is_none() {
@@ -151,21 +183,58 @@ impl<D: DataSource> Presenter<D> {
                             .runner()
                             .validate_action_binding(binding, kind)
                             .map_err(|_| ())?;
+                        if old.href.is_some() {
+                            stop_link_search = true;
+                        }
                         selected = Some(Target {
                             hit,
                             key,
                             kind,
-                            binding: Rc::downgrade(binding),
+                            action: TargetAction::Binding {
+                                binding: Rc::downgrade(binding),
+                                enclosing_link: None,
+                            },
                             picture: Rc::downgrade(picture),
                         });
                     }
-                    ActionSlot::Absent => {}
+                    ActionSlot::Absent => {
+                        if kind == EventKind::Press {
+                            if let Some(href) = &old.href {
+                                self.live_link(key, href).ok_or(())?;
+                                stop_link_search = true;
+                                selected = Some(Target {
+                                    hit,
+                                    key,
+                                    kind,
+                                    action: TargetAction::Link(Rc::downgrade(href)),
+                                    picture: Rc::downgrade(picture),
+                                });
+                            }
+                        }
+                    }
                 }
                 if selected.is_none()
                     && matches!(kind, EventKind::Swiperight | EventKind::Swipeleft)
                     && !matches!(old.press, ActionSlot::Absent)
                 {
                     return Err(()); // a child Press, including an unsupported one
+                }
+            } else if !stop_link_search {
+                if let Some(href) = &old.href {
+                    stop_link_search = true;
+                    if matches!(old.press, ActionSlot::Absent) {
+                        self.live_link(key, href).ok_or(())?;
+                        if let Some(Target {
+                            action: TargetAction::Binding { enclosing_link, .. },
+                            ..
+                        }) = &mut selected
+                        {
+                            *enclosing_link = Some(RetainedLink {
+                                key,
+                                href: Rc::downgrade(href),
+                            });
+                        }
+                    }
                 }
             }
             // Qualify all captured ancestors even after selecting a handler;
@@ -302,15 +371,73 @@ impl<D: DataSource> Presenter<D> {
             }
         }
     }
+    /// The node `key`, if it still links to `href` as its captured picture
+    /// has it: shown, with the same `href` and no `press` of its own.
+    fn live_link(&self, key: NodeKey, href: &str) -> Option<ViewId> {
+        let kernel = self.host.kernel();
+        let node = kernel.node_by_key(key)?;
+        (self.display.allows(kernel, node.id)
+            && node.props.link() == Some(href)
+            && !self
+                .host
+                .runner()
+                .handlers_of(node.id)
+                .contains(&EventKind::Press))
+        .then_some(node.id)
+    }
+    /// Follows the link `key` to `href` from a press on `from`, if the press,
+    /// its commit and the blur it caused left the link standing: as captured,
+    /// and enabled from `from` up, as a live press's link is. A press whose
+    /// node is gone (`None`) is checked from the link.
+    fn follow_retained_link(
+        &mut self,
+        key: NodeKey,
+        from: Option<ViewId>,
+        href: &str,
+        now_ms: f64,
+    ) -> bool {
+        let Some(owner) = self.live_link(key, href) else {
+            return false;
+        };
+        let from = from.unwrap_or(owner);
+        if self.press_link(owner, from, href).href.is_none() {
+            return false;
+        }
+        self.follow(from, href, now_ms);
+        true
+    }
     fn retained_binding(&self, target: &Target) -> Option<Rc<ActionBinding>> {
+        let TargetAction::Binding {
+            binding,
+            enclosing_link,
+        } = &target.action
+        else {
+            return None;
+        };
+        if enclosing_link
+            .as_ref()
+            .is_some_and(|link| link.href.upgrade().is_none())
+        {
+            return None;
+        }
         let current = self
             .retained_captured_route(target.hit, target.kind)
             .ok()
             .flatten()?;
         target
             .matches(&current)
-            .then(|| target.binding.upgrade())
+            .then(|| binding.upgrade())
             .flatten()
+    }
+    fn retained_link(&self, target: &Target) -> Option<Rc<str>> {
+        let TargetAction::Link(href) = &target.action else {
+            return None;
+        };
+        let current = self
+            .retained_captured_route(target.hit, target.kind)
+            .ok()
+            .flatten()?;
+        target.matches(&current).then(|| href.upgrade()).flatten()
     }
     fn prepare_retained_target(
         &mut self,
@@ -337,27 +464,69 @@ impl<D: DataSource> Presenter<D> {
         self.retained_press_target(&target, now_ms)
     }
     pub(super) fn retained_press_target(&mut self, target: &Target, now_ms: f64) -> Option<ViewId> {
-        let binding = self.prepare_retained_target(target, None, now_ms)?;
-        let view = self.host.kernel().node_by_key(target.key)?.id;
-        match self
-            .host
-            .dispatch_retained(target.key, &binding, EventKind::Press, None)
-        {
-            Ok(false) => return None,
-            Err(error) => self.host.log(error),
-            Ok(true) => {}
-        }
-        // The field the press leaves commits and blurs, as any focus change has it.
-        if self.focus.is_some() {
-            if let Some(error) = self.set_focus(None, now_ms) {
-                self.host.log(error);
+        match &target.action {
+            TargetAction::Binding { enclosing_link, .. } => {
+                let binding = self.prepare_retained_target(target, None, now_ms)?;
+                let enclosing = match enclosing_link {
+                    Some(link) => Some((link.key, link.href.upgrade()?)),
+                    None => None,
+                };
+                let view = self.host.kernel().node_by_key(target.key)?.id;
+                let press = self.press_event(true);
+                match self
+                    .host
+                    .dispatch_retained(target.key, &binding, press, None)
+                {
+                    Ok(false) => return None,
+                    Err(error) => self.host.log(error),
+                    Ok(true) => {}
+                }
+                // The field the press leaves commits and blurs, as any focus change has it.
+                if self.focus.is_some() {
+                    if let Some(error) = self.set_focus(None, now_ms) {
+                        self.host.log(error);
+                    }
+                    self.queue_collections();
+                }
+                if let Some(error) = self.after_commit() {
+                    self.host.log(error);
+                }
+                if let Some((key, href)) = enclosing {
+                    // The handler may have removed what was pressed.
+                    let kernel = self.host.kernel();
+                    let from = [target.hit, target.key]
+                        .into_iter()
+                        .find_map(|pressed| kernel.node_by_key(pressed))
+                        .map(|node| node.id);
+                    self.follow_retained_link(key, from, &href, now_ms);
+                }
+                Some(view)
             }
-            self.queue_collections();
+            TargetAction::Link(_) => {
+                let href = self.retained_link(target)?;
+                let committed = self
+                    .host
+                    .advance_retained_link_clock(target.key, &href, now_ms)?;
+                if committed {
+                    if let Some(error) = self.after_commit() {
+                        self.host.log(error);
+                    }
+                }
+                let mut href = self.retained_link(target)?;
+                // Blur before navigating so destination `autofocus=true` is neither blocked
+                // by a previously focused shell field nor immediately cleared after `follow`.
+                if self.focus.is_some() {
+                    if let Some(error) = self.set_focus(None, now_ms) {
+                        self.host.log(error);
+                    }
+                    self.queue_collections();
+                    href = self.retained_link(target)?;
+                }
+                let from = self.host.kernel().node_by_key(target.hit)?.id;
+                self.follow_retained_link(target.key, Some(from), &href, now_ms)
+                    .then_some(from)
+            }
         }
-        if let Some(error) = self.after_commit() {
-            self.host.log(error);
-        }
-        Some(view)
     }
     /// The target's own swipe, `swiperight` or `swipeleft`.
     pub(super) fn retained_swipe_dispatch(
@@ -369,9 +538,14 @@ impl<D: DataSource> Presenter<D> {
         let Some(binding) = self.prepare_retained_target(target, Some(token), now_ms) else {
             return Ok(false);
         };
+        let event = match target.kind {
+            EventKind::Swiperight => Event::Swiperight,
+            EventKind::Swipeleft => Event::Swipeleft,
+            _ => return Ok(false),
+        };
         let accepted = self
             .host
-            .dispatch_retained(target.key, &binding, target.kind, Some(token));
+            .dispatch_retained(target.key, &binding, event, Some(token));
         if accepted != Ok(false) {
             if let Some(error) = self.after_commit() {
                 return Err(error);

@@ -124,7 +124,7 @@ extension FieldSelections {
         // The handler's batch may have removed the field, written its value or
         // moved it to another editor; the edit then no longer applies. Without
         // a handler nothing ran.
-        if heard, presenter.views[node.id] !== node || !ime && node.fieldText != value || !stands() { return false }
+        if heard, presenter.views[node.id] !== node || !ime && !node.fieldText.utf16.elementsEqual(value.utf16) || !stands() { return false }
         inputDetails[node.id] = edit
         return true
     }
@@ -144,7 +144,11 @@ extension FieldSelections {
             guard shouldEdit(node, range: current(node).range, replacement: replacement, marked: marked, stands: stands) else { return }
             editing.insert(node.id)
             defer { editing.remove(node.id) }
+            let before = node.fieldText
             perform()
+            // An edit that changed nothing (Return once `beforeinput` made the
+            // field read-only) makes no `input`; a later one must not take its type.
+            if node.fieldText.utf16.elementsEqual(before.utf16) { inputDetails[node.id] = nil }
             node.typedText(node.fieldText)
         }
         if let session = presenter.session { session.personAct(edit) } else { edit() }

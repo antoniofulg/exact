@@ -78,6 +78,11 @@ impl<D: DataSource> Modules<D> for LinkedModules {
         r.extensions.boot_roster
     }
 
+    fn has_boot_bindings(&self, r: &Runner<D>) -> bool {
+        r.extensions.boot_roster
+            && !(r.extensions.bound.is_empty() && r.extensions.agent.is_empty())
+    }
+
     fn abort_held_of(&self, r: &mut Runner<D>, id: u64, message: &str) {
         r.abort_held_of_linked(id, message)
     }
@@ -365,7 +370,6 @@ impl<D: DataSource> Modules<D> for LinkedModules {
 
     fn note_handles(&self, r: &mut Runner<D>, ticket: u64, source: &str, body: &[u8]) {
         r.note_handles_linked(ticket, source, body);
-        r.bind_listed_forward(ticket, source, body);
     }
 
     fn note_send(&self, r: &mut Runner<D>, ticket: u64, body: &[u8]) {
@@ -392,8 +396,8 @@ impl<D: DataSource> Modules<D> for LinkedModules {
         r.polls_asking_linked()
     }
 
-    fn raise_emitted(&self, r: &mut Runner<D>, body: &str) {
-        r.raise_emitted_linked(body)
+    fn raise_emitted(&self, r: &mut Runner<D>, body: &str, received_ms: Option<f64>) {
+        r.raise_emitted_linked(body, received_ms)
     }
 
     fn raise_module_event(
@@ -402,9 +406,9 @@ impl<D: DataSource> Modules<D> for LinkedModules {
         extension: &str,
         name: &str,
         args: &str,
-        origin: CallOrigin,
+        (origin, registration): (CallOrigin, Option<u64>),
     ) -> Result<(), String> {
-        r.raise_module_event_linked(extension, name, args, origin)
+        r.raise_module_event_linked(extension, name, args, origin, registration, None)
     }
 
     fn refuse_tool(&self, r: &mut Runner<D>, ticket: u64, reason: String, ordered: bool) {
@@ -433,6 +437,10 @@ impl<D: DataSource> Modules<D> for LinkedModules {
 
     fn samples_stood(&self, r: &mut Runner<D>) {
         r.samples_stood_linked()
+    }
+
+    fn sample_cursor(&self, r: &mut Runner<D>, i: usize, stage: Option<f64>) -> Option<f64> {
+        r.sample_cursor_linked(i, stage)
     }
 
     fn samples_visibility(&self, r: &mut Runner<D>, hidden: bool) {
@@ -570,11 +578,19 @@ impl<D: DataSource> Modules<D> for LinkedModules {
     }
 
     fn readers_saved(&self, r: &Runner<D>) -> Readers {
-        r.extensions.readers.clone()
+        Readers {
+            asking: r.extensions.readers.clone(),
+            registrations: r.registrations_saved(),
+        }
+    }
+
+    fn registrations_live(&self, r: &Runner<D>) -> Vec<u64> {
+        r.registrations_live_linked()
     }
 
     fn readers_restore(&self, r: &mut Runner<D>, saved: Readers) {
-        r.extensions.readers = saved;
+        r.extensions.readers = saved.asking;
+        r.registrations_restore(saved.registrations);
     }
 
     fn retarget(&self, r: &mut Runner<D>) {

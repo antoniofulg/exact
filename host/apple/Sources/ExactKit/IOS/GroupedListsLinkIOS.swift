@@ -23,8 +23,9 @@ package protocol GroupedLists: AnyObject {
     /// Where a row a list carries is drawn in its cell when layout places
     /// it at `place` in its parent; nil for a view no list carries.
     func cellFrame(of view: NodeView, at place: GridPlace) -> CGRect?
-    /// After a batch; `changed` is the touched views and their ancestors.
-    func sync(changed: Set<UInt32>?)
+    /// After a batch; `changed` is the touched views and their ancestors, and `reshaped` is those
+    /// touched by structural, prop, style, or text ops (excluding pure frame updates).
+    func sync(changed: Set<UInt32>?, reshaped: Set<UInt32>?)
     /// The list `id`'s owner changed its frame outside a batch (`setReach`): the list's geometry follows.
     func geometryChanged(_ id: UInt32)
     /// `route` moved into or out of a split's column, where its lists' grounds are the column's: each list under it
@@ -103,6 +104,10 @@ package protocol GroupedLists: AnyObject {
     /// Close the swipe actions revealed in the list that draws row `id`.
     func closeSwipe(row id: UInt32)
     #endif
+}
+
+extension GroupedLists {
+    package func sync(changed: Set<UInt32>?) { sync(changed: changed, reshaped: changed) }
 }
 
 extension NodeView {

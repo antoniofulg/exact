@@ -105,7 +105,7 @@ final class RouteCover {
     var targetSize: CGSize? {
         guard let controller = targetController else { return nil }
         let view = controller.view
-        return (controller.exactView.viewportFit == "cover" ? view.bounds : view.safeAreaRect).size
+        return (controller.exactView.underlapsChrome ? view.bounds : view.safeAreaRect).size
     }
 
     /// After the batch, where a controller holds the session's view: the routes move in and out, each laid out

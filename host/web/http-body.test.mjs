@@ -1,14 +1,15 @@
 import {expect,spyOn,test} from 'bun:test';
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdtempSync,rmSync,writeFileSync} from 'node:fs';
 import net from 'node:net';
 import {tmpdir} from 'node:os';
 import {dirname,resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {spawnSync} from 'node:child_process';
+import {runInNewContext} from 'node:vm';
 import {boundedHttpBody as readBody, longPollTiming, readSocket, request, waitForInflight} from './http-body.js';
-import {admittingGrant, createGrantSet, fetchConnectSrc, grantError, scopedGrantSet, timeoutRefusal} from './grant-admission.js';
-import {createRequestExecutor} from '../web-js/admission.js';
+import {admittingGrant, createGrantSet, fetchConnectSrc, grantError, keepaliveRefusal, sameOriginRequest, scopedGrantSet, timeoutRefusal} from './grant-admission.js';
+import {createRequestExecutor, keepaliveOf} from '../web-js/admission.js';
 import {suiteBrowser} from '../../scripts/agent-launch.mjs';
 import {engineTests} from '../../scripts/coverage.mjs';
 
@@ -1099,3 +1100,352 @@ test('real-time stream idle timeouts reset on activity and follow host timers, n
     globalThis.WebSocket = saved.WebSocket;
   }
 });
+
+test('keepalive is validated synchronously, forwarded on web fetch, and refused over 64 KiB or on non-HTTP/streams', async () => {
+  const b64 = bytes => Buffer.from(bytes).toString('base64');
+  const decode = o => new TextDecoder().decode(o.body);
+  const okBytes = new Uint8Array(65536).fill(97);
+  const overBytes = new Uint8Array(65537).fill(97);
+  expect(keepaliveRefusal({ keepalive: false, raw: overBytes, stream: true, url: 'ftp://example.test/x' })).toBeNull();
+  for (const url of ['https://example.test/b', 'http://127.0.0.1:9/b', '/beacon', '/beacon?at=12:30']) {
+    expect(keepaliveRefusal({ keepalive: true, url, raw: okBytes }), url).toBeNull();
+  }
+  for (const [req, why] of [
+    [{ keepalive: true, url: 'https://example.test/b', raw: overBytes }, 'keepalive: request body exceeds 64 KiB'],
+    [{ keepalive: true, url: 'https://example.test/b', body: 'é'.repeat(32769) }, 'keepalive: request body exceeds 64 KiB'],
+    [{ keepalive: true, url: 'https://example.test/e', stream: true }, 'keepalive: a stream cannot use keepalive'],
+    [{ keepalive: true, url: 'https://example.test/e', bytes: true }, 'keepalive: a stream cannot use keepalive'],
+    [{ keepalive: true, url: 'wss://example.test/ws', socket: true }, 'keepalive: a stream cannot use keepalive'],
+    [{ keepalive: true, url: 'https://example.test/u', upload: true }, 'keepalive: a stream cannot use keepalive'],
+    [{ keepalive: true, url: 'https://example.test/p', longPoll: { cursor: 'c', from: 's' } }, 'keepalive: a stream cannot use keepalive'],
+    [{ keepalive: true, url: 'https://example.test/b', bodyFrom: 'app:/a' }, 'keepalive: cannot be combined with exactBodyFrom'],
+    [{ keepalive: true, url: 'https://example.test/b', bodyTo: 'app:/a' }, 'keepalive: cannot be combined with exactBodyTo'],
+    [{ keepalive: true, storage: '{}' }, 'keepalive: only HTTP takes keepalive'],
+    [{ keepalive: true, canvas: { surface: 's', path: 'app:/a.png' } }, 'keepalive: only HTTP takes keepalive'],
+    [{ keepalive: true, surface: { kind: 7, name: 's' } }, 'keepalive: only HTTP takes keepalive'],
+    [{ keepalive: true, url: 'exact-native:' }, 'keepalive: only HTTP takes keepalive'],
+    [{ keepalive: true, url: 'exact-share-ack:' }, 'keepalive: only HTTP takes keepalive'],
+    [{ keepalive: true, url: 'ftp://example.test/x' }, 'keepalive: only HTTP takes keepalive'],
+  ]) {
+    expect(keepaliveRefusal(req)).toBe(why);
+  }
+  // TypeScript fetch's check, before the request is built: every body's size is known now. A Request's own body is
+  // known from the module's Request that made it (the Chromium test below), so a Request made otherwise is refused.
+  const refusalOf = (input, init) => { try { keepaliveOf(input, init); return null; } catch (e) { return e.message; } };
+  const form = new FormData(), searchOver = new URLSearchParams([['k', 'a'.repeat(65536)]]), blobOver = new Blob([overBytes]);
+  form.append('a', 'x'.repeat(65535));
+  searchOver.toString = () => 'k=a';
+  Object.defineProperty(blobOver, 'size', { value: 2 });
+  expect(refusalOf('https://example.test/b', { method: 'POST', body: 'a'.repeat(65536), keepalive: true })).toBeNull();
+  expect(keepaliveOf('https://example.test/b', { method: 'POST', body: 'hi' })).toBeNull();
+  expect(keepaliveOf('https://example.test/b', { method: 'POST', body: 'hi', keepalive: 0 })).toBe(false);
+  expect(keepaliveOf('https://example.test/b', { method: 'POST', body: 7, keepalive: 1 })).toEqual({ body: '7' });
+  for (const [input, init, why] of [
+    ['https://example.test/b', { method: 'POST', body: form, keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: searchOver, keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: blobOver, keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    // A buffer of another realm, as a server render's module has from its host's Response, is measured, not stringified.
+    ['https://example.test/b', { method: 'POST', body: runInNewContext('new ArrayBuffer(65537)'), keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    [new Request('https://example.test/b', { method: 'POST', body: 'hi' }), { body: null, keepalive: true }, "keepalive: this Request's body has no known size; make the Request with new Request() or request.clone()"],
+    ['https://example.test/b', { method: 'POST', body: 'a'.repeat(65537), keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: 'é'.repeat(32769), keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: overBytes, keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: overBytes.buffer, keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: new Blob([overBytes]), keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: new File([overBytes], 'a.bin'), keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: new URLSearchParams([['k', 'a'.repeat(65536)]]), keepalive: true }, 'keepalive: request body exceeds 64 KiB'],
+    ['https://example.test/b', { method: 'POST', body: new ReadableStream(), keepalive: true }, 'keepalive: ReadableStream request bodies cannot use keepalive'],
+    ['https://example.test/e', { exactStream: () => 'x', keepalive: true }, 'keepalive: a stream cannot use keepalive'],
+    ['https://example.test/e', { exactStreamOpen: true, keepalive: true }, 'keepalive: a stream cannot use keepalive'],
+    ['https://example.test/e', { exactUploadProgress: true, keepalive: true }, 'keepalive: a stream cannot use keepalive'],
+    ['https://example.test/e', { exactLongPoll: { cursor: 'c', from: 's' }, keepalive: true }, 'keepalive: a stream cannot use keepalive'],
+    ['https://example.test/b', { method: 'POST', exactBodyFrom: 'app:/a', keepalive: true }, 'keepalive: cannot be combined with exactBodyFrom'],
+    ['https://example.test/b', { exactBodyTo: 'app:/a', keepalive: true }, 'keepalive: cannot be combined with exactBodyTo'],
+    ['ftp://example.test/x', { keepalive: true }, 'keepalive: only HTTP takes keepalive'],
+  ]) {
+    expect(refusalOf(input, init)).toBe(why);
+  }
+  // sameOriginRequest preserves keepalive; fetchEarly/claim never strip keepalive on GET.
+  // Bun's built-in Request omits the Fetch `keepalive` getter; wrap Request for the spy section to match browsers.
+  globalThis.exact ??= {};
+  const { claim, fetchEarly } = await import('./module-glue.js');
+  const grantSet = normalized('net.fetch https://example.test');
+  expect(fetchEarly({ method: 'GET', url: 'https://example.test/early', headers: [], keepalive: true }, grantSet)).toBeNull();
+  // Forwarded on both http-body.js `request` and admission.js `createRequestExecutor`/`fetchWith` (with exactTimeout too).
+  const seen = [], savedFetch = globalThis.fetch, SavedRequest = globalThis.Request, kaFlags = new WeakMap();
+  function BrowserRequest(input, init) {
+    const had = kaFlags.has(input);
+    const flag = init?.keepalive !== undefined ? Boolean(init.keepalive) : Boolean(had ? kaFlags.get(input) : input?.keepalive);
+    if (had) delete input.keepalive;
+    let req;
+    try { req = new SavedRequest(input, init); }
+    finally { if (had) Object.defineProperty(input, 'keepalive', { value: kaFlags.get(input), configurable: true }); }
+    kaFlags.set(req, flag);
+    Object.defineProperty(req, 'keepalive', { value: flag, configurable: true });
+    return req;
+  }
+  Object.defineProperty(BrowserRequest, Symbol.hasInstance, { value: x => x instanceof SavedRequest });
+  globalThis.Request = BrowserRequest;
+  globalThis.fetch = async (input, init) => {
+    seen.push({ url: typeof input === 'string' ? input : input.url, keepalive: init?.keepalive ?? input?.keepalive });
+    return responseAt(typeof input === 'string' ? input : input.url, 'ok');
+  };
+  try {
+    expect(sameOriginRequest(new Request('https://example.test/b', { keepalive: true })).keepalive).toBe(true);
+    // Admission captures `browserFetch` at module load; import a fresh instance while `globalThis.fetch` is stubbed.
+    const { createRequestExecutor: freshExec, fetchWith: freshFetchWith, requestBodies } = await import(`../web-js/admission.js?keepalive=${Date.now()}`);
+    const dropEarly = fetchEarly({ method: 'GET', url: 'https://example.test/early', headers: [] }, grantSet);
+    expect(dropEarly).not.toBeNull();
+    expect(claim('https://example.test/early', { method: 'GET', headers: [], redirect: 'follow', cache: 'default', keepalive: true })).toBeNull();
+    dropEarly();
+    seen.length = 0;
+
+    const okWasm = await request(
+      { method: 'POST', url: 'https://example.test/wasm', headers: [], body: b64(okBytes), keepalive: true },
+      { grantSet, controllers: new Set() },
+    );
+    expect(okWasm.kind).toBe(0);
+    const badWasm = await request(
+      { method: 'POST', url: 'https://example.test/wasm-over', headers: [], body: b64(overBytes), keepalive: true },
+      { grantSet, controllers: new Set() },
+    );
+    expect([badWasm.kind, decode(badWasm)]).toEqual([2, 'keepalive: request body exceeds 64 KiB']);
+    const exec = freshExec('test.keepalive', grantSet);
+    expect((await exec({ method: 'POST', url: 'https://example.test/js', headers: [], raw: okBytes, keepalive: true, timeoutMs: 5000 })).status).toBe(200);
+    expect(await exec({ method: 'POST', url: 'https://example.test/js-over', headers: [], raw: overBytes, keepalive: true }))
+      .toEqual({ failed: 2, message: 'keepalive: request body exceeds 64 KiB' });
+    await freshFetchWith(grantSet, 'https://example.test/ts', { method: 'POST', body: 'hi', keepalive: true, exactTimeout: 5000 });
+    // As the module's Request records the body of one it makes (ts-fetch.js `ModuleRequest`).
+    const made = new Request('https://example.test/ts-req', { method: 'POST', body: 'hi', keepalive: true });
+    requestBodies.set(made, 2);
+    await freshFetchWith(grantSet, made);
+    await freshFetchWith(grantSet, new Request('https://example.test/ts-clear', { method: 'POST', body: 'hi', keepalive: true }), Object.create({ keepalive: false }));
+    await expect(freshFetchWith(grantSet, 'https://example.test/ts-over', { method: 'POST', body: overBytes, keepalive: true }))
+      .rejects.toThrow('keepalive: request body exceeds 64 KiB');
+    expect(seen).toEqual([
+      { url: 'https://example.test/wasm', keepalive: true },
+      { url: 'https://example.test/js', keepalive: true },
+      { url: 'https://example.test/ts', keepalive: true },
+      { url: 'https://example.test/ts-req', keepalive: true },
+      { url: 'https://example.test/ts-clear', keepalive: false },
+    ]);
+  } finally {
+    globalThis.Request = SavedRequest;
+    globalThis.fetch = savedFetch;
+  }
+});
+
+// In Chromium, whose Request, `body: null` inheritance and keepalive across a page's teardown are Fetch's own.
+engineTest.chromium('a keepalive fetch is checked and handed to the browser in its own turn, its body held to 64 KiB before fixtures or transport', async () => {
+  const { readFileSync } = await import('node:fs');
+  const { stageHostHelpers } = await import('./tests/stand-ins.mjs');
+  const { hostFixtureFile } = await import('./tests/glue-fixture.mjs');
+  const stage = mkdtempSync(resolve(tmpdir(), 'exact-keepalive-ts-')), received = [], farewells = [], utf8Length = text => new TextEncoder().encode(text).byteLength;
+  let farewelled;
+  const bothFarewells = new Promise(done => { farewelled = done; });
+  for (const name of ['admission.js', 'ts-fetch.js', 'ts-body-from.js'])
+    writeFileSync(resolve(stage, name), readFileSync(resolve(ROOT, 'host/web-js', name), 'utf8').replace(/'\.\.\/web\/([a-z-]+\.js)'/g, "'./$1'"));
+  stageHostHelpers(stage);
+  for (const name of ['grant-admission.js', 'faults.js', 'navigation.js', 'address-space.js'])
+    writeFileSync(resolve(stage, name), hostFixtureFile(resolve(ROOT, 'host/web', name)));
+  writeFileSync(resolve(stage, 'rt-link.js'), 'export const rt = { clock: { now: 0 }, journal: [] };\n');
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(request) {
+    const { pathname } = new URL(request.url);
+    if (pathname === '/') return new Response('<!doctype html>', { headers: { 'content-type': 'text/html' } });
+    if (pathname === '/beacon' || pathname === '/farewell') {
+      const [type, boundary] = request.headers.get('content-type').split(/;\s*boundary=|;/), text = await request.text();
+      if (pathname === '/beacon') received.push(type === 'multipart/form-data' ? [type, boundary, text] : [type, utf8Length(text)]);
+      else if (farewells.push(type) === 2) farewelled();
+      return new Response('ok');
+    }
+    const file = resolve(stage, pathname.slice(1));
+    return existsSync(file) ? new Response(Bun.file(file), { headers: { 'content-type': 'text/javascript' } }) : new Response(null, { status: 404 });
+  } });
+  writeFileSync(resolve(stage, 'admission-data.js'),
+    `import { createGrantSet } from './admission.js'; export const tsGrantSet = createGrantSet(${JSON.stringify(normalized(`net.fetch ${server.url.origin}`))});\n`);
+  const browser = await suiteBrowser(), page = await browser.newPage();
+  try {
+    await page.goto(server.url.href);
+    const out = await page.evaluate(async () => {
+      // admission.js takes the page's fetch as it loads: what reaches it is what the browser was asked.
+      const pageFetch = fetch, sent = [];
+      window.fetch = (input, init) => { sent.push([new URL(input.url ?? input, location.href).pathname, init?.keepalive ?? input.keepalive]); return pageFetch(input, init); };
+      const { fetch: appFetch, Request: AppRequest } = await import('/ts-fetch.js');
+      const { fetchWith } = await import('/admission.js');
+      const { tsGrantSet } = await import('/admission-data.js');
+      const { faultOp } = await import('/faults.js');
+      faultOp({ answer: location.origin + '/answered', response: { status: 200, headers: {}, body: 'answered' } });
+      faultOp({ hold: location.origin + '/held' });
+      const said = p => p.then(r => r.status, e => `${e.name}: ${e.message}`);
+      const big = 'a'.repeat(65537), over = new FormData(), small = new FormData(), searchOver = new URLSearchParams([['k', big]]), blobOver = new Blob([big]);
+      // 65,535 bytes of field, over the limit once framed as multipart.
+      over.append('a', 'x'.repeat(65535));
+      small.append('a', 'line\nbreak');
+      small.append('f"\n', new File(['hi'], 'n"\r.txt', { type: 'text/plain' }));
+      searchOver.toString = () => 'k=a';
+      Object.defineProperty(blobOver, 'size', { value: 2 });
+      const streamed = url => new AppRequest(url, { method: 'POST', body: new ReadableStream(), duplex: 'half' });
+      // A getter that answers once: a second read of the body would throw.
+      const once = value => { let reads = 0; return () => { if (reads++) throw new Error('body read twice'); return value; }; };
+      const byGetter = new AppRequest('/beacon', { method: 'POST', get body() { return this.read(); }, read: once('made'), keepalive: true });
+      // A Blob of another realm, and parameters a later member's getter enlarges past the limit once measured.
+      const frame = document.body.appendChild(document.createElement('iframe')), FrameBlob = frame.contentWindow.Blob;
+      const growing = () => { const params = new URLSearchParams([['k', 'a'.repeat(65530)]]); return { params, get headers() { params.append('more', 'x'.repeat(10)); return {}; } }; };
+      const grown = growing(), grownAgain = growing();
+      const made = async init => { try { return await new AppRequest('/answered', init).text(); } catch (e) { return `${e.name}: ${e.message}`; } };
+      // What goes is handed to the browser before `fetch` returns, as it must be while the page is torn down.
+      const before = sent.length;
+      const beacons = [appFetch('/beacon', { method: 'POST', body: small, keepalive: true }), appFetch(new AppRequest('/beacon', { method: 'POST', body: 'bye', keepalive: true }))];
+      const handedNow = sent.length - before;
+      let keepaliveReads = 0;
+      const results = {
+        formSent: await said(beacons[0]),
+        requestSent: await said(beacons[1]),
+        limitSent: await said(appFetch(new AppRequest('/beacon', { method: 'POST', body: 'a'.repeat(65536), keepalive: true }))),
+        getterSent: await said(appFetch('/beacon', { method: 'POST', body: 'hi', get keepalive() { return keepaliveReads++ === 0; } })),
+        bodyGetterSent: await said(appFetch('/beacon', { method: 'POST', get body() { return this.read(); }, read: once('hey'), keepalive: true })),
+        requestGetterSent: await said(appFetch(byGetter)),
+        formOver: await said(appFetch('/answered', { method: 'POST', body: over, keepalive: true })),
+        formHeld: await said(appFetch('/held', { method: 'POST', body: over, keepalive: true })),
+        searchOver: await said(appFetch('/answered', { method: 'POST', body: searchOver, keepalive: true })),
+        blobOver: await said(appFetch('/answered', { method: 'POST', body: blobOver, keepalive: true })),
+        requestOver: await said(appFetch(new AppRequest('/answered', { method: 'POST', body: big, keepalive: true }))),
+        cloneOver: await said(appFetch(new AppRequest('/answered', { method: 'POST', body: big }).clone(), { keepalive: true })),
+        nullInherits: await said(appFetch(new AppRequest('/answered', { method: 'POST', body: big }), { body: null, keepalive: true })),
+        stream: await said(appFetch(streamed('/answered').clone(), { keepalive: true })),
+        streamNull: await said(appFetch(streamed('/answered'), { body: null, keepalive: true })),
+        // A Request the module's Request did not make, so its body's size is unknown: refused, never read or answered.
+        platformClone: await said(appFetch(Request.prototype.clone.call(streamed('/answered')), { keepalive: true })),
+        pageRequest: await said(fetchWith(tsGrantSet, new Request('/answered', { method: 'POST', body: 'hi', keepalive: true }), { body: null })),
+        // A Request may be another's init, its members read by its own getters.
+        requestAsInit: new AppRequest('/answered', new Request('/elsewhere', { method: 'PUT' })).method,
+        frameRequest: await said(appFetch(new AppRequest('/beacon', { method: 'POST', body: new FrameBlob(['frame'], { type: 'text/plain' }) }))),
+        frameKeepalive: await said(appFetch('/beacon', { method: 'POST', body: new FrameBlob(['hello!'], { type: 'text/plain' }), keepalive: true })),
+        grownRequest: await said(appFetch(new AppRequest('/beacon', { method: 'POST', body: grown.params, keepalive: true, get headers() { return grown.headers; } }))),
+        grownFetch: await said(appFetch('/beacon', { method: 'POST', body: grownAgain.params, keepalive: true, get headers() { return grownAgain.headers; } })),
+        frozenForm: (text => text.includes('name="a"') || text)(await made(Object.freeze({ method: 'POST', body: small }))),
+        frozenNumber: await made(Object.freeze({ method: 'POST', body: 5 })),
+      };
+      // As the page goes, its beacons go with it.
+      addEventListener('pagehide', () => {
+        appFetch('/farewell', { method: 'POST', body: small, keepalive: true });
+        appFetch(new AppRequest('/farewell', { method: 'POST', body: 'bye', keepalive: true }));
+      });
+      return { results, sent, handedNow, keepaliveReads };
+    });
+    const tooBig = 'TypeError: keepalive: request body exceeds 64 KiB', stream = 'TypeError: keepalive: ReadableStream request bodies cannot use keepalive';
+    const unsized = "TypeError: keepalive: this Request's body has no known size; make the Request with new Request() or request.clone()";
+    expect(out.results).toEqual({
+      formSent: 200, requestSent: 200, limitSent: 200, getterSent: 200, bodyGetterSent: 200, requestGetterSent: 200,
+      formOver: tooBig, formHeld: tooBig, searchOver: tooBig, blobOver: tooBig, requestOver: tooBig, cloneOver: tooBig, nullInherits: tooBig,
+      stream, streamNull: stream, platformClone: unsized, pageRequest: unsized, requestAsInit: 'PUT',
+      frameRequest: 200, frameKeepalive: 200, grownRequest: 200, grownFetch: 200, frozenForm: true, frozenNumber: '5',
+    });
+    expect(out.handedNow).toBe(2);
+    // Nothing refused reached a fixture or the network; what went, went keepalive, its keepalive read once.
+    expect(out.sent).toEqual([...Array.from({ length: 6 }, () => ['/beacon', true]), ['/beacon', false], ...Array.from({ length: 3 }, () => ['/beacon', true])]);
+    expect(out.keepaliveReads).toBe(1);
+    // The two beacons sent together arrive in either order. The form goes as HTML's multipart/form-data encoding.
+    const [[, boundary, multipart]] = received.filter(([type]) => type === 'multipart/form-data');
+    expect(multipart).toBe(`--${boundary}\r\nContent-Disposition: form-data; name="a"\r\n\r\nline\r\nbreak\r\n` +
+      `--${boundary}\r\nContent-Disposition: form-data; name="f%22%0D%0A"; filename="n%22%0D.txt"\r\nContent-Type: text/plain\r\n\r\nhi\r\n--${boundary}--\r\n`);
+    expect(received.filter(([type]) => type === 'text/plain').map(([, bytes]) => bytes).sort((a, b) => a - b)).toEqual([2, 3, 3, 4, 5, 6, 65536]);
+    // The parameters went as they were measured: `k=` and 65,530 bytes.
+    expect(received.filter(([type]) => type === 'application/x-www-form-urlencoded').map(([, bytes]) => bytes)).toEqual([65532, 65532]);
+    await page.goto('about:blank');
+    // Bounded only so that a lost beacon fails here rather than at the suite's limit.
+    await Promise.race([bothFarewells, new Promise((_, no) => setTimeout(() => no(new Error(`farewells: ${JSON.stringify(farewells)}`)), 10000))]);
+    expect(farewells.sort()).toEqual(['multipart/form-data', 'text/plain']);
+  } finally {
+    await browser.close();
+    server.stop(true);
+    rmSync(stage, { recursive: true, force: true });
+  }
+}, 30000);
+
+// On the wasm target a module's realm cannot read a page Blob's bytes in its fetch's turn: its size is checked there,
+// and the page reads them before the runner takes the request (module-glue.js `run`), in either placement. One the
+// page cannot read fails its fetch, for its source to catch. A FormData, whose size is not known until it is encoded,
+// is refused, whatever its realm.
+engineTest.chromium('a page Blob body goes from a module realm as its bytes, keepalive held to 64 KiB', async () => {
+  const { hostFixtureFile } = await import('./tests/glue-fixture.mjs');
+  const { modulePrelude } = await import('../web-js/glue.mjs');
+  const received = [];
+  const server = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
+    const path = new URL(req.url).pathname;
+    if (path === '/beacon') { received.push([req.headers.get('content-type'), await req.text()]); return new Response('ok'); }
+    if (path === '/') return new Response('<!doctype html><body></body>', { headers: { 'content-type': 'text/html' } });
+    if (path === '/module-prelude.js') return new Response(modulePrelude(ROOT), { headers: { 'content-type': 'text/javascript' } });
+    const source = path === '/module-binary.js' ? resolve(ROOT, 'js/src/binary.js') : resolve(ROOT, 'host/web', path.slice(1));
+    if (!existsSync(source)) return new Response('not found', { status: 404 });
+    return new Response(hostFixtureFile(source), { headers: { 'content-type': 'text/javascript' } });
+  } });
+  const browser = await suiteBrowser(), page = await browser.newPage(), chosen = mkdtempSync(resolve(tmpdir(), 'exact-chosen-'));
+  try {
+    await page.goto(server.url.href);
+    // A File chosen on the page, then removed from the disk before it is read.
+    writeFileSync(resolve(chosen, 'gone.bin'), 'gone');
+    await page.evaluate(() => document.body.appendChild(Object.assign(document.createElement('input'), { type: 'file' })));
+    await page.setInputFiles('input', resolve(chosen, 'gone.bin'));
+    rmSync(resolve(chosen, 'gone.bin'));
+    const out = await page.evaluate(async () => {
+      globalThis.exact = {};
+      globalThis.chosen = document.querySelector('input').files[0];
+      const { prepare, call, run } = await import('/module-glue.js');
+      const { createGrantSet } = await import('/grant-admission.js');
+      const { request } = await import('/http-body.js');
+      const grants = `net.fetch ${location.origin}`, url = new URL(location.origin);
+      const set = { version: 1, entries: [[1, grants, ['fetch', url.protocol.slice(0, -1), url.hostname, Number(url.port)], null]], error: null };
+      let seal = 14695981039346656037n;
+      for (const b of new TextEncoder().encode(JSON.stringify(set))) seal = BigInt.asUintN(64, (seal ^ BigInt(b)) * 1099511628211n);
+      const grantSet = createGrantSet({ ...set, seal: seal.toString(16).padStart(16, '0') });
+      const script = new TextEncoder().encode(`globalThis.exact = { abi: 1, appId: 'test.blob-body', grants: ${JSON.stringify(grants)}, answer(source) {
+        const body = source === 'blob' ? new Blob(['hi'], { type: 'text/plain' }) : source === 'file' ? new File(['hey'], 'a.bin')
+          : source === 'lying' ? Object.assign(new Blob(['real']), { arrayBuffer: () => Promise.resolve(new TextEncoder().encode('c').buffer) })
+          // On main, the page's FormData: another realm's.
+          : source === 'form' ? new (globalThis.parent?.FormData ?? FormData)()
+          : source === 'gone' ? globalThis.parent.chosen
+          : new Blob([new Uint8Array(65537)]);
+        if (source === 'form') body.append('k', 'a'.repeat(65537));
+        return fetch(${JSON.stringify(location.origin + '/beacon')}, { method: 'POST', body, keepalive: source !== 'file' }).then(r => r.status, e => e.message);
+      } };`);
+      const digest = Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', script)), b => b.toString(16).padStart(2, '0')).join('');
+      const receipt = new TextEncoder().encode(JSON.stringify({ version: 1, abi: 1, appId: 'test.blob-body', grants,
+        module: { sha256: 'a'.repeat(64) }, web: { file: 'app.js', bytes: script.length, sha256: digest } }));
+      const results = [];
+      for (const placement of ['main', 'worker']) {
+        const realm = await prepare({ script, receipt }, { appId: 'test.blob-body', grants, grantSet, placement });
+        // Only the page's own realm, on main, reaches the File it chose.
+        for (const source of ['blob', 'file', 'lying', 'over', 'form', ...(placement === 'main' ? ['gone'] : [])]) {
+          let answer = call({ id: realm.id, op: 'answer', source, args: [], store: [], grants: [] });
+          while (answer.continuation) {
+            call({ op: 'dispatch', id: realm.id, token: answer.continuation, store: [], grants: [] });
+            answer = await run(answer.continuation);
+          }
+          const sent = answer.request;
+          if (!sent) { results.push([placement, source, answer.value]); continue; }
+          // As the runner hands it to the page (host/web/src/batch.rs): its body's bytes, as base64.
+          const outcome = await request({ method: sent.method, url: sent.url, headers: sent.headers, body: sent.body_base64, keepalive: sent.keepalive },
+            { grantSet, controllers: new Set() });
+          results.push([placement, source, sent.body_base64, sent.keepalive ?? false, 'blob' in sent, outcome.kind]);
+        }
+        realm.dispose();
+      }
+      return results;
+    });
+    // A Blob's bytes are the platform's, whatever its own `arrayBuffer` says.
+    expect(out).toEqual(['main', 'worker'].flatMap(placement => [
+      [placement, 'blob', 'aGk=', true, false, 0],
+      [placement, 'file', 'aGV5', false, false, 0],
+      [placement, 'lying', 'cmVhbA==', true, false, 0],
+      [placement, 'over', 'keepalive: request body exceeds 64 KiB'],
+      [placement, 'form', 'fetch: a FormData body is unavailable here; send a string, URLSearchParams, bytes or a Blob'],
+      ...(placement === 'main' ? [[placement, 'gone', 'A requested file or directory could not be found at the time an operation was processed.']] : []),
+    ]));
+    expect(received).toEqual([['text/plain', 'hi'], [null, 'hey'], [null, 'real'], ['text/plain', 'hi'], [null, 'hey'], [null, 'real']]);
+  } finally {
+    await browser.close();
+    server.stop(true);
+    rmSync(chosen, { recursive: true, force: true });
+  }
+}, 30000);

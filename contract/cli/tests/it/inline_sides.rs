@@ -124,6 +124,7 @@ fn a_logical_side_that_reads_an_edge_is_refused() {
     for value in [
         many.as_str(),
         "\"env(safe-area-inset-left)\"",
+        "\"env(keyboard-inset-left)\"",
         "\"max(8px, var(--exact-safe-area-inset-right))\"",
         "`max(${8}px, var(--exact-layout-margins-inset-left))`",
         "\"var(--exact-viewport-segment-left-1-0, 4px)\"",
@@ -184,6 +185,8 @@ fn the_block_forms_and_motion_of_a_logical_side_stay_out() {
 fn a_logical_side_takes_a_length_that_names_no_edge() {
     for value in [
         "\"env(titlebar-area-width, 8px)\"",
+        "\"env(keyboard-inset-width)\"",
+        "\"env(keyboard-inset-height, 0px)\"",
         "\"max(8px, var(--exact-bar-inset-start))\"",
         "\"calc(env(viewport-segment-width 0 0) - 8px)\"",
         "`calc(${(on ? 8 : 4)}px + var(--exact-bar-inset-end))`",

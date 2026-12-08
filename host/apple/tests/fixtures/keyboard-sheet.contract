@@ -31,8 +31,8 @@ component App
     name = v
   action choose(s: string)
     status = s
-  action openNote
-    showModal("note")
+  action openNote(id: string)
+    showModal(id)
   view
     main navigationKey=`${top(nav).id}` navigationBack="back" navigate=follow width="100%" height="100%"
       for e in stack(nav) key=e.id
@@ -45,9 +45,9 @@ component App
               text "Menu"
             link href="/form" testId="open-form"
               text "Form"
-            button press=openNote testId="open-note"
+            button press=openNote(`note-${e.id}`) testId="open-note"
               text "Note"
-            dialog id="note" width=300 height=200
+            dialog id=`note-${e.id}` width=300 height=200
               input value=name input=edit placeholder="Note" aria-label="Note" testId="note"
         if e.name == "players"
           column navigationKey=`${e.id}` navigationPresentation="modal" navigationDetent="large" position="absolute" inset=0

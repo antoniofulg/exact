@@ -1,7 +1,7 @@
 {
   "kind": "interface",
   "name": "@exact/maps",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "substitute": "implementation",
   "agent": { "tiles": "string" },
   "shapes": {
@@ -17,12 +17,24 @@
       "borderColor": "option<string>",
       "selected": "option<MapBadgeColors>"
     },
+    "MapMarkerAnchor": {
+      "x": "number",
+      "y": "number"
+    },
+    "MapMarkerImage": {
+      "src": "string",
+      "width": "number",
+      "height": "number",
+      "anchor": "option<MapMarkerAnchor>",
+      "selected": "option<string>"
+    },
     "MapMarker": {
       "id": "string",
       "latitude": "number",
       "longitude": "number",
       "title": "option<string>",
       "badge": "option<MapBadge>",
+      "image": "option<MapMarkerImage>",
       "zIndex": "option<number>"
     },
     "MapCamera": {

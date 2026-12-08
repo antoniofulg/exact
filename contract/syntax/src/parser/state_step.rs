@@ -461,29 +461,40 @@ pub(super) fn check_expect_fetches(file: &File, errors: &mut Vec<SyntaxError>) {
             }
         }
     }
-    let fmt_key = |p: &str, m: Option<&str>| match m {
-        Some(m) => format!("\"{p}\" method {m}"),
-        None => format!("\"{p}\""),
-    };
-    let record = |step: &Step,
-                  answers: &mut Vec<String>,
-                  others: &mut Vec<(String, &'static str)>| match step {
-        Step::AnswerFetch { prefix, method, .. } => {
-            let key = fmt_key(
-                prefix,
-                method.as_deref().map(str::to_ascii_uppercase).as_deref(),
-            );
-            if !answers.contains(&key) {
-                answers.push(key);
+    type FetchKey<'a> = (&'a str, Option<&'a str>);
+    fn same_key(a: FetchKey<'_>, b: FetchKey<'_>) -> bool {
+        match (a.1, b.1) {
+            (Some(a), Some(b)) if a.eq_ignore_ascii_case(b) => {}
+            (None, None) => {}
+            _ => return false,
+        }
+        exact_grants::same_fault_prefix(a.0, b.0)
+    }
+    fn fmt_key((prefix, method): FetchKey<'_>) -> String {
+        match method {
+            Some(m) => format!("{prefix:?} method {}", m.to_ascii_uppercase()),
+            None => format!("{prefix:?}"),
+        }
+    }
+    fn record<'a>(
+        step: &'a Step,
+        answers: &mut Vec<FetchKey<'a>>,
+        others: &mut Vec<(FetchKey<'a>, &'static str)>,
+    ) {
+        match step {
+            Step::AnswerFetch { prefix, method, .. } => {
+                let key = (prefix.as_str(), method.as_deref());
+                if !answers.iter().any(|other| same_key(key, *other)) {
+                    answers.push(key);
+                }
             }
+            Step::HoldFetch { prefix, method, .. } => {
+                others.push(((prefix, method.as_deref()), "hold fetch"));
+            }
+            Step::FailFetch { prefix, .. } => others.push(((prefix, None), "fail fetch")),
+            _ => {}
         }
-        Step::HoldFetch { prefix, method, .. } => {
-            let m = method.as_deref().map(str::to_ascii_uppercase);
-            others.push((fmt_key(prefix, m.as_deref()), "hold fetch"));
-        }
-        Step::FailFetch { prefix, .. } => others.push((fmt_key(prefix, None), "fail fetch")),
-        _ => {}
-    };
+    }
     for test in &file.tests {
         let mut expects = Vec::new();
         walk(&test.steps, &mut |step| {
@@ -494,8 +505,7 @@ pub(super) fn check_expect_fetches(file: &File, errors: &mut Vec<SyntaxError>) {
                 ..
             } = step
             {
-                let m = method.as_deref().map(str::to_ascii_uppercase);
-                expects.push((fmt_key(prefix, m.as_deref()), *span));
+                expects.push(((prefix.as_str(), method.as_deref()), *span));
             }
         });
         if expects.is_empty() {
@@ -509,15 +519,17 @@ pub(super) fn check_expect_fetches(file: &File, errors: &mut Vec<SyntaxError>) {
             record(step, &mut answers, &mut others)
         });
         for (target, span) in expects {
-            if answers.contains(&target) {
+            if answers.iter().any(|answer| same_key(*answer, target)) {
                 continue;
             }
-            let message = if let Some((_, kind)) = others.iter().find(|(k, _)| *k == target) {
+            let other = others.iter().find(|(k, _)| same_key(*k, target));
+            let target = fmt_key(target);
+            let message = if let Some((_, kind)) = other {
                 format!("`expect fetch {target}`: no `answer fetch` fixture at this prefix (only `{kind}` is declared; `expect fetch` inspects `answer fetch` fixtures only)")
             } else if answers.is_empty() {
                 format!("`expect fetch {target}`: no `answer fetch` fixture at this prefix")
             } else {
-                format!("`expect fetch {target}`: no `answer fetch` fixture at this prefix; declared `answer fetch` fixtures: {}", answers.join(", "))
+                format!("`expect fetch {target}`: no `answer fetch` fixture at this prefix; declared `answer fetch` fixtures: {}", answers.iter().copied().map(fmt_key).collect::<Vec<_>>().join(", "))
             };
             errors.push(SyntaxError {
                 id: "syntax-expected-step",

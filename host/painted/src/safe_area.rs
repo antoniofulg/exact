@@ -263,8 +263,7 @@ impl SafeArea {
         self.generation += 1;
     }
 
-    /// What a still frame keys this on.
-    #[cfg(any(target_os = "android", test))]
+    /// What a still frame and scroll-metrics sync key this on.
     pub(crate) fn generation(&self) -> u64 {
         self.generation
     }

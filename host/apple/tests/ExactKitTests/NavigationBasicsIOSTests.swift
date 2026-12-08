@@ -452,6 +452,63 @@ final class NavigationBasicsIOSTests: XCTestCase {
         XCTAssertTrue(item.titleView === hatches, "the hatch's title view is left alone")
     }
 
+    /// LLP 1080.002 D5: a title that presses its group is that group's button, named by the heading. The heading in it
+    /// has no element of its own, as a button's content has none (WAI-ARIA 1.2, `button`: "Children Presentational").
+    /// A title too faint to see is no element, and neither are its labels (LLP 1075.003 §9.10).
+    func testAPressableTitleIsItsGroupsAccessibleElement() throws {
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit exposes the title view through its accessibility runtime") }
+        let session = try fixture("basics-title-ax")
+        let (_, _, chat) = try chat(session)
+        let view = try XCTUnwrap(chat.navigationItem.titleView as? HeaderTitleView)
+        until("UIKit shows the title view") { RouteGeometry.shownBar(view) != nil }
+        let p = session.presenter, group = try node(session, "title-group"), heading = try node(session, "title-chat")
+        func elements(_ id: UInt32) -> [[String?]] {
+            (p.axElements(roots: p.accessibilitySurfaces, scope: [id])["elements"] as? [[String: Any]] ?? [])
+                .filter { $0["id"] as? UInt32 == id }
+                .map { [$0["via"] as? String, $0["role"] as? String, $0["name"] as? String, $0["testId"] as? String] }
+        }
+        XCTAssertEqual(elements(group.id), [["owner", "button", "Chat", "title-group"]])
+        XCTAssertEqual(elements(heading.id), [])
+        p.apply(wireBatch([["op": "present", "id": group.id, "property": "opacity", "x": 0.005]]))
+        XCTAssertLessThan(view.visibleOpacity, 0.01)
+        XCTAssertEqual(elements(group.id), [])
+        XCTAssertEqual(elements(heading.id), [])
+        p.apply(wireBatch([["op": "present", "id": group.id, "property": "opacity", "x": 1.0]]))
+        XCTAssertEqual(elements(group.id), [["owner", "button", "Chat", "title-group"]])
+        // A crowded inline bar with Exact's shown HeaderTitleView needs no bar walk and reports no gap.
+        let bar = try XCTUnwrap(chat.navigationController?.navigationBar)
+        let crowd = UIView(frame: bar.bounds)
+        crowd.isUserInteractionEnabled = false
+        for _ in 0...TitleLookupLimit.limit { crowd.addSubview(UIView()) }
+        bar.addSubview(crowd)
+        defer { crowd.removeFromSuperview() }
+        let crowded = try XCTUnwrap(Agent(session: session).accessibilityElementsTree(["ax": true, "target": "title-group"])["ax"] as? [String: Any])
+        crowd.removeFromSuperview()
+        XCTAssertEqual((crowded["coverage"] as? [String: Any])?["complete"] as? Bool, true, "\(crowded)")
+        XCTAssertEqual(((crowded["elements"] as? [[String: Any]]) ?? []).filter { $0["id"] as? UInt32 == group.id }
+            .map { [$0["via"] as? String, $0["role"] as? String, $0["name"] as? String, $0["testId"] as? String] },
+            [["owner", "button", "Chat", "title-group"]])
+        // A level-1 pressable HeaderTitleView still owns only its group button, never UIKit's large title for the heading.
+        p.apply(wireBatch([["op": "props", "id": Int(heading.id), "set": ["accessibilityHeadingLevel": "1"]]]))
+        waitFor("level-1 largeTitleDisplayMode applies") { chat.navigationItem.largeTitleDisplayMode == .always && RouteGeometry.shownBar(view) != nil }
+        // Lay out the bar for `.always` before the queued `restAtTop` turn pulls the scroller, then drain and settle.
+        bar.setNeedsLayout()
+        chat.navigationController?.view.layoutIfNeeded()
+        waitForMainQueue()
+        chat.navigationController?.view.layoutIfNeeded()
+        waitForMainQueue()
+        waitFor("level-1 bar settles") { !Agent(session: session).nativeInFlight() }
+        XCTAssertEqual(elements(group.id), [["owner", "button", "Chat", "title-group"]])
+        if #available(iOS 26.0, *), !bar.traitCollection.placesVerticalBar, let scroll = chat.contentScrollView(for: .top) {
+            // Confirm UIKit expanded the level-1 large title beside `HeaderTitleView` (after the AX read above
+            // materializes its `.header` trait on iOS 26.5) so the negative assertions below cannot pass vacuously.
+            XCTAssertNotNil((try? bar.drawnLargeTitleLabels("Chat", in: scroll)?.get()) ?? (try? bar.drawnTitleLabels("Chat")?.get()),
+                            "precondition: UIKit expanded the level-1 large title beside HeaderTitleView")
+        }
+        XCTAssertEqual(elements(heading.id), [])
+        XCTAssertFalse(p.navigation.drawnTitles().contains { $0.id == heading.id })
+    }
+
     func testARIAUnavailablePressableTitleKeepsItsAction() throws {
         let session = try fixture("aria-title")
         let (_, _, chat) = try chat(session)

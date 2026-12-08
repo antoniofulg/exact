@@ -564,6 +564,10 @@ extension ExactSession {
         entry.cause = coversCause
         #if os(iOS) || os(tvOS)
         entry.fromOwners = presenter.owners.isInTell
+        entry.ownerResizedIDs = presenter.owners.currentResizedOwners
+        #else
+        entry.fromOwners = presenter.blocks.isInTell
+        entry.ownerResizedIDs = presenter.blocks.currentResizedOwners
         #endif
         takeEventResults(&entry.batch)
         if entry.batch.sequence == 0 { entry.batch.sequence = runtime.sequence.next() }
@@ -684,9 +688,9 @@ extension ExactSession {
         }
         inCoversChain(entry.cause) {
             #if os(iOS) || os(tvOS)
-            if entry.fromOwners { presenter.owners.applyFromOwners(run) } else { run() }
+            if entry.fromOwners { presenter.owners.applyFromOwners(resizedOwners: entry.ownerResizedIDs, run) } else { run() }
             #else
-            run()
+            if entry.fromOwners { presenter.blocks.applyFromOwners(resizedOwners: entry.ownerResizedIDs, run) } else { run() }
             #endif
         }
     }
@@ -794,6 +798,7 @@ struct PendingBatch {
     /// A navigation correction keeps its chain across the wait. An owner publication has none.
     var cause: AnyObject?
     var fromOwners = false
+    var ownerResizedIDs: Set<UInt32> = []
     var epoch = 0
 }
 

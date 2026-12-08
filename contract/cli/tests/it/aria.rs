@@ -81,7 +81,7 @@ fn a_windowed_set_carries_each_authored_value() {
 }
 
 #[test]
-fn set_positions_refuse_invalid_values_roles_and_virtual_rows() {
+fn set_positions_refuse_invalid_values_and_roles() {
     for (attr, diagnostic, expected) in [
         (
             "aria-posinset=0",
@@ -121,45 +121,13 @@ fn set_positions_refuse_invalid_values_roles_and_virtual_rows() {
     }
     for bad in [
         "component App\n  view\n    text \"Plain\" aria-posinset=5\n",
-        "component App\n  view\n    text \"Tab\" role=\"tab\" aria-posinset=5\n",
+        "component App\n  view\n    text \"Go\" role=\"button\" aria-posinset=5\n",
         "component App\n  state r = \"option\"\n  view\n    text \"Dynamic\" role=r aria-posinset=5\n",
         "component App\n  state ok = true\n  view\n    text \"Ternary\" role=(ok ? \"option\" : \"tab\") aria-setsize=10\n",
     ] {
         let error = contract::compile(bad).unwrap_err().to_string();
         assert!(
-            error.contains("lower-set-position-role") && error.contains("literal `role=\"option\"`"),
-            "{bad}: {error}"
-        );
-    }
-    for (label, body) in [
-        (
-            "row",
-            "        text item role=\"option\" aria-posinset=1 aria-setsize=10",
-        ),
-        (
-            "nested",
-            "        column\n          text item role=\"option\" aria-posinset=1 aria-setsize=10",
-        ),
-    ] {
-        let src = format!(
-            "component App\n  state items = [\"a\"]\n  view\n    list virtualized=true height=200\n      for item in items key=item\n{body}\n"
-        );
-        let error = contract::compile(&src).unwrap_err().to_string();
-        assert!(
-            error.contains("lower-set-position-virtualized")
-                && error.contains("list virtualized=true")
-                && error.contains("role=\"option\""),
-            "{label}: {error}"
-        );
-    }
-    // Authored role/number classification survives component expansion and unused components.
-    for bad in [
-        "component App\n  view\n    Child()\ncomponent Child\n  derive r = \"option\"\n  view\n    text \"Apple\" role=r aria-posinset=5\n",
-        "component App\n  view\n    Child(r=\"option\")\ncomponent Child\n  props\n    r: string\n  view\n    text \"Apple\" role=r aria-posinset=5\n",
-    ] {
-        let error = contract::compile(bad).unwrap_err().to_string();
-        assert!(
-            error.contains("lower-set-position-role") && error.contains("literal `role=\"option\"`"),
+            error.contains("lower-set-position-role") && error.contains("a literal `role` of"),
             "{bad}: {error}"
         );
     }
@@ -168,6 +136,18 @@ fn set_positions_refuse_invalid_values_roles_and_virtual_rows() {
             "child-literal",
             "component App\n  view\n    Child()\ncomponent Child\n  view\n    text \"Apple\" role=\"option\" aria-posinset=0\n",
             6,
+        ),
+        // A child's derive and a prop's argument are the literals expansion
+        // puts in their place, checked as any other number prop's are.
+        (
+            "child-derive-zero",
+            "component App\n  view\n    Child()\ncomponent Child\n  derive place = 0\n  view\n    text \"Apple\" role=\"option\" aria-posinset=place\n",
+            7,
+        ),
+        (
+            "child-prop-zero",
+            "component App\n  view\n    Child(place=0)\ncomponent Child\n  props\n    place: number\n  view\n    text \"Apple\" role=\"option\" aria-posinset=place\n",
+            8,
         ),
         (
             "unused-posinset",
@@ -236,76 +216,6 @@ fn set_positions_refuse_invalid_values_roles_and_virtual_rows() {
         assert_eq!(err.id, "lower-attr-value", "{label}: {err}");
         assert_eq!(err.span.line, expect_line, "{label}: {err}");
     }
-    // A virtualized row calling a child component (or passing a slot fill into a virtualized wrapper)
-    // does not taint options outside that component's own view; a non-virtualized prop list is allowed.
-    for (label, src, expect) in [
-        (
-            "child-in-virtual",
-            "component App\n  state items = [\"a\"]\n  view\n    list virtualized=true height=200\n      for item in items key=item\n        Child()\ncomponent Child\n  view\n    column role=\"listbox\" aria-label=\"Fruits\"\n      text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100 testId=\"opt\"\n",
-            [Some(5), Some(100)],
-        ),
-        (
-            "child-in-derived-virtual",
-            "component App\n  view\n    Outer()\ncomponent Outer\n  derive v = true\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        Inner()\ncomponent Inner\n  view\n    text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100 testId=\"opt\"\n",
-            [Some(5), Some(100)],
-        ),
-        (
-            "child-prop-virtual-false",
-            "component App\n  view\n    VList(v=false)\ncomponent VList\n  props\n    v: bool\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        text item role=\"option\" aria-posinset=40 aria-setsize=1000 testId=\"opt\"\n",
-            [Some(40), Some(1000)],
-        ),
-        (
-            "slot-fill-into-virtual-wrapper",
-            "component App\n  view\n    Wrap()\n      text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100 testId=\"opt\"\ncomponent Wrap\n  slot\n  derive v = true\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        children\n",
-            [Some(5), Some(100)],
-        ),
-    ] {
-        let r = boot(src);
-        let props = r.kernel().node(view_of(&r, "opt")).unwrap().props;
-        assert_eq!(
-            [PropId::AccessibilityPosInSet, PropId::AccessibilitySetSize]
-                .map(|p| props.get(p).and_then(|v| v.as_int())),
-            expect,
-            "{label}"
-        );
-    }
-    // An option written under a same-component virtualized list (literal, derived, or prop) is refused.
-    for (label, src) in [
-        (
-            "child-own-virtual",
-            "component App\n  view\n    Child()\ncomponent Child\n  state items = [\"a\"]\n  view\n    list virtualized=true height=200\n      for item in items key=item\n        text item role=\"option\" aria-posinset=1\n",
-        ),
-        (
-            "child-derive-virtual",
-            "component App\n  view\n    Child()\ncomponent Child\n  derive v = true\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        text item role=\"option\" aria-posinset=40 aria-setsize=1000\n",
-        ),
-        (
-            "child-derive-virtual-nested",
-            "component App\n  view\n    Child()\ncomponent Child\n  derive v = true\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        column\n          text item role=\"option\" aria-posinset=40\n",
-        ),
-        (
-            "child-prop-virtual-true",
-            "component App\n  view\n    VList(v=true)\ncomponent VList\n  props\n    v: bool\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        text item role=\"option\" aria-posinset=40 aria-setsize=1000\n",
-        ),
-        (
-            "child-prop-virtual-mixed-calls",
-            "component App\n  view\n    column\n      VList(v=false)\n      VList(v=true)\ncomponent VList\n  props\n    v: bool\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        text item role=\"option\" aria-posinset=40\n",
-        ),
-        (
-            "slot-fill-in-virtual",
-            "component App\n  state items = [\"a\"]\n  view\n    list virtualized=true height=200\n      for item in items key=item\n        Wrap()\n          text item role=\"option\" aria-posinset=1\ncomponent Wrap\n  slot\n  view\n    column\n      children\n",
-        ),
-        (
-            "slot-fill-in-child-derived-virtual",
-            "component App\n  view\n    Child()\ncomponent Child\n  derive v = true\n  state items = [\"a\"]\n  view\n    list virtualized=v height=200\n      for item in items key=item\n        Wrap()\n          text item role=\"option\" aria-posinset=40\ncomponent Wrap\n  slot\n  view\n    column\n      children\n",
-        ),
-    ] {
-        let error = contract::compile(src).unwrap_err().to_string();
-        assert!(
-            error.contains("lower-set-position-virtualized"),
-            "{label}: {error}"
-        );
-    }
     // Set numbers in a `style` report the style refusal (and normal follow-on state/type diagnostics) with no panic.
     for (label, src, expect_ids) in [
         (
@@ -367,18 +277,8 @@ fn set_positions_refuse_invalid_values_roles_and_virtual_rows() {
             "invalid accessibilityPosInSet value 0; unset",
         ),
         (
-            "child-derive-zero",
-            "component App\n  view\n    Child()\ncomponent Child\n  derive place = 0\n  view\n    text \"Apple\" role=\"option\" aria-posinset=place testId=\"a\"\n",
-            "invalid accessibilityPosInSet value 0; unset",
-        ),
-        (
-            "child-derive-fraction",
-            "component App\n  view\n    Child()\ncomponent Child\n  derive place = 1.5\n  view\n    text \"Apple\" role=\"option\" aria-posinset=place testId=\"a\"\n",
-            "invalid accessibilityPosInSet value 1.5; unset",
-        ),
-        (
-            "child-prop-zero",
-            "component App\n  view\n    Child(place=0)\ncomponent Child\n  props\n    place: number\n  view\n    text \"Apple\" role=\"option\" aria-posinset=place testId=\"a\"\n",
+            "child-state-zero",
+            "component App\n  view\n    Child()\ncomponent Child\n  state place = 0\n  view\n    text \"Apple\" role=\"option\" aria-posinset=place testId=\"a\"\n",
             "invalid accessibilityPosInSet value 0; unset",
         ),
     ] {
@@ -674,14 +574,16 @@ fn an_unknown_aria_name_lists_the_carried_ones() {
         .unwrap_err()
         .to_string()
     };
-    let count = refused("aria-rowcount");
+    let relevant = refused("aria-relevant");
     assert!(
-        count.contains("`aria-rowcount` is ARIA's, and Contract does not carry it yet; Contract carries aria-actions, aria-activedescendant, aria-atomic, aria-busy, aria-checked, "),
-        "{count}"
+        relevant.contains("`aria-relevant` is ARIA's, and Contract does not carry it yet; Contract carries aria-actions, aria-activedescendant, aria-atomic, aria-busy, aria-checked, "),
+        "{relevant}"
     );
     assert!(
-        count.contains("aria-current") && count.contains("aria-sort"),
-        "{count}"
+        relevant.contains("aria-current")
+            && relevant.contains("aria-rowcount, aria-rowindex")
+            && relevant.contains("aria-sort"),
+        "{relevant}"
     );
     let typo = refused("aria-curent");
     assert!(
@@ -862,7 +764,7 @@ fn an_active_descendant_is_carried_on_any_element_and_follows_state() {
     assert_eq!(prop(&r, "box", id).as_deref(), Some("option-b"));
     let clear = view_of(&r, "clear");
     r.dispatch(clear, Event::Press).unwrap();
-    assert_eq!(prop(&r, "field", id).as_deref(), Some(""));
+    assert_eq!(prop(&r, "field", id).as_deref(), None);
 }
 
 #[test]
@@ -1438,7 +1340,7 @@ fn custom_action_targets_resolve_on_the_owners_conditional_arm() {
 
 /// Issue #2780 (landing 1): literal `""` is accepted for string-valued ARIA
 /// token attributes that omit empty on the web, while non-empty invalid words
-/// and deferred `aria-invalid=""` remain refused with `lower-attr-value`.
+/// and `aria-invalid=""` (which uses `option<bool>` `none`) remain refused with `lower-attr-value`.
 #[test]
 fn empty_literal_is_accepted_on_omitted_aria_token_attributes() {
     let r = boot(
@@ -1452,25 +1354,15 @@ fn empty_literal_is_accepted_on_omitted_aria_token_attributes() {
       text "Col" role="columnheader" aria-sort="" testId="sort"
 "#,
     );
-    assert_eq!(
-        prop(&r, "link", PropId::AccessibilityCurrent).as_deref(),
-        Some("")
-    );
-    assert_eq!(
-        prop(&r, "btn", PropId::AccessibilityPressed).as_deref(),
-        Some("")
-    );
-    assert_eq!(
-        prop(&r, "btn", PropId::AccessibilityHasPopup).as_deref(),
-        Some("")
-    );
-    assert_eq!(
-        prop(&r, "live", PropId::AccessibilityLive).as_deref(),
-        Some("")
-    );
-    assert_eq!(
-        prop(&r, "sort", PropId::AccessibilitySort).as_deref(),
-        Some("")
+    assert_eq!(prop(&r, "link", PropId::AccessibilityCurrent), None);
+    assert_eq!(prop(&r, "btn", PropId::AccessibilityPressed), None);
+    assert_eq!(prop(&r, "btn", PropId::AccessibilityHasPopup), None);
+    assert_eq!(prop(&r, "live", PropId::AccessibilityLive), None);
+    assert_eq!(prop(&r, "sort", PropId::AccessibilitySort), None);
+    assert!(
+        r.journal().all(|line| line.contains(" boot: ")),
+        "{:?}",
+        r.journal().collect::<Vec<_>>()
     );
 
     for (attr, value) in [
@@ -1488,5 +1380,11 @@ fn empty_literal_is_accepted_on_omitted_aria_token_attributes() {
         .unwrap_err()
         .to_string();
         assert!(e.contains("lower-attr-value"), "{attr}={value}: {e}");
+        if attr == "aria-invalid" {
+            assert!(
+                e.contains("option<bool>") && e.contains("`none` leaves the attribute out"),
+                "{attr}={value}: {e}"
+            );
+        }
     }
 }

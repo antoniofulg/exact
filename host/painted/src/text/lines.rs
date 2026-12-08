@@ -174,6 +174,9 @@ pub struct LayoutLine {
     pub glyphs: (u32, u32),
     /// Its width, points: what its content takes, indent included.
     pub w: f32,
+    /// Its left edge as alignment placed it, points from the paragraph's
+    /// left: where an empty line's insertion point is (CSS Text 3 §7.1).
+    pub x: f32,
     /// A flowed line's band (LLP 1043.000 §3 D7): ascent, descent and line
     /// height; zero for ordinary lines, whose box is the host's line pass.
     pub max_ascent: f32,
@@ -438,6 +441,12 @@ fn place(order: &[Placed], ends: &[usize], rooms: &[Room], rtl: bool) -> Vec<(us
 #[cfg(test)]
 thread_local! { pub(super) static EXTRACTED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
+/// Where alignment placed a Parley line's left edge, `shift` added: the pen
+/// of its first visual cluster.
+pub(super) fn line_left(m: &parley::LineMetrics, shift: f32) -> f32 {
+    m.offset + m.inline_min_coord + shift
+}
+
 /// One Parley line's glyphs, appended in visual order with `shift` added
 /// to every x (`styles` is the layout's, whose brushes are run indices),
 /// and its inline boxes and rooms as the next line's (a box's id is its run
@@ -507,7 +516,7 @@ pub(super) fn extract(
         placed = place(&order, &ends, here, rooms.rtl);
     }
     let mut next = 0;
-    let mut pen = m.offset + m.inline_min_coord + shift;
+    let mut pen = line_left(m, shift);
     let mut content = clone_start + clone_end;
     // Handle cloned rooms on a line whose edge is an in-flow InlineBox (no
     // text cluster at that edge).

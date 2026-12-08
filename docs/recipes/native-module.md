@@ -1,4 +1,4 @@
-# Answer a native call in Swift or Kotlin
+# Recipe: answer a native call in Swift or Kotlin
 
 Put one `ExactModule` per app in `modules/apple/*.swift` (`let exactModule` names it; combine calls and views in one class).
 On Android, put `class exact.app.Module : ExactModule()` in `modules/android/Module.kt`.
@@ -74,6 +74,6 @@ export const answer: Answer = (source, args, store, storage, native) =>
   sources[source](args, store, storage, native);
 ```
 
-`call` runs within 100 ms (main on Apple, caller thread on Android); throw to refuse. `later` starts on main; answer once via `reply.send` or `reply.fail` from any thread. Rebuild with `bun exact.mjs ios` or `android`.
+`call` runs within 100 ms (main on Apple, caller thread on Android); throw to refuse. `later` starts on main; answer once via `reply.send` or `reply.fail` from any thread. Rebuild: `bun exact.mjs ios` or `android`.
 
 For `API_BASE_URL`, set `launch: true` in manifest `env` and read `import.meta.env.API_BASE_URL` (`SIMCTL_CHILD_API_BASE_URL` on iOS simulator; Android/web use build value).

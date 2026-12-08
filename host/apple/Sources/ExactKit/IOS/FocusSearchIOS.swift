@@ -89,6 +89,10 @@ package final class Viewport: ScrollView {
         super.init(frame: frame)
     }
     package required init?(coder: NSCoder) { nil }
+    package override func didMoveToWindow() {
+        super.didMoveToWindow()
+        ExactApp.shared.replacements.observe(window)
+    }
     // tvOS focuses exact2's own nodes (RemoteTVOS), so its search sees every view.
     #if !os(tvOS)
     package override func focusItems(in rect: CGRect) -> [any UIFocusItem] { FocusSearch.items(self, in: rect) }

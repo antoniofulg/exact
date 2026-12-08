@@ -370,6 +370,8 @@ test('two iOS launches check once and look up each device once; reinstalls refre
       if (args[1] === 'boot') { counts.boot++; states[args[2]] = 'Booted'; return result(); }
       if (args[1] === 'bootstatus' || args[1] === 'shutdown') return result();
       if (args[1] === 'get_app_container') {
+        if (args[4] === 'data' || args[4] === 'groups') return result();
+        assert.equal(args[4], 'app');
         counts.container[args[2]] = (counts.container[args[2]] ?? 0) + 1;
         return result(container(args[2]));
       }
@@ -429,7 +431,13 @@ test('two iOS launches check once and look up each device once; reinstalls refre
     mock.module('./scripts/agent-wire.mjs', () => ({ ...wire,
       simulatorConsole: () => ({ done: states[process.env.EXACT_SIM] !== 'Booted', retry: () => false,
         exited: Promise.resolve(0), process: { kill() {} } }),
-      jsonLines: () => ({ next: async () => ({ ready: true }), ask: async () => ({ mutationRequests: 0 }), fail() {} }),
+      jsonLines: () => ({
+        next: async () => ({ ready: true }),
+        ask: async (req) => req?.op === 'boxes'
+          ? { scale: 2, boxes: {}, origins: {}, sizes: {}, spaces: {}, spaceOwners: {}, spacers: {}, anchors: {}, stickies: {}, stickyRules: {} }
+          : req?.op === 'tree' ? { nodes: [] } : { mutationRequests: 0 },
+        fail() {},
+      }),
     }));
     // The asset root is read at launch, before any fake wire traffic.
     const fsAssets = await import('./host/apple/assets.mjs');

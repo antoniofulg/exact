@@ -8,10 +8,12 @@
 
 use super::*;
 
-/// Where a `Text` node paints: its box, its text's origin and the transform it is drawn under.
+/// Where a `Text` node paints: its box, its text's origin, its own scroll offset,
+/// and the transform it is drawn under.
 pub(super) struct TextPlacement {
     pub rect: Rect4,
     pub origin: (f32, f32),
+    pub scroll: (f32, f32),
     pub transform: Transform,
 }
 
@@ -29,9 +31,10 @@ impl Painter {
         TextPlacement {
             rect,
             origin,
+            scroll,
             transform: ts,
         }: TextPlacement,
-        (own, ancestors): (Option<Rect4>, Option<Rect4>),
+        (own, ancestors): (Option<&Shape>, Option<Rect4>),
     ) -> Option<(f32, f32)> {
         // Two texts on one baseline keep it when their boxes snap.
         let mut content = geometry.content;
@@ -218,12 +221,17 @@ impl Painter {
                 continue;
             }
             let shown = shown.line_fragment(g.lines.0 as usize..g.lines.1 as usize);
-            let column = Shape::rect((rect.0 + g.x, rect.1 + g.y, g.width, g.height));
+            let column = Shape::rect((
+                rect.0 - scroll.0 + g.x,
+                rect.1 - scroll.1 + g.y,
+                g.width,
+                g.height,
+            ));
             // A column past the box's own is drawn outside it, as far as
             // the clips around its lines let it. The box's own is cut before
             // it is transformed: it reaches a million points on a visible
             // axis, which a rotation would turn onto both.
-            let kept = own.map_or(column.rect, |o| super::intersect(column.rect, o));
+            let kept = own.map_or(column.rect, |o| super::intersect(column.rect, o.rect));
             let drawn = super::bbox(ts, kept);
             let drawn = ancestors.map_or(drawn, |c| super::intersect(drawn, c));
             if kept.2 > 0. && kept.3 > 0. && drawn.2 > 0. && drawn.3 > 0. {
@@ -243,7 +251,14 @@ impl Painter {
                         0.
                     },
             );
-            let inline = inline.place(origin, local_origin, frags, ts);
+            let inline = inline.place(
+                origin,
+                (rect.0 - scroll.0, rect.1 - scroll.1, rect.2, rect.3),
+                local_origin,
+                frags,
+                own.map(inline_frame::OverflowClip::from_shape),
+                ts,
+            );
             self.highlight_reader(&inline);
             self.row_inline(node.id, &inline);
             walk.inline.insert(node.id, inline);
@@ -297,14 +312,24 @@ impl Painter {
 /// with fragments only inside one, never in its union's gap (D8).
 pub(crate) fn hits(kernel: &Kernel, b: &PaintedBox, x: f32, y: f32) -> bool {
     let b = b.for_hit();
-    let Some(node) = kernel.node(b.id) else {
+    let Some(frags) = kernel
+        .node(b.id)
+        .and_then(|node| kernel.fragments(node.key))
+    else {
         return true;
     };
-    let Some(frags) = kernel.fragments(node.key) else {
-        return true;
+    fragment_point(&b, x, y).is_some_and(|(x, y)| frags.iter().any(|g| g.contains(x, y)))
+}
+
+/// A point (viewport points) in the space `b`'s fragments are laid out in. A
+/// text's fragments are its columns, which its own scroll moves with its lines.
+fn fragment_point(b: &PaintedBox, x: f32, y: f32) -> Option<(f32, f32)> {
+    let Some((tx, ty)) = b.text_origin else {
+        return b.local_point(x, y);
     };
-    b.local_point(x, y)
-        .is_some_and(|(lx, ly)| frags.iter().any(|g| g.contains(lx, ly)))
+    let inverse = crate::placement::inverse(b.scroll_mapping()?)?;
+    let (x, y) = crate::placement::map(&inverse, x, y);
+    Some((x - tx, y - ty))
 }
 
 /// Whether a point outside a painted box is in its hit slop
@@ -318,6 +343,26 @@ pub(crate) fn slop_hits(kernel: &Kernel, b: &PaintedBox, x: f32, y: f32) -> bool
 /// Where `b`'s hit slop takes hits, before its clips; none without slop.
 pub(crate) fn slop_bounds(kernel: &Kernel, b: &PaintedBox) -> Option<Rect4> {
     slopped(kernel, b).map(|b| b.rect)
+}
+
+/// Union `drawn` with every box and inline hit-slop reach in a kept row.
+pub(super) fn row_slop_bounds(
+    kernel: &Kernel,
+    boxes: &[PaintedBox],
+    inline: &[(ViewId, Rc<inline_frame::PaintedInline>)],
+    mut drawn: Rect4,
+) -> Rect4 {
+    for b in boxes {
+        if let Some(r) = slop_bounds(kernel, b) {
+            drawn = rows::union(Some(drawn), r);
+        }
+    }
+    for (_, p) in inline {
+        if let Some(r) = p.slop_viewport_bounds(kernel) {
+            drawn = rows::union(Some(drawn), r);
+        }
+    }
+    drawn
 }
 
 /// `b` grown by its hit slop, for a hit test.
@@ -345,17 +390,32 @@ fn slopped(kernel: &Kernel, b: &PaintedBox) -> Option<PaintedBox> {
     Some(b)
 }
 
-/// Where the agent's `tap` aims on a box with fragments: its first
-/// fragment's centre, not the union's, which may be a gap (D12).
+/// Where the agent's `tap` aims on a box with fragments: a fragment's
+/// centre, not the union's, which may be a gap (D12). On a text it is the
+/// centre of the first column's part its own scroll leaves inside its box.
 pub(crate) fn center(kernel: &Kernel, b: &PaintedBox) -> Option<(f32, f32)> {
     let b = b.for_hit();
-    let g = kernel.fragments(kernel.node(b.id)?.key)?.first()?;
-    let rect = b.scroll_rect();
+    let frags = kernel.fragments(kernel.node(b.id)?.key)?;
     let mapping = b.scroll_mapping()?;
-    let (cx, cy) = crate::placement::map(
-        &mapping,
-        rect.0 + g.x + g.width / 2.0,
-        rect.1 + g.y + g.height / 2.0,
-    );
+    let (px, py) = match b.text_origin {
+        Some((tx, ty)) => {
+            let shown = b.scroll_rect();
+            let columns = frags
+                .iter()
+                .map(|g| (tx + g.x, ty + g.y, g.width, g.height));
+            let first = columns.clone().next()?;
+            let (x, y, w, h) = columns
+                .map(|column| super::intersect(column, shown))
+                .find(|r| r.2 > 0.0 && r.3 > 0.0)
+                .unwrap_or(first);
+            (x + w / 2.0, y + h / 2.0)
+        }
+        None => {
+            let g = frags.first()?;
+            let rect = b.scroll_rect();
+            (rect.0 + g.x + g.width / 2.0, rect.1 + g.y + g.height / 2.0)
+        }
+    };
+    let (cx, cy) = crate::placement::map(&mapping, px, py);
     (cx.is_finite() && cy.is_finite()).then_some((cx, cy))
 }

@@ -186,7 +186,25 @@ fn preserved(
     let boundary = match (space.owner == Some(slot), arena.parent(slot)) {
         (true, _) => Some((owner.root, owner.root, [0.0; 4])),
         (false, Some(parent)) => {
-            let (m, c) = margins(arena, parent, space, band, owner);
+            let (mut m, mut c) = margins(arena, parent, space, band, owner);
+            // A scroller whose content inset takes the band clears its content of it, so a
+            // preserving child does not inherit the scroller's safe-area-inflated margins on
+            // edges the scroller took (LLP 1123 D8, D14)
+            if area::scroll_view(arena, parent) {
+                let ignores = super::ignore::edges(
+                    arena,
+                    parent,
+                    crate::generated::SafeAreaIgnore::Container,
+                );
+                let (safe, depth) = safe_area(arena, parent, space, band);
+                let parent_own = own(arena, parent, owner);
+                for e in 0..4 {
+                    if !ignores[e] {
+                        m[e] = (m[e] - safe[e]).max(parent_own[e]);
+                        c[e] = (c[e] - depth[e]).max(parent_own[e]);
+                    }
+                }
+            }
             Some((m, c, space.edges(arena, parent)))
         }
         (false, None) => None,
@@ -306,6 +324,21 @@ impl Kernel {
         let bits = super::observe::margins_bits();
         let observations = &mut self.arena.observations;
         Ok(observations.forget_readings(&self.arena.readers.observed, bits, |o| o == Some(slot)))
+    }
+
+    /// `view`'s corner adaptation insets (`[top, right, bottom, left]`) and concentric corner
+    /// radii (`[topLeft, topRight, bottomRight, bottomLeft]`) in its owner's coordinates for
+    /// `exactGeometry` (D6, D8); `None` when its host reports no window corners or its window map
+    /// is unknown or non-axis-aligned.
+    pub fn box_corners(&self, view: ViewId) -> Option<([f32; 4], [f32; 4])> {
+        let slot = self.arena.slot_of(view)?;
+        let space = area::band_at(self, slot);
+        let reported = space
+            .owner
+            .and_then(|o| self.arena.observations.margins.get(&o))
+            .or(self.arena.observations.session_owner_margins.as_ref())?;
+        let corners = reported.corners?;
+        corners::box_corners(&self.arena, slot, &space, &corners)
     }
 }
 

@@ -493,4 +493,59 @@ class ScrollingTest {
         assertNull(bV.parent)
         assertNull(bH.parent)
     }
+
+    @Test fun unclaimedPortFlagRefitsPortWithoutRequiringClaim() {
+        val f = Fixture(2)
+        f.down(); f.under(f.reply(0)); f.told(2); f.indicate()
+        val bar = requireNotNull(f.scroller().bar)
+        assertEquals(200, bar.height)
+        f.scrolling.told(intArrayOf(
+            1f.toBits(), 1, 2 or Scrolling.PORT_FLAG, 0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0,
+            0, 40f.toBits(), 200f.toBits(), 120f.toBits(),
+        ), 1L)
+        assertEquals(40f, f.scroller().port.top, 0f)
+        assertEquals(120, bar.height)
+        assertEquals(f.view.top + 40f, bar.translationY, 0f)
+    }
+
+    @Test fun untouchedOuterRevisionDoesNotHaltInnerFling() {
+        val f = Fixture(2)
+        val down = MotionEvent.obtain(0, 0, MotionEvent.ACTION_DOWN, 100f, 100f, 0)
+        f.scrolling.touch(down); down.recycle()
+        // Chain: inner (id=1) inside outer (id=2), both vertical
+        f.scrolling.under(f.scrolling.serial, intArrayOf(
+            0, 2, 0,
+            1, 2, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 200f.toBits(), 200f.toBits(),
+            2, 2, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0, 200f.toBits(), 200f.toBits(),
+        ))
+        val scrollers = Scrolling::class.java.getDeclaredField("scrollers").apply { isAccessible = true }.get(f.scrolling) as Map<*, *>
+        val inner = scrollers[1] as Scrolling.Scroller
+        val outer = scrollers[2] as Scrolling.Scroller
+        f.scrolling.told(intArrayOf(
+            1f.toBits(),
+            1, 2, 0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0,
+            2, 2, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0,
+        ))
+        Scrolling::class.java.getDeclaredField("active").apply { isAccessible = true }.set(f.scrolling, listOf(inner, outer))
+        @Suppress("UNCHECKED_CAST")
+        (Scrolling::class.java.getDeclaredField("held").apply { isAccessible = true }.get(f.scrolling) as MutableSet<Scrolling.Scroller>).add(inner)
+        val modeField = Scrolling::class.java.getDeclaredField("mode").apply { isAccessible = true }
+        modeField.setInt(f.scrolling, Scrolling.FLINGING)
+
+        // Outer revision bumps while only inner is held by the active fling: fling survives
+        f.scrolling.told(intArrayOf(
+            1f.toBits(),
+            1, 2, 0, 0, 0, 0, 0, 500f.toBits(), 500f.toBits(), 0, 0,
+            2, 2, 1, 0, 10f.toBits(), 0, 10f.toBits(), 500f.toBits(), 500f.toBits(), 0, 0,
+        ))
+        assertEquals(Scrolling.FLINGING, modeField.getInt(f.scrolling))
+
+        // Inner revision bumps: fling halts
+        f.scrolling.told(intArrayOf(
+            1f.toBits(),
+            1, 2, 1, 0, 20f.toBits(), 0, 20f.toBits(), 500f.toBits(), 500f.toBits(), 0, 0,
+            2, 2, 1, 0, 10f.toBits(), 0, 10f.toBits(), 500f.toBits(), 500f.toBits(), 0, 0,
+        ))
+        assertEquals(Scrolling.IDLE, modeField.getInt(f.scrolling))
+    }
 }

@@ -93,7 +93,12 @@ impl Lowerer<'_> {
             Expr::Str(v, _) if !v.trim().is_empty() => Some(v.clone()),
             _ => None,
         };
-        let (title, name, rows) = match attrs.iter().rev().find(|a| a.name == "aria-label") {
+        let label = attrs
+            .iter()
+            .rev()
+            .find(|a| a.name == "aria-label")
+            .filter(|a| !contract_checking::always_empty_text(&a.value));
+        let (title, name, rows) = match label {
             Some(label) => (None, words(&label.value)?, children),
             None => match children.split_first()? {
                 (

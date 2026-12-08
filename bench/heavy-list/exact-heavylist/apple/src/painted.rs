@@ -4,5 +4,6 @@ fn main() {
         "Heavy list",
         include_bytes!(concat!(env!("OUT_DIR"), "/app.plan")),
         include_str!(concat!(env!("OUT_DIR"), "/compat.json")),
+        include!(concat!(env!("OUT_DIR"), "/painted_services.rs")),
     ));
 }

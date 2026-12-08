@@ -650,32 +650,45 @@ impl<D: DataSource> Presenter<D> {
         Some(id)
     }
 
-    /// The items of pending drop `id` arrived: its files, minted as `doc:`
-    /// handles, its text and its link go to its target if that is still the
-    /// same node and still takes a drop, which ends the drag with no leave;
-    /// otherwise, or when nothing arrived, the chain it was over hears a
-    /// leave. A drag still under way then hears the enters it waited for at
-    /// the nodes under it now. The target, when delivered.
+    /// The items of pending drop `id` arrived: its files, each a `Picked`
+    /// record whose `path` is a minted `doc:` handle, its text and its link go
+    /// to its target if that is still the same node and still takes a drop,
+    /// which ends the drag with no leave; otherwise, or when nothing arrived,
+    /// the chain it was over hears a leave. A drag still under way then hears
+    /// the enters it waited for at the nodes under it now. The target, when
+    /// delivered.
     pub fn drop_landed(&mut self, id: u32, dropped: &Dropped) -> Option<ViewId> {
         self.drop_landing(id, dropped).taken()
     }
 
     /// [`Presenter::drop_landed`], saying what became of the drop (`Landing`)
     fn drop_landing(&mut self, id: u32, dropped: &Dropped) -> Landing {
-        self.landed(id, dropped, |paths| {
+        self.landed(id, dropped, !dropped.paths.is_empty(), |paths, log| {
             paths
                 .iter()
-                .filter(|path| path.is_absolute() && path.exists())
-                .filter_map(|path| exact_data::documents::mint(path, 0))
-                .map(picked_document)
+                .filter_map(|p| {
+                    let sized = if p.is_absolute() {
+                        exact_data::documents::mint_sized(p, 0)
+                    } else {
+                        Err(std::io::ErrorKind::InvalidInput.into())
+                    };
+                    match sized {
+                        Ok((doc, s)) => {
+                            Some(exact_runner::Picked::from_document(doc, s.bytes, s.folder))
+                        }
+                        Err(why) => {
+                            log(format!("drop: {}: could not be opened: {why}", p.display()));
+                            None
+                        }
+                    }
+                })
                 .collect()
         })
     }
 
     /// [`Presenter::drop_landed`] for files the host checked off this
-    /// thread, each with its folder held (a Flatpak sandbox's, LLP 1094.001
-    /// D8): `checked` are the files, minted with no further reading of the
-    /// file system, and `dropped`'s paths are not read.
+    /// thread, each with its folder held and its size already read on the
+    /// drop worker (a Flatpak sandbox's, LLP 1094.001 D8).
     #[cfg(target_os = "linux")]
     pub fn drop_landed_checked(
         &mut self,
@@ -683,12 +696,17 @@ impl<D: DataSource> Presenter<D> {
         dropped: &Dropped,
         checked: Vec<exact_data::documents::Checked>,
     ) -> Option<ViewId> {
-        self.landed(id, dropped, |_| {
+        self.landed(id, dropped, !checked.is_empty(), |_, log| {
             checked
                 .into_iter()
                 .filter_map(|c| {
-                    let sized = c.size();
-                    exact_data::documents::mint_checked(c, 0).map(|p| picked_with_size(p, sized))
+                    let s = c.size();
+                    exact_data::documents::mint_checked(c, 0)
+                        .map(|p| exact_runner::Picked::from_document(p, s.bytes, s.folder))
+                        .or_else(|| {
+                            log("drop: a file could not be opened".into());
+                            None
+                        })
                 })
                 .collect()
         })
@@ -701,7 +719,8 @@ impl<D: DataSource> Presenter<D> {
         &mut self,
         id: u32,
         dropped: &Dropped,
-        mint: impl FnOnce(&[PathBuf]) -> Vec<exact_runner::Picked>,
+        had_files: bool,
+        mint: impl FnOnce(&[PathBuf], &mut dyn FnMut(String)) -> Vec<exact_runner::Picked>,
     ) -> Landing {
         let Some(at) = self.drag_in.pending.iter().position(|p| p.id == id) else {
             return Landing::Missed;
@@ -715,10 +734,13 @@ impl<D: DataSource> Presenter<D> {
                     && !self.brush.region_blocks_action(t)
             });
         let files = match target {
-            Some(_) => mint(&dropped.paths),
+            Some(_) => mint(&dropped.paths, &mut |line| self.host.log(line)),
             None => Vec::new(),
         };
         let arrived = !(files.is_empty() && dropped.text.is_empty() && dropped.url.is_empty());
+        if target.is_some() && had_files && !arrived {
+            self.host.log("drop: no file could be opened");
+        }
         let delivered = target.filter(|&t| {
             arrived
                 && self.deliver_drop(
@@ -1344,23 +1366,6 @@ impl<D: DataSource> Presenter<D> {
         }
         true
     }
-}
-
-fn picked_with_size(
-    path: String,
-    sized: Option<exact_data::documents::Size>,
-) -> exact_runner::Picked {
-    let mut picked = exact_runner::Picked::from_document(path);
-    if let Some(sized) = sized {
-        picked.apply_document_size(sized.bytes, sized.folder);
-    }
-    picked
-}
-
-/// Build a `Picked` for a `doc:` handle owned by this presenter (owner 0).
-pub(super) fn picked_document(path: String) -> exact_runner::Picked {
-    let sized = exact_data::documents::size(&path, 0).ok();
-    picked_with_size(path, sized)
 }
 
 #[cfg(test)]

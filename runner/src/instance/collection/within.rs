@@ -145,7 +145,7 @@ impl Collection {
             || self.incoming.is_some()
             || self.hidden.is_some()
             || self.correction.is_some()
-            || (self.slack_spacer.map_or(0.0, |(_, h)| h) - self.underflow_slack()).abs() > 0.01
+            || (self.slack_spacer.map_or(0.0, |(_, h)| h) - self.underflow_slack(0.0)).abs() > 0.01
             || (
                 g.port_cross,
                 g.port_main,
@@ -243,10 +243,7 @@ impl Collection {
             self.measure(by_view, feedback.measurements[i])?;
         }
         u.work.rows_reused += self.mounted.len();
-        self.set_geometry(CollectionFeedback {
-            measurements: Vec::new(),
-            ..feedback.clone()
-        });
+        self.set_geometry(feedback, u.port_box);
         Ok(Some(self.edge_event(fill)?))
     }
 }

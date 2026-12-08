@@ -2440,3 +2440,117 @@ component A
   view
     view class=Spacer
       text "Content"
+---
+== lower-timer-literal
+# LLP 1092 D8, expo/exact#3336: `every` keeps a literal interval even under `when`.
+component A
+  state on = true
+  state ms = 250
+  action tick
+    ms = ms + 1
+  task t when on
+    every(ms, tick)
+  view
+    text "a"
+---
+== lower-timer-literal
+# LLP 1092 D8, expo/exact#3336: a `mount` task has no gate or key to re-read a computed delay.
+component A
+  state ms = 250
+  action tick
+    ms = ms + 1
+  task t mount
+    after(ms, tick)
+  view
+    text "a"
+---
+== analyze-task-gate-clock
+# LLP 1092 D8, D9, expo/exact#3336: a computed `after` delay cannot read `performanceNow()`.
+component A
+  state on = true
+  state target = 5000
+  action tick
+    on = false
+  task t when on
+    after(target - performanceNow(), tick)
+  view
+    text "a"
+---
+== type-task-delay
+# LLP 1092 D9, expo/exact#3336: a computed `after` delay must be a number.
+component A
+  state on = true
+  state ms = "250"
+  action tick
+    on = false
+  task t when on
+    after(ms, tick)
+  view
+    text "a"
+---
+== type-timer
+# Authored non-number literals on gated `after` preserve `type-timer`.
+component A
+  state on = true
+  action tick
+    on = false
+  task t when on
+    after("250", tick)
+  view
+    text "a"
+---
+== type-timer
+# Authored list literals (including signed items) on gated `after` preserve `type-timer`.
+component A
+  state on = true
+  action tick
+    on = false
+  task t when on
+    after([-1], tick)
+  view
+    text "a"
+---
+== type-timer
+# Authored record literals on gated `after` preserve `type-timer`.
+shape Box
+  n: number
+component A
+  state on = true
+  action tick
+    on = false
+  task t when on
+    after(Box(n=1), tick)
+  view
+    text "a"
+---
+== lower-timer-interval
+# Signed negative numeric literals on gated `after` are refused at compile time.
+component A
+  state on = false
+  action tick
+    on = true
+  task t when on
+    after(-1, tick)
+  view
+    text "a"
+---
+== analyze-task-gate-clock
+# LLP 1092 D8, D9: a view `match` binding carrying `performanceNow()` into a child's delay is refused.
+component A
+  view
+    column
+      match some(performanceNow() + 250)
+        case some(ms)
+          Child(delay=ms)
+        case none
+          text "none"
+component Child
+  props
+    delay: number
+  state n = 0
+  action tick
+    n = n + 1
+  task t when true
+    after(delay, tick)
+  view
+    text `${n}`

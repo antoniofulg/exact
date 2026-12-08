@@ -28,8 +28,13 @@ mod forward;
 pub(in crate::runner) struct ModuleState(pub(in crate::runner) Box<dyn Any>);
 
 /// The module readers a commit's checkpoint keeps: each bound live
-/// source's readers, by resource, with the arguments each last asked with.
-pub(in crate::runner) type Readers = BTreeMap<String, BTreeMap<usize, String>>;
+/// source's readers, by resource, with the arguments each last asked with,
+/// and the registrations they hold open, which only module code reads.
+#[derive(Default)]
+pub struct Readers {
+    pub(in crate::runner) asking: BTreeMap<String, BTreeMap<usize, String>>,
+    pub(in crate::runner) registrations: Option<Box<dyn Any>>,
+}
 
 /// Refuse a data-code request whose package, name or verb has no matching row.
 pub(super) fn unsupported_call() -> Dispatch {
@@ -96,8 +101,13 @@ pub trait Modules<D: DataSource> {
         false
     }
 
-    /// Whether boot installed a host extension roster.
+    /// Whether boot installed a host extension roster, even an empty one.
     fn has_boot_roster(&self, r: &Runner<D>) -> bool {
+        false
+    }
+
+    /// Whether boot's roster routes at least one extension to the host.
+    fn has_boot_bindings(&self, r: &Runner<D>) -> bool {
         false
     }
 
@@ -649,9 +659,10 @@ pub trait Modules<D: DataSource> {
         false
     }
 
-    /// An event a bound implementation emitted: the device's origin, whatever
-    /// it claims.
-    fn raise_emitted(&self, r: &mut Runner<D>, body: &str) {
+    /// An event a bound implementation emitted, dated `received_ms`, its
+    /// arrival on the runner's clock where the runner dated it: the
+    /// device's origin, whatever it claims.
+    fn raise_emitted(&self, r: &mut Runner<D>, body: &str, received_ms: Option<f64>) {
         let v: Json = serde_json::from_str(body).unwrap_or_default();
         let (Some(extension), Some(event)) = (v["extension"].as_str(), v["event"].as_str()) else {
             r.log(format!("an emitted event is unreadable: {body}"));
@@ -667,14 +678,15 @@ pub trait Modules<D: DataSource> {
     /// array: `origin` is [`CallOrigin::App`], a person's, only for an
     /// activation the host's own platform callback reported. Queued for
     /// [`Runner::apply_announced`]; `Err` for an event the plan does not
-    /// know or arguments that are not an array.
+    /// know or arguments that are not an array. `registration` is the
+    /// number of the registration whose callback raised it.
     fn raise_module_event(
         &self,
         r: &mut Runner<D>,
         extension: &str,
         name: &str,
         args: &str,
-        origin: CallOrigin,
+        (origin, registration): (CallOrigin, Option<u64>),
     ) -> Result<(), String> {
         let key = format!("{extension}.{name}");
         match serde_json::from_str(args) {
@@ -712,6 +724,11 @@ pub trait Modules<D: DataSource> {
 
     /// The commit stood: the cursors of the answers it delivered hold.
     fn samples_stood(&self, r: &mut Runner<D>) {}
+
+    /// Takes (`None`) or re-stages (`Some`) resource `i`'s landing cursor.
+    fn sample_cursor(&self, r: &mut Runner<D>, i: usize, stage: Option<f64>) -> Option<f64> {
+        None
+    }
 
     /// The page was hidden or shown at the session clock's now.
     fn samples_visibility(&self, r: &mut Runner<D>, hidden: bool) {}
@@ -881,7 +898,12 @@ pub trait Modules<D: DataSource> {
 
     /// The module readers as a commit found them, for its checkpoint.
     fn readers_saved(&self, r: &Runner<D>) -> Readers {
-        Readers::new()
+        Readers::default()
+    }
+
+    /// The live device registrations a reload carries, by number.
+    fn registrations_live(&self, r: &Runner<D>) -> Vec<u64> {
+        Vec::new()
     }
 
     /// A refused commit's: the module readers as it found them.

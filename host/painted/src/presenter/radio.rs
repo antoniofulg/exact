@@ -42,10 +42,16 @@ impl<D: DataSource> Presenter<D> {
     /// disabled; else its group's unbound radios show it alone checked, and
     /// its `input` then `change` carry its value.
     pub(crate) fn check_radio(&mut self, id: ViewId, now_ms: f64) {
-        self.activate_radio(id, now_ms, None);
+        self.activate_radio(id, now_ms, None, false);
     }
 
-    pub(super) fn activate_radio(&mut self, id: ViewId, now_ms: f64, press: Option<ViewId>) {
+    pub(super) fn activate_radio(
+        &mut self,
+        id: ViewId,
+        now_ms: f64,
+        press: Option<ViewId>,
+        pointed: bool,
+    ) {
         self.advance_overdue(now_ms);
         let disabled = self
             .host
@@ -68,7 +74,7 @@ impl<D: DataSource> Presenter<D> {
         let value = kernel.radio_value(id);
         self.dirty |= changed;
         self.defer_role_recovery(|p| {
-            let mut dispatched = p.dispatch_control_press(press, now_ms, true);
+            let mut dispatched = p.dispatch_control_press(press, now_ms, pointed);
             for (event, kind) in [
                 (Event::Input(value.as_str().into()), EventKind::Input),
                 (Event::Change(value.as_str().into()), EventKind::Change),

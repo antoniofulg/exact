@@ -178,6 +178,20 @@ impl Painter {
         walk.field_clip = prev_field_clip;
     }
 
+    /// Whether a row group of `id`'s may move without a paint. A sticky box
+    /// moves with its constraint, independently of the group; a picture
+    /// drawn from its part is drawn from it only where the part covers what
+    /// shows (`Images::show_parts`), which a paint decides.
+    pub(super) fn group_can_move(&mut self, kernel: &Kernel, id: ViewId) -> bool {
+        if self.rows.part_ancestors.contains(&id) {
+            return false;
+        }
+        !self.pixel_grid
+            || !(self.rows.sticky_scrollers)
+                .get_or_insert_with(|| super::rows::sticky_scrollers(kernel))
+                .contains(&id)
+    }
+
     /// Whether `id` is, or contains, a visible vertical scroller that can open
     /// its own row group (so an enclosing scroller walks `id` directly instead
     /// of baking the inner scroller into an outer row recording).

@@ -214,6 +214,8 @@ pub struct TaffyTree<NodeContext = ()> {
     multicol_bounds: SecondaryMap<DefaultKey, (Option<f32>, Option<f32>)>,
     // EXACT PATCH 69: where each grid item's box was last placed from (`grid_origin`).
     grid_origins: SecondaryMap<DefaultKey, Point<f32>>,
+    // EXACT PATCH 101: each scroll container's padded in-flow bounds (`inflow_bounds`).
+    inflow_bounds: SecondaryMap<DefaultKey, Rect<f32>>,
     /// EXACT PATCH 80: each outset box's padding as its subtree was last laid out with it.
     outset_paddings: SecondaryMap<DefaultKey, Rect<f32>>,
     /// EXACT PATCH 81: each bar's slot depth on its parent's last final layout.
@@ -954,6 +956,7 @@ where
                 Event::Static { node, position } => self.set_static_position(nodes[*node as usize], *position),
                 Event::Bounds { node, min, max } => self.set_multicol_bounds(nodes[*node as usize], *min, *max),
                 Event::Origin { node, origin } => self.set_grid_origin(nodes[*node as usize], *origin),
+                Event::Inflow { node, bounds } => self.set_inflow_bounds(nodes[*node as usize], *bounds),
                 Event::End { output } => break Some(*output),
                 Event::Visit { .. } | Event::Query { .. } => {
                     let root = (at == memo.first).then_some(inputs);
@@ -1231,6 +1234,16 @@ where
             self.taffy.changed_layout_indices.insert(key, self.taffy.changed_layouts.len());
             self.taffy.changed_layouts.push(node_id);
         }
+    }
+
+    #[inline(always)]
+    fn set_inflow_bounds(&mut self, node_id: NodeId, bounds: Rect<f32>) {
+        if let Some(rec) = self.rec.as_mut() {
+            if let Some(node) = rec.index(node_id) {
+                rec.events.push(Event::Inflow { node, bounds });
+            }
+        }
+        self.taffy.inflow_bounds.insert(node_id.into(), bounds);
     }
 
     #[inline(always)]
@@ -1570,6 +1583,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
             static_positions: SecondaryMap::default(),
             multicol_bounds: SecondaryMap::default(),
             grid_origins: SecondaryMap::default(),
+            inflow_bounds: SecondaryMap::default(),
             outset_paddings: SecondaryMap::default(),
             bar_depths: SecondaryMap::default(),
             bar_slots: SecondaryMap::default(),
@@ -1678,6 +1692,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         self.static_positions.clear();
         self.multicol_bounds.clear();
         self.grid_origins.clear();
+        self.inflow_bounds.clear();
         self.outset_paddings.clear();
         self.bar_depths.clear();
         self.bar_slots.clear();
@@ -1713,6 +1728,7 @@ impl<NodeContext> TaffyTree<NodeContext> {
         self.static_positions.remove(key);
         self.multicol_bounds.remove(key);
         self.grid_origins.remove(key);
+        self.inflow_bounds.remove(key);
         self.outset_paddings.remove(key);
         self.bar_depths.remove(key);
         self.bar_slots.remove(key);
@@ -2047,6 +2063,14 @@ impl<NodeContext> TaffyTree<NodeContext> {
     /// an absolutely positioned child's grid area's origin; `None` for a node no grid placed.
     pub fn grid_origin(&self, node: NodeId) -> Option<Point<f32>> {
         self.grid_origins.get(node.into()).copied()
+    }
+
+    /// EXACT PATCH 101: a scroll container's in-flow bounds as its last final layout padded them,
+    /// in its padding box's frame (`LayoutPartialTree::set_inflow_bounds`); `None` for a node
+    /// never laid out as one. What its scrollable overflow holds beyond its children's
+    /// contributions, which a caller that moves a contribution recomputes around.
+    pub fn inflow_bounds(&self, node: NodeId) -> Option<Rect<f32>> {
+        self.inflow_bounds.get(node.into()).copied()
     }
 
     /// EXACT PATCH 80: the padding an outset box's subtree was last laid out with, which its

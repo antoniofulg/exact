@@ -47,13 +47,19 @@ impl<D: DataSource> Presenter<D> {
     /// The accessible identity holding keyboard focus, including a menu item
     /// and the row an open select's menu is at.
     pub fn access_focus(&self) -> Option<i32> {
-        if let Some(row) = self.access_menu_focus() {
+        // Beside a manual select, and in a hint above the open surface, the
+        // focused control takes the keys rather than the surface's row.
+        let focus_keys = self.manual_surface()
+            || (self.surface_order()).is_some_and(|order| self.focus_in_hint_above(order));
+        if let Some(row) = self.access_menu_focus().filter(|_| !focus_keys) {
             return Some(row);
         }
-        let view = if let Some((focused, _)) = self.desktop_surface_access() {
-            focused
-        } else {
-            self.focus
+        let view = match self.desktop_surface_access() {
+            Some((row, _)) if focus_keys => self.focus.or(row),
+            Some((row, _)) => row.or_else(|| {
+                (self.focus).filter(|&id| !self.modal_surface_open() && self.hint_holds(id))
+            }),
+            None => self.focus,
         }?;
         self.access_told()
             .iter()
@@ -61,9 +67,11 @@ impl<D: DataSource> Presenter<D> {
             .map(|n| n.id)
     }
 
-    /// The top-layer surface's offset inside the desktop window, in logical pixels.
+    /// The top-layer surface's offset inside the desktop window, in logical
+    /// pixels: none while the tree is the page's (a manual select's included).
     pub fn access_origin(&self) -> (f32, f32) {
-        self.desktop_surface_access()
+        (self.desktop_surface_access())
+            .filter(|_| !self.manual_surface())
             .map_or((0., 0.), |(_, origin)| origin)
     }
 
@@ -76,7 +84,7 @@ impl<D: DataSource> Presenter<D> {
             return false;
         }
         let view = node.view;
-        if self.surface_focus(view) {
+        if self.surface_focus(view, true) {
             return true;
         }
         if self.access_view(id).is_none() || !self.focusable(view) {

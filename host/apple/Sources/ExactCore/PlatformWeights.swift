@@ -47,6 +47,37 @@ extension TextEngine {
         return CTFontCreateCopyWithAttributes(low as CTFont, size, nil, d) as PlatformFont
     }
 
+    /// A platform generic at a named weight, as UIKit (AppKit) makes it.
+    static func namedSystemFace(size: CGFloat, weight w: PlatformFont.Weight, family: Int, italic: Bool) -> PlatformFont {
+        var f = (family == 5 || family == 6)
+            ? PlatformFont.monospacedSystemFont(ofSize: size, weight: w)
+            : PlatformFont.systemFont(ofSize: size, weight: w)
+        if family == 3 || family == 4 || family == 7 {
+            #if canImport(UIKit)
+            let design: UIFontDescriptor.SystemDesign = family == 7 ? .rounded : .serif
+            if let d = f.fontDescriptor.withDesign(design) { f = UIFont(descriptor: d, size: size) }
+            #else
+            let design: NSFontDescriptor.SystemDesign = family == 7 ? .rounded : .serif
+            if let d = f.fontDescriptor.withDesign(design), let designed = NSFont(descriptor: d, size: size) { f = designed }
+            #endif
+        }
+        // A declared stack is drawn from its real descriptors (`font(size:weight:family:…)`).
+        // This trait resolver is only for a platform generic, never a shear
+        // applied to custom bytes (LLP 1019 §5).
+        if italic {
+            #if canImport(UIKit)
+            // Its bold trait kept: semibold and heavier would be regular italic.
+            if let d = f.fontDescriptor.withSymbolicTraits(f.fontDescriptor.symbolicTraits.union(.traitItalic)) { f = UIFont(descriptor: d, size: size) }
+            #else
+            // AppKit's font manager is main's (LLP 1072 §8.1): a variant first
+            // met while the owner thread measures is resolved there.
+            let upright = f
+            f = Owner.shared.callMain { NSFontManager.shared.convert(upright, toHaveTrait: .italicFontMask) }
+            #endif
+        }
+        return f
+    }
+
     /// The CSS weight a platform face draws, the inverse of `cssWeight`
     /// through San Francisco's named instances: within 3 of one is its
     /// hundred (the other designs' differ by that much: SF Rounded's medium
@@ -69,7 +100,7 @@ extension TextEngine {
     #if canImport(UIKit) && !os(watchOS)
     private static let stopsLock = NSLock()
     private static var cachedStops: [Bool: [CGFloat]] = [:]
-    private static var systemStops: [CGFloat] {
+    static var systemStops: [CGFloat] {
         let bold = UIAccessibility.isBoldTextEnabled
         stopsLock.lock()
         if let kept = cachedStops[bold] { stopsLock.unlock(); return kept }
@@ -81,7 +112,7 @@ extension TextEngine {
         return computed
     }
     #else
-    private static let systemStops: [CGFloat] = namedWeights.map { wght(PlatformFont.systemFont(ofSize: 17, weight: $0))?.value ?? 400 }
+    static let systemStops: [CGFloat] = namedWeights.map { wght(PlatformFont.systemFont(ofSize: 17, weight: $0))?.value ?? 400 }
     #endif
 
     /// One variation axis of a face: its tag, range and default.

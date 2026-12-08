@@ -622,6 +622,7 @@ impl ShapedSource {
                 run_base: 0,
                 glyphs: (first, end),
                 w: f.width,
+                x: f.x,
                 max_ascent: data.baseline,
                 max_descent: data.height - data.baseline,
                 line_height: Some(data.height),

@@ -323,7 +323,11 @@ const pageModule = () => loadOnce(moduleLoads, "page", () => load().then(m => m.
   changed: topic => announce(topic, 'native'),
 })));
 const native = Object.freeze({
-  get available() { return true; },
+  get available() {
+    const call = answering.call ?? answering.promiseCall;
+    if (globalThis.__exactRender && call) call.fact = true;
+    return true;
+  },
   call() { if (overlaying.on) throw inOverlay('native.call()'); throw new Error('native.call: the web has no synchronous module call; use native.later'); },
   watch(topic) { if (overlaying.on) throw inOverlay('native.watch()'); if (!watching) throw new Error('native.watch outside an answer'); watch(String(topic)); },
   // Counted on its answer as an ordinary fetch is (ts-fetch.js `ordinary`, LLP 1016.000 D9).
@@ -493,7 +497,7 @@ function readRangeArgs(args) {
 // call keeps its refusal, which lists that answer in `open` (checkpoint.js `answers`); a stream is listed by its ticket.
 function refuseInRender(api, owner, unavailable = 'storage') {
   rt.journal.push(`t=${rt.clock.now} ${unavailable} refused (render): ${owner?.name ?? owner?.streamName ?? 'background work'}: ${api}: a page rendered on the server has no ${unavailable}; the reader's page asks again`);
-  if (owner) { owner.refused = api; owner.recount?.(); }
+  if (owner) { owner.refused = api; owner.recount?.(); globalThis.__exactHttpChanged?.(); }
   answering.onSettle?.();
   return new Promise(() => {});
 }
@@ -773,7 +777,9 @@ export function install(data, rustSources = null, modules = null) {
       if (!types || data.rustSources?.has(sourceName)) {
         continue;
       }
-      for (const [args, value] of answers) {
+      // A row a fault rule settled (page-checkpoint.js) holds the rule's answer or a stand-in, never the module's.
+      for (const [args, value, , , , fault] of answers) {
+        if (fault) continue;
         try { source.kept(sourceName, args.map((a, i) => named(a, types[0][i])), named(value, types[1])); } catch {}
       }
     }

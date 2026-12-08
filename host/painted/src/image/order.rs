@@ -17,6 +17,20 @@ pub(crate) const RANK_UNPLACED: u32 = u32::MAX;
 /// How long a scroll's travel direction remains active after its last offset change.
 const TRAVEL_TTL: Duration = Duration::from_millis(250);
 
+/// What of an image's box shows for optional part decoding (`image::parts`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) enum Shown {
+    /// No part is decoded (hidden, transformed, zoomed scroller, or drawn off-box).
+    #[default]
+    None,
+    /// Painted boxes are from before a layout commit or resize: keep a held
+    /// part until the paint walk checks coverage.
+    Stale,
+    /// Fractions `[left, top, right, bottom]` of the box inside its clips and
+    /// the viewport ([`shown_part`]).
+    Box([f32; 4]),
+}
+
 /// An image view's visibility, viewport-order rank and zoom for one sync pass.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Placement {
@@ -29,6 +43,8 @@ pub(crate) struct Placement {
     /// The product of the zooms the zoomable scrollers above it last rested
     /// at: its box is decoded at the device scale times this.
     pub zoom: f32,
+    /// What of its box shows, for optional part decoding ([`Shown`]).
+    pub shown: Shown,
 }
 
 impl Placement {
@@ -46,6 +62,7 @@ impl Placement {
             on_screen,
             rank,
             zoom: 1.,
+            shown: Shown::None,
         }
     }
 }
@@ -148,6 +165,38 @@ pub(crate) fn score_rect(
         let clamped = dist.clamp(0., (RANK_BEHIND_BASE - 1 - RANK_AHEAD_BASE) as f32) as u32;
         (false, RANK_AHEAD_BASE + clamped)
     }
+}
+
+/// Fractions `[left, top, right, bottom]` of `rect` shown inside `clip` and the
+/// viewport; `None` when none shows, empty, zoomed, or transformed. A fully
+/// visible border box (`[0., 0., 1., 1.]`) is returned so `parts::shown` can
+/// still pass it through `object-fit` and `object-position`.
+pub(crate) fn shown_part(
+    (x, y, w, h): (f32, f32, f32, f32),
+    clip: Option<(f32, f32, f32, f32)>,
+    (vw, vh): (f32, f32),
+    (lw, lh): (f32, f32),
+    zoom: f32,
+) -> Option<[f32; 4]> {
+    let near = |a: f32, b: f32| (a - b).abs() <= 1_f32.min(b * 0.01);
+    if zoom != 1. || !(w > 0. && h > 0. && near(w, lw) && near(h, lh)) {
+        return None;
+    }
+    let (cx, cy, cw, ch) = clip.unwrap_or((0., 0., vw, vh));
+    let f = |at: f32, from: f32, len: f32| {
+        if at >= from + len {
+            1.
+        } else {
+            ((at - from) / len).clamp(0., 1.)
+        }
+    };
+    let p = [
+        f(cx.max(0.), x, w),
+        f(cy.max(0.), y, h),
+        f((cx + cw).min(vw), x, w),
+        f((cy + ch).min(vh), y, h),
+    ];
+    (p[2] > p[0] && p[3] > p[1]).then_some(p)
 }
 
 /// Per-scroller scroll travel direction derived from offset deltas and moved row groups.

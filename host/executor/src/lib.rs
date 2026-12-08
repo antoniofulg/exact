@@ -249,6 +249,7 @@ struct Shared {
     before_stream_release: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// Open two-way sockets by stream ticket (LLP 1016.000 D7; `stream.rs`).
     sockets: Mutex<std::collections::HashMap<u64, stream::Socket>>,
+    render: Mutex<reach::RenderGates>,
     /// Long polls waiting to ask again, by stream ticket (LLP 1016.000 D8;
     /// `longpoll.rs`): the attempt, when it asks, and what failed.
     retrying: Mutex<std::collections::HashMap<u64, (u32, std::time::Instant, String)>>,
@@ -464,6 +465,7 @@ impl Core {
             #[cfg(test)]
             before_stream_release: Mutex::default(),
             sockets: Mutex::default(),
+            render: Mutex::default(),
             retrying: Mutex::default(),
             fetch_fault: Mutex::default(),
             #[cfg(test)]
@@ -1281,13 +1283,13 @@ fn execute(
         Ok(fetch) => fetch,
         Err(unbound) => return failed(FailureKind::Refused, unbound),
     };
-    if let Some(why) = request.timeout_refusal().or(request.long_poll_refusal()) {
+    if let Some(why) = outcome::http_option_refusal(&request) {
         return failed(FailureKind::Refused, why);
     }
     let limit = body_to::limit(&request);
     let within = overlap || reads_within_ceiling(&request);
     let timeout = request.timeout_ms;
-    let fetch = reach::gate_fetch(fetch.clone(), request.reach);
+    let fetch = reach::gate_fetch(fetch.clone(), &request, Some((cache_job.0, cache_job.1)));
     // The whole exchange, headers and body, ends by the deadline: the
     // platform's idle timeout alone would let a server that trickles bytes
     // hold the ordered lane for as long as it likes. It is armed before a
@@ -1471,6 +1473,7 @@ mod forget;
 mod lane;
 mod reach;
 use lane::Lane;
+pub use reach::RenderHttpStarts;
 mod admission;
 mod body;
 mod body_to;

@@ -1,4 +1,5 @@
 use super::*;
+use exact_kernel::ControlSize;
 
 #[test]
 fn neutral_control_text_kernel_and_painter_share_pinned_font_lines() {
@@ -488,7 +489,7 @@ fn neutral_button_label_cap_ink_is_centered_across_fonts() {
                 roots: &k.roots(),
                 hidden: &|_| false,
                 presented: &|_| Presented::IDENTITY,
-                scaled_presented: &Default::default(),
+                transformed_presented: &Default::default(),
                 paths: &|_| None,
                 filters: &|_| None,
                 clips: &|_| None,

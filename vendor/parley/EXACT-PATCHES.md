@@ -211,6 +211,12 @@ named here pass.
     keeping amortized growth across multi-run paragraphs) and skips scanning
     ASCII runs for `U+00AD`. No behaviour changes.
 
+29. **Shared compiled NFD data via `DataProvider`.** `AnalysisDataSources::decomposing_normalizer`
+    loads `CanonicalDecomposition` through `icu_normalizer::provider::Baked`
+    (`try_new_unstable`) instead of evaluating `const { CanonicalDecomposition::new() }`
+    so crates in the same binary (`exact-runner`) share one copy of the compiled
+    NFD tables under thin LTO (expo/exact#2786). No behaviour changes.
+
 `Cargo.toml` also carries the empty `[workspace]` boundary described below;
 retain it when updating. All remaining archive files are byte-for-byte upstream.
 The upstream test suite (not in the archive) passed with patches 1–4 applied; with 4–7, five tests

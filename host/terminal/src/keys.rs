@@ -18,6 +18,69 @@ use exact_runner::{ControlValue, DataSource, Event};
 use unicode_segmentation::UnicodeSegmentation;
 
 impl<D: DataSource> Host<D> {
+    /// Move the focus to a node (or nowhere), telling the app.
+    pub fn focus(&mut self, to: Option<ViewId>) {
+        self.focus_with(to, true);
+    }
+
+    pub(crate) fn focus_with(&mut self, to: Option<ViewId>, reveal: bool) {
+        if to.is_some_and(|id| !self.input_eligible(id)) || to == self.focus {
+            return;
+        }
+        if let Some(old) = self.focus.take() {
+            if self.runner.handlers_of(old).contains(&EventKind::Blur) {
+                self.dispatch(old, Event::Blur);
+            }
+        }
+        // The blur's commit may have focused something (`focus()`, a
+        // dialog's autofocus), or made the target ineligible: that stands.
+        if self.focus.is_some() || to.is_some_and(|id| !self.input_eligible(id)) {
+            self.changed();
+            self.settle_collections();
+            return;
+        }
+        self.focus = to;
+        if let Some(new) = to {
+            self.caret = self.value(new).graphemes(true).count();
+            if self.runner.handlers_of(new).contains(&EventKind::Focus) {
+                self.dispatch(new, Event::Focus);
+            }
+            if reveal {
+                self.reveal(new);
+            }
+        }
+        self.changed();
+        self.settle_collections();
+    }
+
+    pub(crate) fn step_focus(&mut self, back: bool) {
+        if self.step_collection_focus(back) {
+            return;
+        }
+        let all = self.focusables();
+        if all.is_empty() {
+            return;
+        }
+        let at = self.focus.and_then(|f| all.iter().position(|id| *id == f));
+        let next = match (at, back) {
+            (None, false) => 0,
+            (None, true) => all.len() - 1,
+            (Some(i), false) => (i + 1) % all.len(),
+            (Some(i), true) => (i + all.len() - 1) % all.len(),
+        };
+        self.focus(Some(all[next]));
+    }
+
+    pub(crate) fn is_scroller(n: &exact_kernel::NodeRef<'_>) -> bool {
+        matches!(
+            n.node_type,
+            exact_kernel::NodeType::ScrollView | exact_kernel::NodeType::List
+        ) || matches!(
+            n.style.overflow_y,
+            exact_kernel::Overflow::Scroll | exact_kernel::Overflow::Auto
+        )
+    }
+
     fn edit(&mut self, id: ViewId, change: impl FnOnce(&mut Vec<String>, &mut usize)) {
         let previous = self.value(id);
         let mut clusters: Vec<String> = previous.graphemes(true).map(str::to_string).collect();

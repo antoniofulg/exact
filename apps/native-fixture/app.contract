@@ -192,14 +192,14 @@ component NativeFixture
     count = 0
   // A confirmation raised from an action (LLP 1115 D6): the context menu's
   // Clear asks first, as a hand-built app's long-press → alert does.
-  action askClear
-    showModal("clear-confirm")
+  action askClear(id: string)
+    showModal(id)
   // The one-button alert: its text and OK tell the person something
   // failed, the message state the action sets before `showModal`.
   state failure = ""
-  action failSave
+  action failSave(id: string)
     failure = "The disk is full."
-    showModal("save-failed")
+    showModal(id)
   action fire
     emit = emit + 1
   action toggle
@@ -474,7 +474,7 @@ component NativeFixture
                         image "symbol:info" width=20 height=20
                     // A bar item that shows an alert by its command alone, pressing nothing (#387).
                     if e.name == "plain"
-                      button commandfor="plain-clear" command="show-modal" aria-label="Clear" testId="clear-plain" padding=6 background-color="#e5e7eb"
+                      button commandfor=`plain-clear-${e.id}` command="show-modal" aria-label="Clear" testId="clear-plain" padding=6 background-color="#e5e7eb"
                         image "symbol:delete" width=20 height=20
                     button id="compose" press=compose aria-label="Compose" testId=`compose-${e.name}` padding=6 background-color="#e5e7eb"
                       image "symbol:compose" width=20 height=20
@@ -491,11 +491,11 @@ component NativeFixture
                   column id="plain-about" popover="auto" testId="plain-about" padding=12 width=220
                     text "A route with no Back control of its own." font-size=13
                 if e.name == "plain"
-                  dialog id="plain-clear" role="alertdialog" aria-label="Clear the count?" padding=16
+                  dialog id=`plain-clear-${e.id}` role="alertdialog" aria-label="Clear the count?" padding=16
                     text "The count goes back to zero."
-                    button press=unbump destructive=true commandfor="plain-clear" command="close" testId="plain-clear-clear"
+                    button press=unbump destructive=true commandfor=`plain-clear-${e.id}` command="close" testId="plain-clear-clear"
                       text "Clear"
-                    button commandfor="plain-clear" command="close" testId="plain-clear-cancel"
+                    button commandfor=`plain-clear-${e.id}` command="close" testId="plain-clear-cancel"
                       text "Cancel"
                 if e.name == "home"
                   column id="bar-menu" popover="auto" position="absolute" role="menu" aria-label="Actions" toggle=barMenuToggled width=200 padding=8 background-color="#ffffff"
@@ -503,7 +503,7 @@ component NativeFixture
                       text "Bump from the bar"
                     // Rows that open a confirmation, with no handler or after one: it presents
                     // once the menu has gone, from the bar item.
-                    button appearance="none" commandfor="clear-confirm" command="show-modal" role="menuitem" testId="bar-menu-clear" height=44 text-align="start"
+                    button appearance="none" commandfor=`clear-confirm-${e.id}` command="show-modal" role="menuitem" testId="bar-menu-clear" height=44 text-align="start"
                       text "Clear count…"
                     button appearance="none" press=refreshProviders popovertarget="open-in-sheet" popovertargetaction="show" role="menuitem" testId="bar-menu-open-in" height=44 text-align="start"
                       text "Open in…"
@@ -563,7 +563,7 @@ component NativeFixture
                           text "Reject"
                         button press=mode testId="mode" padding=6 background-color="#e5e7eb"
                           text "Mode"
-                        button press=failSave testId="fail-save" padding=6 background-color="#e5e7eb"
+                        button press=failSave(`save-failed-${e.id}`) testId="fail-save" padding=6 background-color="#e5e7eb"
                           text "Save"
                         button press=frame testId="show-frame" padding=6 background-color="#e5e7eb"
                           text (framed ? "Unframe" : "Frame")
@@ -629,7 +629,7 @@ component NativeFixture
                           image "symbol:sf/plus.circle" width=20 height=20 object-fit="contain"
                           text "Bump"
                         hr margin-left=0 margin-right=0
-                        button press=askClear destructive=true popovertarget="peek" popovertargetaction="hide" testId="peek-clear" height=44
+                        button press=askClear(`clear-confirm-${e.id}`) destructive=true popovertarget="peek" popovertargetaction="hide" testId="peek-clear" height=44
                           text "Clear"
                       // A link no authored menu answers gets the host's own on iOS (LLP 1021
                       // §5.1, "A link's own menu"): the link lifted, Open Link, Copy Link
@@ -647,22 +647,22 @@ component NativeFixture
                       // aria-label), a message (its text), a destructive action
                       // and Cancel, centred on iOS; opened by its button or by
                       // `showModal` from an action (the context menu's Clear).
-                      button commandfor="clear-confirm" command="show-modal" testId="ask-clear" padding=6 background-color="#e5e7eb"
+                      button commandfor=`clear-confirm-${e.id}` command="show-modal" testId="ask-clear" padding=6 background-color="#e5e7eb"
                         text "Clear count…"
-                      dialog id="clear-confirm" role="alertdialog" aria-label="Clear the count?" padding=16
+                      dialog id=`clear-confirm-${e.id}` role="alertdialog" aria-label="Clear the count?" padding=16
                         text "The count goes back to zero."
-                        button press=unbump destructive=true commandfor="clear-confirm" command="close" testId="clear-confirm-clear"
+                        button press=unbump destructive=true commandfor=`clear-confirm-${e.id}` command="close" testId="clear-confirm-clear"
                           text "Clear"
-                        button commandfor="clear-confirm" command="close" testId="clear-confirm-cancel"
+                        button commandfor=`clear-confirm-${e.id}` command="close" testId="clear-confirm-cancel"
                           text "Cancel"
                       row gap=6
                         button appearance="none" press=grow testId="grow" padding=6
                           text "Grow content"
                         button appearance="none" press=sizing testId="sizing" padding=6
                           text "Toggle intrinsic size"
-                      dialog id="save-failed" role="alertdialog" aria-label="Couldn’t Save" padding=16
+                      dialog id=`save-failed-${e.id}` role="alertdialog" aria-label="Couldn’t Save" padding=16
                         text failure testId="save-failed-message"
-                        button commandfor="save-failed" command="close" testId="save-failed-ok"
+                        button commandfor=`save-failed-${e.id}` command="close" testId="save-failed-ok"
                           text "OK"
                       text ("count " + count.toString() + " · loads " + loads.toString()) testId="counts"
                       if shown
@@ -693,12 +693,12 @@ component NativeFixture
                           button "Before input" testId="before-input"
                           exact-plain id="native-input" testId="native-input" customInput=true width=240 height=48 disabled=blocked change=inputChange focus=inputFocus blur=inputBlur key=inputKey
                           button "Input command" testId="input-command" press=inputCommand aria-keyshortcuts="Meta+Shift+Enter Meta+Plus c"
-                      button "Open native dialog" testId="open-native-dialog" commandfor="native-dialog" command="show-modal"
-                      dialog id="native-dialog" width=320 padding=16 closedby="any"
+                      button "Open native dialog" testId="open-native-dialog" commandfor=`native-dialog-${e.id}` command="show-modal"
+                      dialog id=`native-dialog-${e.id}` testId="native-dialog" width=320 padding=16 closedby="any"
                         column gap=8
                           exact-plain id="dialog-input" testId="dialog-input" customInput=true natural=false width=280 height=48 change=dialogChange
                           button "Dialog command" testId="dialog-command" press=dialogCommand aria-keyshortcuts="Meta+Shift+Enter"
-                          button "Close" testId="dialog-close" commandfor="native-dialog" command="close"
+                          button "Close" testId="dialog-close" commandfor=`native-dialog-${e.id}` command="close"
                       column id="native-popover" testId="native-popover" popover="auto" position="absolute" width=320 padding=16 gap=8 background-color="#ffffff" border-width=1 border-style="solid" border-color="#9ca3af"
                         input testId="popover-search" placeholder="Search" value=popoverSearch input=searchChange autofocus=true width=280 height=32
                         exact-plain id="popover-input" testId="popover-input" customInput=true natural=false width=280 height=48 change=popoverChange

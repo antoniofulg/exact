@@ -23,7 +23,7 @@
 //! stream does; the index's cards resolve against the index's own blob URL.
 
 use crate::support::{finished, open_store};
-use exact_update::{canonical_bytes, Check, Embedded, Envelope, TrustRoot};
+use exact_update::{canonical_bytes, Baked, Check, Embedded, Envelope, TrustRoot};
 use std::path::{Path, PathBuf};
 
 const HEAD: &[u8] = include_bytes!("fixtures/publisher/exact.json");
@@ -387,4 +387,219 @@ console.log('level-zero deploy: binary only, zero stream discovery or head reads
         String::from_utf8_lossy(&result.stdout),
         String::from_utf8_lossy(&result.stderr)
     );
+}
+
+#[test]
+#[cfg_attr(
+    windows,
+    ignore = "Windows durable store is not qualified (LLP 1026 D11a)"
+)]
+fn a_composite_head_published_by_deploy_is_staged_by_the_store() {
+    let script = r#"
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { bakeTarget } from './scripts/app.mjs';
+import { contractCompiler } from './scripts/deploy.mjs';
+import { loadSigner } from './scripts/deploy-signing.mjs';
+import { publishStream } from './scripts/publisher.mjs';
+import { sha256, streamPath } from './scripts/origin.mjs';
+
+const ROOT = process.cwd();
+const root = mkdtempSync(join(tmpdir(), 'exact-comp-store-'));
+// The publisher keeps the release record it writes (`keptRecords`); here, in the test's own directory.
+process.env.XDG_CACHE_HOME = join(root, 'cache');
+const keys = join(root, 'keys');
+const appDir = join(root, 'app');
+const outDir = join(root, 'out');
+const bakeOut = join(root, 'bake');
+mkdirSync(keys, { recursive: true });
+mkdirSync(join(appDir, 'assets'), { recursive: true });
+mkdirSync(outDir, { recursive: true });
+try {
+  const targetDir = resolve(ROOT, process.env.CARGO_TARGET_DIR ?? 'target');
+  const built = spawnSync('cargo', ['build', '--quiet', '--locked', '--offline', '-p', 'exact-bake', '--bin', 'exact-bake', '--target-dir', targetDir, '--target', 'host-tuple', '--message-format=json-render-diagnostics'], { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 << 20 });
+  if (built.status !== 0) throw new Error(built.stderr || built.stdout);
+  const bakeTool = built.stdout.split('\n').filter(Boolean).map(l => JSON.parse(l)).find(m => m.reason === 'compiler-artifact' && m.target.name === 'exact-bake' && m.target.kind.includes('bin'))?.executable;
+  if (!bakeTool) throw new Error('missing exact-bake executable');
+  const compiler = contractCompiler(ROOT);
+
+  const kg = spawnSync(process.execPath, ['scripts/deploy.mjs', 'keygen', 'comp-store', '--keys', keys, '--json'], { encoding: 'utf8' });
+  if (kg.status !== 0) throw new Error(kg.stderr || kg.stdout);
+  const { publicKey } = JSON.parse(kg.stdout);
+
+  const manifest = {
+    name: 'CompStore',
+    app: { id: 'com.exact.compstore', name: 'CompStore' },
+    host: { linux: {} },
+    rust: false,
+    deploy: {
+      store: { linux: 'A' },
+      channels: { prod: 'https://compstore.exact.invalid' },
+      signing: { key: 'comp-store', keys: { 'comp-store': publicKey } },
+    },
+  };
+  writeFileSync(join(appDir, 'app.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+  writeFileSync(join(appDir, 'app.contract'), 'component App\n  view\n    text "hi"\n');
+  const asset = Buffer.from('composite store asset bytes');
+  writeFileSync(join(appDir, 'assets', 'logo.txt'), asset);
+
+  // Real production genesis bake: compiles app.contract and runs bake/src/receipt.rs::emit.
+  const compiled = spawnSync(compiler, ['build', join(appDir, 'app.contract'), '-o', join(outDir, 'app.plan')], { cwd: ROOT, encoding: 'utf8' });
+  if (compiled.status !== 0) throw new Error(compiled.stderr || compiled.stdout);
+  const target = bakeTarget('linux');
+  const bakeEnv = { ...process.env, OUT_DIR: outDir, EXACT_BAKE_OUTPUT: bakeOut, EXACT_UPDATE_TRUST: 'production', EXACT_UPDATE_GENESIS: '1' };
+  delete bakeEnv.EXACT_UPDATE_RECEIPT;
+  delete bakeEnv.EXACT_BAKE_ANALYSIS;
+  const gen = spawnSync(bakeTool, ['compat', appDir, '--platform', 'linux', '--target', target, '--json'], { cwd: ROOT, encoding: 'utf8', env: bakeEnv });
+  if (gen.status !== 0) throw new Error(gen.stderr || gen.stdout);
+
+  const compatJson = readFileSync(join(bakeOut, `linux-${target}.json`), 'utf8');
+  const compat = JSON.parse(compatJson);
+  const genesisPlan = readFileSync(join(bakeOut, `linux-${target}.plan`));
+  const graph = JSON.parse(readFileSync(join(bakeOut, `linux-${target}.artifacts.json`), 'utf8'));
+  // Publish an updated plan and asset at seq 1 so Store::check fetches and verifies new blobs over the wire.
+  writeFileSync(join(appDir, 'app.contract'), 'component App\n  view\n    text "v1"\n');
+  const updatedPlanPath = join(root, 'updated.plan');
+  const recompiled = spawnSync(compiler, ['build', join(appDir, 'app.contract'), '-o', updatedPlanPath], { cwd: ROOT, encoding: 'utf8' });
+  if (recompiled.status !== 0) throw new Error(recompiled.stderr || recompiled.stdout);
+  const updatedPlan = readFileSync(updatedPlanPath);
+  const updatedAsset = Buffer.from('composite store asset bytes v1');
+  const app = { id: manifest.app.id, displayName: manifest.app.name, dir: appDir, manifest };
+  const signer = loadSigner(app, keys);
+  const stream = { channel: 'prod', compatibilityId: compat.id };
+  const bundle = {
+    plan: { bytes: updatedPlan, sha256: sha256(updatedPlan), formatVersion: compat.inputs.formatVersion, kernelSchema: compat.inputs.kernelSchema },
+    assets: [{ name: 'assets/logo.txt', bytes: updatedAsset, sha256: sha256(updatedAsset) }],
+  };
+  const updatedGraph = { ...graph, artifacts: graph.artifacts.map((a) => a.name === 'app.plan' ? { ...a, sha256: bundle.plan.sha256, bytes: updatedPlan.length } : a.name === 'assets/logo.txt' ? { ...a, sha256: bundle.assets[0].sha256, bytes: updatedAsset.length } : a) };
+  const build = { version: 1, trust: 'production', compat, graph: updatedGraph, binary: { sha256: '0'.repeat(64) } };
+  const files = new Map();
+  const origin = {
+    kind: 'memory', writable: true, describe: () => 'memory://store',
+    get: async (p) => files.get(p) ?? null,
+    list: async () => [],
+    head: async (s) => { const b = files.get(`${streamPath(s)}/exact.json`); return b ? { bytes: b, sha256: sha256(b), json: JSON.parse(b.toString('utf8')) } : null; },
+    withLock: async (_s, fn) => fn(),
+    put: async (p, b) => { files.set(p, Buffer.from(b)); return 'written'; },
+    putHead: async (s, b) => { files.set(`${streamPath(s)}/exact.json`, Buffer.from(b)); },
+  };
+  await publishStream({
+    origin, row: { kind: 'stream', platform: 'linux', ...stream, action: 'bundle', changes: [] },
+    bundle, compat, app, signer, release: 'r-comp-store', snapshot: { commit: '0'.repeat(40), dirty: false },
+    opts: { keys }, log: () => {}, build,
+  });
+  const encoded = Object.fromEntries([...files].map(([k, v]) => [k, v.toString('base64')]));
+  console.log(JSON.stringify({ compatJson, plan: genesisPlan.toString('base64'), updatedPlan: updatedPlan.toString('base64'), stream, files: encoded }));
+} finally { rmSync(root, { recursive: true, force: true }); }
+"#;
+    let root_dir = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let mut command =
+        std::process::Command::new(std::env::var_os("BUN").unwrap_or_else(|| "bun".into()));
+    command
+        .args(["--input-type=module", "-e", script])
+        .current_dir(root_dir);
+    let result = finished(&mut command);
+    assert!(
+        result.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&result.stdout),
+        String::from_utf8_lossy(&result.stderr)
+    );
+    let published: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    let compat_json = published["compatJson"].as_str().unwrap();
+    let channel = published["stream"]["channel"].as_str().unwrap();
+    let compat_id = published["stream"]["compatibilityId"].as_str().unwrap();
+    let files = published["files"].as_object().unwrap();
+
+    let decode_b64 = |text: &str| -> Vec<u8> {
+        let mut out = Vec::new();
+        let sextet = |b: u8| match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => panic!("not base64: {b}"),
+        };
+        for chunk in text.as_bytes().chunks(4) {
+            let pad = chunk.iter().filter(|b| **b == b'=').count();
+            let mut acc: u32 = 0;
+            for b in chunk {
+                acc = (acc << 6) | u32::from(if *b == b'=' { 0 } else { sextet(*b) });
+            }
+            out.extend_from_slice(&acc.to_be_bytes()[1..4 - pad]);
+        }
+        out
+    };
+
+    // Load the real production genesis compat.json and app.plan through exact-update's production loader.
+    let plan_bytes = decode_b64(published["plan"].as_str().unwrap());
+    let baked = Baked::from_compat(compat_json, &plan_bytes).unwrap();
+    assert_eq!(baked.embedded.trust, exact_update::Trust::Production);
+    assert_eq!(
+        baked.embedded.verification_keys.algorithm(),
+        Some(exact_update::Algorithm::MlDsa65Ed25519Sha512)
+    );
+    let trust_root = &baked.embedded.verification_keys;
+
+    let head_path = format!(".exact/{channel}/{compat_id}/exact.json");
+    let head_bytes = decode_b64(files[&head_path].as_str().unwrap());
+    let head = Envelope::parse_for(&head_bytes, trust_root).unwrap();
+    head.verify(trust_root).unwrap();
+
+    // The release record embeds the canonical envelope verbatim so EXACT_UPDATE_RECEIPT accepts it.
+    let record_path = format!(".exact/{channel}/{compat_id}/releases/r-comp-store.json");
+    let record_bytes = decode_b64(files[&record_path].as_str().unwrap());
+    let members = exact_update::document::members(&record_bytes).unwrap();
+    let carried = Envelope::parse_carried(
+        members.get("envelope").unwrap().get().as_bytes(),
+        trust_root,
+    )
+    .unwrap();
+    carried.verify(trust_root).unwrap();
+
+    let temp = Temp::new("composite-stream");
+    let mut store = open_store(&temp.0, baked.embedded.clone()).unwrap();
+    let origin = "https://compstore.exact.invalid";
+    let head_url = exact_update::head_url(origin, channel, compat_id);
+    let asked = std::cell::RefCell::new(Vec::new());
+    let mut fetch = |url: &str| -> Result<Vec<u8>, String> {
+        asked.borrow_mut().push(url.to_string());
+        let rel = url
+            .strip_prefix(&format!("{origin}/"))
+            .ok_or_else(|| format!("{url} outside origin"))?;
+        files
+            .get(rel)
+            .and_then(|v| v.as_str())
+            .map(&decode_b64)
+            .ok_or_else(|| format!("{url} not found"))
+    };
+    let Ok(Check::Staged { entry, seq, sunset }) =
+        store.check(&head_url, &mut fetch, &mut |_| None)
+    else {
+        panic!("composite published stream should have staged");
+    };
+    assert_eq!(seq, 1);
+    assert_eq!(sunset, None);
+    assert_eq!(entry, head.digest);
+    // Head, asset index, cohort receipt, updated plan, and updated asset were all fetched and verified.
+    let urls = asked.borrow().clone();
+    assert_eq!(urls.len(), 5, "{urls:?}");
+    assert_eq!(urls[0], head_url);
+    assert!(urls.contains(&format!("{origin}/.exact/blobs/{}", head.plan.sha256)));
+    let updated_plan = decode_b64(published["updatedPlan"].as_str().unwrap());
+    assert_eq!(
+        std::fs::read(temp.0.join("entries").join(&entry).join("app.plan")).unwrap(),
+        updated_plan
+    );
+    drop(store);
+
+    let mut next = open_store(&temp.0, baked.embedded).unwrap();
+    assert_eq!(next.select().seq, 1);
+    assert!(matches!(
+        next.check(&head_url, &mut fetch, &mut |_| None),
+        Ok(Check::Current { sunset: None })
+    ));
 }

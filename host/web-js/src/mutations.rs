@@ -26,16 +26,22 @@ fn call(
         })
         .collect();
     let mt = uses.rt("mut");
+    debug_assert!(!m.then_reply || m.then.is_some());
     // A queue's sends wait their turn (LLP 1092 D6; schedule.js); a parallel
-    // one's run together (LLP 1161.000 D6).
+    // one's run together (LLP 1161.000 D6). A reply-taking `then` passes `,1`
+    // as the 6th argument so plans without one emit unchanged JS (LLP 1016.001 D2).
     format!(
         "{mt}({name},{slot},[{}],{}{})",
         refreshes.join(","),
         serde_json::to_string(&type_code(plan, m.ty)).unwrap(),
-        match m.mode {
-            MutationMode::Newest => "",
-            MutationMode::Queue => ",1",
-            MutationMode::Parallel => ",2",
+        match (m.mode, m.then_reply) {
+            (MutationMode::Newest, false) => "",
+            (MutationMode::Queue, false) => ",1",
+            (MutationMode::Parallel, false) => ",2",
+            (MutationMode::Newest, true) => ",0,1",
+            (MutationMode::Queue, true) => ",1,1",
+            (MutationMode::Parallel, true) =>
+                unreachable!("plan validation refuses a parallel then"),
         }
     )
 }
@@ -106,11 +112,6 @@ fn then(
         return Ok(None);
     };
     let declared = plan.str(m.name).split('#').next().unwrap_or_default();
-    if m.then_reply {
-        return Err(format!(
-            "mutation {declared}: a `then` that takes its reply is not built on the JS target yet"
-        ));
-    }
     let mut args = Vec::new();
     // An action that touches row slots takes the row in force first (emit.rs).
     if code::touches_rows(plan, plan.code(plan.actions[action.0 as usize].body)) {

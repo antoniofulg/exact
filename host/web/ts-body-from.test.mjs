@@ -187,3 +187,53 @@ test("an exactBodyTo fetch's write is refused once its deadline has passed by th
     delete globalThis.publishing; delete globalThis.bodyFails; delete globalThis.held; rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test('inherited keepalive: false overrides a keepalive Request for exactBodyTo and exactBodyFrom', async () => {
+  const dir = mkdtempSync(resolve(tmpdir(), 'exact-ts-body-keepalive-'));
+  const SavedRequest = globalThis.Request, kaFlags = new WeakMap();
+  function BrowserRequest(input, init) {
+    const had = kaFlags.has(input);
+    const flag = init?.keepalive !== undefined ? Boolean(init.keepalive) : Boolean(had ? kaFlags.get(input) : input?.keepalive);
+    if (had) delete input.keepalive;
+    let req;
+    try { req = new SavedRequest(input, init); }
+    finally { if (had) Object.defineProperty(input, 'keepalive', { value: kaFlags.get(input), configurable: true }); }
+    kaFlags.set(req, flag);
+    Object.defineProperty(req, 'keepalive', { value: flag, configurable: true });
+    return req;
+  }
+  Object.defineProperty(BrowserRequest, Symbol.hasInstance, { value: x => x instanceof SavedRequest });
+  globalThis.Request = BrowserRequest;
+  for (const name of ['ts-fetch.js', 'ts-body-from.js']) writeFileSync(resolve(dir, name), runtimeSource(name));
+  const seen = [];
+  let storageCalls = 0;
+  writeFileSync(resolve(dir, 'admission.js'), `${realHelpers}export class FetchError extends Error { constructor(kind, message) { super(message); this.kind = kind; } } export const coversPath = () => true; export const fetchWith = async (set, input, init, expires, redirect, read) => { const ka = init.keepalive !== undefined ? Boolean(init.keepalive) : Boolean(input?.keepalive); globalThis.seenKeepalive.push({ url: input instanceof Request ? input.url : String(input), keepalive: ka, ownKeepalive: init.keepalive, bodySize: init.body?.size ?? 0 }); const r = new Response('abc', { status: 200 }); if (read) await read(r, 1024); return r; }; export const overlaying = { on: false }; export const inOverlay = api => new Error(api);\n`);
+  writeFileSync(resolve(dir, 'admission-data.js'), 'export const tsGrantSet = {};\n');
+  writeFileSync(resolve(dir, 'storage-fs.js'), 'export const requestBody = async () => { globalThis.kaStorageCalls++; return new Blob([new Uint8Array(70000).fill(97)]); }; export const bodyTarget = async () => { globalThis.kaStorageCalls++; return { async put() { return 3; }, close() {} }; };\n');
+  globalThis.seenKeepalive = seen;
+  globalThis.kaStorageCalls = 0;
+  try {
+    const { fetch: appFetch } = await import(pathToFileURL(resolve(dir, 'ts-fetch.js')).href);
+    const kept = new Request('https://x.test/a', { keepalive: true });
+    // Inherited keepalive: false clears the Request's keepalive for both exactBodyTo and >64 KiB exactBodyFrom.
+    const toRes = await appFetch(kept, Object.create({ keepalive: false, exactBodyTo: 'app:/data/out.bin' }));
+    expect(toRes.exactBodyTo).toEqual({ path: 'app:/data/out.bin', bytes: 3 });
+    const fromRes = await appFetch(kept, Object.create({ keepalive: false, method: 'POST', exactBodyFrom: 'app:/data/in.bin' }));
+    expect(fromRes.status).toBe(200);
+    expect(seen).toEqual([
+      { url: 'https://x.test/a', keepalive: false, ownKeepalive: false, bodySize: 0 },
+      { url: 'https://x.test/a', keepalive: false, ownKeepalive: false, bodySize: 70000 },
+    ]);
+    // Without keepalive: false, exactBodyTo on a keepalive Request refuses synchronously before touching storage.
+    storageCalls = globalThis.kaStorageCalls;
+    const err = await appFetch(kept, Object.create({ exactBodyTo: 'app:/data/out.bin' })).catch(e => e);
+    expect(err).toBeInstanceOf(TypeError);
+    expect(err.message).toBe('keepalive: cannot be combined with exactBodyTo');
+    expect(globalThis.kaStorageCalls).toBe(storageCalls);
+  } finally {
+    globalThis.Request = SavedRequest;
+    delete globalThis.seenKeepalive;
+    delete globalThis.kaStorageCalls;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

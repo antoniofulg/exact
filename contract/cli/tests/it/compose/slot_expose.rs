@@ -559,3 +559,59 @@ fn slot_exposure_readers_handle_imported_derives_fns_types_lean_and_fmt() {
     let err = contract::lean::lean_components(&corpus_src, "SlotExpose").unwrap_err();
     assert_eq!(err.id, "lean-unexpanded", "{err}");
 }
+
+#[test]
+fn action_hints_resolve_through_slot_exposures() {
+    // A prop a `slot` line passes on: the caller's action, and the use
+    // where the typo is written as the related location.
+    let via_prop = "component App\n  state current = \"bold\"\n  action select(v: string)\n    current = v\n  view\n    ToggleGroup(onChange=selcet)\n      ToggleItem(value=\"bold\")\n\ncomponent ToggleGroup\n  props\n    onChange: action\n  slot\n    groupSelect = onChange\n  view\n    row\n      children\n\ncomponent ToggleItem\n  props\n    value: string\n  inject\n    groupSelect: action\n  view\n    button \"Bold\" press=groupSelect(value)\n";
+    let err = contract::compile(via_prop).unwrap_err();
+    assert_eq!(err.id, "type-unknown-function", "{err}");
+    assert!(err.message.ends_with("; did you mean `select`?"), "{err}");
+    assert_eq!(err.related.len(), 1, "{err}");
+    assert_eq!(err.related[0].span.line, 6, "{err}");
+    assert!(err.related[0].note.contains("selcet"), "{err}");
+    contract::compile(&via_prop.replace("selcet", "select")).unwrap();
+
+    // `Leaf` in `Inner`'s fill, in `Outer`'s fill: only `Outer` lists `pick`.
+    let nested = "component App\n  state count = 0\n  action save\n    count = count + 1\n  view\n    Outer(cb=svae)\n      Inner()\n        Leaf()\n\ncomponent Outer\n  props\n    cb: action\n  slot\n    pick = cb\n  view\n    column\n      children\n\ncomponent Inner\n  slot\n    other = \"x\"\n  view\n    column\n      children\n\ncomponent Leaf\n  inject\n    pick: action\n  view\n    button \"Go\" press=pick()\n";
+    let err = contract::compile(nested).unwrap_err();
+    assert_eq!(err.id, "type-unknown-function", "{err}");
+    assert!(err.message.ends_with("; did you mean `save`?"), "{err}");
+    assert_eq!(err.related.len(), 1, "{err}");
+    assert_eq!(err.related[0].span.line, 6, "{err}");
+    contract::compile(&nested.replace("svae", "save")).unwrap();
+
+    // A `slot` line passing on an inject its writer provides: the related
+    // location is the `provide` line.
+    let via_provide = "component App\n  state count = 0\n  action save\n    count = count + 1\n  provide\n    commit = svae\n  view\n    Group()\n      Leaf()\n\ncomponent Group\n  inject\n    commit: action\n  slot\n    pick = commit\n  view\n    column\n      children\n\ncomponent Leaf\n  inject\n    pick: action\n  view\n    button \"Go\" press=pick()\n";
+    let err = contract::compile(via_provide).unwrap_err();
+    assert_eq!(err.id, "type-unknown-function", "{err}");
+    assert!(err.message.ends_with("; did you mean `save`?"), "{err}");
+    assert_eq!(err.related.len(), 1, "{err}");
+    assert_eq!(err.related[0].span.line, 6, "{err}");
+    contract::compile(&via_provide.replace("svae", "save")).unwrap();
+
+    // A `provide` in the fill is nearer than the group's `slot` line.
+    let local_provide = "component App\n  state count = 0\n  action save\n    count = count + 1\n  action local\n    count = 1\n  view\n    Group(cb=save)\n      LocalProvide(cb=lcoal)\n\ncomponent Group\n  props\n    cb: action\n  slot\n    pick = cb\n  view\n    column\n      children\n\ncomponent LocalProvide\n  props\n    cb: action\n  provide\n    pick = cb\n  view\n    Leaf()\n\ncomponent Leaf\n  inject\n    pick: action\n  view\n    button \"Go\" press=pick\n";
+    let err = contract::compile(local_provide).unwrap_err();
+    assert_eq!(err.id, "type-unknown-name", "{err}");
+    assert!(err.message.ends_with("; did you mean `local`?"), "{err}");
+    assert_eq!(err.related.len(), 1, "{err}");
+    assert_eq!(err.related[0].span.line, 9, "{err}");
+    contract::compile(&local_provide.replace("lcoal", "local")).unwrap();
+
+    // A misspelt call on a `slot` line is refused where it is written, as
+    // one on a `provide` line is, with no action offered in its place: the
+    // action it names may take other arguments than the call passes.
+    let parts =
+        "component Leaf\n  inject\n    pick: action\n  view\n    button \"Go\" press=pick\n";
+    let actions = "  state m = \"\"\n  action select(a: string, b: string, c: string)\n    m = a\n";
+    let group = format!("component App\n  view\n    Group()\n      Leaf()\n\ncomponent Group\n{actions}  slot\n    pick = selcet(\"a\")\n  view\n    column\n      children\n\n{parts}");
+    let provider = format!("component App\n{actions}  provide\n    pick = selcet(\"a\")\n  view\n    Leaf()\n\n{parts}");
+    for source in [group, provider] {
+        let err = contract::compile(&source).unwrap_err();
+        assert_eq!(err.id, "type-unknown-function", "{err}");
+        assert!(!err.message.contains("did you mean"), "{err}");
+    }
+}

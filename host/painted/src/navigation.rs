@@ -9,8 +9,8 @@ use std::collections::{BTreeMap, BTreeSet};
 /// unchanging tree, by node, and the climb's scratch list.
 #[derive(Default)]
 pub(crate) struct HiddenMemo {
-    known: IdMap<ViewId, bool>,
-    passed: Vec<(ViewId, bool)>,
+    known: IdMap<ViewId, (bool, bool)>,
+    passed: Vec<(ViewId, bool, Option<bool>)>,
     /// Nodes whose own part was read: at most one each per walk.
     #[cfg(test)]
     pub(crate) read: usize,
@@ -439,6 +439,27 @@ impl Navigation {
         self.routes.get(&id).copied().unwrap_or_default()
     }
 
+    /// Whether `id` sits inside an inactive route or tab (excluding authored
+    /// `inert`, `visibility: hidden`, and `display: none`).
+    pub fn route_inactive(&self, kernel: &Kernel, id: ViewId) -> bool {
+        if self.routes.is_empty() {
+            return false;
+        }
+        let mut at = Some(id);
+        while let Some(id) = at {
+            let Some(node) = kernel.node(id) else { break };
+            let (hidden, inert) = self
+                .split
+                .visibility(id)
+                .unwrap_or_else(|| self.routes.get(&id).copied().unwrap_or_default());
+            if hidden || inert {
+                return true;
+            }
+            at = node.parent;
+        }
+        false
+    }
+
     pub fn visibility(&self, kernel: &Kernel, id: ViewId) -> (bool, bool) {
         self.visibility_of(kernel, id, true)
     }
@@ -486,26 +507,32 @@ impl Navigation {
         if known.is_empty() {
             known.reserve(kernel.live_count());
         }
-        let mut hidden = false;
+        let (mut plain, mut structural) = (false, false);
         let mut at = Some(id);
         while let Some(id) = at {
             if let Some(&answer) = known.get(&id) {
-                hidden = answer;
+                (plain, structural) = answer;
                 break;
             }
             let Some(node) = kernel.node(id) else { break };
-            passed.push((id, self.hides(&node, id, true, shown)));
+            let (own, popover) = self.own_hidden(&node, id, true, shown);
+            passed.push((id, own, popover));
             at = node.parent;
         }
         #[cfg(test)]
         {
             memo.read += passed.len();
         }
-        for (id, own) in passed.drain(..).rev() {
-            hidden |= own;
-            known.insert(id, hidden);
+        for (id, own, popover) in passed.drain(..).rev() {
+            structural |= own;
+            plain = match popover {
+                Some(true) => structural,
+                Some(false) => true,
+                None => own || plain,
+            };
+            known.insert(id, (plain, structural));
         }
-        hidden
+        plain
     }
 
     /// No route, popover or inert node anywhere: nothing to climb for.
@@ -517,24 +544,24 @@ impl Navigation {
             && !kernel.has_prop(PropId::Inert)
     }
 
-    /// Whether `id` itself (not an ancestor) hides what it holds.
-    fn hides(&self, node: &NodeRef<'_>, id: ViewId, lifted: bool, shown: &[ViewId]) -> bool {
+    /// `id`'s own non-popover hidden state (route or lifted) and, when `id` is
+    /// a popover, whether it is open (`Some(true)`) or closed (`Some(false)`).
+    fn own_hidden(
+        &self,
+        node: &NodeRef<'_>,
+        id: ViewId,
+        lifted: bool,
+        shown: &[ViewId],
+    ) -> (bool, Option<bool>) {
         let (mut hidden, _) = self
             .split
             .visibility(id)
             .unwrap_or_else(|| self.routes.get(&id).copied().unwrap_or_default());
         hidden &= !shown.contains(&id);
-        hidden || self.gone(node, id, lifted)
-    }
-
-    /// A closed popover, or what a shell's bar stands for.
-    fn gone(&self, node: &NodeRef<'_>, id: ViewId, lifted: bool) -> bool {
-        // Closed popovers retain their tree but neither paint nor take input.
-        let closed = self.popovers
-            && !self.shown_popovers.contains(&id)
-            && node.props.str(PropId::Popover).is_some();
-        // What a shell's bar stands for shows in the bar, not the page.
-        closed || lifted && self.lifted.contains(&id)
+        let own = hidden || lifted && self.lifted.contains(&id);
+        let popover = (self.popovers && node.props.str(PropId::Popover).is_some())
+            .then(|| self.shown_popovers.contains(&id));
+        (own, popover)
     }
 
     fn visibility_with(
@@ -550,6 +577,10 @@ impl Navigation {
         }
         let mut result = (false, false);
         let mut at = Some(id);
+        // Whether the climb has passed a shown popover, which a closed one
+        // above it does not hide: the menu a shell shows in its own window,
+        // which the page counts closed, holds a tooltip written in it.
+        let mut in_shown = false;
         while let Some(id) = at {
             let Some(node) = kernel.node(id) else { break };
             let (mut hidden, inert) = self
@@ -557,7 +588,13 @@ impl Navigation {
                 .visibility(id)
                 .unwrap_or_else(|| self.routes.get(&id).copied().unwrap_or_default());
             hidden &= !shown.contains(&id);
-            let gone = self.gone(&node, id, lifted);
+            // Closed popovers retain their tree but neither paint nor take input.
+            let popover = self.popovers && node.props.str(PropId::Popover).is_some();
+            let open = self.shown_popovers.contains(&id);
+            let closed = popover && !open && !in_shown;
+            in_shown |= popover && open;
+            // What a shell's bar stands for shows in the bar, not the page.
+            let gone = closed || lifted && self.lifted.contains(&id);
             result.0 |= hidden || gone;
             result.1 |= inert
                 || gone

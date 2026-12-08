@@ -110,20 +110,31 @@ pub struct Login {
     pub hidden: bool,
 }
 
+/// What a hot key's press raises.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HotkeyEvent {
+    /// The package whose event it is.
+    pub extension: &'static str,
+    /// Its event's name.
+    pub event: &'static str,
+    /// The registration whose read installed the chord, where that read
+    /// named one (LLP 1133.002 D14): the press runs under its cause.
+    pub registration: Option<u64>,
+}
+
 /// What a desktop host keeps for every session of the process. Called on
 /// the loop's thread.
 pub trait Services {
     /// Register `keys` (an `aria-keyshortcuts` chord) for `session`'s `id`;
-    /// a press raises `extension`'s `event` with `[id, {id, keys}]`. With
-    /// `repeat`, a held chord raises a press per keyboard repeat.
+    /// a press raises `raises` with `[id, {id, keys}]`. With `repeat`, a
+    /// held chord raises a press per keyboard repeat.
     fn register_hotkey(
         &self,
         session: &str,
         id: &str,
         keys: &str,
         repeat: bool,
-        extension: &'static str,
-        event: &'static str,
+        raises: HotkeyEvent,
     ) -> Result<(), Refusal>;
     /// `session` no longer reads `keys` for `id`.
     fn unregister_hotkey(&self, session: &str, id: &str, keys: &str);
@@ -523,19 +534,17 @@ pub(crate) fn purge_activation(registration: u64) {
     });
 }
 
-/// The activations heard since the last turn, raised on `runner`.
+/// The activations heard since the last turn, raised on `runner`, each
+/// under the registration that installed its callback where it names one.
 pub(crate) fn raise<D: exact_runner::DataSource>(runner: &mut exact_runner::Runner<D>) {
     let heard = ACTIVATIONS.with(|a| std::mem::take(&mut *a.borrow_mut()));
     for a in heard {
-        if a.registration.is_some() {
-            runner.log(format!(
-                "{}.{}: the runner cannot receive numbered activations",
-                a.extension, a.event
-            ));
-            continue;
-        }
         let origin = exact_runner::CallOrigin::App;
-        if let Err(e) = runner.raise_module_event(a.extension, a.event, &a.args, origin) {
+        let raised = match a.registration {
+            Some(n) => runner.raise_registered_event(n, a.extension, a.event, &a.args, origin),
+            None => runner.raise_module_event(a.extension, a.event, &a.args, origin),
+        };
+        if let Err(e) = raised {
             runner.log(e);
         }
     }

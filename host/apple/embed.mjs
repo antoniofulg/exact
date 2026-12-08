@@ -7,6 +7,7 @@ import { copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync,
 import { basename, dirname, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { verifyBakeFiles } from '../../scripts/app.mjs';
+import { stringifyExactJson } from '../../scripts/deploy-signing.mjs';
 import { embedLibrary, placeLibrary } from '../../scripts/package-libraries.mjs';
 import { listAssets } from '../web/serve.mjs';
 import { packageActivityArm } from './activities.mjs';
@@ -15,7 +16,7 @@ import { shippedReceipt as defaultShippedReceipt } from './buildinfo.mjs';
 import { controlWidgetsSource, offeredControls } from './controls.mjs';
 import { shareTargetOn } from './extensions.mjs';
 import { appleFaces, intentsSource, pressesTools, searchKeys } from './intents.mjs';
-import { alarmKeys, backgroundKeys, callsKeys, mediaPlistKeys, declaredOrigin, nfcKeys, startLocation, storeKeys, updateActivation } from './plist.mjs';
+import { alarmKeys, backgroundKeys, callsKeys, mediaPlistKeys, declaredOrigin, nfcKeys, quietPush, startLocation, storeKeys, updateActivation } from './plist.mjs';
 import { associatedDomains, entitlementValue, grantEntitlements, grantEntitlementValues, merchantEntitlement, signInEntitlement } from './presence.mjs';
 import { writeEmbedPrivacyManifest, writePrivacyManifest } from './privacy.mjs';
 import { activityEntries, copyWidgetFonts, hasEntries, platformWidgetEntries, widgetAppKeys, widgetBundleSource, widgetGroup, widgetReload, widgetSwiftSources } from './widgets.mjs';
@@ -153,7 +154,7 @@ export function embedEntitlements({ app, reach, hasWidgets, ios, claimedDomains 
 export function embedInfoPlist({ app, reach, usageKeys, rosterKeys = {}, launchParts = [], alarm = null, hasWidgets = false, generation = null, ios = true }) {
   const dict = { ...usageKeys(reach), ...rosterKeys, ...searchKeys(app, ios ? 'ios' : 'macos') };
   if (app.manifest.moduleConfig) dict.ExactModuleConfig = app.manifest.moduleConfig;
-  Object.assign(dict, mediaPlistKeys(app.manifest, ios));
+  Object.assign(dict, mediaPlistKeys(app.manifest, ios), quietPush(app));
   if (launchParts.length) dict.ExactLaunchParts = launchParts;
   if (ios) {
     Object.assign(dict, backgroundKeys(app.manifest.host?.ios ?? {}, reach, app.id, false), callsKeys(app.manifest.host?.ios ?? {}, false, false), nfcKeys(app.manifest.host?.ios ?? {}, false), startLocation(app), declaredOrigin(app), updateActivation(app), storeKeys(app, 'ios'), alarmKeys(alarm, false));
@@ -414,7 +415,7 @@ export function writeEmbedBundle({
     entitlements: entitlementPair,
   };
 
-  writeFileSync(resolve(embed, 'compat.json'), JSON.stringify(bakedCompat, null, 2) + '\n');
+  writeFileSync(resolve(embed, 'compat.json'), stringifyExactJson(bakedCompat, 2) + '\n');
   writeFileSync(resolve(embed, 'capabilities.json'), JSON.stringify({
     products,
     install: swiftCapabilities.map(product => `${product}.install()`),

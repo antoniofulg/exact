@@ -6,6 +6,38 @@ use super::*;
 use exact_runner::{Dispatch, Work};
 
 impl<D: DataSource> Host<D> {
+    /// Begin a keyed reveal after the browser has applied the preceding scroll.
+    pub(crate) fn scroll_into_view_command(&mut self, payload: &str) -> String {
+        let args = exact_runner::agent::unbase64(payload)
+            .and_then(|bytes| exact_plan::Value::from_bytes(&bytes).ok());
+        let request = match args {
+            Some(exact_plan::Value::List(args)) if args.len() == 8 => {
+                let view = match args[7] {
+                    exact_plan::Value::Number(n)
+                        if n >= 1.0 && n <= f64::from(ViewId::MAX) && n.fract() == 0.0 =>
+                    {
+                        Ok(n as ViewId)
+                    }
+                    _ => Err("invalid deferred list view"),
+                };
+                exact_runner::list_api::IntoView::from_command(&args[..7]).and_then(
+                    |mut request| {
+                        request.view = Some(view?);
+                        Ok(request)
+                    },
+                )
+            }
+            _ => Err("invalid command arguments".into()),
+        };
+        match request {
+            Ok(request) => {
+                let receipt = self.runner.scroll_into_view(request);
+                self.finish_into_view(receipt)
+            }
+            Err(why) => self.finish(Batch::new(), Some(&format!("scrollIntoView: {why}"))),
+        }
+    }
+
     /// A fetch the app aborted outside this host's turns (a worker realm's
     /// door, between batches): its answer resumes, and the batch cancels it.
     pub fn collect_aborts(&mut self) -> String {

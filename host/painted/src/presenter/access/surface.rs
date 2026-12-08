@@ -205,6 +205,52 @@ impl<D: DataSource> Presenter<D> {
         )
     }
 
+    /// Whether the tree is the open surface's rather than the page's. A
+    /// select list can be in front of a painted modal box; a manual select
+    /// stays behind one, and on a desktop is in the page's tree, since the
+    /// page beside it stays live.
+    pub(super) fn surface_tree(&self) -> bool {
+        self.surface().is_some()
+            && !(self.manual_surface() && (self.manual_surface_inert() || self.desktop_overlays()))
+    }
+
+    /// Whether the boxes a desktop paints above the open surface join its
+    /// tree: not above a modal surface or a status item's own window.
+    pub(super) fn boxes_join_surface_tree(&self) -> bool {
+        self.desktop_overlays() && !self.modal_surface_open() && !self.detached_surface_open()
+    }
+
+    /// Whether `view` is in the tree while it is the open surface's: the
+    /// surface's node, one of its rows, or a node of a box above it.
+    pub(super) fn surface_tree_holds(&self, view: ViewId) -> bool {
+        let Some(surface) = self.surface() else {
+            return false;
+        };
+        surface.node == view
+            || surface.targets.iter().any(|row| row.node == view)
+            || self.boxes_join_surface_tree()
+                && (self.surface_order()).is_some_and(|order| {
+                    (self.alerts.iter()).any(|a| {
+                        self.alert_over_surface(a, order) && self.open_holds_key(a.key, view)
+                    })
+                })
+    }
+
+    /// A desktop's open manual select, at its place in the window, after
+    /// the tree it joins: the page's, or a modal box's that holds it.
+    pub(super) fn access_manual_select(&self, b: &mut Build) {
+        let Some((_, (x, y))) = (self.desktop_surface_access())
+            .filter(|_| self.manual_surface() && !self.manual_surface_inert())
+        else {
+            return;
+        };
+        let from = b.out.len();
+        self.access_surface(b);
+        for node in &mut b.out[from..] {
+            (node.rect[0], node.rect[1]) = (node.rect[0] + x, node.rect[1] + y);
+        }
+    }
+
     fn surface_scroll_label(&self, view: ViewId) -> String {
         self.host
             .kernel()

@@ -33,16 +33,14 @@ component Runs
 component Permalink
   props
     slug: string
-    path: string
   view
-    link href=`${path}#${slug}` aria-label="Link to this section"
+    link href=`#${slug}` aria-label="Link to this section"
       row
         image "symbol:icon.link" width="0.84em" height="0.84em" color="var(--color-icon-tertiary)" aria-hidden=true
 
 component Blocks
   props
     block: Block
-    path: string
     opened: string[]
     toggle: action
     pick: action
@@ -55,18 +53,18 @@ component Blocks
         row align-items="baseline" gap=8 margin="40px 0 8px" intersect=seen(block.href)
           h2 id=block.href testId=`h-${block.href}` font-size="var(--text-xl)" font-weight=600 letter-spacing="-0.25px" color="var(--color-text-default)"
             Runs(runs=block.runs, weight=600)
-          Permalink(slug=block.href, path=path)
+          Permalink(slug=block.href)
       else
         if block.depth == 3
           row align-items="baseline" gap=8 margin="28px 0 4px" intersect=seen(block.href)
             h3 id=block.href testId=`h-${block.href}` font-size="var(--text-base)" font-weight=600 color="var(--color-text-default)"
               Runs(runs=block.runs, weight=600)
-            Permalink(slug=block.href, path=path)
+            Permalink(slug=block.href)
         else
           row align-items="baseline" gap=8 margin="20px 0 4px"
             h4 id=block.href testId=`h-${block.href}` font-size="var(--text-sm)" font-weight=600 color="var(--color-text-default)"
               Runs(runs=block.runs, weight=600)
-            Permalink(slug=block.href, path=path)
+            Permalink(slug=block.href)
     else
       if block.kind == "paragraph"
         text class=Prose margin-top=12 margin-left=(block.depth * 24)

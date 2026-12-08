@@ -20,22 +20,6 @@ const S: u8 = Input::Shortcut.bit();
 const P: u8 = Input::Pointer.bit();
 const TIMED: u8 = S | P;
 
-impl Cause {
-    /// Mint timed input evidence in tests until registrations wire it in.
-    pub(in crate::runner) fn with_timed_input(self, kind: Input, at_ms: f64) -> Cause {
-        assert!(matches!(kind, Input::Shortcut | Input::Pointer));
-        let input = Evidence {
-            kinds: kind.bit(),
-            at_ms: Some(at_ms),
-        };
-        input.debug_assert_valid();
-        Cause {
-            input: Some(input),
-            ..self
-        }
-    }
-}
-
 struct Plain;
 
 impl DataSource for Plain {
@@ -911,7 +895,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         // Direct send at exact age boundaries on a hidden page: -1 refused, 0 & 4_999 admitted,
         // 5_000 refused.
         let at = 1_000.0;
-        let ev = Cause::device().with_timed_input(kind, at);
+        let ev = Cause::device().heard(kind.bit(), at);
         for (age, hidden, should_admit) in [
             (-1.0, false, false),
             (0.0, true, true),
@@ -939,7 +923,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
             r.note_input(&Event::Press);
             r.cause()
         });
-        let person_ev = Cause::person().with_timed_input(kind, at);
+        let person_ev = Cause::person().heard(kind.bit(), at);
         let mixed_app = r.join_causes(win_app, person_ev);
         for (label, cause) in [
             ("device timed", ev),
@@ -1012,7 +996,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         // Live clock: `module_call_cause` samples the live clock before admission so a request
         // staged fresh is refused if the live clock reaches expiry before `native_work` runs.
         let live_start = r.now_ms() + 10_000.0;
-        let live_ev = Cause::device().with_timed_input(kind, live_start);
+        let live_ev = Cause::device().heard(kind.bit(), live_start);
         let clock = Rc::new(Cell::new(live_start));
         let reader = clock.clone();
         r.set_live_clock(Some(Box::new(move || reader.get())));
@@ -1035,7 +1019,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         for (land_age, should_admit) in [(4_999.0, true), (5_000.0, false)] {
             let start = r.now_ms() + 10_000.0;
             r.now_ms = start;
-            let c = Cause::device().with_timed_input(kind, start);
+            let c = Cause::device().heard(kind.bit(), start);
             *calls.lock().unwrap() = 0;
             r.as_cause(c, |r| r.act_named("startThen", vec![]).unwrap());
             let prep = r.take_requests();
@@ -1055,7 +1039,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         for (drain_age, should_admit) in [(4_999.0, true), (5_000.0, false)] {
             let start = r.now_ms() + 10_000.0;
             r.now_ms = start;
-            let c = Cause::device().with_timed_input(kind, start);
+            let c = Cause::device().heard(kind.bit(), start);
             *calls.lock().unwrap() = 0;
             r.as_cause(c, |r| r.act_named("enqueue", vec![]).unwrap());
             let first = r.take_requests();
@@ -1079,7 +1063,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         // Task / timer armed under timed evidence drops it immediately (even at age = 1 ms).
         let start = r.now_ms() + 10_000.0;
         r.now_ms = start;
-        let c = Cause::device().with_timed_input(kind, start);
+        let c = Cause::device().heard(kind.bit(), start);
         *calls.lock().unwrap() = 0;
         r.journal.clear();
         r.as_cause(c, |r| r.act_named("armTask", vec![]).unwrap());
@@ -1101,7 +1085,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         let mix_start = r.now_ms() + 10_000.0;
         r.page.hidden = false;
         r.now_ms = mix_start;
-        let mix = r.join_causes(win_app, Cause::person().with_timed_input(kind, mix_start));
+        let mix = r.join_causes(win_app, Cause::person().heard(kind.bit(), mix_start));
         *calls.lock().unwrap() = 0;
         r.as_cause(mix, |r| r.act_named("direct", vec![]).unwrap());
         assert_eq!(pump_all(&mut r), vec![json!("provider")]);
@@ -1166,7 +1150,7 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
         // World `postMessage` & reply carries no timed evidence even at age = 0.
         let world_at = r.now_ms() + 10_000.0;
         r.now_ms = world_at;
-        let world_ev = Cause::device().with_timed_input(kind, world_at);
+        let world_ev = Cause::device().heard(kind.bit(), world_at);
         *calls.lock().unwrap() = 0;
         r.journal.clear();
         r.take_commands();
@@ -1225,10 +1209,9 @@ fn timed_input_evidence_expires_and_survives_only_the_work_that_carries_it() {
             "task armed under window press keeps window evidence past 5_000 ms"
         );
 
-        let boot_timed = r.as_cause(
-            Cause::device().with_timed_input(Input::Shortcut, 0.0),
-            |r| r.boot_timers(),
-        );
+        let boot_timed = r.as_cause(Cause::device().heard(Input::Shortcut.bit(), 0.0), |r| {
+            r.boot_timers()
+        });
         assert!(
             boot_timed.iter().all(|t| t.cause.input.is_none()),
             "boot_timers drops timed evidence"
@@ -1296,7 +1279,7 @@ component App
         r.bind_extensions(&["listed"], &[]);
         r.now_ms = 1_000.0;
         r.journal.clear();
-        let c = Cause::device().with_timed_input(kind, 1_000.0);
+        let c = Cause::device().heard(kind.bit(), 1_000.0);
         r.as_cause(c, |r| r.act_named("start", vec![]).unwrap());
         r.advance(2_000.0).unwrap();
         pump_all(&mut r);

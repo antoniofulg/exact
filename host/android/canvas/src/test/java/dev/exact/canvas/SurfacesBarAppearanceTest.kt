@@ -237,4 +237,28 @@ class SurfacesBarAppearanceTest {
         assertEquals(752, pane.bottom)
         closeDialog(surfaces)
     }
+
+    @Test
+    @Config(sdk = [33], manifest = Config.NONE)
+    fun menuPopupFrameworkDismissRoutesToEscapeOnApi33ForAutoAndManual() {
+        val (activity, surfaces) = makeActivity()
+        for ((serial, flags) in listOf(
+            1 to (Surfaces.BACK_DISMISSES or Surfaces.OUTSIDE_DISMISSES),
+            2 to 0,
+        )) {
+            surfaces.told(intArrayOf(serial, Surfaces.MENU, flags, 0, 0, 200, 120, 0, 0, 0), 0)
+            val shown = Surfaces::class.java.getDeclaredField("shown").apply { isAccessible = true }.get(surfaces)!!
+            val pane = shown.javaClass.getDeclaredField("pane").apply { isAccessible = true }.get(shown) as Pane
+            val popup = shown.javaClass.getDeclaredField("popup").apply { isAccessible = true }.get(shown) as android.widget.PopupWindow
+            val keys = mutableListOf<Int>()
+            pane.key = { keys.add(it) }
+            // Framework PopupDecorView calls PopupWindow.dismiss() on hardware Escape before Pane.onKeyDown.
+            popup.dismiss()
+            assertEquals("serial $serial (flags=$flags) routes Escape to exact2", listOf(Surfaces.ESCAPE), keys)
+            assertTrue("popup stays open until exact2 decides whether a hint or the menu closes", surfaces.open)
+            assertFalse("hardware Escape on a manual select must never finish the activity", activity.isFinishing)
+            surfaces.told(intArrayOf(serial, Surfaces.CLOSED, 0, 0, 0, 0, 0, 0, 0, 0), 0)
+            assertFalse(surfaces.open)
+        }
+    }
 }

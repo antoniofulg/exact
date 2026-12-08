@@ -108,18 +108,36 @@ impl<D: DataSource> Runner<D> {
         }
     }
 
-    pub(super) fn arm_task(&mut self, i: usize, on: bool, key: Option<String>) {
+    /// This timer's interval in milliseconds: for a computed `after`, the delay
+    /// it was armed with (LLP 1092 D8); for a literal timer, `row.interval_ms`.
+    pub(super) fn timer_interval_ms(&self, i: usize) -> u32 {
+        let (row, t) = (self.timer_row(i), &self.timers[i]);
+        if row.computed_delay {
+            debug_assert!(!t.armed || t.interval_ms >= 1);
+            t.interval_ms
+        } else {
+            debug_assert!(!t.armed || row.frame || row.change || t.interval_ms == row.interval_ms);
+            row.interval_ms
+        }
+    }
+
+    pub(super) fn arm_task(&mut self, i: usize, on: bool, key: Option<String>, delay: Option<u32>) {
         let row = self.timer_row(i);
-        let (frame, interval) = (row.frame, row.interval_ms);
+        let (frame, change, once, computed) = (row.frame, row.change, row.once, row.computed_delay);
         let cause = self.cause().scheduled();
         let t = &mut self.timers[i];
         if !on {
             t.armed = false;
+            t.interval_ms = 0;
             t.next_ms = f64::INFINITY;
             t.key = None;
             t.completion = Default::default();
         } else if !t.armed || t.key != key {
+            let interval = delay.expect("arming row must supply its interval");
+            debug_assert!(frame || change || interval >= 1);
+            debug_assert!(!computed || (once && !frame && !change));
             t.armed = true;
+            t.interval_ms = interval;
             t.cause = cause;
             t.generation = t.generation.wrapping_add(1);
             t.completion = Default::default();
@@ -138,21 +156,44 @@ impl<D: DataSource> Runner<D> {
         &self,
         i: usize,
         frames: &[Frame],
-    ) -> Result<(bool, Option<String>), RunnerError> {
+    ) -> Result<(bool, Option<String>, Option<u32>), RunnerError> {
         let row = self.timer_row(i);
-        let on = !row.gated || self.eval(row.gate, &[], frames)? == Value::Bool(true);
+        let name = || self.plan.str(row.name);
+        let eval = |code, what| {
+            self.eval(code, &[], frames)
+                .map_err(|e| e.evaluated(|| format!("task {:?} {what}", name())))
+        };
+        let on = !row.gated || eval(row.gate, "gate")? == Value::Bool(true);
         let key = if row.keyed && on {
             Some(
-                crate::instance::key_text(&self.eval(row.key, &[], frames)?).ok_or_else(|| {
+                crate::instance::key_text(&eval(row.key, "key")?).ok_or_else(|| {
                     RunnerError::TaskKey {
-                        task: self.plan.str(row.name).to_string(),
+                        task: name().to_string(),
                     }
                 })?,
             )
         } else {
             None
         };
-        Ok((on, key))
+        let arming = on && (!self.timers[i].armed || self.timers[i].key != key);
+        let delay = if !arming {
+            None
+        } else if !row.computed_delay {
+            Some(row.interval_ms)
+        } else {
+            let valid = |ms: f64| {
+                ms.is_finite() && ms.fract() == 0.0 && (1.0..=f64::from(u32::MAX)).contains(&ms)
+            };
+            match eval(row.delay, "delay")? {
+                Value::Number(ms) if valid(ms) => Some(ms as u32),
+                _ => {
+                    return Err(RunnerError::TaskInterval {
+                        task: name().to_string(),
+                    })
+                }
+            }
+        };
+        Ok((on, key, delay))
     }
 
     pub(super) fn reconcile_tasks(
@@ -167,7 +208,7 @@ impl<D: DataSource> Runner<D> {
                 .and_then(|w| w.upgrade())
                 .is_some_and(|s| owners.iter().any(|o| Rc::ptr_eq(&s, &o.storage)));
             if !alive {
-                self.arm_task(i, false, None);
+                self.arm_task(i, false, None, None);
                 self.timers[i].owner = None;
             }
         }
@@ -200,12 +241,12 @@ impl<D: DataSource> Runner<D> {
                         }
                     }
                 });
-                let (on, key) = self.task_gate(i, &owner.frames)?;
-                seen.push((i, on, key));
+                let (on, key, delay) = self.task_gate(i, &owner.frames)?;
+                seen.push((i, on, key, delay));
             }
         }
-        for (i, on, key) in seen {
-            self.arm_task(i, on, key);
+        for (i, on, key, delay) in seen {
+            self.arm_task(i, on, key, delay);
         }
         Ok(())
     }

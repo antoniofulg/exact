@@ -329,21 +329,392 @@ fn a_view_of_two_nodes_is_told_to_wrap_both() {
 }
 
 #[test]
-fn computed_timer_refusals_recommend_a_gated_backoff_ladder() {
-    for word in ["after", "every"] {
-        let source = app(
-            &format!("  state delay = 250\n  task retry mount\n    {word}(delay, go)\n"),
+fn computed_timer_refusals_name_gated_after_for_computed_delays() {
+    let mount_after = app(
+        "  state delay = 250\n  task retry mount\n    after(delay, go)\n",
+        "text \"waiting\"",
+    );
+    let error = contract::compile(&mount_after).unwrap_err();
+    assert_eq!(error.id, "lower-timer-literal");
+    assert_eq!(
+        error.message,
+        "`after` on a `mount` task needs a literal number of milliseconds (`after(1000, …)`): a `mount` task arms once at boot and has no key to read the delay again. Add `when cond` or `key=expr` to use a computed delay (docs/contract-for-agents.md, \"Retry backoff\")"
+    );
+
+    for header in ["mount", "when true"] {
+        let computed_every = app(
+            &format!("  state delay = 250\n  task retry {header}\n    every(delay, go)\n"),
             "text \"waiting\"",
         );
-        let error = contract::compile(&source).unwrap_err();
+        let error = contract::compile(&computed_every).unwrap_err();
         assert_eq!(error.id, "lower-timer-literal");
-        assert_eq!(error.message, format!("`{word}` needs a literal number of milliseconds (`{word}(1000, …)`). For bounded retry backoff, use one gated task per step: `task retry1 when waiting and attempt == 1` with `after(250, again)`, then steps with `after(500, again)` and `after(1000, again)` (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"));
+        assert_eq!(
+            error.message,
+            "`every` needs a literal number of milliseconds (`every(1000, …)`). Only `after(expr, …)` under `when` or `key=` takes a computed delay (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")"
+        );
     }
+
+    let string_delay = app(
+        "  state delay = \"250\"\n  task retry when true\n    after(delay, go)\n",
+        "text \"waiting\"",
+    );
+    let error = contract::compile(&string_delay).unwrap_err();
+    assert_eq!(error.id, "type-task-delay");
+    assert_eq!(
+        error.message,
+        "an `after` delay is a number of milliseconds; this one is string"
+    );
+
+    // Authored non-number literals (including signed elements and record
+    // literals) keep `type-timer` (as on base) rather than `type-task-delay`.
+    for bad_lit in [
+        "\"250\"",
+        "`250`",
+        "true",
+        "none",
+        "[250]",
+        "[-1]",
+        "[]",
+        "some(250)",
+        "some(-1)",
+        "Box(n=1)",
+        "Box(n=-1)",
+        "Box(Box(n=1), n=2)",
+    ] {
+        let src = format!(
+            "shape Box\n  n: number\n{}",
+            app(
+                &format!("  task retry when true\n    after({bad_lit}, go)\n"),
+                "text \"waiting\"",
+            )
+        );
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "type-timer", "{bad_lit}");
+        assert_eq!(
+            error.message, "a task needs a number of milliseconds",
+            "{bad_lit}"
+        );
+    }
+
+    // Signed numeric literals (`-1`) on gated/keyed `after` are refused at
+    // compile time with `lower-timer-interval` (even under `when false`),
+    // literal-only schedules (`mount` and `every`) keep `lower-timer-literal`,
+    // and `-state` / zero-arg `fn()` calls remain computed delays.
+    for task in [
+        "task retry when false\n    after(-1, go)",
+        "task retry when true\n    after(-1, go)",
+    ] {
+        let src = app(&format!("  {task}\n"), "text \"waiting\"");
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "lower-timer-interval", "{task}: {error}");
+    }
+    for (task, expected_message) in [
+        (
+            "task retry mount\n    after(-1, go)",
+            "`after` on a `mount` task needs a literal number of milliseconds (`after(1000, …)`): a `mount` task arms once at boot and has no key to read the delay again. Add `when cond` or `key=expr` to use a computed delay (docs/contract-for-agents.md, \"Retry backoff\")",
+        ),
+        (
+            "task retry mount\n    every(-1, go)",
+            "`every` needs a literal number of milliseconds (`every(1000, …)`). Only `after(expr, …)` under `when` or `key=` takes a computed delay (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")",
+        ),
+        (
+            "task retry when false\n    every(-1, go)",
+            "`every` needs a literal number of milliseconds (`every(1000, …)`). Only `after(expr, …)` under `when` or `key=` takes a computed delay (docs/contract-for-agents.md, \"Retry backoff\"). For a wait that follows a continuous value, gate an `every(frame, check)` task and compare `performanceNow()` with the wait; a tempo follows the transport (\"Following the transport\")",
+        ),
+    ] {
+        let src = app(&format!("  {task}\n"), "text \"waiting\"");
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "lower-timer-literal", "{task}: {error}");
+        assert_eq!(error.message, expected_message, "{task}");
+    }
+    contract::compile(&format!(
+        "fn delay(): number = 250\n{}",
+        app(
+            "  state neg = -250\n  task a when true\n    after(-neg, go)\n  task b when true\n    after(delay(), go)\n",
+            "text \"waiting\"",
+        )
+    ))
+    .expect("computed unary negation and 0-arg fn call compile");
+
+    // A child's `every` or `mount` interval naming a literal-substituted prop
+    // still refuses with `lower-timer-literal` (neither `type-unknown-name` nor
+    // silently accepted as an authored literal).
+    for (label, task) in [
+        ("every", "task retry when true\n    every(delay, go)"),
+        ("mount", "task retry mount\n    after(delay, go)"),
+    ] {
+        let src = format!(
+            "component App\n  view\n    Child(delay=500)\ncomponent Child\n  props\n    delay: number\n  state n = 0\n  action go\n    n = n + 1\n  {task}\n  view\n    text `${{n}}`\n"
+        );
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "lower-timer-literal", "{label}: {error}");
+    }
+
+    // View-level `match` and `for` bindings carrying `performanceNow()` into a
+    // child task's delay or key refuse with `analyze-task-gate-clock`.
+    for (label, body, expected) in [
+        (
+            "match delay",
+            "      match some(performanceNow() + 250)\n        case some(ms)\n          Child(delay=ms)\n        case none\n          text \"none\"\n",
+            "`task retry`'s delay reads `performanceNow()`.",
+        ),
+        (
+            "nested match delay",
+            "      match some(performanceNow() + 250)\n        case some(a)\n          match some(a + 10)\n            case some(b)\n              Child(delay=b)\n            case none\n              text \"none\"\n        case none\n          text \"none\"\n",
+            "`task retry`'s delay reads `performanceNow()`.",
+        ),
+        (
+            "match gate",
+            "      match some(performanceNow() + 250)\n        case some(ms)\n          GatedChild(on=ms > 0)\n        case none\n          text \"none\"\n",
+            "`task gated`'s gate reads `performanceNow()`.",
+        ),
+        (
+            "match key",
+            "      match some(performanceNow() + 250)\n        case some(ms)\n          KeyedChild(k=ms)\n        case none\n          text \"none\"\n",
+            "`task keyed`'s key reads `performanceNow()`.",
+        ),
+    ] {
+        let src = format!(
+            "component App\n  view\n    column\n{body}component Child\n  props\n    delay: number\n  state n = 0\n  action go\n    n = n + 1\n  task retry when true\n    after(delay, go)\n  view\n    text `${{n}}`\ncomponent GatedChild\n  props\n    on: bool\n  state n = 0\n  action go\n    n = n + 1\n  task gated when on\n    after(250, go)\n  view\n    text `${{n}}`\ncomponent KeyedChild\n  props\n    k: number\n  state n = 0\n  action go\n    n = n + 1\n  task keyed key=k\n    after(250, go)\n  view\n    text `${{n}}`\n"
+        );
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "analyze-task-gate-clock", "{label}: {error}");
+        assert!(
+            error.message.starts_with(expected),
+            "{label}: {}",
+            error.message
+        );
+    }
+
+    // Deeply nested `match some(v + v)` view bindings evaluate each subject
+    // once rather than walking an exponential tree.
+    let nested = |seed: &str, task: &str| {
+        let mut lines = vec![
+            "component App".into(),
+            "  view".into(),
+            "    column".into(),
+            format!("      match some({seed})"),
+        ];
+        for i in 1..=20 {
+            let pad = "  ".repeat(2 * i + 2);
+            lines.push(format!("{pad}case some(v{i})"));
+            if i < 20 {
+                lines.push(format!("{pad}  match some(v{i} + v{i})"));
+            } else {
+                lines.push(format!("{pad}  Leaf(v=v20)"));
+            }
+        }
+        for i in (1..=20).rev() {
+            let pad = "  ".repeat(2 * i + 2);
+            lines.push(format!("{pad}case none"));
+            lines.push(format!("{pad}  text \"\""));
+        }
+        lines.extend([
+            "component Leaf".into(),
+            "  props".into(),
+            "    v: number".into(),
+            "  state n = 0".into(),
+            "  action go".into(),
+            "    n = n + 1".into(),
+            format!("  {task}"),
+            "  view".into(),
+            "    text `${n}`".into(),
+        ]);
+        lines.join("\n")
+    };
+    contract::compile(&nested("1", "task t when true key=v\n    after(250, go)")).unwrap();
+    let nested_clock = contract::compile(&nested(
+        "performanceNow()",
+        "task t when true\n    after(v, go)",
+    ))
+    .unwrap_err();
+    assert_eq!(nested_clock.id, "analyze-task-gate-clock");
+
+    let clock_delay = format!(
+        "fn rem(target: number): number = target - performanceNow()\n{}",
+        app(
+            "  state target = 5000\n  derive left = target - performanceNow()\n  task direct when true\n    after(target - performanceNow(), go)\n",
+            "text \"waiting\"",
+        )
+    );
+    for (expr, expected_through) in [
+        ("target - performanceNow()", ""),
+        ("left", " through `left`"),
+        ("rem(target)", " through `fn rem`"),
+    ] {
+        let src = clock_delay.replace(
+            "after(target - performanceNow(), go)",
+            &format!("after({expr}, go)"),
+        );
+        let error = contract::compile(&src).unwrap_err();
+        assert_eq!(error.id, "analyze-task-gate-clock", "{expr}");
+        assert!(
+            error.message.starts_with(&format!(
+                "`task direct`'s delay reads `performanceNow()`{expected_through}."
+            )),
+            "{expr}: {}",
+            error.message
+        );
+    }
+
     contract::compile(&app(
-        "  state waiting = true\n  state attempt = 1\n  action again\n    attempt = attempt + 1\n  task retry1 when waiting and attempt == 1\n    after(250, again)\n  task retry2 when waiting and attempt == 2\n    after(500, again)\n  task retry3 when waiting and attempt >= 3\n    after(1000, again)\n",
+        "  state waiting = true\n  state attempt = 1\n  state delayMs = 250\n  action again\n    attempt = attempt + 1\n  task retry when waiting key=attempt\n    after(delayMs, again)\n",
         "text attempt.toString()",
     ))
-    .expect("the suggested ladder compiles");
+    .expect("the one-task computed retry backoff compiles");
+
+    // A task's delay, gate or key calling a `fn` shadowed by an action prop is
+    // refused before child substitution can rewrite the call to the parent action.
+    for task in [
+        "task t when true\n    after(delay(1), tick)",
+        "task t when delay(1) == 251\n    after(250, tick)",
+        "task t key=delay(1)\n    after(250, tick)",
+    ] {
+        let clash = format!(
+            "fn delay(x: number): number = x + 250\nfn other(x: number): number = x + 1000\ncomponent App\n  state n = 0\n  action other\n    n = n + 1\n  view\n    Child(delay=other)\ncomponent Child\n  props\n    delay: action\n  state k = 0\n  action tick\n    k = k + 1\n  {task}\n  view\n    text `${{k}}`\n"
+        );
+        let error = contract::compile(&clash).unwrap_err();
+        assert_eq!(error.id, "type-prop-hides-fn", "{task}");
+    }
+
+    // Selecting a non-clock record field through a view `match` binding does
+    // not taint a child task's delay or key; selecting the clock field does.
+    let field_match = |prop_expr: &str, task: &str| {
+        format!(
+            "shape Row\n  ms: number\n  stamp: number\ncomponent App\n  view\n    column\n      match some(Row(ms=250, stamp=performanceNow()))\n        case some(r)\n          Child(ms={prop_expr})\n        case none\n          text \"none\"\ncomponent Child\n  props\n    ms: number\n  state n = 0\n  action fire\n    n = n + 1\n  {task}\n  view\n    text `${{n}}`\n"
+        )
+    };
+    contract::compile(&field_match(
+        "r.ms",
+        "task t when true\n    after(ms, fire)",
+    ))
+    .unwrap();
+    contract::compile(&field_match(
+        "r.ms",
+        "task t when true key=ms\n    after(100, fire)",
+    ))
+    .unwrap();
+    for (label, task) in [
+        ("computed delay", "task t when true\n    after(ms, fire)"),
+        (
+            "literal key",
+            "task t when true key=ms\n    after(100, fire)",
+        ),
+    ] {
+        let err = contract::compile(&field_match("r.stamp", task)).unwrap_err();
+        assert_eq!(err.id, "analyze-task-gate-clock", "{label}: {err}");
+    }
+    // A clock-dependent ternary condition taints even `r.ms`.
+    let cond_clock = "shape Row\n  ms: number\n  stamp: number\ncomponent App\n  view\n    column\n      match (performanceNow() > 0 ? some(Row(ms=250, stamp=0)) : none)\n        case some(r)\n          Child(ms=r.ms)\n        case none\n          text \"none\"\ncomponent Child\n  props\n    ms: number\n  state n = 0\n  action fire\n    n = n + 1\n  task t when true\n    after(ms, fire)\n  view\n    text `${n}`\n";
+    assert_eq!(
+        contract::compile(cond_clock).unwrap_err().id,
+        "analyze-task-gate-clock"
+    );
+
+    // Timer-free components, unrelated children beside a root computed-delay
+    // task, and `slot` components beside an unused or root computed-delay task
+    // keep all captures unchanged; pruned computed-delay components still type
+    // unbound sibling curried captures when any action of the instance is bound.
+    let sibling = "component App\n  state n = 0\n  action note(x: number)\n    n = x\n  view\n    Child(label=\"ok\", tell=note(42))\ncomponent Child\n  props\n    label: string\n    tell: action\n  state k = 0\n  action fire\n    tell()\n  action mark\n    k = k + 1\n  view\n    button label press=mark testId=\"m\"\n";
+    let plan = contract::compile(sibling).unwrap();
+    let mark = plan
+        .actions
+        .iter()
+        .find(|a| plan.str(a.name).starts_with("mark#"))
+        .unwrap();
+    assert_eq!(mark.params.len, 2);
+    let with_root_delay = sibling.replace(
+        "  action note(x: number)\n",
+        "  state ms = 250\n  action bump\n    n = n + 1\n  task retry when n == 0\n    after(ms, bump)\n  action note(x: number)\n",
+    );
+    contract::compile(&with_root_delay).unwrap();
+
+    // Switching a child's `after(250, mark)` to `after(200 + 50, mark)` keeps
+    // `fire`'s curried capture typed from the bound sibling `mark`.
+    let pruned_sibling = "component App\n  state n = 0\n  action note(x: number)\n    n = x\n  view\n    Child(label=\"ok\", tell=note(42))\ncomponent Child\n  props\n    label: string\n    tell: action\n  state k = 0\n  action fire\n    tell()\n  action mark\n    k = k + 1\n  task retry when true\n    after(200 + 50, mark)\n  view\n    button label press=mark testId=\"m\"\n";
+    let pruned_plan = contract::compile(pruned_sibling).unwrap();
+    let pruned_mark = pruned_plan
+        .actions
+        .iter()
+        .find(|a| pruned_plan.str(a.name).starts_with("mark#"))
+        .unwrap();
+    assert_eq!(pruned_mark.params.len, 0);
+
+    // Neither a root-only computed delay nor an unused computed-delay component
+    // alters an unrelated `slot` component's action captures or plan bytes.
+    let slot_base = "component App\n  state n = 0\n  action note(x: number)\n    n = x\n  view\n    Panel(label=\"ok\", tell=note(42))\n      text \"body\"\ncomponent Panel\n  props\n    label: string\n    tell: action\n  slot\n  state k = 0\n  action fire\n    tell()\n  action mark\n    k = k + 1\n  view\n    column\n      button label press=mark testId=\"m\"\n      children\n";
+    let base_bytes = contract::compile(slot_base).unwrap().encode();
+    let with_unused_delay = format!(
+        "{slot_base}component Unused\n  state ms = 250\n  action go\n    ms = ms + 1\n  task retry when ms > 0\n    after(ms, go)\n  view\n    text \"unused\"\n"
+    );
+    let unused_plan = contract::compile(&with_unused_delay).unwrap();
+    assert_eq!(unused_plan.encode(), base_bytes);
+    let with_root_delay_slot = slot_base.replace(
+        "  action note(x: number)\n",
+        "  state ms = 250\n  action bump\n    n = n + 1\n  task retry when n == 0\n    after(ms, bump)\n  action note(x: number)\n",
+    );
+    let root_slot_plan = contract::compile(&with_root_delay_slot).unwrap();
+    let root_slot_mark = root_slot_plan
+        .actions
+        .iter()
+        .find(|a| root_slot_plan.str(a.name).starts_with("mark#"))
+        .unwrap();
+    assert_eq!(root_slot_mark.params.len, 2);
+
+    // When a pruned `slot` component enclosing a computed-delay child has no
+    // bound or called action at all, `type-cannot-infer` is still reported.
+    let pruned_unbound_slot = "component App\n  state n = 0\n  action note(x: number)\n    n = x\n  view\n    Panel(label=\"ok\", tell=note(42))\n      Ticker(ms=200 + 50)\ncomponent Ticker\n  props\n    ms: number\n  state k = 0\n  action tick\n    k = k + 1\n  task retry when true\n    after(ms, tick)\n  view\n    text `${k}`\ncomponent Panel\n  props\n    label: string\n    tell: action\n  slot\n  state k = 0\n  action fire\n    tell()\n  action mark\n    k = k + 1\n  view\n    column\n      text label\n      children\n";
+    assert_eq!(
+        contract::compile(pruned_unbound_slot).unwrap_err().id,
+        "type-cannot-infer"
+    );
+
+    // Per-field record clock dependencies flow through `fn` returns and `.length`
+    // record fields (`Shapes::reads_length_field`), and shared derive DAGs stay
+    // linear rather than expanding exponentially.
+    let fn_return = |field: &str| {
+        format!(
+            "shape Row\n  ms: number\n  stamp: number\nfn make(): Row = Row(ms=250, stamp=performanceNow())\ncomponent App\n  view\n    column\n      match some(make())\n        case some(r)\n          Child(k=r.{field})\n        case none\n          text \"no\"\ncomponent Child\n  props\n    k: number\n  state c = 0\n  action hit\n    c = c + 1\n  task t when true key=k\n    after(100, hit)\n  view\n    text `${{c}}`\n"
+        )
+    };
+    contract::compile(&fn_return("ms")).unwrap();
+    let fn_bad = contract::compile(&fn_return("stamp")).unwrap_err();
+    assert_eq!(fn_bad.id, "analyze-task-gate-clock");
+    assert!(fn_bad.message.contains("through `fn make`"), "{fn_bad}");
+
+    let length_field = |field: &str| {
+        format!(
+            "shape Row\n  length: number\n  stamp: number\ncomponent App\n  view\n    column\n      match some(Row(length=250, stamp=performanceNow()))\n        case some(r)\n          Child(k=r.{field})\n        case none\n          text \"no\"\ncomponent Child\n  props\n    k: number\n  state c = 0\n  action hit\n    c = c + 1\n  task t when true key=k\n    after(100, hit)\n  view\n    text `${{c}}`\n"
+        )
+    };
+    contract::compile(&length_field("length")).unwrap();
+    assert_eq!(
+        contract::compile(&length_field("stamp")).unwrap_err().id,
+        "analyze-task-gate-clock"
+    );
+
+    // 16-level shared record derive DAG (both clean and clock-bearing): stays
+    // linear via shared summaries and clean-record collapse.
+    let mut dag_shapes = String::from("shape S0\n  x: number\n  stamp: number\n");
+    let mut dag_derives = String::from("  derive r0 = S0(x=1, stamp=performanceNow())\n");
+    for i in 1..=16 {
+        dag_shapes.push_str(&format!("shape S{i}\n  a: S{}\n  b: S{}\n", i - 1, i - 1));
+        dag_derives.push_str(&format!(
+            "  derive r{i} = S{i}(a=r{}, b=r{})\n",
+            i - 1,
+            i - 1
+        ));
+    }
+    let chain = ".a".repeat(16);
+    let dag_src = |leaf: &str| {
+        format!(
+            "{dag_shapes}component App\n{dag_derives}  view\n    column\n      match some(r16)\n        case some(r)\n          Child(n=r{chain}.{leaf})\n        case none\n          text \"no\"\ncomponent Child\n  props\n    n: number\n  state c = 0\n  action hit\n    c = c + 1\n  task t when n > 0\n    after(250, hit)\n  view\n    text `${{c}}`\n"
+        )
+    };
+    contract::compile(&dag_src("x")).unwrap();
+    let dag_dirty = contract::compile(&dag_src("stamp")).unwrap_err();
+    assert_eq!(dag_dirty.id, "analyze-task-gate-clock");
+    assert!(dag_dirty.message.contains("through `r16`"), "{dag_dirty}");
 }
 
 #[test]

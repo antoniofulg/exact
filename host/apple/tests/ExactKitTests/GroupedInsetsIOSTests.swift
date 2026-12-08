@@ -115,5 +115,70 @@ final class GroupedInsetsIOSTests: GroupedListFixture {
         XCTAssertNotEqual((again.contentConfiguration as? UIListContentConfiguration)?.directionalLayoutMargins.leading, 30)
         XCTAssertNotEqual(again.backgroundConfiguration?.backgroundInsets.leading, 12)
     }
+
+    /// Shrinking a vertical grouped list's width as a side safe area disappears (such as a split detail column
+    /// collapsing to compact) must not let UIKit's automatic inset adjustment treat the stale wider content size as
+    /// horizontally scrollable, jump `contentOffset.x`, or start an animated bounce-back that freezes vertical
+    /// scroll restoration when expanding back.
+    func testShrinkingWidthUnderASideSafeAreaKeepsScrollPositionWithoutHorizontalDrift() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "scroll animations run in a scene window") }
+        let window = UIWindow(windowScene: scene)
+        let root = UIViewController()
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        defer { window.isHidden = true }
+        let host = UIView(frame: CGRect(x: 0, y: 0, width: 951, height: 669))
+        root.view.addSubview(host)
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 68, left: 320, bottom: 34, right: 0)
+        let layout = UICollectionViewCompositionalLayout { _, environment in
+            .list(using: UICollectionLayoutListConfiguration(appearance: .insetGrouped), layoutEnvironment: environment)
+        }
+        let collection = GroupedCollectionView(frame: host.bounds, collectionViewLayout: layout)
+        collection.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        let cell = UICollectionView.CellRegistration<UICollectionViewListCell, Int> { cell, _, item in
+            var config = cell.defaultContentConfiguration()
+            config.text = "Row \(item)"
+            cell.contentConfiguration = config
+        }
+        let source = UICollectionViewDiffableDataSource<Int, Int>(collectionView: collection) { view, path, item in
+            view.dequeueConfiguredReusableCell(using: cell, for: path, item: item)
+        }
+        host.addSubview(collection)
+        var snapshot = NSDiffableDataSourceSnapshot<Int, Int>()
+        snapshot.appendSections([0])
+        snapshot.appendItems(Array(0..<40))
+        source.applySnapshotUsingReloadData(snapshot)
+        window.layoutIfNeeded()
+        collection.contentOffset = CGPoint(x: 0, y: 18 - collection.adjustedContentInset.top)
+        window.layoutIfNeeded()
+        XCTAssertEqual(collection.contentOffset.y + collection.adjustedContentInset.top, 18, accuracy: 0.5)
+        // Shrink width as the side safe area disappears, matching a split collapsing to compact.
+        host.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 82, left: 0, bottom: 34, right: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(collection.contentOffset.x, 0, accuracy: 0.5, "width shrink never shifts the vertical list sideways")
+        if #available(iOS 17.4, *) {
+            XCTAssertFalse(collection.isScrollAnimating, "width shrink starts no horizontal bounce-back animation")
+        }
+        XCTAssertEqual(collection.contentOffset.y + collection.adjustedContentInset.top, 18, accuracy: 0.5, "scrollTop holds through the shrink")
+        // Expand back immediately while a ghost animation would still have been running.
+        host.frame = CGRect(x: 0, y: 0, width: 951, height: 669)
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 68, left: 320, bottom: 34, right: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(collection.contentOffset.x, 0, accuracy: 0.5, "expanding back keeps horizontal offset at zero")
+        XCTAssertEqual(collection.contentOffset.y + collection.adjustedContentInset.top, 18, accuracy: 0.5, "expanding back keeps scrollTop")
+        // Positive horizontal contentInset must also stay non-scrollable when bounds narrow under a side safe area.
+        collection.contentInset = UIEdgeInsets(top: 0, left: 16, bottom: 0, right: 16)
+        window.layoutIfNeeded()
+        collection.contentOffset = CGPoint(x: -16, y: 18 - collection.adjustedContentInset.top)
+        host.frame = CGRect(x: 0, y: 0, width: 466, height: 678)
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 82, left: 0, bottom: 34, right: 0)
+        window.layoutIfNeeded()
+        XCTAssertEqual(collection.contentOffset.x, -16, accuracy: 0.5, "positive horizontal contentInset does not drift sideways")
+        if #available(iOS 17.4, *) {
+            XCTAssertFalse(collection.isScrollAnimating, "positive horizontal contentInset starts no bounce-back animation")
+        }
+        XCTAssertEqual(collection.contentOffset.y + collection.adjustedContentInset.top, 18, accuracy: 0.5, "scrollTop holds with positive horizontal contentInset")
+    }
 }
 #endif

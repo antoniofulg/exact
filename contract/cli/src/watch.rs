@@ -5,7 +5,7 @@
 
 use crate::CompileError;
 use contract_lower::tags::{attr_valued, AttrTarget};
-use contract_syntax::{Attr, Expr, File, Node, Span, TemplatePart};
+use contract_syntax::{Attr, Expr, File, Node, Span, Stmt, TemplatePart};
 use exact_kernel::{PropId, StyleId};
 use std::{collections::HashSet, sync::OnceLock};
 
@@ -90,6 +90,20 @@ fn calculated(e: &Expr) -> bool {
 fn attrs<'a>(tag: &str, attrs: impl IntoIterator<Item = &'a Attr>, errors: &mut Vec<CompileError>) {
     for a in attrs {
         let fail = |id, edit: &str| refusal(id, format!("`{}` on `{tag}`: {edit}", a.name), a.span);
+        // Responsive `@media` rows resolve to the same underlying style property.
+        if let Some((_, row)) = contract_syntax::media::media_of(&a.name) {
+            debug_assert!(
+                contract_syntax::media::media_of(row).is_none(),
+                "nested @media attribute: {}",
+                a.name
+            );
+            let plain = Attr {
+                name: row.to_owned(),
+                ..a.clone()
+            };
+            self::attrs(tag, std::iter::once(&plain), errors);
+            continue;
+        }
         // A state part's row (`:disabled opacity`, LLP 1121 D8). The runner's states
         // fold into ordinary rows, checked as they are; a host state (`:active`,
         // `:hover`, `:focus-visible`) is paint the driver does not draw.
@@ -129,9 +143,8 @@ fn attrs<'a>(tag: &str, attrs: impl IntoIterator<Item = &'a Attr>, errors: &mut 
                 "the watch lifts nothing to drag; remove `dataTransfer` from the watch entry",
             )),
             Some(AttrTarget::Prop(p) | AttrTarget::InvertedBoolProp(p)) if !admits_prop(p) => {
-                let why = p.aria_set_number().map_or(
+                let why = p.aria_number_refusal(Some(tag)).unwrap_or(
                     "the watch driver does not draw this prop; remove it from the watch entry",
-                    |_| exact_kernel::props::ARIA_SET_NATIVE_REFUSAL,
                 );
                 errors.push(fail("watch-prop", why));
             }
@@ -174,31 +187,67 @@ fn remote_image(src: &Expr) -> bool {
 }
 
 /// The rows a named style gives an element (`class=Name`, or `class=(cond ? A
-/// : B)`), checked as its own are: each alternative's, less the attributes the
-/// element writes itself, which win in lowering (`contract/lower/src/class.rs`).
-fn classes(file: &File, own: &[Attr], errors: &mut Vec<CompileError>) {
+/// : B)`), checked as its own are: each reachable alternative's after constant
+/// folding, less the attributes or style rows the element overrides in the same
+/// layer, which win in lowering (`contract/lower/src/class.rs`).
+fn classes<'a>(file: &'a File, own: &'a [Attr], errors: &mut Vec<CompileError>) {
+    type Layer<'b> = (Option<&'b str>, Option<&'b str>);
+    fn layer(name: &str) -> (Layer<'_>, &str) {
+        let (media, row_name) = match contract_syntax::media::media_of(name) {
+            Some((q, r)) => (Some(q), r),
+            None => (None, name),
+        };
+        let (state, lookup) = match contract_syntax::state::state_of(row_name) {
+            Some((s, row)) if s != "active" => (Some(s), row),
+            Some((s, _)) => (Some(s), row_name),
+            None => (None, row_name),
+        };
+        ((media, state), lookup)
+    }
+    let mut own_rows: HashSet<(Layer<'a>, StyleId)> = HashSet::new();
+    let mut own_single_rows: HashSet<(Layer<'a>, StyleId)> = HashSet::new();
+    for o in own {
+        let (l, lookup) = layer(&o.name);
+        let unwrapped = Attr {
+            name: lookup.to_owned(),
+            ..o.clone()
+        };
+        let rows = contract_lower::tags::rows(&unwrapped);
+        if rows.len() == 1 {
+            own_single_rows.insert((l, rows[0]));
+        }
+        if crate::terminal::always_present(&o.value) {
+            for row in rows {
+                own_rows.insert((l, row));
+            }
+        }
+    }
     for a in own.iter().filter(|a| a.name == "class") {
-        let leaves = match contract_syntax::class::leaves(&a.value) {
-            Ok(leaves) => leaves,
-            Err(contract_syntax::class::ClassError::TooManyLeaves { count, limit, span }) => {
-                errors.push(refusal(
-                    "watch-class",
-                    format!(
-                        "`class=` chooses among {count} style arms; at most {limit} are allowed"
-                    ),
-                    span,
-                ));
-                continue;
+        if let Err(err) = contract_syntax::class::leaves(&a.value) {
+            match err {
+                contract_syntax::class::ClassError::TooManyLeaves { count, limit, span } => {
+                    errors.push(refusal(
+                        "watch-class",
+                        format!(
+                            "`class=` chooses among {count} style arms; at most {limit} are allowed"
+                        ),
+                        span,
+                    ));
+                }
+                contract_syntax::class::ClassError::Invalid(_) => {
+                    errors.push(refusal(
+                        "watch-class",
+                        "write a style name, `none`, or nested ternaries `class=(condition ? A : B)`, so the bake can check each"
+                            .into(),
+                        a.span,
+                    ));
+                }
             }
-            Err(contract_syntax::class::ClassError::Invalid(_)) => {
-                errors.push(refusal(
-                    "watch-class",
-                    "write a style name, `none`, or nested ternaries `class=(condition ? A : B)`, so the bake can check each"
-                        .into(),
-                    a.span,
-                ));
-                continue;
-            }
+            continue;
+        }
+        let folded = contract_syntax::class::fold_expr(&a.value);
+        let Ok(leaves) = contract_syntax::class::leaves(&folded) else {
+            continue;
         };
         let mut seen: Vec<&str> = Vec::new();
         for leaf in leaves {
@@ -208,13 +257,65 @@ fn classes(file: &File, own: &[Attr], errors: &mut Vec<CompileError>) {
                 }
             }
         }
-        for name in seen {
-            for style in file.styles.iter().filter(|s| s.name == name) {
-                let rows = style
-                    .attrs
-                    .iter()
-                    .filter(|r| !own.iter().any(|o| o.name == r.name));
-                attrs(&format!("style {name}"), rows, errors);
+        let arm_styles: Vec<&contract_syntax::StyleDecl> = seen
+            .iter()
+            .flat_map(|name| file.styles.iter().filter(move |s| s.name == *name))
+            .collect();
+        let split = crate::terminal::split_names(&folded, &arm_styles);
+        for style in arm_styles {
+            let rows = style.attrs.iter().filter(|r| {
+                let is_split = split.contains(r.name.as_str());
+                if !is_split && own.iter().any(|o| o.name == r.name) {
+                    return false;
+                }
+                let (l, lookup) = layer(&r.name);
+                let unwrapped = Attr {
+                    name: lookup.to_owned(),
+                    ..(*r).clone()
+                };
+                let ids = contract_lower::tags::rows(&unwrapped);
+                !(!ids.is_empty()
+                    && ids.iter().all(|id| {
+                        own_rows.contains(&(l, *id))
+                            || (is_split && own_single_rows.contains(&(l, *id)))
+                    }))
+            });
+            attrs(&format!("style {}", style.name), rows, errors);
+        }
+    }
+}
+
+/// Commands the watch entry refuses at compile time: `focus(id, preventScroll=…)`
+/// cannot be honoured because the watch host handles no `focus` command.
+fn check_stmts(stmts: &[Stmt], errors: &mut Vec<CompileError>) {
+    let mut stack = vec![stmts];
+    while let Some(body) = stack.pop() {
+        for stmt in body {
+            match stmt {
+                Stmt::Command { name, args, span }
+                    if name == "focus"
+                        && args.iter().any(|arg| {
+                            matches!(arg, Expr::NamedArg(opt, _, _) if opt == "preventScroll")
+                        }) =>
+                {
+                    errors.push(refusal(
+                        "watch-focus-prevent-scroll",
+                        "`focus(id, preventScroll=…)` is not supported on watchOS: the watch does not handle `focus` commands; remove `preventScroll=` from the watch entry".into(),
+                        *span,
+                    ));
+                }
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    stack.push(otherwise);
+                    stack.push(then);
+                }
+                Stmt::Match { some, none, .. } => {
+                    stack.push(none);
+                    stack.push(&some.1);
+                }
+                Stmt::Call { body, .. } => stack.push(body),
+                _ => {}
             }
         }
     }
@@ -235,6 +336,9 @@ pub fn check(file: &File) -> Result<(), Vec<CompileError>> {
         }
     }
     for c in &file.components {
+        for a in &c.actions {
+            check_stmts(&a.body, &mut errors);
+        }
         Node::walk(&c.view).for_each(|n| {
             if let Node::Element {
                 tag,
@@ -266,9 +370,26 @@ pub fn check(file: &File) -> Result<(), Vec<CompileError>> {
                     ));
                 }
                 attrs(tag, a, &mut errors);
-                classes(file, a, &mut errors);
             }
         });
+    }
+    match contract_syntax::inline::expand(file) {
+        Ok(expanded) => {
+            for n in Node::walk(&expanded.root.view) {
+                if let Node::Element { attrs: a, .. } = n {
+                    classes(file, a, &mut errors);
+                }
+            }
+        }
+        Err(_) => {
+            for c in &file.components {
+                for n in Node::walk(&c.view) {
+                    if let Node::Element { attrs: a, .. } = n {
+                        classes(file, a, &mut errors);
+                    }
+                }
+            }
+        }
     }
     if errors.is_empty() {
         Ok(())
@@ -438,18 +559,190 @@ mod tests {
     }
 
     #[test]
-    fn set_positions_are_refused_by_name() {
-        let src = "component Root\n  view\n    column role=\"listbox\" aria-label=\"Fruits\"\n      text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100\n";
+    fn positions_and_counts_are_refused_with_the_reason_for_their_element() {
+        let src = "component Root\n  view\n    column role=\"listbox\" aria-label=\"Fruits\"\n      text \"Apple\" role=\"option\" aria-posinset=5 aria-setsize=100\n    column role=\"grid\" aria-rowcount=10\n      row role=\"row\" aria-rowindex=2\n        text \"A\" role=\"gridcell\"\n    table aria-rowcount=10\n      tr aria-rowindex=2\n        td\n          text \"A\"\n";
         let errs = check(&contract_syntax::parse(src).unwrap()).unwrap_err();
-        assert_eq!(errs.len(), 2);
-        for (e, n) in errs.iter().zip(["aria-posinset", "aria-setsize"]) {
+        let props: Vec<_> = errs.iter().filter(|e| e.id == "watch-prop").collect();
+        let (owed, boxes) = (
+            "expo/exact#2779",
+            "a grid built from boxes has no row numbers",
+        );
+        let expected = [
+            ("aria-posinset", owed),
+            ("aria-setsize", owed),
+            ("aria-rowcount", boxes),
+            ("aria-rowindex", boxes),
+            ("aria-rowcount", owed),
+            ("aria-rowindex", owed),
+        ];
+        assert_eq!(props.len(), expected.len(), "{errs:?}");
+        for (e, (name, why)) in props.iter().zip(expected) {
             assert!(
-                e.id == "watch-prop"
-                    && e.message.contains(n)
-                    && e.message.contains("expo/exact#2779")
+                e.message.contains(name)
+                    && e.message.contains(why)
                     && e.message.contains("label text"),
                 "{e}"
             );
         }
+    }
+
+    #[test]
+    fn focus_prevent_scroll_is_refused_in_a_watch_entry() {
+        for command in [
+            r#"focus("field", preventScroll=true)"#,
+            r#"focus("field", preventScroll=false)"#,
+            r#"focus("field", preventScroll=(not quiet))"#,
+        ] {
+            let src = format!(
+                "component Root\n  state quiet = true\n  action go\n    if quiet\n      {command}\n  view\n    column\n      input id=\"field\" value=\"\"\n      button press=go\n        text \"Go\"\n"
+            );
+            let app = App::new(&[("watch.contract", &src)]);
+            let entry = crate::manifest::WatchEntry {
+                source: "watch.contract".into(),
+                component: "Root".into(),
+                sync: Default::default(),
+            };
+            let errors = crate::compile_watch(&app.0, &entry).unwrap_err();
+            assert_eq!(
+                errors.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(),
+                ["watch-focus-prevent-scroll"],
+                "{command}"
+            );
+            assert!(
+                errors[0].message.contains("preventScroll")
+                    && errors[0].message.contains("watchOS"),
+                "{command}: {}",
+                errors[0].message
+            );
+        }
+        // A `use`-imported component is checked too.
+        let imported = App::new(&[
+            (
+                "watch.contract",
+                "use Helper from \"./helper.contract\"\ncomponent Root\n  view\n    Helper()\n",
+            ),
+            (
+                "helper.contract",
+                "component Helper\n  action go\n    focus(\"field\", preventScroll=true)\n  view\n    column\n      input id=\"field\" value=\"\"\n      button press=go\n        text \"Go\"\n",
+            ),
+        ]);
+        assert_eq!(imported.compile("Root"), ["watch-focus-prevent-scroll"]);
+        // Plain `focus(id)` and bare `focus()` keep compiling as on main.
+        let plain = App::new(&[(
+            "watch.contract",
+            "component Root\n  action go\n    focus(\"field\")\n    focus()\n  view\n    column\n      input id=\"field\" value=\"\"\n      button press=go\n        text \"Go\"\n",
+        )]);
+        assert_eq!(plain.compile("Root"), Vec::<String>::new());
+    }
+
+    #[test]
+    fn control_size_on_input_is_refused_by_name() {
+        let src = "style Compact\n  -exact-control-size = \"small\"\nstyle MediaCompact\n  @media (min-width: 600px)\n    -exact-control-size = \"small\"\ncomponent Root\n  state dense = true\n  view\n    column\n      input value=\"\" -exact-control-size=\"small\"\n      input value=\"\"\n        @media (min-width: 600px)\n          -exact-control-size = \"small\"\n      input value=\"\" class=Compact\n      input value=\"\" class=(dense ? MediaCompact : none)\n";
+        let errs = check(&contract_syntax::parse(src).unwrap()).unwrap_err();
+        assert_eq!(errs.len(), 4, "{errs:?}");
+        for e in &errs {
+            assert!(
+                e.id == "watch-row" && e.message.contains("-exact-control-size"),
+                "{e}"
+            );
+        }
+        let app = App::new(&[(
+            "watch.contract",
+            "component Root\n  view\n    input value=\"\"\n      @media (min-width: 600px)\n        -exact-control-size = \"small\"\n",
+        )]);
+        assert_eq!(app.compile("Root"), ["watch-row"]);
+        // Unreachable constant-folded `class=` arm and shorthand-overridden longhand pass.
+        let ok = App::new(&[(
+            "watch.contract",
+            "style Compact\n  -exact-control-size = \"small\"\nstyle CalcPad\n  padding-top = \"calc(100% - 8px)\"\ncomponent Root\n  view\n    column class=CalcPad padding=8\n      input value=\"\" class=(false ? Compact : none)\n",
+        )]);
+        assert_eq!(ok.compile("Root"), Vec::<String>::new());
+
+        // Conditional-`none` shorthand overrides leave class longhands active at runtime
+        // (`emit_layered_styles`), so watch validation still refuses them.
+        let cond_none = "\
+style Bad
+  padding-top = \"calc(100% - 8px)\"
+  border-top-width = 2
+component Root
+  state c = false
+  view
+    column class=Bad padding=(c ? 8 : none) border-width=(c ? 1 : none)
+      text \"hi\"
+";
+        assert_eq!(ids(cond_none), ["watch-calc", "snapshot-border"]);
+        let cond_app = App::new(&[("watch.contract", cond_none)]);
+        assert_eq!(cond_app.compile("Root"), ["watch-calc", "snapshot-border"]);
+
+        // Constant-folded non-`none` shorthand overrides and exact-name overrides still pass.
+        let const_ok = App::new(&[(
+            "watch.contract",
+            "\
+style Bad
+  padding-top = \"calc(100% - 8px)\"
+  border-top-width = 2
+component Root
+  state c = false
+  view
+    column
+      column class=Bad padding=(true ? 8 : none) border-width=(true ? 1 : none)
+        text \"hi\"
+      column class=Bad padding-top=(c ? 8 : none) border-width=1
+        text \"hi\"
+",
+        )]);
+        assert_eq!(const_ok.compile("Root"), Vec::<String>::new());
+
+        // Prop-substituted `class=` arms follow reachability, and row-split conditional
+        // shorthands are not hidden by conditional-`none` own shorthands.
+        let prop_ok = App::new(&[(
+            "watch.contract",
+            "\
+style Compact
+  -exact-control-size = \"small\"
+component Root
+  view
+    Field(dense=false)
+component Field
+  props
+    dense: bool
+  view
+    input value=\"\" class=(dense ? Compact : none)
+",
+        )]);
+        assert_eq!(prop_ok.compile("Root"), Vec::<String>::new());
+
+        let prop_bad = App::new(&[(
+            "watch.contract",
+            "\
+style Compact
+  -exact-control-size = \"small\"
+component Root
+  view
+    Field(dense=true)
+component Field
+  props
+    dense: bool
+  view
+    input value=\"\" class=(dense ? Compact : none)
+",
+        )]);
+        assert_eq!(prop_bad.compile("Root"), ["watch-row"]);
+
+        let split_calc = "\
+style A
+  padding = \"calc(100% - 8px)\"
+style B
+  padding-top = 4
+component Root
+  state cond = true
+  state c = false
+  view
+    column class=(cond ? A : B) padding=(c ? 8 : none)
+      text \"hi\"
+";
+        assert_eq!(ids(split_calc), ["watch-calc"]);
+        let split_app = App::new(&[("watch.contract", split_calc)]);
+        assert_eq!(split_app.compile("Root"), ["watch-calc"]);
     }
 }

@@ -24,8 +24,11 @@ use crate::{BoxSizing, CoreStyle};
 pub(crate) struct Ratio {
     /// Width ÷ height, finite and positive.
     ratio: f32,
-    /// What a border-box size loses to be of the related box.
+    /// What a border-box size loses to be of the related box: the padding and
+    /// border, or nothing.
     pub(crate) inset: Size<f32>,
+    /// The padding and border, which a border box is never smaller than.
+    padding_border: Size<f32>,
 }
 
 impl Ratio {
@@ -39,7 +42,7 @@ impl Ratio {
         } else {
             Size::ZERO
         };
-        Some(Self { ratio, inset })
+        Some(Self { ratio, inset, padding_border: pb_sum })
     }
 
     /// A ratio from a style's parts, for an algorithm that keeps the parts and
@@ -47,17 +50,19 @@ impl Ratio {
     /// sizes (see `of`).
     pub(crate) fn from_parts(ratio: Option<f32>, content_box: bool, pb_sum: Size<f32>) -> Option<Self> {
         let ratio = ratio.filter(|r| r.is_finite() && *r > 0.0)?;
-        Some(Self { ratio, inset: if content_box { pb_sum } else { Size::ZERO } })
+        Some(Self { ratio, inset: if content_box { pb_sum } else { Size::ZERO }, padding_border: pb_sum })
     }
 
-    /// The border-box height for a border-box width.
+    /// The border-box height for a border-box width. EXACT PATCH 100: a width, or
+    /// a limit, below the padding and border is that sum, as the content box is
+    /// never negative (CSS Box Sizing 3 §3).
     pub(crate) fn height(self, width: f32) -> f32 {
-        f32_max(width - self.inset.width, 0.0) / self.ratio + self.inset.height
+        (f32_max(width, self.padding_border.width) - self.inset.width) / self.ratio + self.inset.height
     }
 
-    /// The border-box width for a border-box height.
+    /// The border-box width for a border-box height, as [`Self::height`].
     pub(crate) fn width(self, height: f32) -> f32 {
-        f32_max(height - self.inset.height, 0.0) * self.ratio + self.inset.width
+        (f32_max(height, self.padding_border.height) - self.inset.height) * self.ratio + self.inset.width
     }
 
     /// The border-box size, min and max of a box with these given sizes and
@@ -71,24 +76,30 @@ impl Ratio {
         floor_height: bool,
     ) -> (Size<Option<f32>>, Size<Option<f32>>, Size<Option<f32>>) {
         let (mut min_out, mut max_out) = (min, max);
+        // CSS Sizing 4 §5.2: clamp transferred constraints by the target axis's
+        // own min/max so a transferred limit never overrides an authored one.
         if given.width.is_none() {
             if let Some(h) = min.height {
-                min_out.width = Some(f32_max(min.width.unwrap_or(0.0), self.width(h)));
+                let transferred = self.width(h).maybe_min(max.width);
+                min_out.width = Some(f32_max(min.width.unwrap_or(0.0), transferred));
             }
             if let Some(h) = max.height {
-                max_out.width = Some(max.width.map_or(self.width(h), |w| f32_min(w, self.width(h))));
+                let transferred = self.width(h).maybe_max(min.width);
+                max_out.width = Some(max.width.map_or(transferred, |w| f32_min(w, transferred)));
             }
         }
         if given.height.is_none() {
             if let Some(w) = min.width {
-                min_out.height = Some(f32_max(min.height.unwrap_or(0.0), self.height(w)));
+                let transferred = self.height(w).maybe_min(max.height);
+                min_out.height = Some(f32_max(min.height.unwrap_or(0.0), transferred));
             }
             // EXACT PATCH 59: an automatic content-based height can exceed
             // max-width's transfer (CSS Sizing 4 §4.3). Its ratio floor is
             // derived from the capped width below; only authored max-height
             // caps the content. Flex item bounds transfer separately.
             if let Some(w) = max.width.filter(|_| !floor_height) {
-                max_out.height = Some(max.height.map_or(self.height(w), |h| f32_min(h, self.height(w))));
+                let transferred = self.height(w).maybe_max(min.height);
+                max_out.height = Some(max.height.map_or(transferred, |h| f32_min(h, transferred)));
             }
         }
         let mut size = given;

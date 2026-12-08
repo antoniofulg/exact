@@ -770,6 +770,7 @@ impl ShapedSource {
                     run_base: hard.run_base,
                     glyphs: (start, out.glyphs.len() as u32),
                     w: (content - trailing + indent).max(0.0) + rest,
+                    x: lines::line_left(m, shift),
                     ..LayoutLine::default()
                 });
                 if ellipsis {
@@ -1352,6 +1353,8 @@ pub struct LayoutRun<'a> {
     pub line_height: f32,
     /// Its width.
     pub line_w: f32,
+    /// Its left edge as alignment placed it ([`LayoutLine::x`]).
+    pub line_x: f32,
     /// Its inline boxes' room beside their text, as it draws them.
     pub rooms: &'a [lines::LayoutRoom],
 }
@@ -1398,6 +1401,7 @@ impl<'a> Iterator for Runs<'a> {
             line_top,
             line_height,
             line_w: line.w,
+            line_x: line.x,
             rooms: {
                 let from = record.rooms.partition_point(|r| (r.line as usize) < i);
                 let to = record.rooms.partition_point(|r| (r.line as usize) <= i);

@@ -375,7 +375,7 @@ fn pending_ack_layout_and_ancestor_mask_match_main() {
             if !hosted {
                 p.tap(btn).unwrap();
             } else if via_reader {
-                p.reader_field_edited(f, (0, 1), "a", (1, 1), 1.0);
+                p.reader_field_edited(f, (0, 1), "a", (1, 1), false, 1.0);
             } else {
                 p.type_text(f, "a").unwrap();
             }

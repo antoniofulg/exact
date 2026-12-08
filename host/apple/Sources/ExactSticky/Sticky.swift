@@ -101,14 +101,33 @@ final class StickyHost: StickyHosting {
         }
     }
 
+    #if os(iOS) || os(tvOS)
+    func expectedOffsets(_ constraints: [String: [String: Any]]) -> [UInt32: CGPoint] {
+        var out: [UInt32: CGPoint] = [:]
+        out.reserveCapacity(constraints.count)
+        for (key, payload) in constraints {
+            guard let id = UInt32(key), let c = StickyConstraint(payload) else {
+                preconditionFailure("boxes: unreadable kernel sticky constraint for #\(key)")
+            }
+            guard let view = presenter.views[id] else { continue }
+            out[id] = drawnOffset(c.offset(offset(of: c.scroller)), for: view)
+        }
+        return out
+    }
+    #endif
+
     private func place(_ id: UInt32) {
         guard let c = boxes[id], let view = presenter.views[id] else { return }
         place(view, c.offset(offset(of: c.scroller)))
     }
-    private func place(_ view: NodeView, _ offset: CGPoint) {
+    private func drawnOffset(_ offset: CGPoint, for view: NodeView) -> CGPoint {
         // On the pixel grid: the moved box's own edges rounded, not the
         // displacement apart from them (`PixelGridIOS.swift`, `PixelGridMac.swift`).
-        let offset = view.grid.map { PixelGrid.shift($0, by: offset, scale: presenter.gridScale) } ?? offset
+        view.grid.map { PixelGrid.shift($0, by: offset, scale: presenter.gridScale) } ?? offset
+    }
+
+    private func place(_ view: NodeView, _ offset: CGPoint) {
+        let offset = drawnOffset(offset, for: view)
         guard view.stickyOffset != offset else { return }
         view.stickyOffset = offset
         view.applyTransform()
@@ -130,9 +149,14 @@ final class StickyHost: StickyHosting {
     private func offset(of scroller: UInt32) -> CGPoint {
         guard let v = presenter.views[scroller] else { return .zero }
         #if os(macOS)
-        if let sv = v.scroll { return CGPoint(x: sv.contentView.bounds.origin.x - sv.contentShift.x, y: sv.contentView.bounds.origin.y - sv.contentShift.y) }
+        if let sv = v.scroll {
+            let r = sv.scrollRange
+            return CGPoint(x: sv.contentView.bounds.origin.x - sv.contentShift.x - r.minX, y: sv.contentView.bounds.origin.y - sv.contentShift.y - r.minY)
+        }
         guard v.superview === presenter.root else { return .zero }
-        let page = presenter.viewport.contentView.bounds.origin
+        let pr = presenter.viewport.scrollRange
+        let page = CGPoint(x: presenter.viewport.contentView.bounds.origin.x - pr.minX,
+                           y: presenter.viewport.contentView.bounds.origin.y - pr.minY)
         #else
         // CSS's scrollLeft and scrollTop: past the insets UIKit gives it under
         // a bar, a page band (LLP 1130 D3) or a side band, so `top: 0` sticks
@@ -144,7 +168,8 @@ final class StickyHost: StickyHosting {
         // moved past the block's top.
         if let sv = v.superview?.scrollHolder ?? v.superview as? UIScrollView {
             let i = sv.adjustedContentInset
-            return CGPoint(x: max(0, sv.contentOffset.x + i.left - v.frame.minX), y: max(0, sv.contentOffset.y + i.top - v.frame.minY))
+            let laid = v.laidOutFrame
+            return CGPoint(x: max(0, sv.contentOffset.x + i.left - laid.minX), y: max(0, sv.contentOffset.y + i.top - laid.minY))
         }
         guard v.superview === presenter.root else { return .zero }
         let page = presenter.viewport.contentOffset

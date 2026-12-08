@@ -83,10 +83,14 @@ extension GroupedListView {
             guard i >= 0, i < rows.count else { return false }
             return rows[i].authoredEdge && rows[i].custom || rows[i].nextAuthoredTop && i + 1 < rows.count && rows[i + 1].custom
         }
-        if owned(path.item) { separator.bottomSeparatorVisibility = .hidden }
+        let ownBottom = owned(path.item)
+        if ownBottom { separator.bottomSeparatorVisibility = .hidden }
         if owned(path.item - 1) { separator.topSeparatorVisibility = .hidden }
-        if path.item + 1 < rows.count, rows[path.item].custom, let x = lineStart(rows[path.item].view) {
+        if !ownBottom, path.item + 1 < rows.count, rows[path.item].custom, let x = lineStart(rows[path.item].view) {
             separator.bottomSeparatorInsets.leading = x
+            separatorLines[rows[path.item].view] = x
+        } else if path.item >= 0, path.item < rows.count {
+            separatorLines[rows[path.item].view] = nil
         }
         return separator
     }

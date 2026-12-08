@@ -74,14 +74,7 @@ impl Loader<'_> {
         {
             return Ok(());
         }
-        let resolved_manifest = self.app_root.join(".shells/app.json");
-        let manifest_path = if resolved_manifest.is_file() {
-            Some(resolved_manifest)
-        } else {
-            let direct = self.app_root.join("app.json");
-            direct.is_file().then_some(direct)
-        };
-        let Some(manifest_path) = manifest_path else {
+        let Some(manifest_path) = crate::Manifest::file_in(self.app_root) else {
             return Ok(());
         };
         if !self.sources.consulted.contains(&manifest_path) {

@@ -46,7 +46,7 @@ internal class Bars(
     private val panes = arrayOf(pane(activity, TOP), pane(activity, BOTTOM))
 
     private fun pane(activity: ExactActivity, which: Int): Pane {
-        val pane = Pane(activity, faces, { action, x, y -> Exact.bar(which, action, x, y) }, null, picture)
+        val pane = Pane(activity, faces, { action, x, y, tool -> Exact.bar(which, action, x, y, tool) }, null, picture)
         pane.visibility = View.INVISIBLE
         layer.addView(pane, FrameLayout.LayoutParams(0, 0).apply { gravity = Gravity.TOP or Gravity.LEFT })
         return pane

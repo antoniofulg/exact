@@ -419,8 +419,10 @@ impl NodeInst {
 pub(super) fn is_plain_2d_translate(s: &str) -> bool {
     !s.contains('(')
         && (1..=2).contains(&s.split_ascii_whitespace().count())
-        && exact_kernel::style::space::translation(s, false)
-            .is_ok_and(|t| t.percent == exact_kernel::style::Vec2::default())
+        && exact_kernel::style::space::translation(s, false).is_ok_and(|t| {
+            t.percent == exact_kernel::style::Vec2::default()
+                && t.axes.iter().all(|a| !a.is_relative())
+        })
 }
 
 /// The string node `n`'s `prop` is bound to, when that binding is a literal.
@@ -455,7 +457,9 @@ mod tests {
         assert!(!is_plain_2d_translate("   "));
         assert!(!is_plain_2d_translate("10px 20px 30px"));
         assert!(!is_plain_2d_translate("50% 0px"));
+        assert!(!is_plain_2d_translate("1rem 0px"));
         assert!(!is_plain_2d_translate("calc(10px + 2px) 0px"));
+        assert!(!is_plain_2d_translate("calc(1rem - 4px) 0px"));
         assert!(!is_plain_2d_translate("unset"));
         assert!(!is_plain_2d_translate("none"));
         assert!(!is_plain_2d_translate("bad-value"));

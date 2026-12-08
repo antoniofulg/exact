@@ -115,6 +115,8 @@ component SafeAreasIndex
           text "Form sheet"
         button press=open("page") testId="safe-open-page"
           text "Page sheet"
+        button press=open("fitted") testId="safe-open-fitted"
+          text "Fitted sheet"
         button press=open("edge") testId="safe-open-edge"
           text "Edge-attached sheet"
         button press=open("inspector") testId="safe-open-inspector"
@@ -147,10 +149,12 @@ component SafeAreaScenario
   state reference = "automatic"
   state edgeHard = false
   state taps = 0
+  state fittedRows = 2
   state draft = ""
   state query = ""
   derive popover = scenario == "popover-start" or scenario == "popover-end"
-  derive sheet = scenario == "sheet" or scenario == "form" or scenario == "page" or scenario == "edge" or scenario == "inspector" or popover
+  derive fitted = scenario == "fitted"
+  derive sheet = scenario == "sheet" or scenario == "form" or scenario == "page" or fitted or scenario == "edge" or scenario == "inspector" or popover
   // Arranged panes are UIKit's only outside a split's column, so they are presented over the gallery
   derive panes = scenario == "panes"
   derive presented = scenario == "cover" or sheet or panes
@@ -158,8 +162,8 @@ component SafeAreaScenario
   // A browser popover's header pads by its own top inset, the window's, which the web's bar leaves out of a popover;
   // the Mac's inspector column clears the window's toolbar in its header
   derive inFlowTop = host == "web" and popover or host == "macos" and scenario == "inspector"
-  derive title = scenario == "large-title" ? "Navigation bar" : scenario == "transparent-bar" ? "Transparent bar" : scenario == "search" ? "Search" : scenario == "toolbar" ? "Toolbar" : scenario == "scroll" ? "Scroll view" : scenario == "list" ? "List insets" : scenario == "keyboard" ? "Keyboard" : scenario == "cover" ? "Full-screen cover" : scenario == "sheet" ? "Sheet" : scenario == "form" ? "Form sheet" : scenario == "page" ? "Page sheet" : scenario == "edge" ? "Edge-attached sheet" : scenario == "inspector" ? "Inspector" : popover ? "Popover" : panes ? "Arranged panes" : "No such scenario"
-  derive how = scenario == "sheet" ? (host == "ios" ? "Drag the sheet between its medium and large heights, or turn the phone, and watch the numbers follow." : host == "android" ? "Drag the sheet between its medium and large heights; its top inset stays its grabber's band." : host == "macos" ? "On the Mac a sheet is as tall as its content; a phone's medium and large heights do not apply." : "On a phone the sheet has a medium and a large height; the browser opens it at the first, or at its tallest in a short window.") : scenario == "edge" ? "On an iPhone, turn it: in a compact height the sheet stays attached to the bottom edge." : scenario == "form" or scenario == "page" ? "On an iPad in a regular width a form sheet is a centered card and a page sheet spans the width of an upright iPad, keeping that width when it turns; on an iPhone both are sheets." : scenario == "inspector" ? "In a wide window on iOS 26 and later the inspector is a column beside the page; in a narrow one it is a sheet." : scenario == "popover-start" ? "In a compact width on iOS this popover adapts to a sheet; Android shows it as a sheet, and other hosts as a popover where they have one." : popover ? "In a compact width on iOS this popover stays a popover; Android shows it as a sheet, and other hosts as a popover where they have one." : ""
+  derive title = scenario == "large-title" ? "Navigation bar" : scenario == "transparent-bar" ? "Transparent bar" : scenario == "search" ? "Search" : scenario == "toolbar" ? "Toolbar" : scenario == "scroll" ? "Scroll view" : scenario == "list" ? "List insets" : scenario == "keyboard" ? "Keyboard" : scenario == "cover" ? "Full-screen cover" : scenario == "sheet" ? "Sheet" : scenario == "form" ? "Form sheet" : scenario == "page" ? "Page sheet" : fitted ? "Fitted sheet" : scenario == "edge" ? "Edge-attached sheet" : scenario == "inspector" ? "Inspector" : popover ? "Popover" : panes ? "Arranged panes" : "No such scenario"
+  derive how = scenario == "sheet" ? (host == "ios" ? "Drag the sheet between its medium and large heights, or turn the phone, and watch the numbers follow." : host == "android" ? "Drag the sheet between its medium and large heights; its top inset stays its grabber's band." : host == "macos" ? "On the Mac a sheet is as tall as its content; a phone's medium and large heights do not apply." : "On a phone the sheet has a medium and a large height; the browser opens it at the first, or at its tallest in a short window.") : fitted ? "Sized to fit its content instead of a fixed detent; add or remove rows below to watch the sheet resize." : scenario == "edge" ? "On an iPhone, turn it: in a compact height the sheet stays attached to the bottom edge." : scenario == "form" or scenario == "page" ? "On an iPad in a regular width a form sheet is a centered card and a page sheet spans the width of an upright iPad, keeping that width when it turns; on an iPhone both are sheets." : scenario == "inspector" ? "In a wide window on iOS 26 and later the inspector is a column beside the page; in a narrow one it is a sheet." : scenario == "popover-start" ? "In a compact width on iOS this popover adapts to a sheet; Android shows it as a sheet, and other hosts as a popover where they have one." : popover ? "In a compact width on iOS this popover stays a popover; Android shows it as a sheet, and other hosts as a popover where they have one." : ""
   derive rows = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20].filter(n => query == "" or rowLabel(n, host != "ios").toLowerCase().includes(query.toLowerCase()))
   action toggleBars()
     hideBars = not hideBars
@@ -169,15 +173,19 @@ component SafeAreaScenario
     edgeHard = not edgeHard
   action tap()
     taps = taps + 1
+  action moreFitted()
+    fittedRows = min(8, fittedRows + 2)
+  action fewerFitted()
+    fittedRows = max(0, fittedRows - 2)
   action write(value: string)
     draft = value
   action search(value: string)
     query = value
   view
-    column navigationKey=navigationId navigationPresentation=(scenario == "cover" or panes ? "fullscreen" : popover ? "popover" : sheet ? "modal" : "") navigationBar=(authoredHeader or scenario == "cover" ? "none" : scenario == "transparent-bar" ? "transparent" : "auto") navigationDetent=(scenario == "sheet" or scenario == "edge" ? "medium large" : "") navigationGrabber=(scenario == "sheet" or scenario == "edge" ? "visible" : "") navigationSizing=(scenario == "form" ? "form" : scenario == "page" ? "page" : "") navigationEdgeAttachedInCompactHeight=(scenario == "edge" ? "true" : "") navigationInspector=(scenario == "inspector") navigationPopoverAnchor=(scenario == "popover-end" ? "safe-anchor-end" : "safe-anchor-start") navigationPopoverAdaptation=(scenario == "popover-end" ? "none" : "sheet") navigationScroll=`safe-scroll-${scenario}` -exact-safe-area-ignore=(scenario == "cover" or sheet and not authoredHeader ? "container" : panes ? "container left right" : scenario == "transparent-bar" ? "container top" : none) system-bars-hidden=(scenario == "cover" and hideBars) position="absolute" inset=(popover ? none : 0) width=(popover ? 320 : none) height=(popover ? 260 : none) display="flex" flex-direction="column" background-color=(scenario == "cover" ? "light-dark(#d1e9ff, #0b2540)" : "light-dark(#ffffff, #000000)") aria-label=title testId=`safe-${scenario}`
+    column navigationKey=navigationId navigationPresentation=(scenario == "cover" or panes ? "fullscreen" : popover ? "popover" : sheet ? "modal" : "") navigationBar=(authoredHeader or scenario == "cover" ? "none" : scenario == "transparent-bar" ? "transparent" : "auto") navigationDetent=(scenario == "sheet" or scenario == "edge" ? "medium large" : "") navigationGrabber=(scenario == "sheet" or scenario == "edge" or fitted ? "visible" : "") navigationSizing=(scenario == "form" ? "form" : scenario == "page" ? "page" : fitted ? "fitted" : "") navigationEdgeAttachedInCompactHeight=(scenario == "edge" ? "true" : "") navigationInspector=(scenario == "inspector") navigationPopoverAnchor=(scenario == "popover-end" ? "safe-anchor-end" : "safe-anchor-start") navigationPopoverAdaptation=(scenario == "popover-end" ? "none" : "sheet") navigationScroll=`safe-scroll-${scenario}` -exact-safe-area-ignore=(scenario == "cover" or sheet and not authoredHeader and not fitted ? "container" : panes ? "container left right" : scenario == "transparent-bar" ? "container top" : none) system-bars-hidden=(scenario == "cover" and hideBars) position="absolute" inset=(popover or fitted ? none : 0) width=(popover ? 320 : none) height=(popover ? 260 : none) display="flex" flex-direction="column" background-color=(scenario == "cover" ? "light-dark(#d1e9ff, #0b2540)" : "light-dark(#ffffff, #000000)") aria-label=title testId=`safe-${scenario}`
       if scenario != "cover"
         // The web's bar pads its top by the route's inset inside its own box, so it takes no fixed height
-        header testId="safe-bar" display="flex" align-items="center" column-gap=12 height=(scenario == "transparent-bar" and host != "web" ? "56px" : none) box-sizing="border-box" padding-top=(inFlowTop ? (host == "web" ? "calc(var(--exact-safe-area-inset-top) + 6px)" : "var(--exact-safe-area-inset-top)") : none) padding-left=(host == "web" ? "max(16px, var(--exact-safe-area-inset-left))" : none) padding-right=(host == "web" ? "max(16px, var(--exact-safe-area-inset-right))" : none)
+        header testId="safe-bar" display="flex" align-items="center" column-gap=12 height=(scenario == "transparent-bar" and host != "web" ? "56px" : none) box-sizing="border-box" padding-top=(inFlowTop ? (host == "web" ? "calc(var(--exact-safe-area-inset-top) + 6px)" : "var(--exact-safe-area-inset-top)") : none)
           text title role="heading" aria-level=1
           if scenario == "search"
             input type="search" value=query input=search placeholder="Filter the rows" aria-label="Filter the rows" testId="safe-search-field"
@@ -187,7 +195,7 @@ component SafeAreaScenario
           if presented
             button press=back autofocus=true testId="safe-done"
               text "Done"
-      if scenario == "cover" or sheet and not authoredHeader
+      if scenario == "cover" or sheet and not authoredHeader and not fitted
         InsetMarks()
       if not pushed and not presented
         text "UI Gallery has no scenario by this name." padding=16 class=SafeNote testId="safe-unknown"
@@ -269,7 +277,21 @@ component SafeAreaScenario
                   text (hideBars ? "Show the system bars" : "Hide the system bars")
               button press=back autofocus=true testId="safe-done"
                 text "Done"
-      if sheet
+      if fitted
+        column padding=16 row-gap=12 testId="safe-fitted-body"
+          HostNote(host=host)
+          InsetReadout(label="Its safe area", id=scenario)
+          text presentationNote(host, scenario) class=SafeNote
+          text how class=SafeNote
+          column class=SafeButtons
+            button press=moreFitted testId="safe-fitted-more"
+              text "More rows"
+            button press=fewerFitted testId="safe-fitted-fewer"
+              text "Fewer rows"
+          for n in range(fittedRows) key=n
+            column class=Stripe background-color=(n % 2 == 0 ? "light-dark(#f2f2f7, #1c1c1e)" : "transparent") testId=`safe-fitted-row-${n + 1}`
+              text `Fitted row ${n + 1}`
+      if sheet and not fitted
         // A browser's sheet clears its foot with a bottom border; a browser's popover and the native hosts inset or pad it,
         // the popover zeroing that border so it clears the foot once should it fall back to a narrow sheet
         scroll id=`safe-scroll-${scenario}` flex=1 min-height=0 -exact-safe-area-ignore=(authoredHeader ? none : "container left right") box-sizing="border-box" padding-left=(authoredHeader ? none : "var(--exact-safe-area-inset-left)") padding-right=(authoredHeader ? none : "var(--exact-safe-area-inset-right)") border-bottom=(host == "web" and popover ? "0px solid transparent" : none) testId="safe-scroll"

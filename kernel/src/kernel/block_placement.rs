@@ -373,4 +373,134 @@ impl crate::Kernel {
             height: held.used.1,
         })
     }
+
+    /// Where a top-layer box laid out in the viewport's block sits in a
+    /// viewport `width` by `height`, as a fixed box does by its authored
+    /// insets (the block unset them, so its frame is at its margins): a
+    /// side's inset from that side, its margin past it; with both insets an
+    /// `auto` margin takes the room left, two sharing it; no inset on an
+    /// axis, at its margin. Its border box's origin; `None` when the kernel
+    /// implies no block for `view`.
+    pub fn top_layer_origin(
+        &self,
+        view: crate::ViewId,
+        (width, height): (f32, f32),
+    ) -> Option<(f32, f32)> {
+        if !self.host_block_implied(view) {
+            return None;
+        }
+        self.viewport_origin(view, (width, height))
+    }
+
+    /// Viewport border-box origin for a top-layer box (CSS 2 §10.3.7 and
+    /// §10.6.4), whether its block is implied or host-supplied (e.g.
+    /// `BlockAxis::Inset`).
+    pub fn viewport_origin(
+        &self,
+        view: crate::ViewId,
+        (width, height): (f32, f32),
+    ) -> Option<(f32, f32)> {
+        let node = self.node(view)?;
+        let env = self.arena.env_of(node.key.index);
+        let (s, f, env) = (node.style, node.frame, &*env);
+        let used = self.host_block_size(view)?;
+        // Margins as laid out: `keep_inline` leaves `f.x` at `left + margin.left`.
+        let tree = self
+            .layout
+            .as_deref()
+            .and_then(crate::layout::LayoutMirror::tree_ref);
+        let laid = self.arena.taffy(node.key.index).zip(tree);
+        let (starts, ends) = laid.map_or(
+            (
+                (f.x, f.y),
+                (used.0 - f.x - f.width, used.1 - f.y - f.height),
+            ),
+            |(n, t)| {
+                let margin = t.layout(n).margin;
+                ((margin.left, margin.top), (margin.right, margin.bottom))
+            },
+        );
+        let length = |d: crate::Dimension, basis: f32| {
+            (d.resolve(env) != crate::Dimension::Auto).then(|| d.at_basis(env, basis))
+        };
+        let auto = |m: crate::Dimension| m.resolve(env) == crate::Dimension::Auto;
+        // The initial containing block's direction, the document's (CSS 2
+        // §10.3.7; `<html dir>` on the web, not the app's root `main`): which
+        // inset wins when both are written and neither margin is `auto`, which
+        // margin is zero when two `auto` ones would be negative, and which
+        // edge is the static inline start when neither inset is written.
+        let rtl = self.arena.document_style.direction == crate::generated::Direction::Rtl;
+        let modal_dialog = node.props.str(crate::PropId::SemanticTag) == Some("dialog")
+            && node.props.str(crate::PropId::Popover).is_none();
+        // CSS 2 §10.3.7 and §10.6.4: with both insets, an `auto` margin
+        // takes the room left and two share it; across, a negative share
+        // leaves the start margin zero (the end one in RTL), down it stays.
+        // Center modal dialogs without explicit insets like HTML `inset: 0; margin: auto`.
+        let axis = |inset: [crate::Dimension; 2],
+                    margin: [crate::Dimension; 2],
+                    at: f32,
+                    size: f32,
+                    end_margin: f32,
+                    room: f32,
+                    across: bool| {
+            let from_end = |end: f32| room - end - end_margin - size;
+            match (
+                length(inset[0].clone(), room),
+                length(inset[1].clone(), room),
+            ) {
+                (Some(start), Some(end)) => {
+                    // CSS Position 3 §4.1: floor a negative IMCB to 0 at its
+                    // start edge (the right edge in RTL across).
+                    let (imcb_start, imcb_end) = if across && rtl {
+                        let imcb_end = room - end;
+                        (start.min(imcb_end), imcb_end)
+                    } else {
+                        (start, (room - end).max(start))
+                    };
+                    let from_imcb_end = imcb_end - end_margin - size;
+                    match (auto(margin[0].clone()), auto(margin[1].clone())) {
+                        (true, true) => {
+                            let share = (imcb_end - imcb_start - size) / 2.0;
+                            match (across && share < 0.0, rtl) {
+                                (true, false) => imcb_start,
+                                (true, true) => imcb_end - size,
+                                (false, _) => imcb_start + share,
+                            }
+                        }
+                        (true, false) => from_imcb_end,
+                        (false, true) => imcb_start + at,
+                        (false, false) if across && rtl => from_imcb_end,
+                        (false, false) => imcb_start + at,
+                    }
+                }
+                (Some(start), None) => start + at,
+                (None, Some(end)) => from_end(end),
+                (None, None) if modal_dialog => ((room - size) / 2.0).max(0.0),
+                // CSS 2 §10.3.7: with neither inset the box sits at its
+                // static position, the viewport's inline start, which is its
+                // right edge in right-to-left text.
+                (None, None) if across && rtl => from_end(0.0),
+                (None, None) => at,
+            }
+        };
+        let x = axis(
+            [s.left.clone(), s.right.clone()],
+            node.physical_sides(crate::style::sides::Pair::Margin),
+            starts.0,
+            f.width,
+            ends.0,
+            width,
+            true,
+        );
+        let y = axis(
+            [s.top.clone(), s.bottom.clone()],
+            [s.margin_top.clone(), s.margin_bottom.clone()],
+            starts.1,
+            f.height,
+            ends.1,
+            height,
+            false,
+        );
+        Some((x, y))
+    }
 }

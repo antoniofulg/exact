@@ -41,20 +41,20 @@ fn main() {
         "exact_linux_update"
     };
     // The app's hatches, when it has `modules/linux/*.rs` (LLP 1075.003.000.001 §5).
-    let (hatches, run) = contract::native::rust_hatch_entry(&app_dir, &manifest, &target)
-        .unwrap_or_else(|e| panic!("hatches: {e}"));
+    let (hatches, run) =
+        contract::native::rust_hatch_entry(&app_dir, &manifest, &target, host, &compat.inputs)
+            .unwrap_or_else(|e| panic!("hatches: {e}"));
     std::fs::write(
         out_dir.join("entry.rs"),
-        format!(
-            "{}\n{hatches}fn main() {{ std::process::exit({host}::{run}); }}\n",
-            contract::rust_entry(
-                "metronome_data::Metronome",
-                "metronome_data::Metronome",
-                compat.inputs["rustMode"].as_str().unwrap(),
-                &compat.inputs,
-            )
-            .unwrap()
-        ),
+        contract::linux_entry(
+            "metronome_data::Metronome",
+            "metronome_data::Metronome",
+            &compat.inputs,
+            host,
+            &hatches,
+            &run,
+        )
+        .unwrap_or_else(|e| panic!("entry: {e}")),
     )
     .unwrap();
 }

@@ -48,6 +48,7 @@ impl<D: DataSource> Presenter<D> {
         let performance_error = self.poll_canvas_performance();
         let region_error = self.poll_content_region().or(performance_error);
         self.finish_portal_picks();
+        self.finish_url_opens();
         self.finish_file_imports();
         self.finish_file_exports();
         // Waiting admission can refuse without a completion to commit (LLP 1162 D1).

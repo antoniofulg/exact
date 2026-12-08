@@ -7,9 +7,81 @@
 // field may still take it when it is shown. A commit looks only while a field may be waiting: one
 // was built or bound since the last look, or that look passed one not yet offered.
 import { inertAncestor } from './navigation.js';
+// False where the plan cannot carry an `autofocus` field or early focus on a rendered document (build.mjs): boot needs
+// no deferred offer, waiting-row tracking, or mount-abort cleanup, and the bundler drops what they gate.
+export const BOOT_AUTOFOCUS = true;
+export const EARLY_FOCUS = true;
 const offered = new WeakSet();
-let restarting = false, looking = true;
+const postBoot = BOOT_AUTOFOCUS ? new WeakSet() : null;
+// `take`: while the boot's offer waits (`bootMode` 'focus'), what delivers the browser's own autofocus that the page
+// module heard, where the offer lands on its field (page-checkpoint.js `early`); null otherwise.
+let restarting = false, looking = true, waiting = null, inBoot = null, bootMode = null, take = null;
 const candidates = '[autofocus], [data-autofocus="true"]';
+
+/** `mount.js` reports rows still waiting for their adoption slice (`wait`) and whether boot or lazy adoption is
+ * currently constructing or adopting nodes (`booting`): `wait()` whether any remain, `wait(el)` whether one precedes
+ * or contains `el`, and `wait(el, true)` whether one contains `el`. */
+export const waitRows = (wait, booting = null) => {
+  waiting = wait;
+  inBoot = booting;
+};
+
+/** Classify adopted initial boot candidates while suppressing the boot offer: focusable ones are marked offered,
+ * and unfocusable ones move to `postBoot` so a later commit that shows or enables them still focuses them. */
+function suppress(root) {
+  if (!root?.querySelectorAll) return;
+  for (const el of root.querySelectorAll(candidates)) {
+    if (offered.has(el) || postBoot.has(el)) continue;
+    if (waiting?.(el, true)) { looking = true; continue; }
+    if (focusable(el)) offered.add(el);
+    else { postBoot.add(el); looking = true; }
+  }
+}
+
+/** End a waiting boot offer (`bootMode` 'focus' -> 'suppress') and classify already-adopted boot candidates. */
+function endBootOffer(root) {
+  bootMode = 'suppress';
+  take = null;
+  suppress(root);
+  if (!waiting?.()) bootMode = null;
+}
+
+/** The focus reached `el` other than by an offer (an early arrival delivered in place, a rebuilt row's control, the
+ * reader on a waiting row): an autofocus field there has had its offer, and a boot offer still waiting is moot. A field
+ * that is no candidate yet keeps its offer for when its `autofocus` becomes true. */
+export const markOffered = (el, root = rootOf()) => {
+  if (el.matches(candidates)) offered.add(el);
+  if (bootMode === 'focus') endBootOffer(root);
+};
+
+/** Fulfill a waiting boot offer (`bootMode` 'focus') on `el`, using `take` where the page module heard it. */
+function deliver(el, by = null) {
+  const active = document.activeElement, t = take;
+  bootMode = take = null;
+  offered.add(el);
+  if ((!active || active === document.body || active === by) && !t?.(el)) el.focus({ preventScroll: true });
+}
+
+/** Run the boot's `autofocus` pass, and again as adoption slices progress or finish (mount.js `slice`, `lazyDone`). */
+export function resumeAutofocus(root = rootOf()) {
+  if (restarting || !bootMode || !root?.querySelectorAll) return;
+  const pending = !!waiting?.();
+  if (bootMode === 'suppress') {
+    suppress(root);
+    if (!pending) bootMode = null;
+    return;
+  }
+  looking = false;
+  for (const el of root.querySelectorAll(candidates)) {
+    if (offered.has(el)) continue;
+    looking = true;
+    if (waiting?.(el)) return;
+    if (!focusable(el)) continue;
+    deliver(el);
+    return;
+  }
+  if (!pending) bootMode = take = null;
+}
 
 /** A carried boot must not enqueue the browser's own autofocus candidates. */
 export function restartAutofocus() { restarting = true; }
@@ -22,12 +94,20 @@ export const mayFocus = () => {
 /** Keep the authored prop while a carried boot suppresses its DOM behavior. */
 export function autofocusProp(el, on) {
   mayFocus();
+  if (BOOT_AUTOFOCUS) {
+    const was = el.hasAttribute('autofocus') || el.getAttribute('data-autofocus') === 'true';
+    if (on && !was && !inBoot?.()) postBoot.add(el);
+    else if (!on) postBoot.delete(el);
+  }
   el.toggleAttribute('autofocus', on && !restarting);
   if (on && !restarting) el.removeAttribute('data-autofocus');
   else if (el.getAttribute('data-autofocus') !== String(on)) el.setAttribute('data-autofocus', String(on));
 }
 /** A Markdown editor's element replaces its textarea and copies its attributes: it keeps the field's offer. */
-export const replaced = (from, to) => offered.has(from) && offered.add(to);
+export const replaced = (from, to) => {
+  if (offered.has(from)) offered.add(to);
+  if (BOOT_AUTOFOCUS && postBoot.has(from)) postBoot.add(to);
+};
 
 /** The press a pointer is dispatching (a click with `detail` > 0: a key's activation keeps the
  * focus where it is, as the wasm host's): its own work may hand the pressed control's focus to a
@@ -72,7 +152,25 @@ export function within(held, f) {
 }
 
 const rootOf = () => globalThis.document?.getElementById?.('exact-root');
+/** Whether `el` can take the focus as the plan shows it: rendered, visible, enabled and not inert. */
+export const focusable = el =>
+  el.getClientRects().length > 0 && !inertAncestor(el) && !el.matches(':disabled') && getComputedStyle(el).visibility === 'visible';
 
+/** Boot's own `autofocus` pass on a page whose plan renders a document (mount.js), run by its early acts' replay
+ * (page-checkpoint.js `early`). `stay` is true when the reader left focus on `body` on an adopted rendered page before
+ * the runtime ran. When `stay` is true or focus already rests on a non-body element, every focusable initial boot
+ * candidate is marked offered without moving focus (including candidates in rows still waiting for adoption slices:
+ * `bootMode` 'suppress'). Otherwise the first eligible candidate takes the focus once the rows before it have adopted
+ * (`bootMode` 'focus'), through `heard` where it is given (`take`). */
+export function bootAutofocus(stay, heard, root = rootOf()) {
+  if (restarting || !root?.querySelectorAll) return;
+  const active = document.activeElement;
+  bootMode = stay || (active && active !== document.body) ? 'suppress' : 'focus';
+  take = bootMode === 'focus' ? heard : null;
+  resumeAutofocus(root);
+}
+
+/** Offer the first eligible autofocus candidate after a commit, and a boot's on a page whose plan renders none. */
 export function autofocus(root = rootOf()) {
   const token = running ?? dispatching, by = token && !token.dead ? token.el : null;
   if (restarting || !looking || !root?.querySelectorAll) return;
@@ -80,16 +178,35 @@ export function autofocus(root = rootOf()) {
   for (const el of root.querySelectorAll(candidates)) {
     if (offered.has(el)) continue;
     looking = true;
-    if (!el.getClientRects().length || inertAncestor(el) || el.matches(':disabled') || getComputedStyle(el).visibility !== 'visible') continue;
+    if (BOOT_AUTOFOCUS && bootMode === 'suppress' && !postBoot.has(el)) {
+      if (!waiting?.(el, true)) {
+        if (focusable(el)) offered.add(el);
+        else postBoot.add(el);
+      }
+      continue;
+    }
+    if (BOOT_AUTOFOCUS && (postBoot.has(el) ? waiting?.(el, true) : waiting?.(el))) continue;
+    if (!focusable(el)) continue;
+    if (BOOT_AUTOFOCUS && bootMode === 'focus' && !postBoot.has(el)) {
+      deliver(el, by);
+      return;
+    }
     offered.add(el);
     const active = document.activeElement;
-    if (!active || active === document.body || active === by) el.focus({ preventScroll: true });
-    break;
+    if (!active || active === document.body || active === by) {
+      if (BOOT_AUTOFOCUS && bootMode === 'focus') endBootOffer(root);
+      el.focus({ preventScroll: true });
+    } else if (BOOT_AUTOFOCUS && bootMode === 'focus') {
+      endBootOffer(root);
+    }
+    return;
   }
+  if (BOOT_AUTOFOCUS && bootMode && !waiting?.()) bootMode = take = null;
 }
 
 /** A carried restart's rebuilt fields: none takes the focus later. */
 export function offerAll(root = rootOf()) {
   if (root?.querySelectorAll) for (const el of root.querySelectorAll(candidates)) offered.add(el);
   restarting = false;
+  if (BOOT_AUTOFOCUS) bootMode = take = null;
 }

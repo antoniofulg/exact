@@ -82,10 +82,40 @@ package final class NativeGeometry {
         return (bounds, presented.convert(presented.bounds, to: destination))
     }
 
-    private static func animates(_ layer: CALayer) -> Bool {
+    private static func isSpatialName(_ name: String) -> Bool {
+        name.hasPrefix("position") || name.hasPrefix("bounds") || name.hasPrefix("transform")
+    }
+
+    private static func isSpatial(_ animation: CAAnimation, key: String) -> Bool {
+        if isSpatialName(key) { return true }
+        if let property = animation as? CAPropertyAnimation, let path = property.keyPath { return isSpatialName(path) }
+        if let group = animation as? CAAnimationGroup {
+            return (group.animations ?? []).contains { isSpatial($0, key: "") }
+        }
+        return false
+    }
+
+    /// Whether any non-`NodeView` layer between `layer` and its window has an in-flight spatial
+    /// animation (`position`, `bounds`, or `transform`), read as `NativeCrop.moving` reads one.
+    package static func animates(_ layer: CALayer) -> Bool {
+        let now = CACurrentMediaTime()
+        LayerMotion.pruneUnbegun(now: now)
+        return animates(layer, now: now)
+    }
+
+    private static func animates(_ layer: CALayer, now: CFTimeInterval) -> Bool {
         var at: CALayer? = layer
         while let current = at {
-            if !(current.delegate is NodeView), !(current.animationKeys() ?? []).isEmpty { return true }
+            if current.delegate is UIWindow { break }
+            if !(current.delegate is NodeView), let keys = current.animationKeys(), !keys.isEmpty {
+                for key in keys {
+                    if let animation = current.animation(forKey: key),
+                       isSpatial(animation, key: key),
+                       LayerMotion.inFlight(animation, on: current, key: key, now: now) {
+                        return true
+                    }
+                }
+            }
             at = current.superlayer
         }
         return false
@@ -95,7 +125,9 @@ package final class NativeGeometry {
         guard let presenter else { FrameClock.shared.drop(self); return }
         let routes = presenter.navigation.routeSurfaces.values.compactMap(\.viewIfLoaded)
         let surfaces = presenter.presentations(includingRetiring: true) + presenter.navigation.topLayerBoxes.map(\.view)
-        let moving = (routes + surfaces).contains { $0.window != nil && Self.animates($0.layer) }
+        let now = CACurrentMediaTime()
+        LayerMotion.pruneUnbegun(now: now)
+        let moving = (routes + surfaces).contains { $0.window != nil && Self.animates($0.layer, now: now) }
         guard moving else { FrameClock.shared.drop(self); return }
         FrameClock.shared.want(self, .navigationReveal, rate: FrameClock.full(on: presenter.viewport.window?.screen)) { [weak self] _ in
             guard let self, !pending, let presenter = self.presenter else { return }

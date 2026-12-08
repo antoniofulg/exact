@@ -4,6 +4,7 @@
 //! No system library is linked or `dlopen`'d; every container header and inner
 //! bitstream dimension is validated before constructing a codec, and every
 //! scratch buffer drops before returning the premultiplied `tiny_skia::Pixmap`.
+use super::super::crop::map_oriented;
 use super::super::png_decode::{premultiplied, AreaRows, DecodePlan, PlatformFormat};
 use super::{is_jpeg, read_all};
 use exact_raster::{Refusal, MAX_HEADER_BYTES};
@@ -1002,20 +1003,6 @@ fn sample_oriented(
         return Err(Refusal::Stale);
     }
     Ok(out)
-}
-
-#[inline]
-fn map_oriented(orientation: u8, x: u32, y: u32, w: u32, h: u32) -> (u32, u32) {
-    match orientation {
-        2 => (w - 1 - x, y),
-        3 => (w - 1 - x, h - 1 - y),
-        4 => (x, h - 1 - y),
-        5 => (y, x),
-        6 => (y, w - 1 - x),
-        7 => (h - 1 - y, w - 1 - x),
-        8 => (h - 1 - y, x),
-        _ => (x, y),
-    }
 }
 
 #[allow(clippy::too_many_arguments)]

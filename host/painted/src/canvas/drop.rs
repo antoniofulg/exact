@@ -30,21 +30,23 @@ impl<D: DataSource + Default> CanvasHost<D> {
 
     /// A field took the drop at pixels (`x`, `y`).
     pub fn drag_dropped(&mut self, x: f32, y: f32) {
-        let held = self.p.modifiers();
-        self.p.drag_dropped((x / self.scale, y / self.scale), held);
+        let (now, scale) = (self.now(), self.scale);
+        self.p.person(now, |p| {
+            let held = p.modifiers();
+            p.drag_dropped((x / scale, y / scale), held);
+        });
     }
 
     /// The drag was released at pixels (`x`, `y`) before its items are
     /// copied: the drop's number, or 0 when nothing takes it there. `lift`
     /// is the app's own lift the drag is, 0 for another app's drag.
     pub fn drop_released(&mut self, x: f32, y: f32, lift: u32) -> u32 {
-        let held = self.p.modifiers();
+        let (now, scale) = (self.now(), self.scale);
         self.p
-            .drop_released_lift(
-                (x / self.scale, y / self.scale),
-                held,
-                (lift != 0).then_some(lift),
-            )
+            .person(now, |p| {
+                let held = p.modifiers();
+                p.drop_released_lift((x / scale, y / scale), held, (lift != 0).then_some(lift))
+            })
             .unwrap_or(0)
     }
 
@@ -77,7 +79,9 @@ impl<D: DataSource + Default> CanvasHost<D> {
                 .host_mut()
                 .log(format!("drop: the reader's items were not JSON: {items}"));
         }
-        self.p.drop_landed(id, &dropped.unwrap_or_default());
+        let now = self.now();
+        self.p
+            .person(now, |p| p.drop_landed(id, &dropped.unwrap_or_default()));
     }
 }
 

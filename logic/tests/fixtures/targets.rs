@@ -62,6 +62,16 @@ impl DataSource for Targets {
             "prefetch" => Answer::Later(request.prefetch()),
             "timeout" => Answer::Later(request.timeout(5_000)),
             "idle" => Answer::stream(request.idle_timeout(2_500)),
+            "keepalive" => {
+                let mut post = Request::post_json(args[0].as_str().unwrap(), "");
+                post.body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES];
+                Answer::Later(post.timeout(5_000).keepalive())
+            }
+            "keepaliveOver" => {
+                let mut post = Request::post_json(args[0].as_str().unwrap(), "");
+                post.body = vec![b'a'; exact_runner::MAX_KEEPALIVE_BYTES + 1];
+                Answer::Later(post.keepalive())
+            }
             _ => Answer::Later(request),
         })
     }
@@ -98,6 +108,32 @@ impl DataSource for Targets {
                 return Err(DataError::Unavailable("expected timeout failure".into()));
             };
             let value = Value::str(&format!("{}:{call}:timeout:{message}", target.text()));
+            self.pending.remove(&target);
+            return Ok(Answer::Now(value));
+        }
+        if source == "keepalive" {
+            let Outcome::Response(response) = outcome else {
+                return Err(DataError::Unavailable(
+                    "expected keepalive HTTP reply".into(),
+                ));
+            };
+            let value = Value::str(&format!(
+                "{}:{call}:keepalive:{}",
+                target.text(),
+                String::from_utf8_lossy(&response.body)
+            ));
+            self.pending.remove(&target);
+            return Ok(Answer::Now(value));
+        }
+        if source == "keepaliveOver" {
+            let Outcome::Failed {
+                kind: FailureKind::Refused,
+                message,
+            } = outcome
+            else {
+                return Err(DataError::Unavailable("expected keepalive refusal".into()));
+            };
+            let value = Value::str(&format!("{}:{call}:refused:{message}", target.text()));
             self.pending.remove(&target);
             return Ok(Answer::Now(value));
         }

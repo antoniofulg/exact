@@ -75,13 +75,22 @@ impl ButtonFonts {
 }
 
 impl ControlTextStyles {
-    /// Select the size's platform font, retaining the original fallback.
+    /// Select the button size's platform font, retaining the original fallback.
     pub fn button_font<'a>(
         &'a self,
         size: crate::ControlSize,
         fonts: Option<&'a ButtonFonts>,
     ) -> &'a ControlFont {
         fonts.and_then(|f| f.get(size)).unwrap_or(&self.button)
+    }
+
+    /// Select the single-line field size's platform font, falling back to `field`.
+    pub fn field_font<'a>(
+        &'a self,
+        size: crate::ControlSize,
+        fonts: Option<&'a ButtonFonts>,
+    ) -> &'a ControlFont {
+        fonts.and_then(|f| f.get(size)).unwrap_or(&self.field)
     }
 }
 
@@ -112,12 +121,14 @@ impl FieldKind {
     }
 }
 
-/// The resolved font and kind; a control-size axis can be added beside them
-/// when that row lands. The host includes its current traits in its own cache.
+/// The resolved font, kind and control size. The host includes its current
+/// traits in its own cache.
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldChromeRequest {
     /// Secure and search controls have distinct chrome/cache entries.
     pub kind: FieldKind,
+    /// Platform size for single-line fields (`ControlSize::Medium` for `Textarea`).
+    pub control_size: crate::ControlSize,
     /// Computed font. An authored family id resolves through the host's
     /// existing catalog; `family` is empty when the kernel has no name for it.
     pub font: ControlFont,

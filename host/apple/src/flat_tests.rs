@@ -318,7 +318,7 @@ fn unsafe_content_in_an_inactive_arm_keeps_the_whole_row_mirrored() {
         "column -exact-layout-transition=\"200ms ease\"\n                  text \"move\"",
         "column\n                  :hover\n                    color=\"red\"\n                  text \"hover\"",
         "text \"still\" animation=\"none\"",
-        "dialog id=\"inline-dialog\"\n                  text \"dialog\"",
+        "dialog id=`inline-dialog-${n}`\n                  text \"dialog\"",
         "column role=\"alertdialog\"\n                  text \"dialog\"",
         "input type=\"checkbox\" checked=false",
         "input value=\"draft\"",

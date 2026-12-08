@@ -111,11 +111,21 @@ pub struct Failure {
 }
 
 impl Failure {
-    pub(crate) fn source(code: FailureCode, message: String, reason: String) -> Self {
+    /// A source's failure: its code, message and [`Failure::reason`].
+    pub fn source(code: FailureCode, message: String, reason: String) -> Self {
         Self {
             code,
             message,
             reason: Reason::Source(reason),
+        }
+    }
+
+    /// A module turn that used up its budget: `code` is `Error` and `reason` is `"overrun"`.
+    pub fn overrun(message: String) -> Self {
+        Self {
+            code: FailureCode::Error,
+            message,
+            reason: Reason::Overrun,
         }
     }
 
@@ -127,7 +137,8 @@ impl Failure {
         }
     }
 
-    pub(crate) fn is_overrun(&self) -> bool {
+    /// Whether this failure is an exhausted overrun budget.
+    pub fn is_overrun(&self) -> bool {
         matches!(self.reason, Reason::Overrun)
     }
 
@@ -157,11 +168,7 @@ impl Failure {
             DataError::Failed(code, message, reason) => {
                 Self::source(*code, message.clone(), reason.clone())
             }
-            DataError::Overrun(message) => Self {
-                code: FailureCode::Error,
-                message: message.clone(),
-                reason: Reason::Overrun,
-            },
+            DataError::Overrun(message) => Self::overrun(message.clone()),
             DataError::UnknownSource(message)
             | DataError::BadArguments(message)
             | DataError::Unavailable(message)

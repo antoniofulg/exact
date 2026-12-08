@@ -104,11 +104,12 @@ component DragDrop
   action took(e: DragEvent)
     over = false
     dropCount = dropCount + 1
-    dropped = e.files
+    let paths = e.files.map((f) => f.path)
+    dropped = paths
     droppedText = e.text
     droppedLink = e.url
     droppedItems = e.items.map((it) => `${it.index}:${it.type}=${it.data}`).join(", ")
-    dropFiles(e.files)
+    dropFiles(paths)
   action tapped()
     taps = taps + 1
   action pick(choice: string)

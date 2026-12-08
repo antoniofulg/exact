@@ -7,6 +7,7 @@ import { resolve } from 'node:path';
 import { embedArmReach, embedEntitlements, generateEmbedComposition, stageEmbedIntents, stageEmbedWidgets, writeEmbedBundle } from './embed.mjs';
 import { assertArchiveFrameworks } from './assets.mjs';
 import { writeEmbedPrivacyManifest } from './privacy.mjs';
+import { parseJson } from '../../scripts/deploy-signing.mjs';
 
 const mac = process.platform === 'darwin';
 
@@ -204,7 +205,8 @@ describe('LLP 1031.000 embed packaging helpers', () => {
       const bakedPlan = Buffer.from('plan');
       const compat = {
         id: '0123456789abcdef0123456789abcdef',
-        inputs: { app: 'com.example.demo', store: { L: '0' }, assets: {} },
+        // Bake receipts keep the numbers the bake wrote: a `1.0` spelling and an integer past 2^53.
+        inputs: { app: 'com.example.demo', store: { L: '0' }, assets: {}, shortcuts: parseJson('[{"android":{"rank":1.0}},{"android":{"rank":9007199254740993}}]') },
         embedded: { plan: { sha256: createHash('sha256').update(bakedPlan).digest('hex'), bytes: bakedPlan.length }, assets: [] },
       };
       const emit = (production) => {
@@ -241,6 +243,7 @@ describe('LLP 1031.000 embed packaging helpers', () => {
       expect(prod.build.linkedPlan).toBeUndefined();
       expect(prod.build.graph.contractSources).toEqual(['app.contract', 'views/home.contract']);
       expect(prod.build.products).toEqual([{ path: 'libdemo_apple.a', bytes: 8, sha256: 'prod-sha' }]);
+      expect(readFileSync(resolve(ns, 'embed-prod/compat.json'), 'utf8')).toContain('"shortcuts": [\n      {\n        "android": {\n          "rank": 1.0\n        }\n      },\n      {\n        "android": {\n          "rank": 9007199254740993\n');
 
       const dev = JSON.parse(emit(false));
       expect(dev.package).toBe(resolve(import.meta.dir));

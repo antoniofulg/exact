@@ -85,3 +85,26 @@ fn a_hosts_default_constructor_installs_only_its_selected_sqlite_provider() {
     assert_eq!(rows[0]["rows"][0][0], json!({"integer":"42"}));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn generated_apple_entry_passes_baked_link_set_to_host_macro() {
+    let entry = include_str!(concat!(env!("OUT_DIR"), "/entry.rs"));
+    assert!(
+        entry.contains("; linked = EXACT_LINKED);"),
+        "entry.rs must pass baked EXACT_LINKED to host!: {entry}"
+    );
+    let compat: serde_json::Value =
+        serde_json::from_str(include_str!(concat!(env!("OUT_DIR"), "/compat.json"))).unwrap();
+    let linked = compat["inputs"]["linked"]
+        .as_array()
+        .expect("compat.json inputs.linked");
+    let has_fold = linked.iter().any(|c| c == "fold_accents");
+    if std::env::var("EXACT_APPLE_LINK").as_deref() == Ok("plan") {
+        assert!(!has_fold, "calendar plan omits fold_accents: {linked:?}");
+    }
+    assert_eq!(
+        entry.contains("Capability::FoldAccents"),
+        has_fold,
+        "entry.rs fold_accents linkage must match compat.json inputs.linked: {entry}"
+    );
+}

@@ -4,8 +4,10 @@
 
 use super::{checks, err, infer, routes, ComponentTypes, Ref, Scope, Shapes, Ty, TypeError, Types};
 use contract_syntax::inline::calls::{shown, MARK};
-use contract_syntax::{one_spelling_edit, Action, Component, Expr, Span, Stmt, UnOp};
-use std::collections::HashMap;
+use contract_syntax::{
+    one_spelling_edit, Action, Component, Expr, Owner, PrunedCaptures, Span, Stmt, UnOp,
+};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// The prefix of a lifted action's capture parameters.
 pub(crate) const CAPTURE: &str = "@capture:";
@@ -506,6 +508,126 @@ pub(super) fn refine(c: &Component, ct: &mut ComponentTypes, types: &Types) {
         refined.dedup();
         for ci in refined {
             declarations.retype(first_action + ci, Ty::Action(ct.actions[ci].clone()));
+        }
+    }
+}
+
+/// Refine untyped curried action-prop captures on actions of pruned instances
+/// whenever at least one action of the instance is bound or called (LLP 1089 D7).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn refine_pruned_captures(
+    c: &Component,
+    action_instances: &[u32],
+    pruned_captures: &PrunedCaptures,
+    bound_view_actions: &BTreeSet<usize>,
+    scope: &Scope,
+    names: &crate::actions::Names<'_>,
+    ct: &mut ComponentTypes,
+    types: &Types,
+) {
+    if pruned_captures.is_empty() {
+        return;
+    }
+    let mut reachable = bound_view_actions.clone();
+    for t in &c.tasks {
+        if let Some(&ai) = names.actions.get(t.timer.1.as_str()) {
+            reachable.insert(ai);
+        }
+    }
+    for m in &c.mutations {
+        if let Some((a, _)) = &m.then {
+            if let Some(&ai) = names.actions.get(a.as_str()) {
+                reachable.insert(ai);
+            }
+        }
+    }
+    for q in &c.sequences {
+        if let Some((a, _)) = &q.ended {
+            if let Some(&ai) = names.actions.get(a.as_str()) {
+                reachable.insert(ai);
+            }
+        }
+    }
+    fn collect_calls<'a>(body: &'a [Stmt], out: &mut Vec<&'a str>) {
+        for s in body {
+            match s {
+                Stmt::Call { action, body, .. } => {
+                    out.push(action.as_str());
+                    collect_calls(body, out);
+                }
+                Stmt::If {
+                    then, otherwise, ..
+                } => {
+                    collect_calls(then, out);
+                    collect_calls(otherwise, out);
+                }
+                Stmt::Match { some, none, .. } => {
+                    collect_calls(&some.1, out);
+                    collect_calls(none, out);
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut queue: Vec<usize> = reachable.iter().copied().collect();
+    while let Some(ai) = queue.pop() {
+        let mut called = Vec::new();
+        collect_calls(&c.actions[ai].body, &mut called);
+        for callee in called {
+            if let Some(&ci) = names.actions.get(callee) {
+                if reachable.insert(ci) {
+                    queue.push(ci);
+                }
+            }
+        }
+    }
+    let active: BTreeSet<u32> = reachable
+        .iter()
+        .filter_map(|&ai| action_instances.get(ai).copied())
+        .filter(|inst| pruned_captures.contains_key(inst))
+        .collect();
+    if active.is_empty() {
+        return;
+    }
+    let owners: Vec<Owner> = active
+        .iter()
+        .flat_map(|inst| pruned_captures[inst].iter().map(|(_, _, o)| *o))
+        .collect();
+    let arms = crate::checks::owned_scopes(c, ct, types, &owners);
+    let mut known: BTreeMap<&str, Ty> = BTreeMap::new();
+    for inst in &active {
+        for (name, arg, owner) in &pruned_captures[inst] {
+            if known.contains_key(name.as_str()) {
+                continue;
+            }
+            let arg_scope = match *owner {
+                Owner::Root | Owner::Instance => Some(scope),
+                Owner::Arm { tag, arm } => arms.get(&(tag, arm)),
+            };
+            let Some(arg_scope) = arg_scope else { continue };
+            if let Ok(t) = infer(arg, arg_scope, &types.shapes) {
+                if !contains_action(&t) {
+                    known.insert(name.as_str(), t);
+                }
+            }
+        }
+    }
+    for (ai, a) in c.actions.iter().enumerate() {
+        let Some(inst) = action_instances.get(ai) else {
+            continue;
+        };
+        if !active.contains(inst) {
+            continue;
+        }
+        for (j, p) in a.params.iter().enumerate() {
+            if j >= ct.actions[ai].len() || ct.actions[ai][j].is_complete() {
+                continue;
+            }
+            if let Some(t) = known.get(p.name.as_str()) {
+                if let Some(u) = ct.actions[ai][j].unify(t) {
+                    ct.actions[ai][j] = u;
+                }
+            }
         }
     }
 }

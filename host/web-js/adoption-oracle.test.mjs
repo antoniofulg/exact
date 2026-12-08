@@ -19,13 +19,14 @@ const CASE_COUNTS = {
   'parser-and-host-nodes': 10,
   'same-arm': 1,
   'waiting-row-replay': 3,
+  'archive-becomes-delete': 4,
   'virtual-row-update': 1,
   skipped: 1,
 };
 
 // O1 and O2 compare comment positions, while served and fresh markers may
-// carry different data. LLP 1048.000 D6 also allows the served paint summary
-// and an inline isolation declaration retained on its original element.
+// carry different data. LLP 1048.000 D6 also allows a served replay marker,
+// paint summary and inline isolation declaration retained on the original element.
 // Each virtual row's data-view must resolve to that row in its own realm.
 
 // Known origin/main adoption defects (expo/exact#3068). Each entry names the
@@ -87,10 +88,6 @@ const SKIPPED_CLASSES = {
   'virtual-window-shells': {
     landing: 'virtual window fix before 5',
     description: 'A served spacer and underflow slack keep an unchanged virtual window from adopting.',
-  },
-  'archive-becomes-delete': {
-    landing: '3',
-    description: 'A rebuilt waiting row replays Archive on Delete because they share a test ID.',
   },
   'waiting-row-head': {
     landing: 'waiting-row head settlement fix',
@@ -344,6 +341,7 @@ function generateScenario(rng, className, caseIndex = 0) {
   }
   if (['parser-and-host-nodes', 'markdown-children', 'bound-text-anchors', 'waiting-row-replay',
     'archive-becomes-delete', 'stale-virtual-window', 'virtual-window-shells', 'virtual-row-update'].includes(className)) {
+    let nestedKeySlot;
     const b = makeBuilder(rng);
     let nodes, earlyAct, clientEdit, firstCommit, deferRows, impliedBody, virtual;
     switch (className) {
@@ -393,16 +391,25 @@ function generateScenario(rng, className, caseIndex = 0) {
       case 'archive-becomes-delete':
       case 'waiting-row-replay': {
         const slot = b.addList(['first', 'waiting']), flag = b.addBool(true);
-        const archive = className === 'archive-becomes-delete', edit = !archive && caseIndex === 2;
+        const wrongAction = className === 'archive-becomes-delete';
+        const changeKeys = wrongAction && caseIndex >= 2;
+        const edit = !wrongAction && caseIndex === 2;
         const arm = (tag, label) => [elem(b.id(), tag, { children: [
-          archive ? button(b.id(), label, { testId: 'confirm' }) : elem(b.id(), 'span', { text: label }),
+          wrongAction && !changeKeys
+            ? button(b.id(), caseIndex === 1 ? 'Confirm' : label, { testId: 'confirm' })
+            : elem(b.id(), 'span', { text: label }),
         ] })];
         const row = [ifNode(b.id(), flag, arm('div', 'Archive'), arm('section', 'Delete'), 'waiting')];
-        if (!archive) row.unshift(edit ? input(b.id(), { testId: 'draft' }) : button(b.id(), 'Save', { testId: 'save' }));
+        if (changeKeys) {
+          nestedKeySlot = b.addList(['a', 'b']);
+          row.unshift(forNode(b.id(), nestedKeySlot, [button(b.id(), 'Remove', { testId: 'remove' })], 'waiting'));
+        } else if (!wrongAction) {
+          row.unshift(edit ? input(b.id(), { testId: 'draft' }) : button(b.id(), 'Save', { testId: 'save' }));
+        }
         nodes = [forNode(b.id(), slot, [elem(b.id(), 'article', { children: row })])];
         clientEdit = { kind: 'bool', slot: flag, value: false };
         earlyAct = edit ? { kind: 'input', targetIndex: 1, text: 'early-edit' }
-          : { kind: 'click', targetIndex: archive ? 1 : caseIndex };
+          : { kind: 'click', targetIndex: wrongAction ? 1 : caseIndex };
         deferRows = true;
         break;
       }
@@ -430,6 +437,8 @@ function generateScenario(rng, className, caseIndex = 0) {
     }
     const server = cloneState(b.state), client = cloneState(server);
     if (clientEdit) client[stateField[clientEdit.kind]][clientEdit.slot] = clientEdit.value;
+    // Both acts target a. The first client removes it, while the second moves it past b.
+    if (nestedKeySlot !== undefined) client.lists[nestedKeySlot] = caseIndex === 2 ? ['b', 'c'] : ['b', 'a'];
     const afterFirst = cloneState(client);
     const firstOps = Array.isArray(firstCommit) ? firstCommit : firstCommit ? [firstCommit] : null;
     if (firstOps) for (const op of firstOps) afterFirst[stateField[op.kind]][op.slot] = op.value;
@@ -1066,6 +1075,7 @@ classTest('mixed', CASE_COUNTS.mixed, 4);
 classTest('parser-and-host-nodes', CASE_COUNTS['parser-and-host-nodes'], 5);
 classTest('same-arm', CASE_COUNTS['same-arm'], 6);
 classTest('waiting-row-replay', CASE_COUNTS['waiting-row-replay'], 7);
+classTest('archive-becomes-delete', CASE_COUNTS['archive-becomes-delete'], 115);
 classTest('virtual-row-update', CASE_COUNTS['virtual-row-update'], 8);
 
 // Known origin/main defect classes (skipped until their enabling landing removes them from SKIPPED_CLASSES).
@@ -1083,5 +1093,4 @@ classTest('waiting-row-head', CASE_COUNTS.skipped, 111);
 classTest('markdown-children', CASE_COUNTS.skipped, 112);
 classTest('bound-text-anchors', CASE_COUNTS.skipped, 113);
 classTest('stale-virtual-window', CASE_COUNTS.skipped, 114);
-classTest('archive-becomes-delete', CASE_COUNTS.skipped, 115);
 classTest('virtual-window-shells', CASE_COUNTS.skipped, 116);

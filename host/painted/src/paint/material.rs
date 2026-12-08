@@ -23,7 +23,9 @@
 use super::{look, rgba, Rect4, Shape};
 use exact_kernel::generated::metric;
 use exact_kernel::style::metrics::{self, Column};
-use exact_kernel::{Direction, FieldChrome, NodeRef, PropId, StyleId, StyleMask, ViewId};
+use exact_kernel::{
+    ControlSize, Direction, FieldChrome, NodeRef, PropId, StyleId, StyleMask, ViewId,
+};
 use std::collections::{HashMap, HashSet};
 use tiny_skia::Transform;
 
@@ -48,14 +50,24 @@ pub(crate) fn hover_opacity() -> f32 {
     opacity(metric::STATE_HOVER_OPACITY)
 }
 
-/// The container's height.
+/// The container's height at the default (`medium`) control size.
 pub(crate) fn height() -> f32 {
     dp(metric::FIELD_HEIGHT)
+}
+
+/// The container's height scaled by `control_size`.
+pub(crate) fn height_for(control_size: ControlSize) -> f32 {
+    height() * exact_kernel::control::size_scale(control_size)
 }
 
 /// The text's inset from either side, and the gap before a trailing icon.
 fn inset() -> f32 {
     dp(metric::FIELD_PADDING)
+}
+
+/// The text's inset scaled by `control_size`.
+pub(crate) fn inset_for(control_size: ControlSize) -> f32 {
+    inset() * exact_kernel::control::size_scale(control_size)
 }
 
 /// A trailing icon's size.
@@ -71,6 +83,11 @@ fn icon_inset() -> f32 {
 /// What a field with a trailing icon has beside its text.
 pub(crate) fn with_icon() -> f32 {
     inset() + inset() + icon_size() + icon_inset()
+}
+
+/// What a field with a trailing icon has beside its text, scaled by `control_size`.
+pub(crate) fn with_icon_for(control_size: ControlSize) -> f32 {
+    with_icon() * exact_kernel::control::size_scale(control_size)
 }
 
 /// A floated label's top, and the line it is set on.
@@ -91,18 +108,21 @@ fn labelled_top() -> f32 {
 const LABEL_MS: f64 = 150.0;
 
 /// A text field's chrome: the text 16 dp in on every side of a 56 dp line;
-/// below a label, from 24 dp down to 8 dp above the foot.
-pub(crate) fn chrome(labelled: bool) -> FieldChrome {
+/// below a label, from 24 dp down to 8 dp above the foot; scaled by
+/// `control_size` (LLP 1069.011.001 D8).
+pub(crate) fn chrome(labelled: bool, control_size: ControlSize) -> FieldChrome {
+    let s = exact_kernel::control::size_scale(control_size);
     let (top, bottom) = match labelled {
-        true => (labelled_top(), label_top()),
-        false => (inset(), inset()),
+        true => (labelled_top() * s, label_top() * s),
+        false => (inset() * s, inset() * s),
     };
+    let side = inset() * s;
     FieldChrome {
         top,
-        right: inset(),
+        right: side,
         bottom,
-        left: inset(),
-        minimum_height: height(),
+        left: side,
+        minimum_height: height() * s,
         provisional: false,
     }
 }
@@ -250,6 +270,14 @@ impl Labels {
     }
 }
 
+/// Native Material `select` (not `appearance="none"`): Material owns its container and state layers.
+pub(crate) fn drops_select_looks(node: &NodeRef<'_>) -> bool {
+    !look::neutral()
+        && node.node_type == exact_kernel::NodeType::Control
+        && node.props.str(PropId::Type) == Some("select")
+        && node.style.appearance != exact_kernel::Appearance::None
+}
+
 /// Which of a field's [`FieldTexts`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Part {
@@ -362,14 +390,16 @@ impl super::Painter {
             .borrow_mut()
             .paragraph(&super::text_spec(&style, text), None);
         let (x, y, w, h) = rect;
+        let s = exact_kernel::control::size_scale(node.style.control_size);
+        let pad = inset() * s;
         let rest = y + (h - paragraph.height) / 2.0;
-        let floated = y + label_top() + (label_line() - paragraph.height) / 2.0;
+        let floated = y + label_top() * s + (label_line() * s - paragraph.height) / 2.0;
         let oy = rest + (floated - rest) * up;
         let rtl = style.direction == Direction::Rtl;
         let ox = if rtl {
-            x + w - inset() - paragraph.width
+            x + w - pad - paragraph.width
         } else {
-            x + inset()
+            x + pad
         };
         // An authored `::placeholder` colour wins (LLP 1104 D3). Enabled and
         // unfocused, resting or floated, the label is Material's
@@ -383,10 +413,8 @@ impl super::Painter {
         };
         let painted = FieldText::painted(&paragraph, (ox, oy), ts);
         self.row_field_text(node.id, Part::Label, painted);
-        self.backend.push_clip(
-            &Shape::rect((x + inset(), y, (w - 2.0 * inset()).max(0.0), h)),
-            ts,
-        );
+        self.backend
+            .push_clip(&Shape::rect((x + pad, y, (w - 2.0 * pad).max(0.0), h)), ts);
         self.backend.text(
             &mut self.text.borrow_mut(),
             &paragraph,
@@ -413,6 +441,21 @@ impl super::Painter {
         text: &str,
         icon: Icon,
     ) -> Shape {
+        // The looks it drops (`drops_select_looks`) are noted once a node,
+        // as an SVG's limit is (`Painter::warned`).
+        if icon == Icon::Menu && !node.looks().is_empty() && self.warned.insert(node.key) {
+            let states: Vec<&str> = (node.looks().iter())
+                .map(|(state, _)| match *state {
+                    exact_kernel::LOOK_HOVER => ":hover",
+                    _ => ":focus-visible",
+                })
+                .collect();
+            self.notes.push(format!(
+                "node #{}: {} looks cannot be represented by Material select. Dropping authored look overrides; set appearance=\"none\" for a custom box. Keeping Material select.",
+                node.id,
+                states.join(", ")
+            ));
+        }
         let dark = self.dark;
         let off = disabled(node);
         let shape = self.filled_field(node, rect, focused, true, ts);
@@ -427,7 +470,8 @@ impl super::Painter {
         };
         let rtl = style.direction == Direction::Rtl;
         let (x, y, w, h) = rect;
-        let (inset, size, icon_inset) = (inset(), icon_size(), icon_inset());
+        let s = exact_kernel::control::size_scale(node.style.control_size);
+        let (inset, size, icon_inset) = (inset() * s, icon_size() * s, icon_inset() * s);
         // The label's box ends at the icon, which RTL puts at the start.
         let beside = match rtl {
             true => (x + size + icon_inset, y, w - size - icon_inset, h),
@@ -438,13 +482,13 @@ impl super::Painter {
             .text
             .borrow_mut()
             .paragraph(&super::text_spec(&style, text), None);
-        let room = (w - with_icon() + inset).max(0.0);
+        let room = (w - with_icon() * s + inset).max(0.0);
         let ox = if rtl {
             x + w - inset - paragraph.width.min(room)
         } else {
             x + inset
         };
-        let (top, label_top) = (labelled_top(), label_top());
+        let (top, label_top) = (labelled_top() * s, label_top() * s);
         let oy = match labelled {
             true => y + top + (h - top - label_top - paragraph.height) / 2.0,
             false => y + ((h - paragraph.height) / 2.0).max(0.0),
@@ -532,7 +576,8 @@ pub(super) fn checkbox(
     else {
         return;
     };
-    let radius = dp(metric::CHECKBOX_CORNER).min(w.min(h) / 2.0);
+    let s = exact_kernel::control::size_scale(node.style.control_size);
+    let radius = (dp(metric::CHECKBOX_CORNER) * s).min(w.min(h) / 2.0);
     let width = (dp(metric::CHECKBOX_STROKE) * scale).floor().max(1.0) / scale;
     let faded = |mut c: [u8; 4]| {
         c[3] = (f32::from(c[3]) * opacity(metric::CHECKBOX_DISABLED_OPACITY)).round() as u8;
@@ -611,7 +656,7 @@ fn drawn(node: &NodeRef<'_>, row: usize) -> f32 {
     if authored {
         f32::INFINITY
     } else {
-        dp(row)
+        dp(row) * exact_kernel::control::size_scale(node.style.control_size)
     }
 }
 
@@ -684,7 +729,10 @@ pub(super) fn radio(
     };
     backend.svg_path(&ring, ts);
     if on {
-        let dot = (dp(metric::RADIO_DOT) / 2.0 - width / 2.0).min(r).max(0.0);
+        let s = exact_kernel::control::size_scale(node.style.control_size);
+        let dot = (dp(metric::RADIO_DOT) * s / 2.0 - width / 2.0)
+            .min(r)
+            .max(0.0);
         let shape = Shape::new((cx - dot, cy - dot, 2.0 * dot, 2.0 * dot), [dot; 4]);
         backend.fill(&shape, ink, ts);
     }
@@ -831,11 +879,14 @@ pub(super) fn switch(
     }
 }
 
-/// Whether `node` answers a touch round it (a [`touch_box`]): a control,
-/// not a progress indicator.
+/// Whether `node` answers a touch round it (a [`touch_box`]): a control
+/// (other than a progress indicator) or a text input.
 pub(crate) fn answers_touch(node: &NodeRef<'_>) -> bool {
-    node.node_type == exact_kernel::NodeType::Control
-        && node.props.str(PropId::Type) != Some("progress")
+    matches!(
+        node.node_type,
+        exact_kernel::NodeType::Control | exact_kernel::NodeType::TextInput
+    ) && !(node.node_type == exact_kernel::NodeType::Control
+        && node.props.str(PropId::Type) == Some("progress"))
 }
 
 /// Where a control of `rect` takes a touch under the Material look: at least

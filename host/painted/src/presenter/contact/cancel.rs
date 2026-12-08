@@ -26,6 +26,9 @@ impl<D: DataSource> Presenter<D> {
         self.pressed = 0;
         self.pointers.cancelled = 0;
         let result = self.pointer_abandoned(now_ms);
+        self.pointers.clear_page_down(true);
+        #[cfg(any(target_os = "android", test))]
+        self.pointers.clear_pen();
         self.agent_contact = crate::agent::contact::AgentContact::None;
         result
     }
@@ -38,22 +41,93 @@ impl<D: DataSource> Presenter<D> {
         self.pointer_cancel(now_ms)
     }
 
+    /// End a mouse gesture whose button sample was lost while keeping any direct contact.
+    pub fn mouse_buttons_lost(&mut self, now_ms: f64) -> Result<(), String> {
+        use super::super::pointer::{DIRECT_BUTTONS, POINTER_BUTTONS};
+        let owner = self
+            .contact_owner()
+            .or_else(|| self.stage_owner())
+            .or(self.top.overlay.pressed)
+            .or(self.brush.scrollbars.pressed)
+            .or_else(|| self.painted_menu_owner())
+            .or_else(|| self.pointer_held.map(|_| self.pointers.primary.0));
+        let result = if owner.is_some_and(|kind| kind != PointerKind::Mouse) {
+            self.cancel_aux(self.contact_canvas(), now_ms);
+            if self.pointer_held.is_some() && self.pointers.primary.0 == PointerKind::Mouse {
+                let at = self.pointers.primary_at;
+                debug_assert!(at.is_some());
+                self.pointer_lifted_by(at, None, now_ms)
+                    .0
+                    .map_or(Ok(()), Err)
+            } else {
+                self.pointer_buttons &= 1;
+                Ok(())
+            }
+        } else {
+            self.pointer_abandoned(now_ms)
+        };
+        self.buttons_released(POINTER_BUTTONS & !DIRECT_BUTTONS);
+        result
+    }
+
     /// Escape, wheel takeover, disconnection, or an invalidated binding sends
     /// pointercancel before a pan that began releases at rest. The
     /// button may still be down: its release is the shell's to say.
     pub fn pointer_cancel(&mut self, now_ms: f64) -> Result<(), String> {
+        self.cancel_pointer_parts(now_ms, 0)
+    }
+
+    /// Cancel prior contacts and chrome except the `keep` bitmask (`1` stage, `2` overlay,
+    /// `4` scrollbars), preserving the new press's uncancelled state.
+    pub(in crate::presenter) fn cancel_before_chrome(
+        &mut self,
+        now_ms: f64,
+        keep: u8,
+    ) -> Result<(), String> {
+        let bit = self.pointer_kind.press_bit();
+        let result = self.cancel_pointer_parts(now_ms, keep);
+        self.pointers.cancelled |= self.pressed & super::super::pointer::PRIMARY_BUTTONS & !bit;
+        self.pointers.cancelled &= !bit;
+        result
+    }
+
+    fn cancel_pointer_parts(&mut self, now_ms: f64, keep: u8) -> Result<(), String> {
         self.advance_overdue(now_ms);
         self.brush.ripples.input(now_ms);
-        self.stage_cancel(now_ms);
-        self.overlay_pointer_cancel();
+        let stage = (keep & 1 == 0).then(|| self.stage_contact()).flatten();
+        let mut chrome = 0u32;
+        if let Some(c) = stage {
+            chrome |= c.owner.press_bit();
+        }
+        if keep & 1 == 0 {
+            self.stage_cancel(now_ms);
+        }
+        if keep & 2 == 0 {
+            if let Some(owner) = self.top.overlay.pressed {
+                chrome |= owner.press_bit();
+            }
+            if let Some(owner) = self.painted_menu_owner() {
+                chrome |= owner.press_bit();
+            }
+            self.overlay_pointer_cancel();
+        }
         self.field_drag = None;
         self.mouse_selection.release();
         self.end_range_drag();
         self.forget_range_drag();
-        self.brush.scrollbars.drag = None;
-        self.brush.scrollbars.pressed = false;
+        if keep & 4 == 0 {
+            if let Some(owner) = self.brush.scrollbars.pressed {
+                chrome |= owner.press_bit();
+            }
+            self.brush.scrollbars.drag = None;
+            self.brush.scrollbars.pressed = None;
+        }
+        self.pointers.cancelled |= self.pressed & chrome;
         let at = self
-            .contact_position()
+            .contact
+            .as_ref()
+            .map(|c| c.position)
+            .or_else(|| stage.map(|c| c.at))
             .or_else(|| self.agent_contact.position())
             .or(self.pointers.primary_at)
             .or(self.pointer)
@@ -70,14 +144,18 @@ impl<D: DataSource> Presenter<D> {
     fn pointer_abandon(&mut self, now_ms: f64) -> Result<(), String> {
         #[cfg(any(target_os = "android", test))]
         self.cancel_fingers(now_ms);
-        crate::presenter::pointer::cancel_all(self, now_ms);
+        crate::presenter::pointer::cancel_all(self, now_ms, true);
         self.abandon_primary(now_ms)
     }
 
     /// Cancel only the primary contact (sending `pointercancel` before any
     /// `panrelease(0, 0)` or hold/group cancellation), preserving secondary fingers.
     pub(super) fn abandon_primary(&mut self, now_ms: f64) -> Result<(), String> {
-        self.pointers.cancelled |= self.pressed & 1;
+        let owner = self
+            .contact_owner()
+            .or_else(|| self.pointer_held.as_ref().map(|_| self.pointers.primary.0))
+            .unwrap_or(self.pointer_kind);
+        self.pointers.cancelled |= self.pressed & owner.press_bit();
         let contact = if self.contact.is_some() {
             self.pointer_sample(0., 0., now_ms)?;
             self.contact.take()

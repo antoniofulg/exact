@@ -36,6 +36,21 @@ extension ExactSession {
         return documentCall(["op": "mintDocument", "path": url.standardizedFileURL.path])["doc"] as? String
     }
 
+    /// A file or folder a drop or a paste hands over (LLP 1094.001 D1), minted only once its size has been read
+    /// through the folder held for it (`documents::mint_sized`): one that cannot be read, a socket or a file
+    /// gone since, keeps no entry and no security scope, and the journal names it under `verb`.
+    package func mintHanded(_ url: URL, _ verb: String) -> String? {
+        let scoped = url.startAccessingSecurityScopedResource()
+        let reply = documentCall(["op": "mintDocument", "path": url.standardizedFileURL.path, "sized": true])
+        guard let doc = reply["doc"] as? String else {
+            if scoped { url.stopAccessingSecurityScopedResource() }
+            log("\(verb): \(url.standardizedFileURL.path) could not be read: \(reply["error"] as? String ?? "no handle could be given")")
+            return nil
+        }
+        if scoped { documentScopes.append(url) }
+        return doc
+    }
+
     /// `requestPermission(id, path, mode)` (LLP 1069.010.000 D7): the
     /// runner's rule, then `granted` at `id` for a document that resolves
     /// (a native host owns no permission a person could withhold), else `denied`.

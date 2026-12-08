@@ -235,6 +235,75 @@ final class BoxReachIOSTests: XCTestCase {
         XCTAssertEqual(sv.adjustedContentInset.top, midTop + barHeight, accuracy: 0.5)
     }
 
+    /// Simultaneous shrinking of a non-scrolling parent box's `reach` and its child scroller's
+    /// `scrollTerms.reach` settles once in `syncCovers()` with no stale-cover frame jump or bogus
+    /// `contentOffset` shift on a decelerating scroller.
+    func testParentBoxReachAndChildScrollerReachSettleTogetherWithoutTransientOffsetJump() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "safe-area propagation requires a window") }
+        let window = UIWindow(windowScene: scene)
+        window.frame = scene.coordinateSpace.bounds
+        let root = UIViewController()
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 82, left: 0, bottom: 0, right: 0)
+        window.rootViewController = root
+        window.makeKeyAndVisible()
+        self.window = window
+        root.view.layoutIfNeeded()
+        let bounds = root.view.bounds
+        let fullTop = root.view.safeAreaInsets.top
+
+        let p = Presenter()
+        p.viewport.frame = bounds
+        root.view.addSubview(p.viewport)
+        p.apply(wireBatch([
+            ["op": "create", "id": 1, "kind": "view"],
+            ["op": "create", "id": 2, "kind": "view", "style": ["overflow_y": "scroll"]],
+            ["op": "children", "id": 1, "ids": [2]],
+            ["op": "roots", "ids": [1]],
+            ["op": "frame", "id": 1, "x": 0.0, "y": Double(fullTop), "w": Double(bounds.width), "h": Double(bounds.height - fullTop)],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": Double(bounds.width), "h": Double(bounds.height - fullTop)],
+            ["op": "content", "id": 2, "w": Double(bounds.width), "h": 1200.0],
+            ["op": "reach", "id": 1, "reach": [Double(fullTop), 0, 0, 0]],
+            ["op": "scrollTerms", "id": 2, "scrollTerms": [
+                "reach": [Double(fullTop), 0, 0, 0],
+                "reserved": [NSNull(), NSNull(), NSNull(), NSNull()],
+                "keyboard": [0, 0, 0, 0], "bandReaches": [true, false, false, false], "container": [true, true, true, true],
+            ] as [String: Any]],
+        ]))
+        root.view.layoutIfNeeded()
+        let wrapper = try view(p, 1), scroller = try view(p, 2)
+        let moving = MovingScroller(frame: scroller.scrollFrame)
+        moving.contentSize = CGSize(width: bounds.width, height: 1200)
+        scroller.addSubview(moving)
+        scroller.mountNativeScrollView(moving)
+        scroller.writeTerms()
+        root.view.layoutIfNeeded()
+
+        root.additionalSafeAreaInsets = UIEdgeInsets(top: 40, left: 0, bottom: 0, right: 0)
+        root.view.layoutIfNeeded()
+        let midTop = root.view.safeAreaInsets.top
+
+        // Set `bounds.origin` directly so UIKit's setter does not quantize the fractional deceleration position
+        moving.bounds.origin = CGPoint(x: 0, y: 14.37)
+        moving.offsetWrites = 0
+
+        p.apply(wireBatch([
+            ["op": "frame", "id": 1, "x": 0.0, "y": Double(midTop), "w": Double(bounds.width), "h": Double(bounds.height - midTop)],
+            ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": Double(bounds.width), "h": Double(bounds.height - midTop)],
+            ["op": "reach", "id": 1, "reach": [Double(midTop), 0, 0, 0]],
+            ["op": "scrollTerms", "id": 2, "scrollTerms": [
+                "reach": [Double(midTop), 0, 0, 0],
+                "reserved": [NSNull(), NSNull(), NSNull(), NSNull()],
+                "keyboard": [0, 0, 0, 0], "bandReaches": [true, false, false, false], "container": [true, true, true, true],
+            ] as [String: Any]],
+        ]))
+
+        XCTAssertEqual(wrapper.frame, bounds, "parent covering frame stays motionless")
+        XCTAssertEqual(scroller.frame, bounds, "child covering frame stays motionless")
+        XCTAssertEqual(moving.frame, bounds, "scroll view frame stays motionless")
+        XCTAssertEqual(moving.offsetWrites, 0, "no bogus offset write during bar collapse while decelerating")
+        XCTAssertEqual(moving.contentOffset.y, 14.37, accuracy: 0.001, "fractional deceleration offset is untouched")
+    }
+
     /// A presenter of its own in a scene window: a root (1), 300 by 400, holding a box (2) 100 points
     /// tall and 100 down, its background `#336699` and its accessibility label "Panel", with a 50-by-30
     /// child (3) 10 points in, a view of its own; and a plain box (4), a flat leaf, the last 100 points.
@@ -273,6 +342,15 @@ final class BoxReachIOSTests: XCTestCase {
         }
         guard let data = image.cgImage?.dataProvider?.data, let bytes = CFDataGetBytePtr(data) else { return [] }
         return [Int(bytes[0]), Int(bytes[1]), Int(bytes[2])]
+    }
+}
+
+private final class MovingScroller: UIScrollView {
+    var offsetWrites = 0
+    override var isDecelerating: Bool { true }
+    override var contentOffset: CGPoint {
+        get { super.contentOffset }
+        set { offsetWrites += 1; super.contentOffset = newValue }
     }
 }
 #endif

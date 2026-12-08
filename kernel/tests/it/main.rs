@@ -75,6 +75,7 @@ mod table;
 mod support {
     pub mod reader;
 }
+mod keyboard_inset;
 mod review_fixes;
 mod style_dynamic;
 mod svg;

@@ -253,7 +253,7 @@ impl<D: DataSource> Host<D> {
             let a = self.runner.advance_until_request(to);
             return self.advanced(a);
         }
-        let (mut batch, mut error) = (Batch::new(), None);
+        let (mut batch, mut error, mut needs_apply) = (Batch::new(), None, false);
         for _ in 0..LAYOUT_STOPS {
             let step = layout_step(&self.runner, to);
             let a = self.runner.advance_until_request(step);
@@ -263,6 +263,7 @@ impl<D: DataSource> Host<D> {
             }
             // A commit that sent stops the jump: the next send would drop
             // its reply (LLP 1016 D5).
+            needs_apply = a.needs_apply;
             let stopped = a.error.is_some() || a.stopped_on_request || a.needs_apply || step >= to;
             let failed = error.or(a.error.map(|e| format!("{e:?}")));
             (batch, error) = self.commit_tree(&a.receipts, failed, batch);
@@ -274,6 +275,7 @@ impl<D: DataSource> Host<D> {
                 break;
             }
         }
+        batch.needs_apply = needs_apply;
         self.commit_finish(batch, error)
     }
 

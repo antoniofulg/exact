@@ -712,3 +712,74 @@ fn material_radiogroup_image_rendering_and_keyed_tablist_detach() {
         );
     }
 }
+
+/// Issue #2780: a tab with an empty `aria-controls=""` must not pair with a
+/// `tabpanel` whose `id` is also `""`, and does not qualify as a panel tab.
+#[test]
+fn empty_aria_controls_never_pairs_with_empty_tabpanel_id() {
+    let mut k = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        prop(1, PropId::NavigationBack, "nav"),
+        prop(1, PropId::NavigationKey, "first"),
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        prop(2, PropId::AccessibilityRole, "tablist"),
+        Op::CreateView {
+            id: 3,
+            node_type: NodeType::Pressable,
+        },
+        prop(3, PropId::AccessibilityRole, "tab"),
+        prop(3, PropId::AccessibilityControls, ""),
+        Op::CreateView {
+            id: 4,
+            node_type: NodeType::Pressable,
+        },
+        prop(4, PropId::AccessibilityRole, "tab"),
+        prop(4, PropId::AccessibilityControls, "panel-b"),
+        Op::CreateView {
+            id: 5,
+            node_type: NodeType::View,
+        },
+        prop(5, PropId::AccessibilityRole, "tabpanel"),
+        prop(5, PropId::Id, ""),
+        Op::CreateView {
+            id: 6,
+            node_type: NodeType::View,
+        },
+        prop(6, PropId::AccessibilityRole, "tabpanel"),
+        prop(6, PropId::Id, "panel-b"),
+        Op::SetChildren {
+            id: 2,
+            children: vec![3, 4],
+        },
+        Op::SetChildren {
+            id: 1,
+            children: vec![2, 5, 6],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    k.apply(0, 1, &ops).unwrap();
+    let tabs = k.root_tabs(1).expect("nonempty tab pairs with panel-b");
+    assert_eq!(tabs.tablist, 2);
+    assert_eq!(tabs.tabs, vec![4]);
+    assert_eq!(tabs.panels, vec![6]);
+    assert!(!k.node(3).unwrap().is_neutral_tab());
+
+    // Clearing the one named tab leaves only the empty-controls tab: no root tabs.
+    k.apply(
+        0,
+        2,
+        &[Op::ClearProp {
+            id: 4,
+            prop: PropId::AccessibilityControls,
+        }],
+    )
+    .unwrap();
+    assert_eq!(k.root_tabs(1), None);
+}

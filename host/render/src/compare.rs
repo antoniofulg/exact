@@ -40,6 +40,7 @@ pub(crate) fn location<D: DataSource + 'static, F: Fn() -> D>(
             delivery,
             None,
             tables,
+            shell,
         )
     };
     let kernel = match render(Projection::Kernel) {

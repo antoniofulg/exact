@@ -82,3 +82,32 @@ fn quoted_strings_preserve_unicode_and_escape_boundaries() {
     quote("é\u{0}🦀\u{8}\u{c}\u{1f}\u{7f}", &mut json);
     assert_eq!(json, "\"é\\u0000🦀\\u0008\\u000c\\u001f\u{7f}\"");
 }
+
+#[test]
+fn source_hold_wire_reads_first_faults_and_validates_args() {
+    let p = contract::compile("component App\n  view\n    text \"x\"\n").unwrap();
+    let mut l = crate::time::Launch::NONE;
+    l.faults = Some(String::new());
+    let (k, d) = (exact_kernel::Kernel::with_monospace(), Default::default());
+    let mut r = crate::time::launching_with(l, || Runner::boot(p, (), k, d, "/")).unwrap();
+    let q = |f: &str| format!(r#"{{"op":"prefer","faults":{{{f}}}}}"#);
+    assert!(handle(&r, &q(r#""hold\u0053ource":"feed""#)).contains("holdSource"));
+    assert!(!handle(&r, r#"{"op":"prefer","faults":{"\u0066ail":"/y"}}"#).contains("/y"));
+    assert!(!handle(&r, r#"{"op":"prefer","f\u0061ults":{"fail":"/z"}}"#).contains("/z"));
+    let b = r#"{"op":"prefer","faults":{},"x":{"releaseSource":"feed"}}"#;
+    assert!(source_hold_refusal(b).is_none() && source_hold_refusal(r#"{"\u006fp"#).is_none());
+    let ext = r#"{"op":"prefer","\u0065xtension":{},"faults":{"releaseSource":"feed"}}"#;
+    let cut = r#"{"op":"prefer","faults":{"releaseSource":"feed"}"#;
+    assert!(handle(&r, ext).contains("combined") && release_source(&mut r, cut).unwrap().is_err());
+    assert!(handle(&r, &q(r#""holdSource":1"#)).contains("needs a source name"));
+    assert!(handle(&r, &q(r#""holdSource":"f","times":1"#)).contains("count"));
+    assert!(handle(&r, &q(r#""holdSource":"f","method":"GET""#)).contains("method"));
+    let mix = q(r#""holdSource":"feed","drop\u0053tream":"/absent","release":"/slow""#);
+    assert!(handle(&r, &mix).contains("combined") && release_fetch(&mut r, &mix).is_none());
+    let d = r#"{"op":"prefer","faults":{"releaseSource":"feed"},"faults":{"dropStream":"/a"}}"#;
+    let esc = r#"{"\u006fp":"pr\u0065fer","f\u0061ults":{"release\u0053ource":"feed"}}"#;
+    assert!(drop_stream(&mut r, d).is_none() && release_source(&mut r, esc).unwrap().is_ok());
+    assert!(!r.faults().json().contains("holdSource"));
+    let sib = r#"{"op":"prefer","faults":{},"other":{"release":"/old"}}"#;
+    assert!(release_fetch(&mut r, sib).is_none() && !handle(&r, sib).contains("error"));
+}

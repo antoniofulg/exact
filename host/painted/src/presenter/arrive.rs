@@ -146,12 +146,14 @@ impl<D: DataSource> Presenter<D> {
         let asked = (self.host.flights.focus)
             .and_then(|key| kernel.node_by_key(key))
             .map(|n| n.id);
+        let prevent_scroll = self.host.flights.focus_prevent_scroll;
         if asked.is_none_or(|id| !self.host.flying(id)) {
             self.host.flights.focus = None;
+            self.host.flights.focus_prevent_scroll = false;
         }
         let error = match asked.filter(|&id| self.focusable(id) && self.focus_refusal(id).is_none())
         {
-            Some(id) => self.focus_and_reveal(id),
+            Some(id) => self.focus_node(id, !prevent_scroll),
             None => self.autofocus(),
         };
         if let Some(error) = error {

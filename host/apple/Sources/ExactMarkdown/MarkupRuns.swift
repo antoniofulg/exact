@@ -123,16 +123,24 @@ enum MarkupRuns {
 
     /// A text area's `source` as its editor lays it out (`MarkupEditor.restyle`,
     /// MarkupHidden.swift), over `base`, for measuring the field's own text:
-    /// its syntax at full advance; headings, code and the spans' bold, italic
-    /// and monospace in the editor's fonts; a link's destination and each
-    /// atom's other code units as word joiners; each atom's first code unit its
-    /// pill, a box `AtomAttachment` sizes in its run's `font`, no wider than
-    /// `width`. A list item's wrapped lines' deeper head indent is left out.
-    static func editor(_ source: String, base: Run, atoms: MarkdownAtoms, width: CGFloat?, font: (Run) -> PlatformFont) -> [Run] {
+    /// with `reveal`'s touched blocks shown (nil when unfocused: no block
+    /// revealed); headings, code and the spans' bold, italic and monospace in
+    /// the editor's fonts; list and task continuation indents; each run of the
+    /// syntax the styler hides (but a fence's lines), of a link's destination,
+    /// of an atom's other code units and of a task's prefix after its box, one
+    /// zero-width filler for each distinct vertical metrics it holds, the
+    /// U+200B or U+2060 TextKit 2 draws there (`MarkupShownBreaks`), so the
+    /// measure's lines break where TextKit 2 breaks the drawn ones
+    /// (`Spec.textKitLines`); each atom's first code unit its pill, a box
+    /// `AtomAttachment` sizes in its run's `font`, no wider than `width`, and
+    /// a task's its checkbox.
+    static func editor(_ source: String, base: Run, atoms: MarkdownAtoms, width: CGFloat?, reveal: NSRange? = nil, font: (Run) -> PlatformFont) -> [Run] {
         let units = Array(source.utf16)
         guard !units.isEmpty else { return [base] }
         var text = source, json: UnsafePointer<UInt8>? = nil, count = 0
-        let handle = text.withUTF8 { bytes in exact_markup_style(bytes.baseAddress, bytes.count, AtomHandle.of(atoms), 0, 0, &json, &count) }
+        let start = reveal.flatMap { $0.location == NSNotFound ? nil : UInt32(clamping: min($0.location, units.count)) } ?? .max
+        let end = reveal.flatMap { $0.location == NSNotFound ? nil : UInt32(clamping: min(NSMaxRange($0), units.count)) } ?? .max
+        let handle = text.withUTF8 { bytes in exact_markup_style(bytes.baseAddress, bytes.count, AtomHandle.of(atoms), start, end, &json, &count) }
         defer { exact_markup_free(handle) }
         guard handle != 0, let json,
               let object = try? JSONSerialization.jsonObject(with: Data(bytes: json, count: count)) as? [String: [[Any]]] else { return [base] }
@@ -141,23 +149,43 @@ enum MarkupRuns {
             let s = min(max((a as? Int) ?? 0, 0), n), e = min(max((b as? Int) ?? 0, 0), n)
             return s..<max(s, e)
         }
-        // Each code unit's run, and what it is drawn as: 0 text, 1 a word joiner, 2 a pill, 3 a task checkbox.
+        // Each code unit's run, and its `MarkupUnitKind` (shared with TextKit 2).
         var blank = base
         blank.text = ""
-        var runs = [Run](repeating: blank, count: n), shown = [UInt8](repeating: 0, count: n)
-        var pills: [Int: MarkupAtom] = [:]
+        let baseFont = font(base)
+        var runs = [Run](repeating: blank, count: n), shown = [UInt8](repeating: MarkupUnitKind.visible, count: n)
+        var pills: [Int: MarkupAtom] = [:], fences: [Range<Int>] = []
         for p in object["p"] ?? [] where p.count >= 6 {
             let range = span(p[0], p[1]), kind = (p[2] as? Int) ?? 0, level = (p[3] as? Int) ?? 0
             let indent = CGFloat((p[4] as? Int) ?? 0) * 20 + CGFloat((p[5] as? Int) ?? 0) * 16
+            if kind == 6 { fences.append(range) }
             for i in range {
                 runs[i].indent = indent
                 switch kind {
                 case 1:
                     let scale: CGFloat = [1.6, 1.4, 1.2, 1.1, 1.0, 1.0][max(0, min(5, level - 1))]
-                    runs[i].size = (base.size * scale).rounded(); runs[i].weight = 700; runs[i].lineHeight = nil
+                    runs[i].size = (base.size * scale).rounded(); runs[i].weight = 700; runs[i].lineHeight = nil; runs[i].ignoresStrut = true
+                case 2, 3:
+                    runs[i].continuationIndent = 20
+                case 4:
+                    runs[i].continuationIndent = TaskBoxAttachment.width(for: baseFont)
                 case 6, 7, 9:
                     runs[i].size = (base.size * 0.92).rounded(); runs[i].family = monospaceFamily; runs[i].italic = false
                 default: break
+                }
+            }
+            // A heading's trailing line break (`\n`, `\r\n`, or trailing `\r`)
+            // terminates its own paragraph, which clears authored `line-height`
+            // (`MarkupEditor.draw`).
+            if kind == 1, !range.isEmpty, range.upperBound < n {
+                let first = units[range.upperBound]
+                if first == 0x0A || first == 0x0D {
+                    runs[range.upperBound].lineHeight = nil
+                    runs[range.upperBound].ignoresStrut = true
+                    if first == 0x0D, range.upperBound + 1 < n, units[range.upperBound + 1] == 0x0A {
+                        runs[range.upperBound + 1].lineHeight = nil
+                        runs[range.upperBound + 1].ignoresStrut = true
+                    }
                 }
             }
         }
@@ -170,29 +198,83 @@ enum MarkupRuns {
                 if flags & 2 != 0 { runs[i].italic = true }
             }
         }
-        // A footnote mark's small run.
+        // A footnote mark's small raised run (matches MarkupEditor's baselineOffset).
         for r in object["r"] ?? [] where r.count >= 3 && ((r[2] as? Int) ?? 0) > 3 {
-            for i in span(r[0], r[1]) { runs[i].size = (base.size * 0.75).rounded(); runs[i].family = base.family; runs[i].weight = base.weight; runs[i].italic = false }
+            for i in span(r[0], r[1]) {
+                runs[i].size = (base.size * 0.75).rounded()
+                runs[i].family = base.family
+                runs[i].weight = base.weight
+                runs[i].italic = false
+                runs[i].baselineOffset = base.size * 0.33
+            }
         }
-        for l in object["l"] ?? [] where l.count >= 4 { for i in span(l[2], l[3]) { shown[i] = 1 } }
+        for h in object["h"] ?? [] where h.count >= 2 { for i in span(h[0], h[1]) { shown[i] = MarkupUnitKind.hiddenSyntax } }
+        for range in fences { for i in range { shown[i] = MarkupUnitKind.visible } }
+        for l in object["l"] ?? [] where l.count >= 4 { for i in span(l[2], l[3]) { shown[i] = MarkupUnitKind.hiddenSyntax } }
         for row in object["t"] ?? [] where row.count >= 4 {
             let range = span(row[0], row[1])
             guard !range.isEmpty else { continue }
-            for i in range { shown[i] = 1 }
-            shown[range.lowerBound] = 3
+            for i in range { shown[i] = MarkupUnitKind.taskRest }
+            shown[range.lowerBound] = MarkupUnitKind.taskHead
         }
         let paint = AtomPaint.resolve(atoms), metrics = AtomPaint.metrics(atoms)
         for row in object["a"] ?? [] {
             guard let (range, atom) = MarkupAtom.of(row, paint: paint, metrics: metrics, selection: NSRange(location: 0, length: 0), atoms: atoms),
                   range.location >= 0, NSMaxRange(range) <= n else { continue }
-            for i in range.location..<NSMaxRange(range) { shown[i] = 1 }
-            shown[range.location] = 2
+            for i in range.location..<NSMaxRange(range) { shown[i] = MarkupUnitKind.atomRest }
+            shown[range.location] = MarkupUnitKind.atomHead
             pills[range.location] = atom
         }
         var out: [Run] = []
+        var pendingStyle: Run?
+        var pendingUnits: [UInt16] = []
+        func flushPending() {
+            guard var run = pendingStyle else { return }
+            run.text = String(decoding: pendingUnits, as: UTF16.self)
+            out.append(run)
+            pendingStyle = nil
+            pendingUnits.removeAll(keepingCapacity: true)
+        }
+        func lineBreakLength(at index: Int) -> Int {
+            let unit = units[index]
+            if unit == 0x0D { return index + 1 < n && units[index + 1] == 0x0A ? 2 : 1 }
+            return TextEngine.forcedBreak(unit) ? 1 : 0
+        }
+        func sameVerticalMetrics(_ a: Run, _ b: Run) -> Bool {
+            a.size == b.size && a.weight == b.weight && a.family == b.family && a.italic == b.italic
+                && a.lineHeight == b.lineHeight && a.baselineOffset == b.baselineOffset && a.ignoresStrut == b.ignoresStrut
+        }
+        // TextKit 2 draws each hidden code unit as a zero-width filler in its
+        // own font and attributes (MarkupHidden.swift). One filler for each
+        // distinct vertical metrics a hidden run holds keeps the run's part in
+        // its lines' heights and in where TextKit 2 breaks them; a line holds
+        // the first cluster it shows after them, however wide, as
+        // `TextAreaContainer` draws it. Marked `hidden`, each filler is an
+        // attribute run of its own, so CoreText shapes nothing across it (an
+        // Arabic lam and alef either side of hidden syntax stay two glyphs, as
+        // drawn).
+        let shownBreaks = MarkupShownBreaks(units: units, kind: shown)
         var i = 0
         while i < n {
-            if shown[i] == 2, let atom = pills[i] {
+            if MarkupUnitKind.isHidden(shown[i]) {
+                var j = i + 1
+                while j < n, MarkupUnitKind.isHidden(shown[j]) { j += 1 }
+                let afterTask = (i..<j).contains { shown[$0] == MarkupUnitKind.taskRest }
+                let filler = String(shownBreaks.fillerCharacter(at: i, afterTask: afterTask))
+                var styles: [Run] = []
+                for p in i..<j where !styles.contains(where: { sameVerticalMetrics($0, runs[p]) }) { styles.append(runs[p]) }
+                flushPending()
+                for style in styles {
+                    var stub = style
+                    stub.text = filler
+                    stub.letterSpacing = 0
+                    stub.hidden = true
+                    out.append(stub)
+                }
+                i = j; continue
+            }
+            if shown[i] == MarkupUnitKind.atomHead, let atom = pills[i] {
+                flushPending()
                 let face = font(runs[i])
                 let bounds = AtomAttachment.bounds(AtomAttachment(atom).width(face), face: face, line: width ?? .greatestFiniteMagnitude)
                 var pill = runs[i]
@@ -203,7 +285,8 @@ enum MarkupRuns {
                 out.append(pill)
                 i += 1; continue
             }
-            if shown[i] == 3 {
+            if shown[i] == MarkupUnitKind.taskHead {
+                flushPending()
                 let face = font(runs[i])
                 let bounds = TaskBoxAttachment.bounds(for: face)
                 var box = runs[i]
@@ -212,13 +295,24 @@ enum MarkupRuns {
                 out.append(box)
                 i += 1; continue
             }
+            let breakLen = lineBreakLength(at: i)
+            if breakLen > 0 {
+                flushPending()
+                var nl = runs[i]
+                nl.text = breakLen == 2 ? "\r\n" : String(decoding: [units[i]], as: UTF16.self)
+                out.append(nl)
+                i += breakLen; continue
+            }
             var j = i + 1
-            while j < n, shown[j] != 2, shown[j] != 3, (shown[j] == 1) == (shown[i] == 1), runs[j] == runs[i] { j += 1 }
-            var run = runs[i]
-            run.text = shown[i] == 1 ? String(repeating: "\u{2060}", count: j - i) : String(decoding: units[i..<j], as: UTF16.self)
-            out.append(run)
+            while j < n, shown[j] == MarkupUnitKind.visible, lineBreakLength(at: j) == 0, runs[j] == runs[i] { j += 1 }
+            if pendingStyle != runs[i] {
+                flushPending()
+                pendingStyle = runs[i]
+            }
+            pendingUnits.append(contentsOf: units[i..<j])
             i = j
         }
-        return out
+        flushPending()
+        return out.isEmpty ? [base] : out
     }
 }

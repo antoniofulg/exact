@@ -1,17 +1,16 @@
 use super::{compatibility_with_trust, Manifest};
 use std::path::Path;
 
-#[path = "compat_gpu_tests.rs"]
-mod gpu_tests;
-
-#[path = "compat_data_crate_tests.rs"]
-mod data_crate_tests;
-
-#[path = "compat_widgets_tests.rs"]
-mod widgets_tests;
-
 #[path = "compat_commands_tests.rs"]
 mod commands_tests;
+#[path = "compat_data_crate_tests.rs"]
+mod data_crate_tests;
+#[path = "compat_focus_tests.rs"]
+mod focus_tests;
+#[path = "compat_gpu_tests.rs"]
+mod gpu_tests;
+#[path = "compat_widgets_tests.rs"]
+mod widgets_tests;
 
 #[test]
 fn default_media_artwork_only_identifies_phone_binaries() {
@@ -181,50 +180,6 @@ fn activity_state_rides_the_bundle_and_capabilities_require_a_binary() {
         build(&m).id,
         "state shapes and preview values ride the bundle"
     );
-    std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn list_scroll_offset_requires_a_new_binary_cohort() {
-    use sha2::{Digest, Sha256};
-    let digest = |list_shape: &str| {
-        let mut h = Sha256::new();
-        for name in contract_syntax::HOST_COMMANDS {
-            let shape = match *name {
-                "share" => "3",
-                "showFile" => "2",
-                "stopSounds" => "1",
-                "setSounds" => "5",
-                "playSounds" => "1:4|5|6",
-                "playSound" => "6",
-                "sendMIDI" => "3",
-                "scrollBy" => "2|3",
-                "scrollIntoView" => list_shape,
-                "saveFile" => "3|4",
-                _ => "positional",
-            };
-            h.update(format!("{name}:{shape}\n"));
-        }
-        h.finalize()[..16]
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    };
-    let dir = app("scroll-offset-cohort");
-    let manifest = Manifest::read(&dir).unwrap();
-    let current = compatibility_with_trust(
-        &dir,
-        "macos",
-        "aarch64-apple-darwin",
-        &manifest,
-        Some(""),
-        "development",
-    )
-    .unwrap();
-    let mut previous = current.inputs.clone();
-    previous["commands"] = serde_json::json!(digest("4|6"));
-    assert_eq!(current.inputs["commands"], digest("4|7"));
-    assert_ne!(current.id, super::compatibility_digest(&previous));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -776,7 +731,7 @@ fn an_executor_is_linked_only_for_a_named_module() {
 
 #[test]
 fn rust_capability_receipts_bind_executor_abi_target_and_module() {
-    assert_eq!(super::RUST_ABI, 15);
+    assert_eq!(super::RUST_ABI, 19);
     let dir = app("rust-capabilities");
     let mut manifest = Manifest::read(&dir).unwrap();
     let mut ids = Vec::new();
@@ -1210,6 +1165,11 @@ fn a_bundle_needs_the_runtime_of_the_newest_option_it_names() {
     assert_eq!(needs(b"response.headers.getSetCookie()"), 24);
     assert_eq!(needs(b"socket.notifyWhenLow(4096)"), 25);
     assert_eq!(needs(b"await storage.fs.readRange(p, 0, 1024)"), 26);
+    assert_eq!(needs(b"fetch(u, {keepalive: true})"), 27);
+    assert_eq!(
+        needs(b"new Request(u, {credentials: 'omit'}).credentials"),
+        28
+    );
     assert_eq!(
         needs(b"fetch(u, {exactStream: m, exactProtocols: names})"),
         12
@@ -1297,9 +1257,11 @@ fn a_stored_module_client_pins_its_module_into_the_id() {
         let error = id(&manifest, "aarch64-apple-ios", Some(bad)).unwrap_err();
         assert_eq!(error, "missing module hash");
     }
-    // Without a store nothing is pinned.
+    // Without a store nothing is pinned, while embedded.typescript still marks the module bake.
+    assert!(plain.embedded.get("typescript").is_none());
     manifest.json["deploy"] = serde_json::json!({"store": {"ios": "0"}});
-    assert!(ios(&manifest, receipt("aa")).inputs["typescriptModule"].is_null());
+    let zero = ios(&manifest, receipt("aa"));
+    assert!(zero.inputs["typescriptModule"].is_null() && zero.embedded["typescript"] == true);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -1451,47 +1413,4 @@ fn android_locales_changes_cohort_only_when_set() {
     fr.json["host"]["android"]["locales"] = serde_json::json!(["en", "fr"]);
     assert_ne!(build(&fr).id, zh_id.id);
     std::fs::remove_dir_all(dir).unwrap();
-}
-
-#[test]
-fn a_plan_that_reads_an_appended_event_field_requires_a_compatible_binary() {
-    use serde_json::{json, Value};
-    let dir = crate::TempDir(
-        std::env::temp_dir().join(format!("exact-event-fields-{}", std::process::id())),
-    );
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(
-        dir.join("app.json"),
-        r#"{"app":{"id":"com.example.events","name":"Events"}}"#,
-    )
-    .unwrap();
-    let manifest = Manifest::read(&dir).unwrap();
-    let target = "aarch64-apple-darwin";
-    let test = |field| {
-        let path = dir.join("app.contract");
-        std::fs::write(&path, format!("fn read(e: MouseEvent): number = e.{field}\ncomponent App\n  state count = 0\n  action countIt(e: MouseEvent)\n    count = read(e)\n  view\n    button \"Count\" press=countIt\n")).unwrap();
-        let plan = contract::compile_path(&path).unwrap();
-        let compat =
-            crate::compatibility_id(&dir, "macos", target, &manifest, Some(""), false).unwrap();
-        (plan, compat)
-    };
-    let (old, installed) = test("clientX");
-    let (new, expanded) = test("detail");
-    assert!(!old.needs_extended_event_records());
-    assert!(new.needs_extended_event_records());
-    assert_ne!(expanded.id, installed.id);
-    let mut inputs = expanded.inputs;
-    assert_eq!(
-        inputs.as_object_mut().unwrap().remove("eventRecordFields"),
-        Some(json!(true))
-    );
-    assert_eq!(inputs, installed.inputs);
-    for (plan, expected) in [(old, Value::Null), (new, json!(true))] {
-        let graph =
-            crate::receipt::plan_graph(&plan.encode(), &installed.inputs, target, &dir).unwrap();
-        assert_eq!(
-            graph["artifacts"][0]["requires"]["eventRecordFields"],
-            expected
-        );
-    }
 }

@@ -62,6 +62,24 @@ export function descriptionOf(tokens: Token[], fallback: string): string {
   return boundary === undefined ? cutAtWord(fallback) : fallback.slice(0, boundary);
 }
 
+function introText(tokens: Token[]): string {
+  const textOf = (blocks: Token[]): string => blocks.map(t => (t.type === 'code' ? '' : t.type === 'list' ? textOf((t as Tokens.List).items) : plain([t]))).join(' ');
+  const start = tokens.findIndex(t => t.type === 'paragraph' || t.type === 'list');
+  const text = start < 0 ? [] : tokens.slice(start);
+  const end = text.findIndex(t => t.type === 'heading');
+  return textOf(end < 0 ? text : text.slice(0, end)).replace(/\s+/g, ' ');
+}
+
+export function repeatedDescriptionProblems(pages: { path: string; description: string; tokens: Token[] }[]): string[] {
+  return pages
+    .filter(({ description, tokens }) => {
+      const intro = introText(tokens);
+      const sentences = description.replace(/…$/, '').split(SENTENCE_BREAK).map(sentence => sentence.replace(/\s+/g, ' ').trim().replace(/[.:]$/, '')).filter(Boolean);
+      return sentences.length > 0 && sentences.every(sentence => intro.includes(sentence));
+    })
+    .map(({ path }) => `${path}: the text under its title repeats its description; write one in constants/navigation.ts that says what the page covers`);
+}
+
 export function sectionDescriptionProblems(docs: { nav: Pick<NavPage, 'source' | 'split' | 'sectionDescriptions'>; sections: { anchor: string }[] }[]): string[] {
   return docs.flatMap(({ nav, sections }) => Object.entries(nav.sectionDescriptions ?? {}).flatMap(([anchor, description]) => {
     const entry = `${nav.source}: sectionDescriptions[${JSON.stringify(anchor)}]`;

@@ -266,6 +266,27 @@ fn only_a_presented_route_a_commit_makes_waits() {
         vec![5],
         "or waits where its host measures it in a trial"
     );
+
+    let mut sized_fitted = stack();
+    let mut ops = create([5]);
+    let sizing = Op::SetProp {
+        id: 5,
+        prop: PropId::NavigationSizing,
+        value: "fitted".into(),
+    };
+    ops.extend([route(5), presented(5), sizing, children(1, &[2, 3, 5])]);
+    let receipt = sized_fitted.apply(1, 1, &ops).unwrap();
+    assert!(
+        sized_fitted
+            .hold_presented(&receipt.created, false)
+            .is_empty(),
+        "`navigationSizing=\"fitted\"` follows the same rule as `fit-content`"
+    );
+    assert_eq!(
+        sized_fitted.hold_presented(&receipt.created, true),
+        vec![5],
+        "and waits when its host measures it in a trial"
+    );
 }
 
 fn presented(id: ViewId) -> Op {

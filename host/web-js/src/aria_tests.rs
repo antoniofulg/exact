@@ -176,9 +176,10 @@ fn a_module_lists_what_data_can_give_its_elements() {
     }
 }
 
-/// Issue #2780 (landing 1): literal empty string ARIA and field hints are
-/// omitted from templates, bound ones pass `,1` to `P`, bool ARIA, host-read
-/// ARIA, deferred `aria-invalid`, `writingsuggestions` and image `alt` do not,
+/// Issue #2780: literal empty string ARIA and field hints are
+/// omitted from templates, bound ones pass `,1` to `P`, bool ARIA and
+/// `aria-invalid` (which omit or clear through `option<bool>` `none`),
+/// `writingsuggestions` and decorative image `alt` do not,
 /// and Rust's JS-target document omits them too.
 #[test]
 fn empty_aria_and_field_hints_omit_in_js_output_and_rust_document() {
@@ -197,7 +198,8 @@ fn empty_aria_and_field_hints_omit_in_js_output_and_rust_document() {
       text "Slider" role="slider" aria-label="Volume" aria-valuenow=s
       text "Leaf" role="treeitem" aria-expanded=open
       input value="" aria-label="Phone" spellcheck=s autocapitalize=s autocorrect=s enterkeyhint=s inputmode=s
-      input value="" aria-label="Literal" spellcheck="" autocapitalize="" autocorrect="" enterkeyhint="" inputmode="" aria-activedescendant="" aria-current="" aria-keyshortcuts="" aria-live="" aria-valuenow=""
+      input value="" aria-label="Literal" spellcheck="" autocapitalize="" autocorrect="" enterkeyhint="" inputmode="" aria-activedescendant="" aria-current="" aria-keyshortcuts="" aria-live="" aria-valuenow="" aria-controls="" aria-labelledby="" aria-orientation=""
+      button "EmptyLabel" aria-label=""
       column writingsuggestions=false
         input value="" aria-label=s aria-labelledby=s aria-controls=s aria-orientation=s aria-invalid=s writingsuggestions=s testId="kept"
       image "assets/dot.png" width=1 height=1 alt=s
@@ -207,6 +209,10 @@ fn empty_aria_and_field_hints_omit_in_js_output_and_rust_document() {
     let out = crate::emit::emit(&plan, false, false).unwrap();
     let attrs = [
         "aria-activedescendant",
+        "aria-controls",
+        "aria-labelledby",
+        "aria-label",
+        "aria-orientation",
         "aria-current",
         "aria-keyshortcuts",
         "aria-valuenow",
@@ -217,7 +223,11 @@ fn empty_aria_and_field_hints_omit_in_js_output_and_rust_document() {
         "inputmode",
     ];
     let has_flag = |attr: &str| {
-        let after = out.js.split_once(&format!(",\"{attr}\",")).expect(attr).1;
+        let after = out
+            .js
+            .split_once(&format!(",\"{attr}\",()=>"))
+            .expect(attr)
+            .1;
         after[..after.find(");").unwrap()].ends_with(",1")
     };
     for attr in attrs {
@@ -226,22 +236,22 @@ fn empty_aria_and_field_hints_omit_in_js_output_and_rust_document() {
     }
     let omitted_lit = out.js.split_once("Po(").expect("literal omitted call").1;
     let omitted_lit = &omitted_lit[..omitted_lit.find(");").unwrap()];
-    for attr in attrs.into_iter().chain(["aria-live"]) {
+    for attr in attrs
+        .into_iter()
+        .filter(|a| *a != "aria-label")
+        .chain(["aria-live"])
+    {
         assert!(
             omitted_lit.contains(&format!("\"{attr}\"")),
             "{attr} missing from literal Po call: {omitted_lit}"
         );
     }
-    for kept in [
-        "aria-expanded",
-        "aria-invalid",
-        "aria-controls",
-        "aria-labelledby",
-        "aria-label",
-        "aria-orientation",
-        "writingsuggestions",
-        "alt",
-    ] {
+    assert!(
+        out.js.contains("Po(") && out.js.contains("[\"aria-label\"]"),
+        "literal aria-label=\"\" on non-image missing Po call: {}",
+        out.js
+    );
+    for kept in ["aria-expanded", "aria-invalid", "writingsuggestions", "alt"] {
         assert!(!has_flag(kept), "{kept} must not omit empty");
     }
     exact_web::link(exact_web_capabilities::ALL);
@@ -261,25 +271,180 @@ fn empty_aria_and_field_hints_omit_in_js_output_and_rust_document() {
     )
     .unwrap();
     for html in [&root, &free.root] {
-        for attr in attrs {
+        for attr in attrs.into_iter().filter(|a| *a != "aria-label") {
             assert!(!html.contains(attr), "{attr}: {html}");
         }
         let kept_tag = html
             .split('<')
             .find(|s| s.contains("data-testid=\"kept\""))
             .expect(html);
-        for kept in [
-            "aria-invalid",
+        for kept in ["aria-invalid", "writingsuggestions"] {
+            assert!(kept_tag.contains(kept), "{kept}: {kept_tag}");
+        }
+        for omitted in [
             "aria-controls",
             "aria-labelledby",
             "aria-label",
             "aria-orientation",
-            "writingsuggestions",
         ] {
-            assert!(kept_tag.contains(kept), "{kept}: {kept_tag}");
+            assert!(!kept_tag.contains(omitted), "{omitted}: {kept_tag}");
         }
         assert!(html.contains("aria-expanded=\"false\"") && html.contains(" alt"));
     }
+}
+
+/// Issue #2780 (part 2): `option<bool>` ARIA props omit on `none` in both the
+/// emitted JS program and Rust's JS-target document, and write `"true"`/`"false"`
+/// on `some(true)`/`some(false)` without stringifying `none`.
+#[test]
+fn optional_bool_aria_omits_none_and_writes_some_in_js_and_document() {
+    use exact_web::document::{project_for_js_with, project_tree, NodeTables, Writing};
+    let plan = contract::compile(
+        r#"component App
+  state opt: option<bool> = none
+  view
+    column
+      text "Leaf" role="treeitem" aria-expanded=opt aria-invalid=opt aria-pressed=opt aria-current=opt aria-haspopup=opt testId="dyn"
+      text "LitNone" role="treeitem" aria-expanded=none aria-invalid=none testId="lit-none"
+      text "LitTrue" role="treeitem" aria-expanded=some(true) aria-invalid=some(true) testId="lit-true"
+      text "LitFalse" role="treeitem" aria-expanded=some(false) aria-invalid=some(false) testId="lit-false"
+      input type="checkbox" checked=false aria-checked=none testId="cb-none"
+"#,
+    )
+    .unwrap();
+    let out = crate::emit::emit(&plan, false, false).unwrap();
+    assert!(
+        out.js.contains(",\"aria-expanded\",()=>s_0())"),
+        "{}",
+        out.js
+    );
+    assert!(
+        out.js.contains(",\"aria-invalid\",()=>s_0())"),
+        "{}",
+        out.js
+    );
+    assert!(
+        out.js.contains(",\"aria-pressed\",()=>s_0(),1)"),
+        "{}",
+        out.js
+    );
+    assert!(
+        out.js.contains(",\"aria-expanded\",()=>null)"),
+        "{}",
+        out.js
+    );
+    assert!(out.js.contains(",\"aria-invalid\",()=>null)"), "{}", out.js);
+    assert!(
+        out.js.contains("!0") && out.js.contains("!1"),
+        "some(true)/some(false) should lower to JS bools: {}",
+        out.js
+    );
+    assert!(
+        !out.js.contains("String(s_0())"),
+        "option<bool> must not be stringified before P: {}",
+        out.js
+    );
+
+    exact_web::link(exact_web_capabilities::ALL);
+    let tables = NodeTables::parse(out.nodes.as_bytes()).unwrap();
+    let (mut host, _) = exact_web::Host::boot(&plan.encode(), (), Default::default(), "/").unwrap();
+    let root = project_for_js_with(host.runner(), host.location(), Some(&tables))
+        .unwrap()
+        .root;
+    let tree = host.runner_mut().document_tree().unwrap();
+    let (free, _) = project_tree(
+        &tree,
+        host.runner(),
+        Writing {
+            tables: Some(&tables),
+            ..Writing::at(host.location())
+        },
+    )
+    .unwrap();
+    let tag_of = |html: &str, id: &str| {
+        html.split('<')
+            .find(|s| s.contains(&format!("data-testid=\"{id}\"")))
+            .expect(html)
+            .to_owned()
+    };
+    for html in [&root, &free.root] {
+        let dyn_tag = tag_of(html, "dyn");
+        for attr in [
+            "aria-expanded",
+            "aria-invalid",
+            "aria-pressed",
+            "aria-current",
+            "aria-haspopup",
+        ] {
+            assert!(!dyn_tag.contains(attr), "{attr}: {dyn_tag}");
+        }
+        let lit_none = tag_of(html, "lit-none");
+        assert!(!lit_none.contains("aria-expanded") && !lit_none.contains("aria-invalid"));
+        let lit_true = tag_of(html, "lit-true");
+        assert!(
+            lit_true.contains("aria-expanded=\"true\"")
+                && lit_true.contains("aria-invalid=\"true\""),
+            "{lit_true}"
+        );
+        let lit_false = tag_of(html, "lit-false");
+        assert!(
+            lit_false.contains("aria-expanded=\"false\"")
+                && lit_false.contains("aria-invalid=\"false\""),
+            "{lit_false}"
+        );
+        let cb_none = tag_of(html, "cb-none");
+        assert!(cb_none.contains("aria-checked=\"false\""), "{cb_none}");
+    }
+}
+
+/// Issue #2780: `status_sites` must not pair an empty `aria-controls` with an
+/// empty `id`, so an unlinked panel's `head status=...` still emits a
+/// `statusSubject` guard.
+#[test]
+fn empty_aria_controls_does_not_suppress_status_subject() {
+    let plan = contract::compile(
+        r#"fn empty(): string = ""
+
+source page() as shape string
+  url "https://example.invalid/page"
+
+component App
+  resource page = page() as shape string
+  view
+    column navigationBack="nav" navigationKey="a"
+      row role="tablist"
+        button "Empty" role="tab" aria-controls=empty()
+        button "Real" role="tab" aria-controls="panel-a"
+      column role="tabpanel" id=empty()
+        column navigationKey="other"
+          if !pending(page)
+            head status=404
+      column role="tabpanel" id="panel-a"
+        column navigationKey="a"
+          text "A"
+"#,
+    )
+    .unwrap();
+    let has_empty_literal = |prop: exact_kernel::PropId| {
+        plan.bindings.iter().any(|b| {
+            b.kind == exact_plan::BindingKind::Prop
+                && b.id == prop as u16
+                && crate::style::literal(&plan, plan.code(b.expr))
+                    .and_then(|v| v.as_str().map(str::is_empty))
+                    == Some(true)
+        })
+    };
+    assert!(
+        has_empty_literal(exact_kernel::PropId::AccessibilityControls)
+            && has_empty_literal(exact_kernel::PropId::Id),
+        "test must fold empty() to a literal empty string in the plan"
+    );
+    let out = crate::emit::emit(&plan, false, false).unwrap();
+    assert!(
+        out.js.contains("statusSubject("),
+        "empty aria-controls must not pair with empty id to suppress statusSubject:\n{}",
+        out.js
+    );
 }
 
 #[test]
@@ -296,7 +461,7 @@ component App
       Child()
 
 component Child
-  derive place = 0
+  state place = 0
   view
     text "Plum" role="option" aria-posinset=place aria-setsize=50
 "#,
@@ -359,4 +524,44 @@ fn omitted_set_numbers_emit_po_only_in_plans_that_use_them() {
         .1;
     let served_end = served_arm.find("},").unwrap_or(served_arm.len());
     assert!(!served_arm[..served_end].contains("Po("), "{js}");
+}
+
+#[test]
+fn row_numbers_emit_guards_and_adoption_clears_them_where_omitted() {
+    let plan = contract::compile(
+        r#"fn bad(): number = -1
+
+component App
+  state mode = "a" persist
+  state index = 40
+  view
+    column
+      if mode == "a"
+        table aria-rowcount=100
+          tr aria-rowindex=index
+            td
+              text "A"
+      else
+        table
+          tr
+            td
+              text "A"
+      column role="grid" aria-rowcount=bad()
+"#,
+    )
+    .unwrap();
+    let js = crate::emit::emit(&plan, false, false).unwrap().js;
+    assert!(js.contains("\"aria-rowcount\":\"100\""), "{js}");
+    assert!(!js.contains("\"aria-rowcount\":\"-1\""), "{js}");
+    assert!(
+        js.contains("invalid aria-rowcount value") && js.contains("invalid aria-rowindex value"),
+        "{js}"
+    );
+    // A node clears the numbers it omits: the plain arm's both, the
+    // numbered `tr` the count it never binds.
+    assert!(
+        js.contains(",[\"aria-rowcount\",\"aria-rowindex\"])")
+            && js.contains(",[\"aria-rowcount\"])"),
+        "{js}"
+    );
 }

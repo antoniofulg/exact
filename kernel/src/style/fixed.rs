@@ -77,6 +77,7 @@ pub(crate) fn apply(
                     | BlockAxis::Fit(_)
                     | BlockAxis::Region(_)
                     | BlockAxis::Content(_)
+                    | BlockAxis::Inset(..)
             )
         };
         let fit = [fits(block.width), fits(block.height)];

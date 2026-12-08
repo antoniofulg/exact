@@ -131,12 +131,19 @@ impl<D: DataSource> Storage<D> {
     ) -> Result<Answer, DataError> {
         let mut answer = result?;
         if let Answer::Later(request) = &mut answer {
-            // Storage becomes a continuation below: a deadline on it is
-            // refused, not dropped.
-            if let Some(why) = request
+            if let Some(why) = request.long_poll_refusal() {
+                return Err(unavailable(why));
+            }
+            // A request the deadline or keepalive rule refuses goes to admission as asked, which
+            // refuses it in that rule's words, so `parse` sees the refusal (LLP 1016 D4). Storage
+            // made a continuation below would carry neither.
+            let ruled = request
                 .timeout_refusal()
-                .or(request.long_poll_refusal())
-                .or(request.independent_continuation_refusal())
+                .or(request.keepalive_refusal())
+                .is_some();
+            if let Some(why) = request
+                .independent_continuation_refusal()
+                .filter(|_| !ruled)
             {
                 return Err(unavailable(why));
             }
@@ -145,7 +152,7 @@ impl<D: DataSource> Storage<D> {
             {
                 return Err(unavailable("independent scheduling is HTTP-only"));
             }
-            if let Some(payload) = &request.storage {
+            if let Some(payload) = request.storage.as_ref().filter(|_| !ruled) {
                 store.observe_external_read();
                 if !self.effects {
                     return Err(unavailable(
@@ -227,8 +234,12 @@ impl<D: DataSource> exact_runner::DataSourceWrapper for Storage<D> {
         self.source.set_document_owner(owner);
     }
 
-    fn render_web(&mut self) {
-        self.source.render_web();
+    fn rendering_document(&self) -> bool {
+        self.source.rendering_document()
+    }
+
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
+        self.source.render_web(render);
     }
 
     fn ambient_taint(&self, source: &str) -> (bool, bool) {

@@ -70,14 +70,14 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
   const length = (name) => { const v = value.get(name); return typeof v === 'number' ? `${v}px` : v.replace(/^0\./, '.'); };
   // The properties each length is written on.
   const WHERE = {
-    'control-height': ['min-height', 'height', 'padding-inline-end', '--exact-button-floor'], 'control-height-coarse': ['min-height', 'height', '--exact-button-floor'],
+    'control-height': ['min-height', 'height', 'padding-inline-end', '--exact-button-floor', '--exact-color-size'], 'control-height-coarse': ['min-height', 'height', '--exact-button-floor', '--exact-color-size', '--exact-field-padding-block', '--exact-select-height'],
     'control-radius': ['border-radius'], 'surface-radius': ['border-radius'], 'sheet-wide-radius': ['border-radius'], 'mark-radius': ['border-radius'], 'segment-radius': ['border-radius'],
-    'control-line': ['border', 'border-top', 'border-bottom', 'border-inline-start', 'border-inline-end', 'border-block-width', 'border-inline-width', '--exact-raised', '--exact-modal', 'box-shadow'], // a list row's separator is a line in its box
+    'control-line': ['border', 'border-top', 'border-bottom', 'border-inline-start', 'border-inline-end', 'border-block-width', 'border-inline-width', '--exact-field-padding-block', '--exact-select-height', '--exact-select-line-height', '--exact-raised', '--exact-modal', 'box-shadow'], // a list row's separator is a line in its box
     'focus-ring-offset': ['outline-offset'],
-    'mark-size': ['width', 'height', 'background'], 'mark-size-coarse': ['width', 'height'],
-    'switch-width': ['width'], 'switch-height': ['height'], 'range-height': ['height'], 'range-track': ['height'], 'range-thumb-line': ['border'],
+    'mark-size': ['width', 'height', 'background'], 'mark-size-coarse': ['width', 'height', '--exact-mark-size'],
+    'switch-width': ['width', '--exact-switch-width', '--exact-switch-inline'], 'switch-height': ['height', '--exact-switch-height', '--exact-switch-offset'], 'range-height': ['height', '--exact-range-height'], 'range-track': ['height'], 'range-thumb-line': ['border'],
     'button-padding-block': ['padding-block'], 'button-padding-inline': ['padding', 'padding-inline'], 'button-padding-inline-symbol': ['padding-inline'],
-    'field-padding-block': ['padding'], 'field-padding-block-coarse': ['padding-block'], 'field-padding-inline': ['padding'],
+    'field-padding-block': ['padding'], 'field-padding-block-coarse': ['padding-block', '--exact-field-padding-block'], 'field-padding-inline': ['padding'],
     'file-padding-block': ['padding'], 'file-gap': ['margin-inline-end'],
     'segmented-padding': ['padding'], 'segment-padding-block': ['padding-block'], 'segment-padding-inline': ['padding-inline'], 'segment-height-coarse': ['min-height'],
     'segment-shadow-y': ['box-shadow'], 'segment-shadow-blur': ['box-shadow'],
@@ -113,7 +113,7 @@ test('the neutral sheet\'s lengths and ratios are the metric table\'s neutral co
     'margin-block': [`${largeTitle / 16}rem`], // a bar's level-1 title takes the large title's line
     'margin': ['.5em', '1rem', '1em', half('menu-margin', 'px')], '--exact-symbol-away': ['.5em'], '--exact-symbol-toward': ['.5em'], // a button's symbol overhangs its 1em place by half its growth (a bar item's, its 1rem place); a menu keeps half its viewport margin on each side
     '--exact-button-block-inset': ['.125em'], // a written height keeps room for a titled button's symbol's ink past its place
-    'width': ['1em'], 'height': ['1em'], // a bar item's symbol is its em square times its scale, as a button face's is
+    'width': ['1em'], 'height': ['1em'], '--exact-select-height': ['1em'], '--exact-mark-size': [`${parseFloat(value.get('mark-size-coarse')) * 16}px`], '--exact-range-height': [`${parseFloat(value.get('range-height')) * 16}px`], '--exact-switch-height': [`${parseFloat(value.get('switch-height')) * 16}px`], '--exact-switch-width': [`${parseFloat(value.get('switch-height')) * 16}px`], // a bar item's symbol is its em square; sized coarse controls hold their 16 px body floor
     'overflow-clip-margin': ['.5em'], // a generated sheet title keeps the same ink margin as a text title
     'mask': ['1em'], // a checked menu row's checkmark is drawn in its font's em square
     'padding-inline-start': ['1em'], 'margin-inline-start': ['1em'], 'top': ['.5em', half('menu-margin', 'px')], 'right': [half('menu-margin', 'px')], 'bottom': [half('menu-margin', 'px')], // a raster row reserves the mark's square and centres it vertically; clamped menus keep half their viewport margin off each edge

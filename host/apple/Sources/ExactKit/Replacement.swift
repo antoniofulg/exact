@@ -540,7 +540,6 @@ package final class ReplacementQueue {
         if trackpad.remove(type.rawValue) != nil { changed() }
     }
 
-    func attach(_ session: ExactSession) {}
     #else
     /// The touches UIKit has delivered and not yet ended, and the presses of
     /// a remote's or a game controller's buttons, held weakly: UIKit owns
@@ -573,37 +572,41 @@ package final class ReplacementQueue {
     func receive(_ event: UIEvent) {
         for touch in event.allTouches ?? [] where touch.phase != .ended && touch.phase != .cancelled { touches.add(touch) }
         for press in (event as? UIPressesEvent)?.allPresses ?? [] where press.key == nil && press.phase != .ended && press.phase != .cancelled { presses.add(press) }
+        WindowPresses.shared.touchesLifted(in: event)
         changed()
     }
 
-    /// Hears the touches and the presses in a session's view, for an embedder
-    /// whose window is not an `ExactWindow`; it recognizes nothing and delays
-    /// nothing.
-    func attach(_ session: ExactSession) {
+    /// Hears the touches and the presses in `window`, an embedder's that is
+    /// not an `ExactWindow` (whose `sendEvent` hears them), a native control's
+    /// beside a session's viewport included: one recognizer per window, which
+    /// recognizes nothing and delays nothing.
+    func observe(_ window: UIWindow?) {
+        guard let window, !(window is ExactWindow),
+              !(window.gestureRecognizers ?? []).contains(where: { $0 is ReplacementContact }) else { return }
         let contact = ReplacementContact(target: nil, action: nil)
         contact.queue = self
         contact.cancelsTouchesInView = false
         contact.delaysTouchesBegan = false
         contact.delaysTouchesEnded = false
-        session.presenter.viewport.addGestureRecognizer(contact)
+        window.addGestureRecognizer(contact)
     }
     #endif
 }
 
 #if canImport(UIKit)
-private final class ReplacementContact: UIGestureRecognizer {
+final class ReplacementContact: UIGestureRecognizer {
     weak var queue: ReplacementQueue?
     override func canPrevent(_ preventedGestureRecognizer: UIGestureRecognizer) -> Bool { false }
     override func canBePrevented(by preventingGestureRecognizer: UIGestureRecognizer) -> Bool { false }
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) { queue?.receive(event) }
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { ended() }
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { ended() }
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { ended(event) }
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { ended(event) }
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent) { queue?.receive(event) }
-    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent) { ended() }
-    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent) { ended() }
+    override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent) { ended(event) }
+    override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent) { ended(event) }
     /// Fails once the last touch and the last button are up, so UIKit resets it for the next sequence.
-    private func ended() {
-        queue?.changed()
+    private func ended(_ event: UIEvent) {
+        queue?.receive(event)
         if queue?.contactDown != true { state = .failed }
     }
 }

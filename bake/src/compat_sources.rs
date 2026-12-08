@@ -1,5 +1,6 @@
 use super::{compatibility_id_inner, Compat};
 use crate::host::ContractSources;
+use crate::path_crates::host::TargetCfg;
 use contract::Manifest;
 use std::path::Path;
 
@@ -109,12 +110,74 @@ pub fn compatibility_id_pinned(
     )
 }
 
+/// Host-build selection passed to [`compatibility_id_with_host`] outside a
+/// Cargo build script (`exact-bake compat` and `scripts/publisher.mjs`).
+#[derive(Clone, Copy, Default)]
+pub struct HostSpec<'a> {
+    /// Host package name, manifest path, or directory (`--host`).
+    pub crate_name: Option<&'a str>,
+    /// Comma-separated host crate features (`--host-features`).
+    pub features: Option<&'a str>,
+    /// Build machine triple that compiled host units (`--build-host`).
+    pub build_host: Option<&'a str>,
+    /// Force the whole-lock digest and record `wholeLock: true` (`--whole-lock`).
+    pub whole_lock: bool,
+    /// Effective target cfg delta recorded on the cohort (`--target-cfg`).
+    pub target_cfg: Option<&'a TargetCfg>,
+    /// Replayed machine-local `[target.<triple>.<links>]` overrides
+    /// (`--links-overrides`). `Some(&[])` disables reading this machine's
+    /// local `$CARGO_HOME` and above-project configs while keeping project
+    /// configs live.
+    pub links_overrides: Option<&'a [(String, String)]>,
+    /// This executable, when it answers as rustc for another build machine or
+    /// replayed `target_cfg` (`exact-bake`'s own, under `EXACT_BAKE_RUSTC_HOST`
+    /// / `EXACT_BAKE_RUSTC_CFG`). Without it, a foreign `build_host` or
+    /// replayed `target_cfg` keeps the lock's digest.
+    pub rustc_wrapper: Option<&'a Path>,
+}
+
+/// As [`compatibility_id_pinned`], naming the host crate (`--host`), optional
+/// explicit host features (`--host-features`), build host (`--build-host`),
+/// and whole-lock choice (`--whole-lock`) that scope `dataCrate` outside a
+/// Cargo build script.
+#[allow(clippy::too_many_arguments)]
+pub fn compatibility_id_with_host(
+    app_dir: &Path,
+    platform: &str,
+    target: &str,
+    manifest: &Manifest,
+    grants: Option<&str>,
+    rust_grants: Option<&str>,
+    entries: Option<&std::collections::BTreeMap<String, contract::snapshot::Entry>>,
+    module: Option<&serde_json::Value>,
+    settings: &serde_json::Value,
+    host_work: bool,
+    host: HostSpec<'_>,
+) -> Result<Compat, String> {
+    compatibility_id_inner(
+        app_dir,
+        (platform, target),
+        manifest,
+        grants,
+        rust_grants,
+        host_work,
+        Sources {
+            entries,
+            module,
+            settings: Some(settings),
+            host,
+            ..Default::default()
+        },
+    )
+}
+
 #[derive(Default)]
 pub(crate) struct Sources<'a> {
     pub(super) entries: Option<&'a std::collections::BTreeMap<String, contract::snapshot::Entry>>,
     pub(super) module: Option<&'a serde_json::Value>,
     pub(super) settings: Option<&'a serde_json::Value>,
     pub(super) compiled: Option<Compiled<'a>>,
+    pub(super) host: HostSpec<'a>,
 }
 
 pub(crate) struct Compiled<'a> {

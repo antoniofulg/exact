@@ -25,6 +25,8 @@ export function watchPlayback() {
 }
 ```
 
+`functionDeclaration`, in `addPreloadScript` and `callFunction`, is the function's source written as a string, as in the example above. Don't pass `fn.toString()`: natively an app's TypeScript runs as Hermes bytecode, whose functions stringify to a `[bytecode]` stub, not their source.
+
 | Operation | Arguments or delivery |
 | --- | --- |
 | `addPreloadScript` | Each `arguments` entry is a `ChannelValue`. The function receives the channels at document start. Each posts to the session that supplied it. Closing the session removes all its preloads, including those without arguments. On Android register the sandbox before navigating. |

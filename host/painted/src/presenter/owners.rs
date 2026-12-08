@@ -145,12 +145,13 @@ impl<D: DataSource> Presenter<D> {
                 h = allocated;
             }
             let sample = self.sheet_sample(route, modal);
+            let scale = self.sheet_scale(modal);
             // A presented sheet's foot is the page's; a shell with no bars places the author's box where it lies
             let y = match self.stage_presents() {
                 true => sample.viewport - h,
                 false => at.1,
             };
-            return Some(sample.update((at.0, y, w, h), at));
+            return Some(sample.update((at.0, y, w, h), at, scale));
         }
         let (x, y, w, h) = match (shown, column) {
             (Some(_), _) => unreachable!("a sheet's route is sampled above"),
@@ -315,9 +316,26 @@ impl<D: DataSource> Presenter<D> {
             .into_iter()
             .filter_map(|id| self.page_block(id).map(|block| (id, block)))
             .collect();
-        let policy = self.window_keyboard_policy();
+        let page = self.page_origin();
+        let band = self.host.kernel().session_band();
+        let margins = std::array::from_fn(|i| {
+            if band[i] > 0.0 {
+                0.0
+            } else {
+                self.brush.bands[i]
+            }
+        });
+        let session = exact_kernel::SessionUpdate {
+            band,
+            keyboard: self.owner_keyboard(page),
+            keyboard_policy: self.window_keyboard_policy(),
+            window_map: Some(WindowMap([1.0, 0.0, 0.0, 1.0, page.0, page.1])),
+            configuration: Some(self.configuration(false, false, Placed::Page)),
+            margins,
+            ..Default::default()
+        };
         let kernel = self.host.runner_mut().kernel_mut();
-        let mut changed = kernel.set_keyboard_policy(policy);
+        let mut changed = kernel.update_session(session).unwrap_or(false);
         // The painted hosts draw one canvas: a route's block shows where the route lies in it
         for (id, block) in blocks {
             if kernel.host_block(id) != Some(block) {
@@ -617,12 +635,13 @@ impl SheetSample {
         band
     }
 
-    /// The update of the route in the allocation `(x, y, w, h)` of the page, drawn at `drawn`: its band, keyboard
-    /// and segments the allocation's, its window map where it is drawn (LLP 1123 D16).
+    /// The update of the route in the allocation `(x, y, w, h)` of the page, drawn at `drawn` with `scale`:
+    /// its band, keyboard and segments the allocation's, its window map where it is drawn (LLP 1123 D16).
     pub(super) fn update(
         &self,
         (x, y, w, h): (f32, f32, f32, f32),
         drawn: (f32, f32),
+        scale: f32,
     ) -> OwnerUpdate {
         let (px, py) = self.page;
         let keyboard = match self.keyboard {
@@ -633,11 +652,14 @@ impl SheetSample {
             }),
             Some(_) => KeyboardReport::Dismissed,
         };
+        // Match `stage_sheets`'s predictive-Back scale about `(w / 2, viewport - drawn.1)`
+        let tx = px + drawn.0 + (1.0 - scale) * (w / 2.0);
+        let ty = py + drawn.1 + (1.0 - scale) * (self.viewport - drawn.1);
         OwnerUpdate {
             band: Some(self.band_at(y)),
             keyboard,
             segments: owner_segments(&self.env, (x, y, w, h)),
-            window_map: Some(WindowMap([1.0, 0.0, 0.0, 1.0, px + drawn.0, py + drawn.1])),
+            window_map: Some(WindowMap([scale, 0.0, 0.0, scale, tx, ty])),
             configuration: Some(self.configuration),
             bounds: Some((w, h)),
             ..Default::default()
@@ -674,7 +696,7 @@ impl SheetSample {
                 Some(_) => KeyboardReport::Dismissed,
                 None => KeyboardReport::Unreported,
             },
-            ..self.update((x, y, width, height), (x, y))
+            ..self.update((x, y, width, height), (x, y), 1.0)
         };
         let _ = route;
         exact_kernel::FitCandidate {

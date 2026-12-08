@@ -14,7 +14,9 @@ use std::sync::Arc;
 pub struct CalcOwner(Arc<dyn Send + Sync>);
 #[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
 impl PartialEq for CalcOwner {
-    fn eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.0, &other.0) }
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 #[cfg(all(feature = "calc", any(feature = "alloc", feature = "std")))]
 impl core::fmt::Debug for CalcOwner {
@@ -66,6 +68,9 @@ pub struct RareStyle<S: CheapCloneStr = DefaultCheapStr> {
     pub bar_regions: [Option<[f32; 3]>; 4],
     /// EXACT PATCH 81: whether this bar lies on its parent's region on its edge (`bar_regions`).
     pub bar_region: bool,
+    /// EXACT PATCH 81: whether this bar has `position: relative` so `place_bars` applies its
+    /// inset offsets visually without shifting its reserved slot.
+    pub bar_relative: bool,
     /// EXACT PATCH 83 (LLP 1083.001): whether this node establishes a CSS containing block for
     /// `position: fixed` descendants (transform, filter, backdrop-filter, perspective).
     pub fixed_cb: bool,
@@ -147,6 +152,7 @@ impl<S: CheapCloneStr> RareStyle<S> {
         bar_scrollport: false,
         bar_regions: [None; 4],
         bar_region: false,
+        bar_relative: false,
         fixed_cb: false,
         fixed_viewport_fit: [false; 2],
         dummy: core::marker::PhantomData,
@@ -170,9 +176,15 @@ impl<S: CheapCloneStr> RareStyle<S> {
         #[cfg(feature = "grid")]
         grid_auto_columns: GridTrackVec::new(),
         #[cfg(feature = "grid")]
-        grid_row: Line { start: GridPlacement::<S>::Auto, end: GridPlacement::<S>::Auto },
+        grid_row: Line {
+            start: GridPlacement::<S>::Auto,
+            end: GridPlacement::<S>::Auto,
+        },
         #[cfg(feature = "grid")]
-        grid_column: Line { start: GridPlacement::<S>::Auto, end: GridPlacement::<S>::Auto },
+        grid_column: Line {
+            start: GridPlacement::<S>::Auto,
+            end: GridPlacement::<S>::Auto,
+        },
         #[cfg(feature = "block_layout")]
         multicol: None,
         content_min_size: Size::NONE,
@@ -294,7 +306,12 @@ mod tests {
         assert!(Style::<DefaultCheapStr>::default().rare.is_initial());
         assert!(Rare::<DefaultCheapStr>::from(RareStyle::DEFAULT).is_initial());
         assert_eq!(*initial.rare, RareStyle::DEFAULT);
-        assert_eq!(GridContainerStyle::grid_template_rows(&initial).unwrap().count(), 0);
+        assert_eq!(
+            GridContainerStyle::grid_template_rows(&initial)
+                .unwrap()
+                .count(),
+            0
+        );
         assert_eq!(GridContainerStyle::grid_auto_columns(&initial).count(), 0);
         assert_eq!(GridItemStyle::grid_row(&initial), Line::auto());
         assert_eq!(BlockContainerStyle::multicol(&initial), None);
@@ -302,14 +319,25 @@ mod tests {
         let mut changed = initial.clone();
         changed.rare.grid_template_columns.push(length(80.0));
         changed.rare.grid_column.start = line(2);
-        changed.rare.multicol =
-            Some(Multicol { count: Some(2), width: None, gap: 12.0, used_height: Some(100.0), overflow: None });
+        changed.rare.multicol = Some(Multicol {
+            count: Some(2),
+            width: None,
+            gap: 12.0,
+            used_height: Some(100.0),
+            overflow: None,
+        });
         let mut copy = changed.clone();
-        assert!(Arc::ptr_eq(changed.rare.0.as_ref().unwrap(), copy.rare.0.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(
+            changed.rare.0.as_ref().unwrap(),
+            copy.rare.0.as_ref().unwrap()
+        ));
         copy.rare.grid_template_columns[0] = length(40.0);
         copy.rare.grid_column.start = line(3);
         copy.rare.multicol.as_mut().unwrap().count = Some(3);
-        assert_eq!(BlockContainerStyle::multicol(&changed).unwrap().count, Some(2));
+        assert_eq!(
+            BlockContainerStyle::multicol(&changed).unwrap().count,
+            Some(2)
+        );
         assert_eq!(changed.rare.grid_template_columns, vec![length(80.0)]);
         assert_eq!(GridItemStyle::grid_column(&changed).start, line(2));
         assert_ne!(changed, copy);
@@ -326,8 +354,13 @@ mod tests {
     #[test]
     fn sharing_does_not_make_nan_fields_equal() {
         let mut style: Style = Style::DEFAULT;
-        style.rare.multicol =
-            Some(Multicol { count: Some(2), width: None, gap: f32::NAN, used_height: None, overflow: None });
+        style.rare.multicol = Some(Multicol {
+            count: Some(2),
+            width: None,
+            gap: f32::NAN,
+            used_height: None,
+            overflow: None,
+        });
         assert_ne!(style, style.clone());
     }
 

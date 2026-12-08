@@ -318,6 +318,10 @@ export const watchComposing = () => {
   A.watching = true;
   document.addEventListener("compositionstart", ev => { A.composing = ev.target; }, true);
   document.addEventListener("compositionend", () => { A.composing = null; }, true);
+  // A `compositionstart` handler that takes the focus hands the composition, and its end, to the field that took it
+  // (Chromium), which hears its composing edits and no start; the field it left composes no more.
+  document.addEventListener("input", ev => { if (ev.isComposing) A.composing = ev.target; }, true);
+  document.addEventListener("blur", ev => { if (A.composing === ev.target) A.composing = null; }, true);
 };
 
 // The frame clock (@ref LLP 1075.003.000.001 §2.4): logical time, for what

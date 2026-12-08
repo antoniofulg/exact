@@ -247,7 +247,7 @@ pub fn host_css_of(
     css: String,
     tag: &str,
 ) -> String {
-    host_css_with_assets(node, parent, css, tag, None)
+    host_css_with_assets(node, parent, css, tag, None, false)
 }
 
 pub(super) fn host_css_with_assets(
@@ -256,6 +256,7 @@ pub(super) fn host_css_with_assets(
     mut css: String,
     tag: &str,
     assets: Option<&std::collections::HashMap<String, String>>,
+    control_size: bool,
 ) -> String {
     if tag == "span" && !node.is_inline_run() && !css.split(';').any(|d| d.starts_with("display:"))
     {
@@ -265,6 +266,16 @@ pub(super) fn host_css_with_assets(
         css.push_str("display:block;");
     }
     css = button_css::face(node, css);
+    if matches!(tag, "input" | "select")
+        && (control_size
+            || node.style.mask.has(StyleId::ControlSize)
+            || node.style.written.has(StyleId::ControlSize))
+    {
+        css = crate::css::control_size::control_font_size(
+            &css,
+            node.style.written.has(StyleId::FontSize),
+        );
+    }
     // @ref LLP 1084 D7 — a grouped row's separator, which the page's sheet
     // draws (index.html) in the platform's colour at the foot of its
     // padding box, below its bottom padding.
@@ -879,6 +890,8 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             PropId::AccessibilityHeadingLevel => "aria-level",
             PropId::AccessibilityPosInSet => "aria-posinset",
             PropId::AccessibilitySetSize => "aria-setsize",
+            PropId::AccessibilityRowCount => "aria-rowcount",
+            PropId::AccessibilityRowIndex => "aria-rowindex",
             // @ref LLP 1116 D8 — a range role's value, ARIA's own attributes.
             PropId::AccessibilityValueNow => "aria-valuenow",
             PropId::AccessibilityValueMin => "aria-valuemin",
@@ -1131,7 +1144,7 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
                 continue;
             }
         };
-        if attr_value(id, name, &text).is_some() {
+        if attr_value(id, node.node_type, &text).is_some() {
             out.insert(name.to_string(), text);
         }
     }
@@ -1324,6 +1337,9 @@ pub fn props_of(node: &NodeFacts<'_>) -> SortedMap<String, String> {
             _ => "appearance".to_string(),
         };
         out.insert("data-exact-said".into(), words);
+    }
+    if node.style.position_type == exact_kernel::PositionType::Fixed {
+        out.insert("data-exact-fixed".into(), String::new());
     }
     // A `<button>` submits a form unless it says otherwise; a `button` never does.
     if element(node) == "button" {

@@ -175,7 +175,8 @@ impl<D: DataSource> Host<D> {
                 Some(parent) => id = parent,
                 None => {
                     return !self.native_protected_id(id)
-                        && bottom <= node.frame.y + layout::document_extent(&node, kernel).1 + 0.5;
+                        && bottom
+                            <= node.frame.y + layout::document_extent(&node, kernel)[3] + 0.5;
                 }
             }
         }

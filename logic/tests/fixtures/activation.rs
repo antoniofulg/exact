@@ -59,6 +59,11 @@ impl Fixture {
                 w.u32(0);
             }
             w.u8(0);
+            w.u32(0);
+            w.u8(0);
+            w.u32(0);
+            w.u32(0);
+            w.u8(0);
             w.string("");
             w.u8(0);
             Value::Number(99.).encode(w);

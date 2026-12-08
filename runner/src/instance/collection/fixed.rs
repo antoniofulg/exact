@@ -76,9 +76,20 @@ fn authored_exclusion(u: &Update<'_>, children: &[Child]) -> BTreeMap<ViewId, [O
         .into_iter()
         .map(|view| {
             let value = [PropId::AccessibilityElementsHidden, PropId::Inert].map(|prop| {
-                super::super::find::locate(children, view, &mut Vec::new(), &mut 0)
-                    .and_then(|n| n.bound_prop(u.env.plan, u.sites, prop))
-                    .and_then(|v| v.as_bool())
+                super::super::find::locate(children, view, &mut Default::default(), None)
+                    .and_then(|n| {
+                        let node_type =
+                            exact_kernel::NodeType::from_wire(u.env.plan.node(n.node).node_type)
+                                .unwrap_or(exact_kernel::NodeType::View);
+                        n.bound_prop(u.env.plan, u.sites, prop)
+                            .map(|v| (node_type, v))
+                    })
+                    .and_then(|(node_type, v)| {
+                        match crate::bridge::prop_value(node_type, prop as u16, &v) {
+                            Ok((_, exact_kernel::PropValue::Bool(b))) => Some(b),
+                            _ => None,
+                        }
+                    })
             });
             (view, value)
         })

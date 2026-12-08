@@ -15,16 +15,81 @@ extension NodeView {
 }
 
 #if os(iOS) || os(tvOS)
+private final class InkedPathKey: NSObject {
+    let maskId: ObjectIdentifier
+    let r: UInt64, g: UInt64, b: UInt64, a: UInt64
+    let scale: UInt64
+    let orientation: Int
+    let cachedHash: Int
+
+    init(mask: CGImage, r: CGFloat, g: CGFloat, b: CGFloat, a: CGFloat, scale: CGFloat, orientation: UIImage.Orientation) {
+        self.maskId = ObjectIdentifier(mask)
+        self.r = Double(r).bitPattern
+        self.g = Double(g).bitPattern
+        self.b = Double(b).bitPattern
+        self.a = Double(a).bitPattern
+        self.scale = Double(scale).bitPattern
+        self.orientation = orientation.rawValue
+        var hasher = Hasher()
+        hasher.combine(maskId)
+        hasher.combine(self.r); hasher.combine(self.g); hasher.combine(self.b); hasher.combine(self.a)
+        hasher.combine(self.scale); hasher.combine(self.orientation)
+        self.cachedHash = hasher.finalize()
+    }
+
+    override var hash: Int { cachedHash }
+    override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? InkedPathKey else { return false }
+        return maskId == other.maskId && r == other.r && g == other.g && b == other.b && a == other.a
+            && scale == other.scale && orientation == other.orientation
+    }
+}
+
+private final class InkedPathEntry: NSObject {
+    let mask: CGImage
+    let image: UIImage
+    init(mask: CGImage, image: UIImage) { self.mask = mask; self.image = image }
+}
+
+private enum InkedPathCache {
+    static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    static let maxBitmapBytes = 1024 * 1024
+    static let images: NSCache<InkedPathKey, InkedPathEntry> = {
+        let cache = NSCache<InkedPathKey, InkedPathEntry>()
+        cache.countLimit = 256
+        cache.totalCostLimit = 4 * 1024 * 1024
+        return cache
+    }()
+}
+
 extension NodeView {
     func inkedPathImage(_ image: UIImage, color: UIColor) -> UIImage? {
-        guard let mask = image.cgImage,
-              let ctx = CGContext(data: nil, width: mask.width, height: mask.height, bitsPerComponent: 8, bytesPerRow: 0,
-                                  space: CGColorSpace(name: CGColorSpace.sRGB)!, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+        guard let mask = image.cgImage else { return nil }
+        let srgb = color.cgColor.converted(to: InkedPathCache.sRGB, intent: .defaultIntent, options: nil)
+        let components = srgb?.components
+        let key: InkedPathKey?
+        if let c = components, c.count >= 4 {
+            let k = InkedPathKey(mask: mask, r: c[0], g: c[1], b: c[2], a: c[3], scale: image.scale, orientation: image.imageOrientation)
+            if let entry = InkedPathCache.images.object(forKey: k), entry.mask === mask {
+                return entry.image
+            }
+            key = k
+        } else {
+            key = nil
+        }
+        guard let ctx = CGContext(data: nil, width: mask.width, height: mask.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                  space: InkedPathCache.sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
         else { return nil }
         let rect = CGRect(x: 0, y: 0, width: mask.width, height: mask.height)
         ctx.clip(to: rect, mask: mask)
         ctx.setFillColor(color.cgColor); ctx.fill(rect)
-        return ctx.makeImage().map { UIImage(cgImage: $0, scale: image.scale, orientation: image.imageOrientation).withRenderingMode(.alwaysOriginal) }
+        guard let out = ctx.makeImage().map({ UIImage(cgImage: $0, scale: image.scale, orientation: image.imageOrientation).withRenderingMode(.alwaysOriginal) })
+        else { return nil }
+        let cost = max(1, mask.width * mask.height * 4)
+        if let key, cost <= InkedPathCache.maxBitmapBytes {
+            InkedPathCache.images.setObject(InkedPathEntry(mask: mask, image: out), forKey: key, cost: cost)
+        }
+        return out
     }
 
     func layoutSymbol() {

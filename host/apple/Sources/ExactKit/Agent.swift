@@ -84,6 +84,10 @@ public final class Agent {
         #endif
     }
 
+    static func requestID(_ req: [String: Any]) -> UInt32? {
+        (req["id"] as? UInt32) ?? (req["id"] as? Int).flatMap { UInt32(exactly: $0) }
+    }
+
     /// Inline IDs name shaped fragments, not their paragraph owner's box.
     /// Pick a visible fragment's midpoint; a wrapped link can have an earlier
     /// fragment offscreen while a later one is reachable. `box` carries canvas
@@ -92,7 +96,7 @@ public final class Agent {
     func tapPoint(_ request: [String: Any], node: NodeView, drawn: CGRect? = nil) -> CGPoint? {
         let bounds: CGRect
         if let drawn { bounds = drawn }
-        else if let id = request["id"] as? UInt32, let run = presenter.inlineText(id) {
+        else if let id = Agent.requestID(request), let run = presenter.inlineText(id) {
             let fragments = node.inlineRects(run).filter { !$0.isEmpty }.map { box(node, region: $0) }
             #if os(iOS) || os(tvOS)
             let reach = presenter.reach(of: node)
@@ -351,6 +355,13 @@ public final class Agent {
         if !session.frameHealth.liveCapture, ExactEnv.agentFreezes || !ExactEnv.agentMode || op == "perf" {
             session.measurePerf()
         }
+        // Before `world` and `prefer` arms so Rust enforces conflicts; `exact_agent` refuses release for read-only callers, so `Host::extension` runs it.
+        if op == "prefer", let faults = req["faults"] as? [String: Any],
+           faults["releaseSource"] != nil || faults["holdSource"] != nil {
+            if faults["releaseSource"] != nil { emit(tagged(releaseFault(line, "source", via: exact_extension))) }
+            else { Agent.raw(session.agent(line)) }
+            return
+        }
         if op == "layout", let inspected = inspectLayout(req) { emit(tagged(inspected)); return }
         if Agent.worldRequest(req) { emit(tagged(world(req))); return }
         // `tap @t` / `type @t` answer a held device request in the library,
@@ -492,7 +503,7 @@ public final class Agent {
         case "prefer" where (req["faults"] as? [String: Any])?["dropStream"] != nil:
             emit(tagged(dropStream(line)))
         case "prefer" where (req["faults"] as? [String: Any])?["release"] != nil:
-            emit(tagged(releaseFetch(line)))
+            emit(tagged(releaseFault(line, "fetch", via: exact_agent)))
         case "prefer" where req["faults"] == nil: emit(tagged(prefer(req)))
         case "screenshot": emit(tagged(screenshot(req)))
         // What is wrong with the presented screen, as observations the driver judges (LLP 1116.003 D8).
@@ -612,6 +623,11 @@ public final class Agent {
             } else {
                 let data = Data(reply.utf8)
                 let result = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? ["error": "unreadable \(op) reply"]
+                if op == "prefer", (req["faults"] as? [String: Any])?["answerSource"] != nil, result["error"] == nil {
+                    let due = (result["clock"] as? Double) ?? session.clock ?? session.now()
+                    session.timerDue = session.timerDue.map { min($0, due) } ?? due
+                    session.scheduleClock(due: session.timerDue)
+                }
                 emit(result)
             }
         }
@@ -748,10 +764,10 @@ public final class Agent {
         return ["dropped": true]
     }
 
-    private func releaseFetch(_ line: String) -> [String: Any] {
+    private func releaseFault(_ line: String, _ what: String, via export: (ExactRuntime, Int) -> UInt32) -> [String: Any] {
         let runtime = session.runtime
-        let batch = runtime.on(layout: true) { runtime.read(exact_agent(runtime.rt, runtime.write(line))) }
-        if batch.held { return ["error": "release fetch: the runtime is held"] }
+        let batch = runtime.on(layout: true) { runtime.read(export(runtime.rt, runtime.write(line))) }
+        if batch.held { return ["error": "release \(what): the runtime is held"] }
         session.apply(batch)
         if let error = batch.error { return ["error": error] }
         let raw = Data(session.agent("{\"op\":\"prefer\",\"faults\":{}}").utf8)
@@ -1037,10 +1053,7 @@ public final class Agent {
         // the frame sampler keeps the display's cadence (LLP 1144 D1). Only
         // an explicit `clock` takes it over.
         if req["land"] as? Bool == true, session.clock == nil, !ExactEnv.agentFreezes {
-            let batch = session.runtime.landThen()
-            session.apply(batch)
-            let now = session.now()
-            session.apply(session.runtime.tick(now: now))
+            let (batch, now) = landDue(at: { session.now() })
             if let e = batch.error { return ["error": "clock: \(e)", "clock": now] }
             return completingInput(["clock": now, "wall": true])
         }
@@ -1068,15 +1081,15 @@ public final class Agent {
         // The end of an input (LLP 1012 §2): the `then`s of the answers it
         // settled land, the clock unmoved and no timer fired (Runner::land_then).
         if req["land"] as? Bool == true {
-            let batch = session.runtime.landThen()
-            session.apply(batch)
-            session.apply(session.runtime.tick(now: from))
+            let (batch, _) = landDue(at: { from })
             if let e = batch.error { return ["error": "clock: \(e)", "clock": from] }
             // A `then` that opened or closed a sheet: up before the reply.
             return completingInput(["clock": from])
         }
         if req["data"] as? Bool == true { return landData(at: from) }
         let settle = req["settle"] as? Bool == true
+        let step = !settle && req["step"] as? Bool == true
+        let waitImages = settle || req["images"] as? Bool != false
         // A request in flight (LLP 1016) is waited for first: its reply
         // commits — and may start motion or ask for more — before the fixed
         // point is measured. The wake lands on the main queue, which the
@@ -1091,7 +1104,9 @@ public final class Agent {
         if settle { waitForReplies(until: deadline, orAfter: true) }
         // Settle ends motion: every leaf held mid-fling is made (LLP 1068 §5.1).
         if settle { presenter.leaves?.settle() }
-        waitForImages()
+        // Wait for images at `from` unless the caller opted out (`images: false`
+        // for `+N real` and held-touch advances).
+        if waitImages { waitForImages() } else { ImageLink.animated?.evaluate() }
         var target = req["to"] as? Double
         if settle { target = max(from, self.settle() ?? from, pendingCount() > 0 ? hatches.hatchNextAfter ?? from : from) }
         guard var to = target, to.isFinite else { return ["malformed": true, "error": "clock needs \"to\" (ms) or \"settle\": true"] }
@@ -1158,7 +1173,7 @@ public final class Agent {
                 // 1.5 s, once: after its last step (`step` marks the others);
                 // still running then, the reply says so.
                 var runsOn = false
-                if req["step"] as? Bool != true {
+                if !step {
                     let jump = req["jump"] as? Double ?? landed - from
                     runsOn = !awaitWallMotion(until: Date(timeIntervalSinceNow: min(1.5, max(0, jump) / 1000)))
                 }
@@ -1305,65 +1320,11 @@ public final class Agent {
         return ["posted": name, "delivery": "posted", "held": canvases.waiting(name) ? true : nil].compactMapValues { $0 }
     }
 
-    /// To `to`, and what is in flight lands before a timer fires — the
-    /// runner keeps one request per target (LLP 1016 D5), so a tick's send
-    /// would drop the reply of the one before it: the jump stops after each
-    /// timer that sends, and its reply is waited for. Past the deadline, or
-    /// 4096 stops, the rest is one advance. Each batch is applied; the last
-    /// one is returned.
-    /// `floor`: the host's clock is never set behind it while the runner catches up (LLP 1080.000 §12).
-    func advanceStepped(to: Double, deadline: Date, floor: Double = -.infinity) -> Batch {
-        // A seek stops at each hatch instant on the way (LLP 1075.003.000.001
-        // §2.4): the runner is brought there, the ticks and `after`s due are
-        // called on that instant's state, and what they asked is drained.
-        let clock = session.natives
-        while let instant = clock.hatchNextInstant, instant <= to {
-            let batch = advanceRunner(to: max(instant, session.clock ?? instant), deadline: deadline, floor: floor)
-            if batch.error != nil { return batch }
-            if let limit = clock.fireHatchClock(at: session.clock ?? instant) {
-                return Batch(ops: [], timers: batch.timers, motion: batch.motion, clock: session.clock, error: limit)
-            }
-        }
-        let batch = advanceRunner(to: to, deadline: deadline, floor: floor)
-        if batch.error == nil, let limit = clock.fireHatchClock(at: session.clock ?? to) {
-            return Batch(ops: [], timers: batch.timers, motion: batch.motion, clock: session.clock, error: limit)
-        }
-        return batch
-    }
-
-    private func advanceRunner(to: Double, deadline: Date, floor: Double) -> Batch {
-        var steps = 0
-        // The agent's clock is a seek: frame tasks fire virtual frames (LLP 1073 D3).
-        session.runtime.presentFrames(false)
-        while true {
-            guard session.canvases.waitUntilReady() else {
-                return Batch(ops: [], timers: false, motion: false, clock: session.clock, error: "canvas creation is still in flight")
-            }
-            // Deliver world records before later timers (LLP 1012, LLP 1046.003).
-            let now = session.clock ?? floor
-            let worlds = session.canvases.clock(settle: false)
-            let next = worlds.nextTickAt.flatMap { $0 > now ? $0 : nil }
-            let at = worlds.reply.isEmpty ? to : min(to, next ?? to, session.timerDue.flatMap { $0 > now ? $0 : nil } ?? to)
-            // A data module's timer the last step released lands first too (exact-runner's `data_timers.rs`).
-            let waited = (session.timerDue.map { $0 <= at } == true || session.timerLanding) && waitForReplies(until: deadline)
-            let held = waited && steps < 4096
-            let batch = session.runtime.advance(now: at, untilRequest: held)
-            session.apply(batch)
-            session.clock = max(floor, batch.clock ?? at)
-            if batch.error == nil, let limit = session.natives.refreshHatchClock(at: session.clock ?? to) {
-                return Batch(ops: [], timers: batch.timers, motion: batch.motion, clock: session.clock, error: limit)
-            }
-            // A stop at `to` may leave a timer due there: only a plain advance ends.
-            if batch.error != nil || (!held && at >= to) { return batch }
-            if held { steps += 1 }
-        }
-    }
-
-    /// Images on screen land before the clock moves or a screenshot is
-    /// taken, for up to 3 s: an animated one starts on the clock it lands at
-    /// (LLP 1011.000), and a decode is host I/O no clock waits for otherwise.
-    /// How many were still loading at the bound (`screenshot`'s `imagesPending`,
-    /// as on the web, LLP 1054.000 R9).
+    /// Images on screen land before a screenshot or clock advance unless
+    /// `images: false` (`+N real`, held touches), for up to 3 s: an animated
+    /// one starts on the clock it lands at (LLP 1011.000), and a decode is
+    /// host I/O no clock waits for otherwise. How many were still loading at
+    /// the bound (`screenshot`'s `imagesPending`, as on the web, LLP 1054.000 R9).
     @discardableResult
     func waitForImages(until end: Date = Date(timeIntervalSinceNow: 3)) -> Int {
         var loading = session.rasters?.loadingOnScreen ?? 0
@@ -1387,28 +1348,6 @@ public final class Agent {
             if loading == 0 || Date() >= end { return loading }
             waitForImages(until: end)
         }
-    }
-
-    /// `clock data`: the app's data lands — its deferred module activated
-    /// (the turn after first draw) and every request in flight answered,
-    /// each answer's `then` landed — at the clock as it stands, no timer
-    /// fired. A test's first step waits for it (habits, pomodoro, kanban:
-    /// storage opened after the first step, which then read the placeholder).
-    func landData(at from: Double) -> [String: Any] {
-        let deadline = Date(timeIntervalSinceNow: Agent.settleBound)
-        for _ in 0..<16 {
-            while !session.dataActivated && Date() < deadline { RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02)) }
-            if !session.dataActivated { return ["clock": from, "settled": false, "reason": "data"] }
-            if !drainLaunch(until: deadline) { return ["clock": from, "settled": false, "reason": "data"] }
-            if !waitForReplies(until: deadline) { return ["clock": from, "settled": false, "reason": "requests"] }
-            let batch = session.runtime.landThen()
-            session.apply(batch)
-            session.apply(session.runtime.tick(now: from))
-            if let e = batch.error { return ["error": "clock: \(e)", "clock": from] }
-            // A `then` that sent asks again; what it sends lands in the next round.
-            if pendingCount() == 0 { return ["clock": from, "settled": true] }
-        }
-        return ["clock": from, "settled": false, "reason": "requests"]
     }
 
     /// The two runner counts in a clock reply, from the same owner turn.

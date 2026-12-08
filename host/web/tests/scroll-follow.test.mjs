@@ -98,3 +98,20 @@ test('without a scrollend, the scroll settles once quiet', () => {
   s.grow(100);
   expect(s.el.scrollTop).toBe(1000);
 });
+
+test('active touch and upward scroll during growth do not snap back to the end', () => {
+  const s = setup();
+  const followed = s.enable();
+  s.f.rememberScroll(followed);
+  s.heard.touchstart();
+  s.grow(100);
+  expect(s.el.scrollTop).toBe(900);
+  // User scrolls up while content grows in the same turn
+  s.el.scrollHeight += 50;
+  s.scroll(850);
+  expect(followed.end).toBe(false);
+  s.heard.touchend();
+  s.quiet();
+  s.grow(100);
+  expect(s.el.scrollTop).toBe(850);
+});

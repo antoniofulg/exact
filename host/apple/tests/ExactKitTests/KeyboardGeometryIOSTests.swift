@@ -388,5 +388,160 @@ final class KeyboardGeometryIOSTests: XCTestCase {
         XCTAssertEqual((waitReply?["keyboard"] as? [String: Any])?["height"] as? Double, 220)
         XCTAssertFalse(coord.isDisplayLinkRunningForTests)
     }
+
+    func testKeyboardRestRefitsOnceAndOnlyWhenInputsDiffer() throws {
+        let (session, view, window) = try makeSession("d11-rest-skip")
+        let coord = KeyboardGeometryCoordinatorIOS.shared
+        coord.ownerSessionOverrideForTests = session
+        coord.syncOwner()
+
+        let on312 = CGRect(x: 0, y: 532, width: 390, height: 312)
+        let on260 = CGRect(x: 0, y: 584, width: 390, height: 260)
+        coord.handleWill(.show, notification: note(UIResponder.keyboardWillShowNotification, window: window, endFrame: on312))
+        view.installKeyboardProbe()
+        guideOverrides[ObjectIdentifier(session)] = 312
+        view.fit()
+        XCTAssertEqual(session.keyboardGeometry.acceptedOverlap, 312)
+
+        // All unchanged resting callers (handleDid, keyboardSettled, layout pass) skip full fit
+        // while delivering keyboardgeometrychange once and clearing superseded pending commits.
+        let beforeRest = view.testFullFitCount
+        coord.handleDid(.show, notification: note(UIResponder.keyboardDidShowNotification, window: window, endFrame: on312))
+        coord.handleDid(.changeFrame, notification: note(UIResponder.keyboardDidChangeFrameNotification, window: window, endFrame: on312))
+        session.presenter.keyboardSettled(note(UIResponder.keyboardDidChangeFrameNotification, window: window, endFrame: on312))
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.testFullFitCount, beforeRest, "unchanged resting callbacks must skip full fit")
+        XCTAssertEqual(numbers(try state(session), "events"), [312])
+
+        // Superseded refused commit clears on the unchanged path without running a full fit.
+        session.keyboardGeometry.didRefuseCommit(250)
+        XCTAssertEqual(session.keyboardGeometry.pendingCommitOverlap, 250)
+        view.fitKeyboardGuide()
+        XCTAssertNil(session.keyboardGeometry.pendingCommitOverlap, "unchanged path must clear superseded pending commit")
+        XCTAssertEqual(view.testFullFitCount, beforeRest)
+
+        // A real guide-overlap change triggers exactly one full fit via handleDid.
+        coord.handleWill(.changeFrame, notification: note(UIResponder.keyboardWillChangeFrameNotification, window: window, endFrame: on260))
+        guideOverrides[ObjectIdentifier(session)] = 260
+        coord.handleDid(.changeFrame, notification: note(UIResponder.keyboardDidChangeFrameNotification, window: window, endFrame: on260))
+        XCTAssertEqual(view.testFullFitCount, beforeRest + 1, "changed guide overlap must run one full fit")
+        XCTAssertEqual(viewportKeyboardHeight(try state(session)), 260)
+        XCTAssertEqual(numbers(try state(session), "events"), [312, 260])
+
+        // A real bounds change triggers a full fit.
+        view.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.testFullFitCount, beforeRest + 2, "bounds change must run a full fit")
+    }
+
+    func testReentrantFitDuringActiveFitRunsImmediatelyWhenActiveFitEnds() throws {
+        let (session, view, _) = try makeSession("d11-reentrant-fit")
+        let sid = ObjectIdentifier(session)
+        guideOverrides[sid] = 0
+        view.fit()
+        let before = view.testFullFitCount
+
+        // Trigger a re-entrant `fit(layoutOwner: false)` while `view.fitting == true` with a newer overlap.
+        var firedReentrant = false
+        var liveOverlap: Double = 200
+        KeyboardGeometryCoordinatorIOS.shared.guideOverlapOverrideForTests = { [weak view] s in
+            guard ObjectIdentifier(s) == sid else { return 0 }
+            let value = liveOverlap
+            if let view, view.fitting, !firedReentrant {
+                firedReentrant = true
+                liveOverlap = 312
+                view.fit(layoutOwner: false)
+            }
+            return value
+        }
+
+        view.fit()
+        XCTAssertTrue(firedReentrant, "re-entrant call must occur during the active fit")
+        XCTAssertEqual(session.keyboardGeometry.acceptedOverlap, 312, "re-entrant fit must run when active fit ends, not be dropped")
+        XCTAssertEqual(viewportKeyboardHeight(try state(session)), 312)
+        XCTAssertEqual(view.testFullFitCount, before + 2, "active fit and queued re-entrant fit must both execute synchronously")
+    }
+
+    func testLayoutRegionsChangeWithUnchangedBoundsRunsFullFit() throws {
+        let (session, view, window) = try makeSession("d11-regions-change")
+        let host = try XCTUnwrap(window.rootViewController)
+        view.fit()
+        let before = view.testFullFitCount
+        let regionsBefore = session.presenter.regions
+
+        // Changing controller layout margins alters LayoutRegionsIOS.insets without changing
+        // ExactView's bounds or safeAreaInsets; output comparison must run a full fit.
+        let boundsBefore = view.bounds
+        let safeBefore = view.safeAreaInsets
+        host.view.directionalLayoutMargins = NSDirectionalEdgeInsets(top: 12, leading: 36, bottom: 12, trailing: 36)
+        host.view.layoutIfNeeded()
+        XCTAssertEqual(view.bounds, boundsBefore)
+        XCTAssertEqual(view.safeAreaInsets, safeBefore)
+
+        view.fit()
+        XCTAssertEqual(view.testFullFitCount, before + 1, "layout regions change with unchanged bounds must not skip full fit")
+        XCTAssertNotEqual(session.presenter.regions, regionsBefore, "updated layout regions must be committed")
+    }
+
+    func testInteractiveWidgetChangeWithUnchangedBoundsAndKeysDownRunsFullFit() throws {
+        let (session, view, _) = try makeSession("d11-widget-policy")
+        let root = try XCTUnwrap(session.presenter.documentRoot)
+        let owners = session.presenter.owners
+        view.fit()
+        XCTAssertEqual(owners.toldSession?.keyboardPolicy, .resizesContent)
+        let before = view.testFullFitCount
+        view.fit()
+        XCTAssertEqual(view.testFullFitCount, before, "unchanged fit with keys down must skip")
+
+        // Change interactiveWidget on the root without letting apply()'s own publish overwrite
+        // toldSession first, isolating ExactView.fitSession()'s skip check on the layout pass
+        // that Presenter.apply requested via setNeedsLayout().
+        let boundsBefore = view.bounds
+        let safeBefore = view.safeAreaInsets
+        owners.samplesOwners = false
+        session.presenter.apply(wireBatch([["op": "props", "id": Int(root.id), "set": ["interactiveWidget": "overlays-content"]]]))
+        owners.samplesOwners = true
+        XCTAssertEqual(session.presenter.keyboardPolicy, "overlays-content")
+        XCTAssertEqual(view.bounds, boundsBefore)
+        XCTAssertEqual(view.safeAreaInsets, safeBefore)
+        XCTAssertEqual(owners.toldSession?.keyboardPolicy, .resizesContent)
+
+        view.layoutIfNeeded()
+        XCTAssertEqual(view.testFullFitCount, before + 1, "interactiveWidget change with unchanged bounds and keys down must run full fit")
+        XCTAssertEqual(owners.toldSession?.keyboardPolicy, .overlaysContent, "updated keyboardPolicy must be published in SessionUpdateWire")
+
+        view.fit()
+        XCTAssertEqual(view.testFullFitCount, before + 1, "subsequent unchanged fit after policy update must skip")
+    }
+
+    func testSessionScrollerScrollFactsChangeWithUnchangedBoundsRunsFullFit() throws {
+        let (session, view, _) = try makeSession("d11-scroll-facts")
+        let root = try XCTUnwrap(session.presenter.documentRoot)
+        let owners = session.presenter.owners
+        session.presenter.apply(wireBatch([
+            ["op": "style", "id": Int(root.id), "style": ["overflow_y": "scroll"]],
+            ["op": "content", "id": Int(root.id), "w": 390.0, "h": 2000.0],
+        ]))
+        let scrollView = try XCTUnwrap(root.scrollView, "overflow_y: scroll with overflowing content creates a mounted session-space scroll view")
+        view.fit()
+        XCTAssertEqual(owners.toldSession?.scrollFacts.first(where: { $0.view == root.id })?.geometry.adjustedContentInset.top, 0)
+        let before = view.testFullFitCount
+        view.fit()
+        XCTAssertEqual(view.testFullFitCount, before, "unchanged fit with mounted session scroller must skip")
+
+        let boundsBefore = view.bounds
+        let safeBefore = view.safeAreaInsets
+        scrollView.contentInset.top = 24
+        XCTAssertEqual(view.bounds, boundsBefore)
+        XCTAssertEqual(view.safeAreaInsets, safeBefore)
+
+        view.fit()
+        XCTAssertEqual(view.testFullFitCount, before + 1, "session scroller scrollFacts change with unchanged bounds must run full fit")
+        XCTAssertEqual(owners.toldSession?.scrollFacts.first(where: { $0.view == root.id })?.geometry.adjustedContentInset.top, 24)
+
+        view.fit()
+        XCTAssertEqual(view.testFullFitCount, before + 1, "subsequent unchanged fit after scrollFacts update must skip")
+    }
 }
 #endif

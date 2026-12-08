@@ -222,3 +222,98 @@ fn an_app_whose_only_library_component_has_no_params_lists_it_by_its_own_name() 
     assert_eq!(ir["components"], json!(all));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn describe_and_ir_list_slot_exposures_on_exported_library_components() {
+    let dir = app("describe-library-exposes", "forma app\n");
+    let lib = dir.join("node_modules/@acme/lib");
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::write(
+        lib.join("package.json"),
+        r#"{"name":"@acme/lib","version":"1.0.0","private":true,"exports":{".":"./index.contract"}}"#,
+    )
+    .unwrap();
+    let index = lib.join("index.contract");
+    let lib_src = "component ToggleGroup\n  props\n    label: string\n  state current = \"bold\"\n  action select(v: string)\n    current = v\n  slot\n    groupValue = current\n    groupSelect = select\n  parts\n    surface: space\n  view\n    row part=\"surface\" role=\"group\" aria-label=label\n      children\n\ncomponent ToggleItem\n  props\n    value: string\n    label: string\n  inject\n    groupValue: string\n    groupSelect: action\n  derive on = groupValue == value\n  view\n    button label aria-pressed=on press=groupSelect(value)\n";
+    std::fs::write(&index, lib_src).unwrap();
+    std::fs::write(
+        lib.join("lib.forma"),
+        "forma lib\n\ntheme\n  lib.pad = 4px\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app.contract"),
+        "use ToggleGroup, ToggleItem from \"@acme/lib\"\n\ncomponent App\n  view\n    column\n      ToggleGroup(label=\"Fmt\")\n        ToggleItem(value=\"bold\", label=\"Bold\")\n      Local(title=\"T\")\n        text \"fill\"\n\ncomponent Local\n  props\n    title: string\n  slot\n    detail = \"hello\"\n  parts\n    box: space\n  view\n    column part=\"box\" aria-label=title\n      children\n",
+    )
+    .unwrap();
+
+    let mut s = Serve::start(&dir, &[("EXACT_FORMA_WALK_VERIFY", "1")]);
+    let all = components(&mut s);
+    let group = all
+        .iter()
+        .find(|c| c["name"] == "ToggleGroup")
+        .expect("ToggleGroup");
+    assert_eq!(group["exposes"], json!(["groupValue", "groupSelect"]));
+    let item = all
+        .iter()
+        .find(|c| c["name"] == "ToggleItem")
+        .expect("ToggleItem");
+    assert!(item.get("exposes").is_none(), "{item}");
+
+    // `contract forma ir` lists `exposes` in both `components` and `library`,
+    // and omits it on components without exposures and on the app's own.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_contract"))
+        .args(["forma", "ir", dir.join("app.forma").to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let ir: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(ir["components"], json!(all));
+    let lib_entry = ir["library"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "ToggleGroup")
+        .expect("ToggleGroup in library");
+    assert_eq!(lib_entry["exposes"], json!(["groupValue", "groupSelect"]));
+    let item_entry = ir["library"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "ToggleItem")
+        .expect("ToggleItem in library");
+    assert!(item_entry.get("exposes").is_none(), "{item_entry}");
+    let local = ir["library"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["name"] == "Local")
+        .expect("Local in library");
+    assert_eq!(local["library"], json!(false), "{local}");
+    assert!(local.get("exposes").is_none(), "{local}");
+
+    // Editing the library file updates `exposes` on the next `describe` while
+    // keeping `forma_walk`'s verification invariant intact.
+    std::fs::write(
+        &index,
+        lib_src.replace(
+            "    groupSelect = select\n",
+            "    groupSelect = select\n    groupLabel = label\n",
+        ),
+    )
+    .unwrap();
+    let updated = components(&mut s);
+    let group = updated
+        .iter()
+        .find(|c| c["name"] == "ToggleGroup")
+        .expect("ToggleGroup after edit");
+    assert_eq!(
+        group["exposes"],
+        json!(["groupValue", "groupSelect", "groupLabel"])
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

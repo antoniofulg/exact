@@ -1,7 +1,7 @@
 import { test, expect } from 'bun:test';
 import { presenceLoader } from '../navigation/motion.js';
 import { readFileSync } from 'node:fs';
-import { glueCase, glueDeclarations, wasmSource } from './glue-fixture.mjs';
+import { glueDeclarations, wasmSource } from './glue-fixture.mjs';
 import '../midi-glue.js';
 import '../sound-glue.js';
 
@@ -53,8 +53,8 @@ function heldCommit(host, holding = true, apply = noop) {
 
 function commandDispatcher(log = noop, views = new Map()) {
   const source = readFileSync(new URL('../wasm/commit.js', import.meta.url), 'utf8');
-  const command = glueCase(source, 'command');
-  const dispatch = new Function('batch', 'host', 'log', 'views', `const AGENT_ADMITTED = false, focusCommands = []; for (const op of batch.ops ?? []) { switch (op.op) { ${command} } }`);
+  const command = glueDeclarations(source, ['focusCommands', 'runCommand']);
+  const dispatch = new Function('batch', 'host', 'log', 'views', `${command}\nfor (const op of batch.ops ?? []) if (op.op === 'command') runCommand(op);`);
   return (batch, host) => dispatch(batch, host, log, views);
 }
 

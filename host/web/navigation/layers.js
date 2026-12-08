@@ -14,14 +14,14 @@ export function stampOpenings() {
         opening.splice(i, 1);
       }
     }
-    if (e.exactStamped || e.newState !== "open" || e.target.localName !== "dialog" && !e.target.hasAttribute("popover")) {
+    if (e.exactStamped || e.newState !== "open" || e.target.localName !== "dialog" && !Element.prototype.hasAttribute.call(e.target, "popover")) {
       return;
     }
     e.exactStamped = true;
     e.target.exactOpened = ++order;
     for (let i = opening.length - 1; i >= 0; i--) {
       const target = opening[i].target;
-      if (!target.matches(withOpenPopovers("dialog:modal"))) {
+      if (!Element.prototype.matches.call(target, withOpenPopovers("dialog:modal"))) {
         target.exactOpened = ++order;
       }
     }
@@ -45,13 +45,23 @@ export function openLayers() {
 export function modalLayers() {
   return openLayers().layers;
 }
+let parentElGet;
 // The nearest inert ancestor (a modal dialog ends the search: its subtree is live).
 export function inertAncestor(el) {
-  for (let node = el; node; node = node.parentElement) {
-    if (node.hasAttribute("inert")) {
+  const has = (n, a) => globalThis.Element?.prototype?.hasAttribute && n instanceof Element ? Element.prototype.hasAttribute.call(n, a) : n.hasAttribute(a);
+  const next = (n) => {
+    if (globalThis.Node?.prototype && n instanceof Node) {
+      parentElGet ??= Object.getOwnPropertyDescriptor(Node.prototype, "parentElement")?.get ?? false;
+      return parentElGet ? parentElGet.call(n) : n.parentElement;
+    }
+    return n.parentElement;
+  };
+  for (let node = el; node; node = next(node)) {
+    if (has(node, "inert")) {
       return node;
     }
-    if (node.localName === "dialog" && node.matches(":modal")) {
+    if (node.localName === "dialog" && (globalThis.Element?.prototype?.matches && node instanceof Element
+      ? Element.prototype.matches.call(node, ":modal") : node.matches(":modal"))) {
       return null;
     }
   }

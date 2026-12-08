@@ -32,6 +32,8 @@ fn running() -> Bridge<Data> {
         .unwrap()
         .encode();
     let mut bridge = Bridge::new();
+    bridge.set_links(crate::HostLinks::ALL);
+    bridge.launch_facts.faults = Some(String::new());
     let len = bridge.boot(&plan, Data, 400., 400., "/");
     assert_eq!(output(&bridge, len)["error"], Json::Null);
     bridge
@@ -324,23 +326,159 @@ fn the_hosts_check_refuses_a_marked_typed_event_before_the_clock_moves() {
 }
 
 #[test]
-fn plan_and_module_reloads_refuse_document_scroll_by_and_keep_the_live_host() {
-    let doc = contract::compile(
-        "component App\n  action down\n    scrollBy(0, 200)\n  view\n    button \"Down\" press=down\n",
-    )
-    .unwrap()
-    .encode();
-    let expected = "`scrollBy(x, y)` is unavailable on the wasm web host";
-    preserves_state(
-        |b| {
-            let len = b.input_write(&doc);
-            b.boot_plan(len, Data, 400., 400., "/")
-        },
-        expected,
-    );
+fn wasm_agent_refuses_source_holds_before_changing_state() {
+    let mut b = running();
+    let table = |b: &Bridge<Data>| b.host.as_ref().unwrap().runner().faults().json();
+    for (v, k) in [("hold", r"hold\u0053ource"), ("release", "releaseSource")] {
+        let req = format!(
+            r#"{{"\u006fp":"prefer","op":"settle","faults":{{"{k}":"feed","dropStream":""}}}}"#
+        );
+        let (was, n) = (table(&b), b.input_write(req.as_bytes()));
+        let out = b.agent(n);
+        let r = output(&b, out);
+        assert!(r["error"] == format!("{v} source is unavailable on this host"));
+        assert!(r["ops"].is_null() && r["generation"].is_number() && table(&b) == was);
+    }
+}
 
-    // Module replacement (`app.ts` / portable Rust) passes `replacement` and `activate`
-    // and is still refused at `admit` before replacing the live host.
+#[test]
+fn wasm_advance_reports_needs_apply_for_buffered_answer_source_with_change_task() {
+    crate::link::link_for_tests();
+    let src = "component App\n  state applied = 0\n  resource n = feed(\"n\") as shape number\n  action apply\n    applied = n\n  task react key=n\n    change(apply)\n  view\n    text `${n}:${applied}`\n";
+    let plan = contract::compile(src).unwrap().encode();
+    let mut b = Bridge::new();
+    b.set_links(crate::HostLinks::ALL);
+    b.launch_facts.faults = Some(String::new());
+    let len = b.boot(&plan, Data, 400., 400., "/");
+    assert_eq!(output(&b, len)["error"], Json::Null);
+    let _ = b.advance(0., 2);
+
+    let q = r#"{"op":"prefer","faults":{"answerSource":"feed","value":5}}"#;
+    let n = b.input_write(q.as_bytes());
+    let out = b.agent(n);
+    assert!(output(&b, out)["error"].is_null());
+
+    let n1 = b.advance(0., 2);
+    let b1 = output(&b, n1);
+    assert_eq!(b1["needsApply"], true, "{b1}");
+    assert_eq!(b1["timer_due_ms"], 0.0, "{b1}");
+    assert_eq!(
+        b.host.as_ref().unwrap().runner().slot("applied"),
+        Some(&Value::Number(0.0))
+    );
+    let n2 = b.advance(0., 2);
+    let b2 = output(&b, n2);
+    assert_eq!(b2["needsApply"], true, "{b2}");
+    assert_eq!(
+        b.host.as_ref().unwrap().runner().slot("applied"),
+        Some(&Value::Number(5.0))
+    );
+    let n3 = b.advance(0., 2);
+    let b3 = output(&b, n3);
+    assert!(b3["needsApply"].is_null(), "{b3}");
+}
+
+#[test]
+fn wasm_request_active_excludes_superseded_post_from_clock_waits_until_settlement() {
+    struct PostData {
+        keeps_post: bool,
+    }
+    impl DataSource for PostData {
+        fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+            Err(DataError::UnknownSource(name.into()))
+        }
+        fn answer(&mut self, _: &mut Store, _: &str, _: &[Value]) -> Result<Answer, DataError> {
+            let mut request = Request::post_json("https://example.test/post", "{}");
+            request.fetch = Some(1);
+            Ok(Answer::Later(request))
+        }
+        fn keep_sent(
+            &mut self,
+            _: &Store,
+            let_go: &[exact_runner::InFlight<'_>],
+            _: bool,
+        ) -> Vec<Option<u64>> {
+            let_go
+                .iter()
+                .map(|_| self.keeps_post.then_some(77))
+                .collect()
+        }
+        fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
+            Ok(Self {
+                keeps_post: self.keeps_post,
+            })
+        }
+    }
+
+    crate::link::link_for_tests();
+    let src =
+        "component App\n  resource n = feed(\"n\") as shape number\n  view\n    text `${n}`\n";
+    let plan = contract::compile(src).unwrap().encode();
+    let mut swap_input = plan.clone();
+    swap_input.extend_from_slice(b"module");
+    for keeps_post in [false, true] {
+        let mut b = Bridge::new();
+        b.set_links(crate::HostLinks::ALL);
+        b.launch_facts.faults = Some(String::new());
+        let len = b.boot(&plan, PostData { keeps_post }, 400., 400., "/");
+        assert_eq!(output(&b, len)["error"], Json::Null);
+        let ticket = b.host.as_ref().unwrap().runner().in_flight()[0].1;
+        assert_eq!(b.request_active(ticket as f64), 1);
+        assert_eq!(b.requests_pending(), 1);
+
+        let q = r#"{"op":"prefer","faults":{"answerSource":"feed","value":5}}"#;
+        let n = b.input_write(q.as_bytes());
+        let out = b.agent(n);
+        assert!(output(&b, out)["error"].is_null());
+
+        // Before settlement: transport stays held (`holds == true`), `request_active`
+        // reports transport-only (`2`), `requests_pending` reports replacement-only (`2`)
+        // so clocks apply `answerSource` first while non-forced module swaps still wait.
+        assert!(b.host.as_ref().unwrap().runner().holds(ticket));
+        assert_eq!(
+            b.request_active(ticket as f64),
+            2,
+            "keeps_post={keeps_post}"
+        );
+        assert_eq!(b.requests_pending(), 2, "keeps_post={keeps_post}");
+        b.input_write(&swap_input);
+        let refused = b.boot_module([plan.len(), 0, 6], PostData { keeps_post }, false);
+        assert!(
+            output(&b, refused)["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("in-flight requests"),
+            "keeps_post={keeps_post}: non-forced swap must wait until settlement decides POST ownership"
+        );
+        assert_eq!(b.request_active(ticket as f64), 2);
+
+        let settled = b.advance(0., 2);
+        assert_eq!(output(&b, settled)["error"], Json::Null);
+        assert_eq!(
+            b.host.as_ref().unwrap().runner().resource("n"),
+            Some(&Value::Number(5.0))
+        );
+        if keeps_post {
+            assert_eq!(b.request_active(ticket as f64), 1);
+            assert_eq!(b.requests_pending(), 1);
+            b.input_write(&swap_input);
+            let still_refused = b.boot_module([plan.len(), 0, 6], PostData { keeps_post }, false);
+            assert!(output(&b, still_refused)["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("in-flight requests"));
+        } else {
+            assert_eq!(b.request_active(ticket as f64), 0);
+            assert_eq!(b.requests_pending(), 0);
+            b.input_write(&swap_input);
+            let swapped = b.boot_module([plan.len(), 0, 6], PostData { keeps_post }, false);
+            assert_eq!(output(&b, swapped)["error"], Json::Null);
+        }
+    }
+}
+
+#[test]
+fn document_scroll_by_boots_and_reloads() {
     struct Ready;
     impl DataSource for Ready {
         fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
@@ -349,32 +487,200 @@ fn plan_and_module_reloads_refuse_document_scroll_by_and_keep_the_live_host() {
         fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
             Ok(Ready)
         }
-        fn activate(&mut self) -> Result<(), DataError> {
-            Ok(())
-        }
     }
     crate::link::link_for_tests();
-    let good = contract::compile("component App\n  view\n    text \"ok\"\n")
-        .unwrap()
-        .encode();
+    let doc = contract::compile(
+        "component App\n  action down\n    scrollBy(0, 200)\n  view\n    button \"Down\" press=down\n",
+    )
+    .unwrap()
+    .encode();
     let mut bridge = Bridge::new();
-    let len = bridge.boot(&good, Ready, 400., 400., "/");
-    assert_eq!(output(&bridge, len)["error"], Json::Null);
+    let len = bridge.boot(&doc, Ready, 400., 400., "/");
+    let batch = output(&bridge, len);
+    assert_eq!(batch["error"], Json::Null, "{batch}");
+
     let generation = bridge.host.as_ref().unwrap().runner().generation();
-    let mut payload = doc.clone();
-    payload.extend_from_slice(b"{\"ok\":true}");
-    payload.extend_from_slice(b"mod");
-    bridge.input_write(&payload);
-    let len = bridge.boot_module([doc.len(), 11, 3], Ready, true);
-    let refused = output(&bridge, len);
-    assert!(
-        refused["error"]
-            .as_str()
-            .is_some_and(|s| s.contains(expected)),
-        "{refused}"
-    );
+    let in_len = bridge.input_write(&doc);
+    let len = bridge.boot_plan(in_len, Ready, 400., 400., "/");
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
     assert_eq!(
         bridge.host.as_ref().unwrap().runner().generation(),
-        generation
+        generation + 1
     );
+
+    let mut payload = doc.clone();
+    let receipt = b"{}";
+    let module = b"mod";
+    payload.extend_from_slice(receipt);
+    payload.extend_from_slice(module);
+    bridge.input_write(&payload);
+    let len = bridge.boot_module([doc.len(), receipt.len(), module.len()], Ready, true);
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
+    assert_eq!(
+        bridge.host.as_ref().unwrap().runner().generation(),
+        generation + 2
+    );
+
+    let page = crate::document::checkpoint(bridge.host.as_ref().unwrap().runner(), "/");
+    bridge.checkpoint = Some(("digest".into(), page));
+    let len = bridge.boot(&doc, Ready, 400., 400., "/");
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
+    assert_eq!(
+        bridge.host.as_ref().unwrap().runner().generation(),
+        generation + 3
+    );
+}
+
+#[test]
+fn a_keyed_reveal_after_a_relative_scroll_waits_for_the_browser() {
+    crate::link::link_for_tests();
+    let plan = contract::compile(
+        r#"component App
+  state armed = false
+  state listId = "list"
+  task delayedScroll when armed
+    after(10, moveList)
+  task delayedReveal when armed
+    after(11, revealLaterRow)
+  task delayedRename when armed
+    after(12, rename)
+  action schedule
+    armed = true
+  action go
+    moveList()
+    revealRow()
+  action moveList
+    scrollBy("list", 0, 100)
+  action revealRow
+    scrollIntoView("list", 40)
+  action revealLaterRow
+    scrollIntoView("list", 50)
+  action rename
+    listId = "renamed"
+  view
+    column
+      button "Go" testId="go" press=go
+      button "Schedule" testId="schedule" press=schedule
+      list id=listId virtualized=true height=100 estimated-item-height=40
+        for n in range(100) key=n
+          text n.toString() height=40
+"#,
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    let len = bridge.boot(&plan, Data, 400., 400., "/");
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
+    let runner = bridge.host.as_ref().unwrap().runner();
+    let kernel = runner.kernel();
+    let button = |test_id| {
+        kernel
+            .node_by_key(kernel.find_by_test_id(test_id)[0])
+            .unwrap()
+            .id
+    };
+    let (button, schedule) = (button("go"), button("schedule"));
+    let len = bridge.dispatch(button, 0, 0, 0.);
+    let batch = output(&bridge, len);
+    assert_eq!(batch["error"], Json::Null);
+    let commands: Vec<_> = batch["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op["op"] == "command")
+        .collect();
+    assert_eq!(commands.len(), 2, "{batch}");
+    assert_eq!(commands[0]["name"], "scrollBy");
+    assert_eq!(commands[1]["name"], "scrollIntoViewRow");
+    assert_eq!(
+        bridge.host.as_ref().unwrap().runner().into_view_json(),
+        "[]"
+    );
+
+    let len = bridge.input_write(commands[1]["args"][0].as_str().unwrap().as_bytes());
+    let reply_len = bridge.into_view(0, len);
+    let reply = output(&bridge, reply_len);
+    assert_eq!(reply["error"], Json::Null, "{reply}");
+    assert!(
+        reply["ops"].as_array().unwrap().iter().any(|op| {
+            op["op"] == "collections" && op["items"][0]["correction"]["offset"] == 1600
+        }),
+        "{reply}"
+    );
+
+    let len = bridge.dispatch(schedule, 0, 0, 0.);
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
+    let len = bridge.advance(20., 0);
+    let batch = output(&bridge, len);
+    assert_eq!(batch["error"], Json::Null);
+    let commands: Vec<_> = batch["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op["op"] == "command")
+        .collect();
+    assert_eq!(commands.len(), 2, "{batch}");
+    assert_eq!(commands[0]["name"], "scrollBy");
+    assert_eq!(commands[1]["name"], "scrollIntoViewRow");
+    let len = bridge.input_write(commands[1]["args"][0].as_str().unwrap().as_bytes());
+    let reply_len = bridge.into_view(0, len);
+    let reply = output(&bridge, reply_len);
+    assert_eq!(reply["error"], Json::Null, "{reply}");
+    assert!(
+        reply["ops"].as_array().unwrap().iter().any(|op| {
+            op["op"] == "collections" && op["items"][0]["correction"]["offset"] == 2000
+        }),
+        "{reply}"
+    );
+}
+
+#[test]
+fn compositionstart_and_compositionend_dispatch_through_web_abi() {
+    crate::link::link_for_tests();
+    let plan = contract::compile(
+        r#"component App
+  state log = ""
+  action s(v: string)
+    log = `${log}[s:${v}]`
+  action e(v: string)
+    log = `${log}[e:${v}]`
+  view
+    column
+      input testId="field" value="" compositionstart=s compositionend=e
+      text log testId="log"
+"#,
+    )
+    .unwrap()
+    .encode();
+    let mut bridge = Bridge::new();
+    let len = bridge.boot(&plan, Data, 400., 400., "/");
+    let boot = output(&bridge, len);
+    assert_eq!(boot["error"], Json::Null);
+    let field_op = boot["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|op| op["op"] == "create" && op["tag"] == "input")
+        .unwrap();
+    let handlers: Vec<&str> = field_op["handlers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Json::as_str)
+        .collect();
+    assert_eq!(handlers, ["compositionstart", "compositionend"]);
+    let view = field_op["id"].as_u64().unwrap() as u32;
+    let n = bridge.input_write("seed".as_bytes());
+    let len = bridge.dispatch(view, 74, n, 10.);
+    assert_eq!(output(&bridge, len)["error"], Json::Null);
+    let n = bridge.input_write("seed日".as_bytes());
+    let len = bridge.dispatch(view, 75, n, 20.);
+    let done = output(&bridge, len);
+    assert_eq!(done["error"], Json::Null);
+    let log_text = done["ops"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|op| op["set"]["text"].as_str());
+    assert_eq!(log_text, Some("[s:seed][e:seed日]"));
 }

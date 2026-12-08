@@ -98,7 +98,7 @@ package final class Presenter {
     var subsystemTracked: Set<UInt32> = []
     let glassGroups = GlassGroups()
     /// Views with an authored offset waiting for their frames.
-    var pendingScrolls: Set<UInt32> = []
+    var pendingScrolls: Set<UInt32> = [], scrollFitOwed: Set<UInt32> = []
     var oneAxisClips: Set<ObjectIdentifier> = []
     /// Scrollers that may owe a re-snap (`settleOwedSnaps`).
     var snapOwed: Set<UInt32> = []
@@ -127,6 +127,8 @@ package final class Presenter {
     lazy package var reorders: any ReorderHosting = ReorderLink.make?(self) ?? NoReorders()
     private var scrollObserver: NSObjectProtocol?
     var visibleText: [UInt32: NSRect] = [:]
+    /// The text namespace the paragraphs were last drawn in (`reconcileTextNamespace`).
+    var textNamespace: Int?
     var textViewportIndex: TextViewportIndex?
     /// The native menu arm (LLP 1021 D3).
     package lazy var menus = MenuHost(presenter: self)
@@ -240,6 +242,7 @@ package final class Presenter {
         pumpLink?.invalidate()
         hoverLink?.invalidate()
         followLink?.invalidate()
+        followWake.cancel()
     }
 
     /// How far past its visible part a paragraph's text is painted, and how
@@ -296,6 +299,7 @@ package final class Presenter {
         // Bounds notifications can arrive while a batch is still changing the
         // hierarchy. Query its final geometry once the outermost batch ends.
         guard !applying else { return false }
+        reconcileTextNamespace()
         if textViewportIndex == nil { textViewportIndex = TextViewportIndex(selection.shownParagraphs) }
         var next: [UInt32: NSRect] = [:]
         var waiting: [(CGFloat, NodeView)] = []
@@ -448,10 +452,9 @@ package final class Presenter {
             // Elastic overscroll past either end returns to the edge it left:
             // neither the bounce nor the frame that lands back on the edge
             // is travel for the fill to lead.
-            if let document = scroll.documentView {
-                let insets = scroll.contentInsets
-                let first = horizontal ? -insets.left : -insets.top
-                let last = max(first, (horizontal ? document.frame.width + insets.right : document.frame.height + insets.bottom) - length)
+            if scroll.documentView != nil {
+                let r = scroll.scrollRange
+                let first = horizontal ? r.minX : r.minY, last = horizontal ? r.maxX : r.maxY
                 if at < first - 0.5 || at > last + 0.5 || travel.top < first - 0.5 || travel.top > last + 0.5 {
                     listTravel[id] = ListTravel(top: at, time: now)
                     continue
@@ -498,7 +501,7 @@ package final class Presenter {
 
     /// A scroll container moved. Nothing here may take long: AppKit is inside
     /// its scroll synchronizer, and the scrolling thread is waiting on it.
-    func scrolled() {
+    func scrolled(id: UInt32? = nil) {
         ImageLink.pixelated?.refresh(in: self)
         ImageLink.animated?.poke()
         followPointerAfterScroll()
@@ -512,7 +515,11 @@ package final class Presenter {
         // Most ticks move inside the band the mounted rows already cover: then
         // there is nothing to report, and nothing here reads or writes the
         // scroll view again until AppKit next calls in.
-        sampleListTravel()
+        if let id {
+            if listViews[id] != nil, !collections.owns(id) { sampleListTravel(only: id) }
+        } else {
+            sampleListTravel()
+        }
         leaves?.scrolled()
         // Only what is already on screen without paint; the rest is pumped.
         textPending = refreshVisibleText(limit: 0) || textPending
@@ -697,11 +704,10 @@ package final class Presenter {
         viewport.invalidateDocumentFit()
         var size = viewportSize
         for r in root.subviews {
-            // What overflows a root that does not clip is the document's (`content`).
-            let v = r as? NodeView, extent = v.flatMap { $0.scroll == nil && !$0.overflowClips && !$0.isHidden ? $0.content : nil }
-            let reach = extent.flatMap { _ in v?.documentOverflow(in: root) } ?? .zero
-            size.width = max(size.width, r.frame.maxX, reach.maxX)
-            size.height = max(size.height, r.frame.maxY, reach.maxY)
+            let reach = (r as? NodeView)?.documentReach(in: root) ?? r.frame
+            guard !reach.isNull else { continue }
+            size.width = max(size.width, reach.maxX)
+            size.height = max(size.height, reach.maxY)
         }
         if root.frame.size != size { root.frame = NSRect(origin: .zero, size: size) }
         // The document just changed size; whether the page can scroll — and
@@ -733,6 +739,8 @@ package final class Presenter {
     /// A `key` or `keyup` (`KeyPress.up`) at a node (KeyEvents.swift).
     var onKey: ((UInt32, KeyPress) -> Void)?
     var onClipboard: ((UInt32, UInt32, String) -> Void)?
+    /// A `drop` (kind 38) with its line at a node: whether the runner took it (`drop(_:_:settled:)`).
+    var onDrop: ((UInt32, String) -> Bool)?
     /// A `text`'s part of the selection changed: its text and source offsets.
     var onSelectionChange: ((UInt32, String, Int, Int, [CGRect]) -> Void)?
     var onContextmenu: ((UInt32) -> Void)?
@@ -764,9 +772,18 @@ package final class Presenter {
     let followTarget = PumpTarget()
     /// A scroll's hit-test, waiting for the scroll to rest (`followPointerAfterScroll`).
     var scrollRestFollow: DispatchWorkItem?
+    /// One-shot timer waiting for a delayed hit-geometry SVG animation to start.
+    /// Reusable one-shot timer waiting for a delayed SVG hit animation to begin.
+    let followWake = WakeTimer()
     /// Where the agent's pointer rests, in window points (its last `tap …
     /// hover`); under the agent it stands for the system cursor.
-    var agentPointer: NSPoint?
+    var agentPointer: NSPoint? {
+        didSet { if agentPointer == nil { agentPointerWindow = nil } }
+    }
+    /// The hosted window `agentPointer` belongs to (nil defaults to `viewport.window`).
+    weak var agentPointerWindow: NSWindow?
+    /// The last hosted window that received a real pointer move/enter.
+    weak var pointerWindow: NSWindow?
     var onSwiperight: ((UInt32) -> Void)?
     /// Pull-to-refresh is UIKit's; AppKit has no such control, so this never fires.
     var onRefresh: ((UInt32) -> Void)?
@@ -807,7 +824,10 @@ package final class Presenter {
         mouseDrags.transform.retire(id)
         reorders.mouse.retire(id)
         session?.canvases.destroy(view: id)
-        if forget { svg?.forget(id) }
+        if forget {
+            if hoveredSvgOwner == id { hoveredSvg = []; hoveredSvgOwner = nil }
+            svg?.forget(id)
+        }
         boxAnimations.forget(id)
         canvas2d.forget(id)
         if forget { views[id]?.forget() }
@@ -824,7 +844,7 @@ package final class Presenter {
         // Only a scroller reports what covers it.
         if scrollers.remove(id) != nil || gone?.scroll != nil { covers.report("scroller-\(id)", [:]) }
         webNodes.remove(id)
-        pendingScrolls.remove(id)
+        pendingScrolls.remove(id); scrollFitOwed.remove(id)
         listViews.removeValue(forKey: id)
         listTravel.removeValue(forKey: id)
         listFillCosts.removeValue(forKey: id)
@@ -841,14 +861,19 @@ package final class Presenter {
     weak var trackedPointerEvent: NSEvent?
     /// The canvas input the tracked move reached through the hit's ancestors.
     weak var trackedCanvas: AnyObject?
-    /// Whether the pointer was last over text that shows the I-beam, and
-    /// whether this presenter set that cursor (`pointerCursor`).
-    var pointerOverText = false, textCursorSet = false
+    /// Whether the pointer was last over text that shows the I-beam, the
+    /// computed cursor of a hit SVG shape (when any), and the cursor this
+    /// presenter last set (`pointerCursor`).
+    var pointerOverText = false
+    var svgCursorName: String?
+    var dynamicCursor: NSCursor?
     /// The node whose key down the system's key bindings are naming, and
     /// whether the command they named was taken (`NodeView.keyCommand`).
     var keyCommand: (source: NodeView, taken: Bool)?
-    private var hoverTransition: UInt64 = 0
+    var hoverTransition: UInt64 = 0
     var hoveredInline: UInt32?
+    var hoveredSvg: [UInt32] = [] // innermost first, live hoverable SVG elements
+    var hoveredSvgOwner: UInt32?
     var inlineHoverTransition: UInt64 = 0
     /// The modifiers held for the press being sent (its `MouseEvent`'s; gallery F20).
     var pressHeld = ""
@@ -967,7 +992,8 @@ package final class Presenter {
         pendingGeometry = update
         return true
     }
-    var waiting: [(UInt32, () -> Void)] = []
+    /// Each event waiting for the batch being applied, and what to do instead when its view does not survive it.
+    var waiting: [(UInt32, () -> Void, dropped: () -> Void)] = []
     var afterBatchWork: [() -> Void] = []
     /// The staged batch the next apply publishes, and the views its reveal took out (`StagedApply.swift`).
     var revealing: StagePlan?, preparing: StagePlan?
@@ -976,55 +1002,17 @@ package final class Presenter {
     /// Work for after the batch being applied, or now: a hatch's act on an
     /// element never lands inside a batch (LLP 1075.003 §3.4).
     package func afterBatch(_ work: @escaping () -> Void) { if let preparing { preparing.afterReveal.append(work) } else if applying { afterBatchWork.append(work) } else { work() } }
-    private func send(_ id: UInt32, _ f: @escaping () -> Void) {
+    func send(_ id: UInt32, _ f: @escaping () -> Void) {
         guard !resetting, textHost(id) != nil else { return }
-        if applying { waiting.append((id, f)) } else { f() }
-    }
-    /// Pointerenter/leave cover a node's subtree, including visible overflow.
-    /// Only the hit's ancestors enter; overlapping tracking rectangles do not
-    /// give their occluded owners a separate hover.
-    func setHoverPath(_ nodes: [NodeView], inline: UInt32? = nil) {
-        if applying { afterBatch { [weak self] in self?.setHoverPath(nodes, inline: inline) }; return }
-        hoverTransition &+= 1
-        inlineHoverTransition &+= 1 // cancel an inline enter awaiting its leave callback
-        let generation = hoverTransition
-        defer { if hoverTransition == generation { hoverLooks(nodes) } } // LLP 1121 D8 (HoverMac.swift)
-        func eligible(_ node: NodeView) -> Bool {
-            views[node.id] === node && (node.isDescendant(of: viewport) || blocks.pagePane(holding: node) != nil)
-                && !node.inert && !node.isHiddenOrHasHiddenAncestor && node.handlers.contains("hover")
-        }
-        let next = nodes.filter(eligible)
-        if hoveredInline != inline {
-            hoverInline(nil)
-            guard hoverTransition == generation else { return }
-        }
-        for node in hoveredNodes where !next.contains(where: { $0 === node }) {
-            hoveredNodes.removeAll { $0 === node }; hovered = hoveredNodes.first
-            send(node.id) { [self] in
-                guard hoverTransition == generation else { return }
-                onHover?(node.id, false)
-            }
-            guard hoverTransition == generation else { return }
-        }
-        for node in next.reversed() where !hoveredNodes.contains(where: { $0 === node }) {
-            guard eligible(node) else { continue }
-            hoveredNodes.insert(node, at: 0); hovered = hoveredNodes.first
-            send(node.id) { [self] in
-                guard hoverTransition == generation, eligible(node) else { return }
-                onHover?(node.id, true)
-            }
-            guard hoverTransition == generation else { return }
-        }
-        hoveredNodes.removeAll { !eligible($0) }; hovered = hoveredNodes.first
-        guard hoverTransition == generation else { return }
-        if let inline, inlineEnabled(inline) { hoverInline(inline) }
+        if applying { waiting.append((id, f, {})) } else { f() }
     }
     package func key(_ id: UInt32, _ press: KeyPress) { send(id) { [self] in fieldSelections.flush(); onKey?(id, press) } }
     func clipboard(_ id: UInt32, _ kind: UInt32, _ text: String) { send(id) { [self] in onClipboard?(id, kind, text) } }
     func selectionChange(_ id: UInt32, _ text: String, _ start: Int, _ end: Int, rects: [CGRect] = []) { send(id) { [self] in onSelectionChange?(id, text, start, end, rects) } }
     func contextmenu(_ id: UInt32) { send(id) { [self] in onContextmenu?(id) } }
-    /// A `contextmenu` with its point (10), a `wheel` (37) or a `drop` (38)
-    /// with its line (studio diary R22, R3, R19; MouseEventsMac.swift).
+    /// A `contextmenu` with its point (10), a `wheel` (37) or a drag's event
+    /// with its line (studio diary R22, R3, R19; MouseEventsMac.swift); a
+    /// `drop` is `drop(_:_:settled:)` (Clipboard.swift).
     package func mouseEvent(_ id: UInt32, _ kind: UInt32, _ line: String) { send(id) { [self] in onClipboard?(id, kind, line) } }
     func dblclick(_ id: UInt32) { send(id) { [self] in onDblclick?(id) } }
     func pointer(_ id: UInt32, _ kind: PointerKind, _ sample: PointerSample) { send(id) { [self] in onPointer?(id, kind, sample) } }
@@ -1111,13 +1099,14 @@ package final class Presenter {
         svg?.seek(clock: session?.clock); boxAnimations.seek(clock: session?.clock)
         let outermost = !applying
         applying = true
+        reconcileTextNamespace()
         // Hatched nodes this batch destroys end first, while their views are
         // still in the window (a row's root is destroyed before its children).
         elements.begin(batch)
         // Create, frame or content ops: rows may have come or moved (`HeavyLeaves.batchApplied`).
         let moved = revealing != nil || batch.ops.contains { [.create, .frame, .content].contains($0.op) }
         // What may now lie under a resting pointer: boxes made, moved, gone or transformed.
-        let relaid = (bulkRetired?.isEmpty == false) || batch.ops.contains { [.create, .renew, .frame, .children, .roots, .destroy, .present, .style, .props, .rank, .sticky, .fragments, .exit].contains($0.op) }
+        let relaid = (bulkRetired?.isEmpty == false) || batch.ops.contains { [.create, .renew, .frame, .children, .roots, .destroy, .present, .style, .props, .rank, .sticky, .fragments, .exit, .svg, .animations].contains($0.op) }
         defer {
             collections.endBatch(); settleOwedSnaps(outermost)
             collections.observeKnobDrags()
@@ -1130,7 +1119,7 @@ package final class Presenter {
                 let q = waiting
                 waiting = []
                 settleGeometry()
-                for (id, f) in q where textHost(id) != nil { f() }
+                for (id, f, dropped) in q { if textHost(id) != nil { f() } else { dropped() } }
                 let later = afterBatchWork
                 afterBatchWork = []
                 later.forEach { $0() }
@@ -1200,7 +1189,14 @@ package final class Presenter {
             case .surface:
                 if let v = views[id] { subsystemTracked.insert(id); session?.canvases.surface(view: v, name: op.payload["name"] as? String ?? "", values: op.payload["values"] as? Data ?? Data("[]".utf8)) }
             case .canvas2d: if session?.drainingForQuit != true, let v = views[id] { subsystemTracked.insert(id); canvas2d.apply(id, op.payload, layer: v.layer) }
-            case .svg: if let v = views[id] { v.hasSvgScene = true; subsystemTracked.insert(id); svg?.scene(id, op.payload, layer: v.layer, dark: v.drawsDark, clock: session?.clock, limit: v.style["dynamic_range_limit"]?.string, tint: v.viewTint) }
+            case .svg:
+                if let v = views[id] {
+                    let hadCursor = v.hasSvgShapeCursor
+                    v.hasSvgScene = true; subsystemTracked.insert(id)
+                    svg?.scene(id, op.payload, layer: v.layer, dark: v.drawsDark, clock: session?.clock, limit: v.style["dynamic_range_limit"]?.string, tint: v.viewTint)
+                    if v.hasSvgShapeCursor != hadCursor { noteCursorRects(v) }
+                    v.syncHoverTracking()
+                }
             case .animations:
                 subsystemTracked.insert(id)
                 boxAnimations.animations(id, op.payload, layer: views[id]?.layer, clock: session?.clock)
@@ -1237,7 +1233,7 @@ package final class Presenter {
                 if let v = views[id] {
                     v.content = CGSize(width: op.w, height: op.h)
                     v.contentOrigin = CGPoint(x: op.x, y: op.y)
-                    v.fitScroll()
+                    if isApplying { scrollFitOwed.insert(id) } else { v.fitScroll() }
                 }
             case .present:
                 guard let v = views[id] ?? leaving[id]?.view else { continue }
@@ -1269,6 +1265,13 @@ package final class Presenter {
         navigation.sync(batch, reparented: stage.map { reparented.subtracting($0.tops.keys) } ?? reparented)
         sidebar.sync(batch)
         if !pendingTips.isEmpty { settleTips() }
+        // The page's canvas colour is the first root's background — what
+        // shows beyond a document shorter than the viewport, as a browser
+        // paints the root element's background over the whole canvas.
+        // Unset, the platform's window background (LLP 1115 D2).
+        paintCanvas(canvasColor())
+        insetScrollersFromChrome()
+        ownerTerms.writeScrollers(geometryChanged: structureChanged || stage != nil || batch.ops.contains { $0.op == .frame || $0.op == .present })
         if !keepFit || !viewport.hasCurrentDocumentFit {
             if !batch.ops.isEmpty || batch.rootTabs != nil || batch.routeInspectors != nil || batch.controls || batch.layoutProvisional || stage != nil {
                 textViewportIndex = nil
@@ -1277,13 +1280,6 @@ package final class Presenter {
         } else if batch.ops.contains(where: { $0.property != "opacity" && selection.mayMoveParagraph($0.id) }) {
             textViewportIndex = nil
         }
-        // The page's canvas colour is the first root's background — what
-        // shows beyond a document shorter than the viewport, as a browser
-        // paints the root element's background over the whole canvas.
-        // Unset, the platform's window background (LLP 1115 D2).
-        paintCanvas(canvasColor())
-        insetScrollersFromChrome()
-        ownerTerms.writeScrollers(geometryChanged: structureChanged || stage != nil || batch.ops.contains { $0.op == .frame })
         let first = root.subviews.first as? NodeView
         let fit = first?.props["viewportFit"]
         if fit != viewportFit { viewportFit = fit; onViewportFit?() }
@@ -1309,7 +1305,7 @@ package final class Presenter {
         dialogs.sync()
         attachRegionPopovers()
         menus.sync()
-        glassGroups.reconcile()
+        if glassGroups.reconcile() { fitDocument() }
         positionContexts()
         if bar || toolbar.inputsChanged() {
             toolbar.sync()

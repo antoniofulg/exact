@@ -828,3 +828,52 @@ fn child_task_gate_and_key_resolve_derives_read_nowhere_else() {
     assert!(expanded.root.tasks[0].gate.is_some());
     assert!(expanded.root.tasks[0].key.is_some());
 }
+
+#[test]
+fn child_task_computed_delay_resolves_derives_and_substitutes_props() {
+    let parsed = crate::parse(
+        "component App\n  state delay = 250\n  view\n    Child(open=true, base=delay)\ncomponent Child\n  props\n    open: bool\n    base: number\n  state ticks = 0\n  derive waitMs = base + 50\n  action tick\n    ticks = ticks + 1\n  task pulse when open\n    after(waitMs, tick)\n  view\n    text `${ticks}`\n",
+    )
+    .unwrap();
+    let names: BTreeSet<&str> = super::resolved_derives(&parsed.components[1])
+        .unwrap()
+        .into_iter()
+        .map(|(b, _)| b.name.as_str())
+        .collect();
+    assert_eq!(names, BTreeSet::from(["waitMs"]));
+    let expanded = super::expand(&parsed).unwrap();
+    assert_eq!(expanded.root.tasks.len(), 1);
+    assert!(
+        matches!(expanded.root.tasks[0].timer.0, crate::Expr::Binary(..)),
+        "expected substituted binary delay, got {:?}",
+        expanded.root.tasks[0].timer.0
+    );
+}
+
+#[test]
+fn empty_body_same_component_callee_receives_captures_when_not_pruned() {
+    let parsed = crate::parse(
+        "component App\n  view\n    Child(x=1)\ncomponent Child\n  props\n    x: number\n  action noop\n  action go\n    noop()\n  view\n    button \"go\" press=go\n",
+    )
+    .unwrap();
+    let expanded = super::expand(&parsed).unwrap();
+    let noop = expanded
+        .root
+        .actions
+        .iter()
+        .find(|a| a.name.starts_with("noop#"))
+        .unwrap();
+    let go = expanded
+        .root
+        .actions
+        .iter()
+        .find(|a| a.name.starts_with("go#"))
+        .unwrap();
+    assert_eq!(noop.params.len(), 1);
+    let crate::Stmt::Call { action, args, .. } = &go.body[0] else {
+        panic!("expected call to noop, got {:?}", go.body);
+    };
+    assert_eq!(action, &noop.name);
+    assert_eq!(args.len(), 1, "empty-body callee must receive its capture");
+    assert!(matches!(&args[0], crate::Expr::Ident(n, _) if n == &noop.params[0].name));
+}

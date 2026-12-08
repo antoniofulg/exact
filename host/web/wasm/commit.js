@@ -1,11 +1,12 @@
 import { AGENT_ADMITTED, views, retiredViews, presence, host, followedScrolls, motion, loadAfterPaint, root, agentMode, log, t0, readOut, writeIn, loadLiveTime, lists, arrange, pieces, loadGpuIfNeeded, afterNativePaint, deferFulfill, holds, agentKeepsStore, pendingStore, moduleReady, safelyFulfill, encoder, track, byTicket, forgettable, surfaceGranted, HOST_WORK_BASE64, loadPageNative, localAssetURL, controllers, pageFile, heldAsks, httpHelpers, now, postSurface, ask, picker, inflight, documentsGlue, frameNav, followScroll, messageFrames, messageViews, dropSurface, register, seek, settleFollow, pendingScrolls, rememberScroll, ownFollowed, releaseFollowed, collections, focusAutofocus, markScrollDocument, letGo, holdWake, holdOrientation, clocks } from "../glue.js";
 import { prepareContexts, positionContexts } from "./context.js";
-import { carry, pageTitle, pageSaid, navigation, noteFit, syncListItemRoles, listItem, settleValue, afterPaint, createGrantSet, rawGrantText, grantError, grantWords, scopedGrantSet, refusal, appRootFontSize, liveById, navigableURL, sheetLeaves, modalCommand, popoverCommand, runFocusCommands, inertAncestor, refitTexts, noteSymbolEffect, playSymbolEffects } from "../navigation.js";
-import { applyProps, nativeCreate, listView, appSource, syncMedia, forgetList, syncViewportFit, refreshSymbols, syncLists } from "./views.js";
+import { carry, pageTitle, pageSaid, navigation, noteFit, syncListItemRoles, listItem, settleValue, afterPaint, createGrantSet, rawGrantText, grantError, grantWords, scopedGrantSet, refusal, appRootFontSize, liveById, navigableURL, openBlank, sheetLeaves, modalCommand, popoverCommand, runFocusCommands, inertAncestor, refitTexts, noteSymbolEffect, playSymbolEffects } from "../navigation.js";
+import { applyProps, nativeCreate, listView, appSource, syncMedia, forgetList, syncViewportFit, refreshSymbols, syncLists, blurDisabledFocus } from "./views.js";
 import { attach, rootStop } from "./input.js";
 import { flowBatch } from "./flow.js";
 import { loadOnce } from '../load-once.js';
 import { adoptVirtualRowPosition, syncVirtualRow, virtualRowFor, virtualRowRoleAttr } from "../navigation.js";
+import { openPopover, withOpenPopovers } from "../navigation.js";
 
 // The page's storage service for a Rust source's requests, made at the first one, for this incarnation's requests.
 async function storageService(requestIncarnation) {
@@ -128,6 +129,7 @@ function apply(batch) {
         el.exactIntersect?.();
         el.exactResize?.();
         el.exactPanRetire?.();
+        el.exactComposeClear?.();
       }
     }
   }
@@ -137,7 +139,8 @@ function apply(batch) {
   for (const s of followedScrolls.values()) {
     s.observed();
   }
-  const focusCommands = [];
+  const domCommands = [];
+  let firstRelativeScroll = Infinity;
   const collectionOp = batch.ops?.find((op) => op.op === "collections");
   if (batch.error) {
     console.error("exact:", batch.error);
@@ -503,7 +506,7 @@ function apply(batch) {
             if (!exact.gpu) {
               throw Object.assign(new Error(`surface ${op.name}: expected one live surface, found 0`), { kind: 2 });
             }
-            if (requestIncarnation !== host.incarnation || host.wasm.exact_request_active(op.ticket) !== 1) {
+            if (!holds(op.ticket, requestIncarnation)) {
               throw Object.assign(new Error("surface request retired"), { kind: 4 });
             }
             let bytes;
@@ -513,7 +516,7 @@ function apply(batch) {
               }
               bytes = Uint8Array.from(atob(op.body ?? ""), (c) => c.charCodeAt(0));
             }
-            return exact.gpu.surfaceWork(op.name, op.mode, bytes, () => requestIncarnation === host.incarnation && host.wasm.exact_request_active(op.ticket) === 1);
+            return exact.gpu.surfaceWork(op.name, op.mode, bytes, () => holds(op.ticket, requestIncarnation));
           }).then((bytes) => safelyFulfill(requestIncarnation, op.ticket, op.mode === "capture" ? 6 : 7, 0, "", bytes ?? new Uint8Array())).catch((error) => safelyFulfill(requestIncarnation, op.ticket, error.kind ?? 3, 0, "", encoder.encode(String(error.message ?? error))));
           track(p, op.ticket);
           break;
@@ -616,347 +619,15 @@ function apply(batch) {
           break;
         }
         case "command": {
-          if (op.name === "relaunch") {
-            location.reload();
-            break;
+          if (firstRelativeScroll === Infinity) {
+            if (op.name === "scrollBy") firstRelativeScroll = domCommands.length;
+            else if (op.name === "scrollIntoView") cancelFragmentReveal();
           }
-          // A capability an action called (LLP 1005 §3). `setScheme` is the
-          // document's colour scheme, on the root's own style. `system` removes
-          // it: the page's sheet says `light dark` (index.html), or a dev pin's
-          // rule its scheme, the system's beneath the app's (LLP 1122 D4).
-          // `light`/`dark` are the property's own values.
-          if (op.name === "setScheme") {
-            const s = String(op.args[0] ?? "");
-            const apply = () => { document.documentElement.style.colorScheme = s === "system" ? "" : s; globalThis.exact?.syncThemeColor?.(); };
-            const x = globalThis.exact;
-            (x.asked ??= {}).scheme = { value: s, apply };
-            const deferred = host.restoringScheme && op.source == null && AGENT_ADMITTED && self !== parent && /^exact-copy-\d{1,2}$/.test(self.name) && !document.getElementById("exact-dev-pin");
-            if (!deferred) apply();
-          } else if (op.name === "haptic") {
-            navigator.vibrate?.(op.args?.[0] === "selection" ? 5 : 12);
-          } else if (op.name === "setRootFontSize") {
-            appRootFontSize(op.args?.[0], log);
-          } else if (op.name === "scrollToFragment") {
-            // LLP 1077 D14; LLP 1069.000 D3: the runner laid out at the size, the document's root takes it
-            const turn = host.fragmentTurn, [visit, fragment = "", activation] = op.args ?? [];
-            (loadOnce(host, "fragmentGlue", () => loadAfterPaint("./fragment.js", "fragment"))).then((f) => {
-              if (turn === host.fragmentTurn && f.shows(visit, fragment)) {
-                f.scroll(root, visit, fragment, log, activation);
-              }
-            });
-          } else if (op.name === "focus" || op.name === "selectText" || op.name === "removeAllRanges" || op.name === "setSelectionRange" || op.name === "setRangeText" || op.name === "blur" || op.name === "scrollIntoView") {
-            /* only while its visit still shows that fragment, and no scrollIntoView of the app's came since (LLP 1153 D5) */
-            focusCommands.push({
-              name: op.name,
-              args: op.args
-            });
-            if (op.name === "scrollIntoView") {
-              host.fragmentTurn++;
-              globalThis.exact?.fragment?.cancel();
-            }
-          } else if ([
-            "cancelReorder",
-            "showPopover",
-            "hidePopover",
-            "togglePopover"
-          ].includes(op.name)) {
-            focusCommands.push({
-              name: op.name,
-              args: op.args
-            });
-          } else if (op.name === "preventDefault") {
-            // an element's scrollIntoView (a list row's is the runner's), which a fragment's scroll held or yet to come gives way to
-            host.keyEvent?.preventDefault();
-            if (host.keyEvent?.type === "beforeunload") {
-              host.keyEvent.returnValue = "";
-            }
-            if (!host.keyEvent && host.sending === host.pointerDepth && host.pointerEvent?.type === "pointerdown") {
-              host.pointerEvent.preventDefault();
-            }
-          } else if (op.name === "close" && op.args?.[0] == null) {
-            window.close();
-          } else if (op.name === "showModal" || op.name === "close") {
-            const id = op.args?.[0];
-            modalCommand([...views.values()].find(el => el.id === id), id, op.name, log);
-          } else if (op.name === "stopPropagation") {
-            const e = host.keyEvent ?? (host.sending === host.pointerDepth ? host.pointerEvent : null);
-            if (e) {
-              e.exactStopped = true;
-            }
-          } else if (op.name === "requestPictureInPicture" || op.name === "exitPictureInPicture") {
-            const why = "the wasm target does not float images or videos; the JS target does", el = op.name === "requestPictureInPicture" ? liveById(String(op.args?.[0] ?? "")) : null;
-            log(`${op.name} refused: ${why}`);
-            /* the image hears the refusal after this batch, as its pictureinpictureerror (LLP 1042 §9); a reload in
-               between reuses view ids, so only the same element in the same incarnation hears it */
-            if (el?.dataset.view) {
-              const view = Number(el.dataset.view), asked = host.incarnation;
-              setTimeout(() => {
-                if (host.incarnation === asked && views.get(view) === el && !retiredViews.has(el)) {
-                  send(host.wasm.exact_dispatch(view, 19, writeIn("pictureinpictureerror\n" + why), now()));
-                }
-              });
-            }
-          } else if (op.name === "requestFullscreen" && !op.args?.length) {
-            log("requestFullscreen refused: not built on this host yet");
-          } else if (op.name === "requestFullscreen") {
-            const el = [...views.values()].find((el) => el.id === op.args?.[0] && el.exactMedia);
-            if (!el) {
-              log(`requestFullscreen: refused: no video with id "${op.args?.[0]}"`);
-            } else {
-              el.requestFullscreen().catch((e) => log(`requestFullscreen: refused: ${e.name}`));
-            }
-          } else if (op.name === "postMessage") {
-            // HTML's Element.requestFullscreen(); the element reports `fullscreenchange`
-            const text = String(op.args?.[0] ?? ""), name = String(op.args?.[1] ?? ""), at = now(), frames = [...views.values()].filter((e) => e instanceof HTMLIFrameElement && e.isConnected && !retiredViews.has(e) && e.id === name);
-            // the inverse of `message=`: text into the named surface, every one in order
-            if (op.args?.[2] === "iframe") {
-              const captured = frames.map((e) => [e, e.exactFrameChannel]);
-              (loadOnce(host, "frameModule", () => loadAfterPaint("./frame-messages.js", "frameMessages"))).then((m) => m.postFrameMessage(text, name, views, log, captured));
-              break;
-            }
-            postSurface(name, text, at);
-          } else if (op.name === "showPicker") {
-            // LLP 1069.002 D2, D9: the element's own picker, inside the press's activation; under the agent, a hold
-            const el = [...views.values()].find((el) => el.id === op.args?.[0] && el.type === "file");
-            if (agentMode) {
-              const r = ask({
-                op: "showPicker",
-                id: String(op.args?.[0] ?? "")
-              });
-              if (r.error) {
-                console.warn("exact:", r.error);
-              } else {
-                globalThis.exact.pickerOpened?.();
-              }
-            } else if (!el) {
-              log(`picker: refused: no file input with id "${op.args?.[0]}"`);
-            } else {
-              try {
-                el.showPicker();
-              } catch (e) {
-                log(`picker: refused: ${e.name}`);
-                const p = picker().then((m) => m.cancel(Number(el.dataset.view)));
-                inflight.add(p);
-                p.finally(() => inflight.delete(p));
-              }
-            }
-          } else if (op.name === "fastSeek" || op.name === "load") {
-            const el = [...views.values()].find((el) => el.id === op.args?.[0]), queue = () => ((el.exactMedia ??= {
-              props: {},
-              handlers: []
-            }).commands ??= []).push([op.name, op.args?.[1]]);
-            if (!(el instanceof HTMLMediaElement)) {
-              log(`${op.name} "${op.args?.[0]}" refused: ${el ? "not a video or audio" : "no live node with that id"}`);
-            } else if (op.name === "load" && el["exactApp-src"]) {
-              appSource(el, "src", el["exactApp-src"], queue);
-            } else {
-              queue();
-              syncMedia(el);
-            }
-          } else if (op.name === "format") {
-            // a media element's, by HTML's method names (podcast F8, F18): queued for media-glue.js `run`; a `load` of an `app:/` source resolves the file again first
-            const owner = host.incarnation, run = () => {
-              const el = [...views.values()].find((el) => el.id === op.args?.[0]);
-              if (host.inputReady && host.incarnation === owner) {
-                el?.exactMarkup?.format(op.args[1], op.args[2] ?? "");
-              }
-            };
-            if (host.markupModule) {
-              host.markupModule.then(run);
-            } else {
-              run();
-            }
-          } else if (op.name === "openURL") {
-            let opened = false;
-            const answer = op.args?.[1], targetMode = op.args?.[2], asked = host.incarnation;
-            if (!op.args?.length || op.args.length > 3 || typeof op.args[0] !== "string") {
-              console.error("exact: openURL requires a string, optionally an element id, and optionally target");
-            } else if (targetMode === "_self") {
-              try {
-                const parsed = new URL(op.args[0]);
-                if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
-                  throw Error("target=\"_self\" requires an absolute http or https URL");
-                }
-                if (agentMode) {
-                  log(`openURL _self ${parsed.origin} (journaled, not navigated under the agent)`);
-                } else {
-                  location.assign(parsed.href);
-                }
-                opened = true;
-              } catch (error) {
-                console.error("exact: openURL refused", String(error));
-              }
-            } else {
-              try {
-                // `change` at the element named second hears `opened` (handed to the browser) or `failed`, after the batch
-                const target = navigableURL(new URL(op.args[0]).href);
-                if (!target) {
-                  throw Error("unsupported external URL scheme");
-                }
-                window.open(target, "_blank", "noopener,noreferrer");
-                opened = true;
-              } catch (error) {
-                console.error("exact: openURL refused", String(error));
-              }
-            }
-            if (typeof answer === "string") {
-              queueMicrotask(() => {
-                const view = [...views].find(([, el]) => el.id === answer)?.[0];
-                if (host.incarnation === asked && view != null) {
-                  send(host.wasm.exact_dispatch(view, 1, writeIn(opened ? "opened" : "failed"), now()));
-                }
-              });
-            }
-          } else if (op.name === "copyText") {
-            if (op.args?.length !== 1 || typeof op.args[0] !== "string") {
-              console.error("exact: copyText requires one string");
-            } else if (!navigator.clipboard?.writeText) {
-              console.error("exact: copyText unavailable; a secure clipboard context is required");
-            } else {
-              // Start inside the input dispatch while browser user activation
-              // is live. No clipboard read or focus/selection manipulation.
-              const pending = navigator.clipboard.writeText(op.args[0]).catch((error) => console.error("exact: copyText failed", String(error)));
-              inflight.add(pending);
-              pending.finally(() => inflight.delete(pending));
-            }
-          } else if (op.name === "saveFile") {
-            const [id, from, suggestedName, text, startIn] = op.args ?? [], r = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
-              command: "saveFile",
-              id,
-              from: from ?? undefined,
-              suggestedName,
-              text: text ?? undefined,
-              startIn: startIn ?? undefined,
-              agent: agentMode
-            }))))), chosen = r.present && typeof showSaveFilePicker === "function" ? (r.startIn?.startsWith("doc:/")
-              ? documentsGlue().then((m) => m.startIn(r.startIn, "saveFile")).then((at) => showSaveFilePicker({ suggestedName: r.suggestedName, ...(at && { startIn: at }) }))
-              : showSaveFilePicker({ suggestedName: r.suggestedName, ...(r.startIn && { startIn: r.startIn === "screenshots" ? "pictures" : r.startIn }) })) : null;
-            // LLP 1069.010 D3: the runner rules; the save picker starts inside the press's activation, else a download
-            if (r.present || r.view != null) {
-              chosen?.catch(() => {});
-              const p = picker().then((m) => m.save(r, chosen));
-              inflight.add(p);
-              p.finally(() => inflight.delete(p));
-            }
-          } else if (/^show(OpenFile|Directory|SaveFile)Picker$/.test(op.name)) {
-            // LLP 1069.010 D2: the runner rules; a browser without the picker refuses
-            const [id, second] = op.args ?? [], directory = op.name === "showDirectoryPicker", r = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
-              command: op.name,
-              id,
-              multiple: second === true,
-              suggestedName: !directory && typeof second === "string" ? second : undefined,
-              startIn: op.args?.[directory ? 1 : 2] ?? undefined,
-              agent: agentMode,
-              available: op.name === "showSaveFilePicker" || typeof globalThis[op.name] === "function"
-            })))));
-            if (r.present || r.view != null) {
-              const p = documentsGlue().then((m) => m.show(r, op.name));
-              inflight.add(p);
-              p.finally(() => inflight.delete(p));
-            }
-          } else if (op.name === "requestPermission") {
-            const [id, path, mode] = op.args ?? [], r = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
-              command: op.name,
-              id,
-              path,
-              mode
-            })))));
-            if (r.view != null) {
-              const asked = host.incarnation, p = documentsGlue().then(() => globalThis.exact.documents.permission(r.path, r.mode, (v) => {
-                if (host.incarnation === asked && views.has(r.view)) {
-                  send(host.wasm.exact_dispatch(r.view, 1, writeIn(v), now()));
-                }
-              }));
-              inflight.add(p);
-              p.finally(() => inflight.delete(p));
-            }
-          } else if (op.name === "share") {
-            // LLP 1069.010.000 D7: the runner rules; the browser asks inside the press's activation
-            // LLP 1069.003: the runner rules (refused, or held for the agent, D6;
-            // a picture of an element refused on the web, LLP 1125 D12); else the
-            // browser's sheet, started inside the input dispatch while activation
-            // is live (D4); files are read first (picker-glue.js). The outcome is a journal line (D2).
-            const [title, text, url, files] = op.args ?? [], ruling = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
-              command: "share",
-              title,
-              text,
-              url,
-              files,
-              source: op.source,
-              agent: agentMode,
-              web: true
-            })))));
-            if (ruling.present && typeof navigator.share !== "function") {
-              log("share: refused: unavailable");
-            } else if (ruling.present && ruling.files?.length) {
-              const p = picker().then((m) => m.share({
-                title,
-                text,
-                url
-              }, ruling.files)).then(log, e => log(`share: refused: ${e?.name ?? e}`));
-              inflight.add(p);
-              p.finally(() => inflight.delete(p));
-            } else if (ruling.present) {
-              navigator.share(Object.fromEntries(Object.entries({
-                title,
-                text,
-                url
-              }).filter(([, v]) => v != null))).then(() => "share: shared", (e) => e?.name === "AbortError" ? "share: dismissed" : `share: refused: ${e?.name ?? e}`).then(log);
-            }
-          } else if (op.name === "showFile") {
-            // LLP 1069.012: runner validates `app:/` + `fs.read` or holds under agent;
-            // open an opener-severed tab synchronously only for passive inline extensions.
-            const [path, title] = op.args ?? [], ruling = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
-              command: "showFile",
-              path,
-              title,
-              source: op.source,
-              agent: agentMode
-            })))));
-            if (ruling.present) {
-              const base = String(ruling.path ?? "").split("/").pop() || "";
-              const ext = base.includes(".") ? base.toLowerCase().split(".").pop() : "";
-              const passive = /^(pdf|txt|log|md|markdown|csv|tsv|json|yaml|yml|css|png|jpe?g|gif|webp|avif|bmp|ico|mp3|wav|m4a|ogg|flac|mp4|webm|mov|m4v)$/.test(ext);
-              let tab = null;
-              if (passive && typeof globalThis.open === "function") {
-                tab = globalThis.open("", "_blank");
-                if (tab) { try { tab.opener = null; } catch {} }
-              }
-              const p = picker().then((m) => m.showFile(ruling.path, ruling.title, tab)).then(log, (e) => {
-                try { tab?.close?.(); } catch {}
-                log(`showFile: refused: ${e?.message ?? e}`);
-              });
-              inflight.add(p);
-              p.finally(() => inflight.delete(p));
-            }
-          } else if (/^(navigate|traverseHistory|stopLoading|captureScreenshot)$/.test(op.name) || op.name === "reload" && op.args?.[0] != null) {
-            frameNav().then((m) => m.command(op.name, op.args ?? [], log, [...views.values()].filter((e) => e instanceof HTMLIFrameElement && !retiredViews.has(e))));
-          } else if (op.name === "openDevTools") {
-            log(`openDevTools("${op.args?.[0]}") refused: a page cannot open the browser's developer tools; open them from the browser's menu`);
-          } else if (/^(start|stop)Trace_EXPERIMENTAL$/.test(op.name)) {
-            log(`${op.name} refused: the web host does not record traces; use the browser's performance panel`);
-          } else if (op.name === "exitFullscreen") {
-            /* a frame's (LLP 1020.002 D3) */
-            /* a frame's inspector (D11) */
-            /* the Apple hosts' */
-            if (document.fullscreenElement) {
-              document.exitFullscreen().catch((e) => log(`exitFullscreen: refused: ${e.name}`));
-            }
-          } else if (op.name === "panel") {
-            log("panel unsupported: route panels are available on macOS only");
-          } else if (["setBounds", "setAspectRatio", "setWindowAlwaysOnTop", "setWindowIgnoreMouseEvents"].includes(op.name)) {
-            log(`${op.name} refused: the browser has no such window command`);
-          } else if (op.name === "setWindowOpacity") {
-            log("setWindowOpacity refused: a page cannot change its window's opacity");
-          } else if (op.name === "hideWindow") {
-            log("hideWindow refused: a page cannot hide its window");
-          } else if (op.name === "startViewTransition") {
-            log("startViewTransition: cut: this host plays no view transition (exact-web-js does)");
-          } else if (!/^(playSound|playSounds|stopSounds|setSounds|sendMIDI|requestMIDIAccess)$/.test(op.name)) {
-            console.warn(`exact: unknown command ${op.name}`);
+          if (firstRelativeScroll !== Infinity || needsLayout.has(op.name)) {
+            domCommands.push(op);
+          } else {
+            runCommand(op);
           }
-          /* LLP 1069.010 */
-          // the voice table's and the MIDI queue's are the runner's own, played from its `sound` and `midi` ops (LLP 1096 D7, LLP 1125 D7)
           break;
         }
         case "destroy": {
@@ -976,6 +647,7 @@ function apply(batch) {
             el.exactIntersect?.();
             el.exactResize?.();
             el.exactPanRetire?.();
+            el.exactComposeClear?.();
             el.exactMarkup?.destroy();
             el.exactDecorations?.destroy();
             el.exactLiveTime?.destroy();
@@ -1066,7 +738,7 @@ function apply(batch) {
   // A scroll the batch asks for wins over the end-follow, and owns the
   // followed scrollers it moves until it settles (LLP 1070.000 §15).
   const reveals = [];
-  for (const command of focusCommands) {
+  for (const command of domCommands) {
     const el = command.name === "scrollIntoView" ? liveById(command.args?.[0], root) : null;
     if (el) {
       reveals.push([ownFollowed(el), command.args?.[3] ?? "auto"]);
@@ -1081,39 +753,47 @@ function apply(batch) {
     settleFollow(s);
   }
   const jumps = [];
+  const deferredModals = firstRelativeScroll === Infinity || !pendingScrolls.size ? null : new Set(
+    domCommands.slice(firstRelativeScroll).filter(command => command.name === "showModal").map(command => command.args[0])
+  );
+  const modalOffsets = deferredModals?.size ? new Map() : null;
+  const closedModal = modalOffsets && withOpenPopovers("dialog:not([open])", '[popover][role="alertdialog"]:not(:popover-open)');
   // a collection builds a jump's rows, then moves, on its own axis (LLP 1050.000 §6)
   for (const [el, offsets] of pendingScrolls) {
-    if (el.isConnected) {
-      // Mirroring the current offset must not restart snapping or cancel a pan.
-      // `scroll-behavior: smooth` (the row's CSS) animates the assignment itself (CSSOM View §7),
-      // once; the agent's clock cannot seek that animation, so under it the scroll lands at once.
-      for (const [name, offset] of Object.entries(offsets)) {
-        if (el[name] !== offset) {
-          globalThis.exact?.fragment?.cancel(false);
-          if ((name === "scrollTop" || name === "scrollLeft") && lists.has(el)) {
-            jumps.push([
-              Number(el.dataset.view),
-              offset,
-              name
-            ]);
-          } else if (agentMode && el.style.scrollBehavior === "smooth") {
-            el.scrollTo({
-              [name === "scrollTop" ? "top" : "left"]: offset,
-              behavior: "instant"
-            });
-          } else {
-            el[name] = offset;
-          }
-        }
+    if (!el.isConnected) continue;
+    const modal = closedModal ? el.closest(closedModal) : null;
+    if (modal && deferredModals.has(modal.id)) {
+      if (!modalOffsets.has(modal)) modalOffsets.set(modal, []);
+      modalOffsets.get(modal).push([el, offsets]);
+    } else {
+      applyOffsets(el, offsets);
+    }
+  }
+  function applyOffsets(el, offsets, afterOpen = false) {
+    // Mirroring the current offset must not restart snapping or cancel a pan.
+    // The agent's clock cannot seek a smooth scroll, so under it the scroll lands at once.
+    for (const [name, offset] of Object.entries(offsets)) {
+      // An earlier command may already have changed the binding.
+      if (el[name] === offset || afterOpen && el["$" + name] !== offset) continue;
+      globalThis.exact?.fragment?.cancel(false);
+      if (lists.has(el)) {
+        jumps.push([Number(el.dataset.view), offset, name]);
+      } else if (agentMode && el.style.scrollBehavior === "smooth") {
+        el.scrollTo({
+          [name === "scrollTop" ? "top" : "left"]: offset,
+          behavior: "instant"
+        });
+      } else {
+        el[name] = offset;
       }
-      const s = followedScrolls.get(el);
-      if (s?.owned && !agentMode && el.style.scrollBehavior === "smooth") {
-        // settles at its `scrollend`
-      } else if (s?.owned) {
-        releaseFollowed(s);
-      } else if (s) {
-        rememberScroll(s);
-      }
+    }
+    const s = followedScrolls.get(el);
+    if (s?.owned && !agentMode && el.style.scrollBehavior === "smooth") {
+      // settles at its `scrollend`
+    } else if (s?.owned) {
+      releaseFollowed(s);
+    } else if (s) {
+      rememberScroll(s);
     }
   }
   pendingScrolls.clear();
@@ -1122,29 +802,30 @@ function apply(batch) {
   } else {
     collections.restyled();
   }
-  for (const [view, offset, name] of jumps) {
-    collections.jump(view, offset, name);
+  function applyJumps() {
+    for (const [view, offset, name] of jumps) collections.jump(view, offset, name);
+    jumps.length = 0;
   }
+  applyJumps();
   host.listSelection?.after();
   syncLists();
-  // Focusing can dispatch an action: every node/value of the batch is committed before its focus handler runs.
-  for (const command of focusCommands) {
-    if (command.name === "cancelReorder") {
-      arrange.cancel(command.args[0]);
-    } else if ([
-      "showPopover",
-      "hidePopover",
-      "togglePopover"
-    ].includes(command.name)) {
-      popoverCommand(command.name, command.args?.[0], command.args?.[1], log);
-    } else {
-      runFocusCommands([command], {
-        root,
-        ready: host.inputReady,
-        inertAncestor,
-        log
-      });
-    }
+  if (host.disabledFocus?.size) blurDisabledFocus();
+  // A command can scroll a page scroller mounted in this batch.
+  if (firstRelativeScroll !== Infinity) {
+    markScrollDocument();
+  }
+  if (domCommands.length) {
+    runQueuedCommands(domCommands, firstRelativeScroll, modal => {
+      const pending = modalOffsets?.get(modal);
+      if (!pending) return;
+      return () => {
+        if (!modalOffsets.delete(modal)) return;
+        for (const [el, offsets] of pending) {
+          if (el.isConnected && modal.contains(el)) applyOffsets(el, offsets, true);
+        }
+        applyJumps();
+      };
+    });
   }
   // An instant reveal has landed; a smooth one settles at its `scrollend`.
   for (const [owned, behavior] of reveals) {
@@ -1157,13 +838,400 @@ function apply(batch) {
   if (declarations) {
     settleMovers(hiddenLater);
   }
-  focusAutofocus();
-  host.inputHandlers?.arrive();
+  // A scroll report can reenter apply while the caller still owes explicit focus commands.
+  if (!host.drainingCommands) {
+    focusAutofocus();
+    host.inputHandlers?.arrive();
+  }
   // then the focus follows the route, unless either set it (input-glue.js; LLP 1115.000 D4.2)
   positionContexts();
   presence.live?.after(batch, views);
   markScrollDocument();
   return batch.timers;
+}
+const focusCommands = new Set([
+  "focus", "blur", "selectText", "removeAllRanges", "setSelectionRange", "setRangeText", "scrollIntoView"
+]);
+const needsLayout = new Set([
+  ...focusCommands, "scrollBy", "cancelReorder", "showPopover", "hidePopover", "togglePopover"
+]);
+function cancelFragmentReveal() {
+  // An authored reveal supersedes a pending or held fragment (LLP 1153 D5).
+  host.fragmentTurn++;
+  globalThis.exact?.fragment?.cancel();
+}
+function runQueuedCommands(commands, firstRelativeScroll, openingOffsets) {
+  // Commands after scrollBy wait for the scroll and any synchronous actions.
+  const outer = host.drainingCommands;
+  host.drainingCommands = true;
+  try {
+    for (const [index, command] of commands.entries()) {
+      try {
+        if (index >= firstRelativeScroll && command.name === "scrollIntoView") cancelFragmentReveal();
+        runCommand(command, openingOffsets);
+      } catch (error) {
+        console.error(`exact: ${command.name} command failed`, error);
+      }
+    }
+  } finally {
+    host.drainingCommands = outer;
+  }
+}
+function runCommand(op, openingOffsets) {
+  if (op.name === "relaunch") {
+    location.reload();
+    return;
+  }
+  // A capability an action called (LLP 1005 §3). `setScheme` is the
+  // document's colour scheme, on the root's own style. `system` removes
+  // it: the page's sheet says `light dark` (index.html), or a dev pin's
+  // rule its scheme, the system's beneath the app's (LLP 1122 D4).
+  // `light`/`dark` are the property's own values.
+  if (op.name === "setScheme") {
+    const s = String(op.args[0] ?? "");
+    const apply = () => { document.documentElement.style.colorScheme = s === "system" ? "" : s; globalThis.exact?.syncThemeColor?.(); };
+    const x = globalThis.exact;
+    (x.asked ??= {}).scheme = { value: s, apply };
+    const deferred = host.restoringScheme && op.source == null && AGENT_ADMITTED && self !== parent && /^exact-copy-\d{1,2}$/.test(self.name) && !document.getElementById("exact-dev-pin");
+    if (!deferred) apply();
+  } else if (op.name === "haptic") {
+    navigator.vibrate?.(op.args?.[0] === "selection" ? 5 : 12);
+  } else if (op.name === "setRootFontSize") {
+    appRootFontSize(op.args?.[0], log);
+  } else if (op.name === "scrollToFragment") {
+    // LLP 1077 D14; LLP 1069.000 D3: the runner laid out at the size, the document's root takes it
+    const turn = host.fragmentTurn, [visit, fragment = "", activation] = op.args ?? [];
+    (loadOnce(host, "fragmentGlue", () => loadAfterPaint("./fragment.js", "fragment"))).then((f) => {
+      if (turn === host.fragmentTurn && f.shows(visit, fragment)) {
+        f.scroll(root, visit, fragment, log, activation);
+      }
+    });
+  } else if (op.name === "close" && op.args?.[0] == null) {
+    window.close();
+  } else if (op.name === "showModal" || op.name === "close") {
+    const id = op.args[0];
+    // Parking a portal leaves its open dialog in the browser's top layer.
+    const element = liveById(id, root) ?? (op.name === "close" && holder?.isConnected ? liveById(id, holder) : null);
+    const applyOpened = op.name === "showModal" && openingOffsets?.(element);
+    // Opening can blur the old field before a child receives focus.
+    // Both actions must see the offsets from the commit that opened the modal.
+    const applyWhenOpen = () => {
+      if (element.open || openPopover(element)) applyOpened();
+    };
+    const openingEvents = ["blur", "focusout", "focus"];
+    if (applyOpened) for (const event of openingEvents) root.addEventListener(event, applyWhenOpen, true);
+    try {
+      modalCommand(element, id, op.name, log);
+      if (applyOpened) applyWhenOpen();
+    } finally {
+      if (applyOpened) for (const event of openingEvents) root.removeEventListener(event, applyWhenOpen, true);
+    }
+  } else if (op.name === "scrollBy") {
+    // A pending fragment still owns its first reveal.
+    globalThis.exact?.fragment?.cancel(false);
+    // The ABI writes non-finite deltas as null, which CSSOM converts to zero.
+    const documentScroll = op.args.length === 2;
+    const [x, y] = documentScroll ? op.args : op.args.slice(1);
+    const port = documentScroll ? document.scrollingElement : liveById(op.args[0], root);
+    if (documentScroll) window.scrollBy(x, y);
+    else if (port) port.scrollBy(x, y);
+    else log(`scrollBy "${op.args[0]}" refused: no live node with that id`);
+    if (port) collections.reportRelativeScroll(port, x, y);
+  } else if (op.name === "scrollIntoViewRow") {
+    // The runner starts this keyed reveal only after the preceding DOM scroll.
+    send(host.wasm.exact_into_view(0, writeIn(op.args[0])));
+  } else if (op.name === "cancelReorder") {
+    arrange.cancel(op.args[0]);
+  } else if (["showPopover", "hidePopover", "togglePopover"].includes(op.name)) {
+    popoverCommand(op.name, op.args?.[0], op.args?.[1], log);
+  } else if (focusCommands.has(op.name)) {
+    runFocusCommands([op], { root, ready: host.inputReady, inertAncestor, log, aim: host.page?.aim });
+  } else if (op.name === "preventDefault") {
+    host.keyEvent?.preventDefault();
+    if (host.keyEvent?.type === "beforeunload") {
+      host.keyEvent.returnValue = "";
+    }
+    if (!host.keyEvent && host.sending === host.pointerDepth && host.pointerEvent?.type === "pointerdown") {
+      host.pointerEvent.preventDefault();
+    }
+  } else if (op.name === "stopPropagation") {
+    const e = host.keyEvent ?? (host.sending === host.pointerDepth ? host.pointerEvent : null);
+    if (e) {
+      e.exactStopped = true;
+    }
+  } else if (op.name === "requestPictureInPicture" || op.name === "exitPictureInPicture") {
+    const why = "the wasm target does not float images or videos; the JS target does", el = op.name === "requestPictureInPicture" ? liveById(String(op.args?.[0] ?? "")) : null;
+    log(`${op.name} refused: ${why}`);
+    /* the image hears the refusal after this batch, as its pictureinpictureerror (LLP 1042 §9); a reload in
+       between reuses view ids, so only the same element in the same incarnation hears it */
+    if (el?.dataset.view) {
+      const view = Number(el.dataset.view), asked = host.incarnation;
+      setTimeout(() => {
+        if (host.incarnation === asked && views.get(view) === el && !retiredViews.has(el)) {
+          send(host.wasm.exact_dispatch(view, 19, writeIn("pictureinpictureerror\n" + why), now()));
+        }
+      });
+    }
+  } else if (op.name === "requestFullscreen" && !op.args?.length) {
+    log("requestFullscreen refused: not built on this host yet");
+  } else if (op.name === "requestFullscreen") {
+    const el = [...views.values()].find((el) => el.id === op.args?.[0] && el.exactMedia);
+    if (!el) {
+      log(`requestFullscreen: refused: no video with id "${op.args?.[0]}"`);
+    } else {
+      el.requestFullscreen().catch((e) => log(`requestFullscreen: refused: ${e.name}`));
+    }
+  } else if (op.name === "postMessage") {
+    // HTML's Element.requestFullscreen(); the element reports `fullscreenchange`
+    const text = String(op.args?.[0] ?? ""), name = String(op.args?.[1] ?? ""), at = now(), frames = [...views.values()].filter((e) => e instanceof HTMLIFrameElement && e.isConnected && !retiredViews.has(e) && e.id === name);
+    // the inverse of `message=`: text into the named surface, every one in order
+    if (op.args?.[2] === "iframe") {
+      const captured = frames.map((e) => [e, e.exactFrameChannel]);
+      (loadOnce(host, "frameModule", () => loadAfterPaint("./frame-messages.js", "frameMessages"))).then((m) => m.postFrameMessage(text, name, views, log, captured));
+      return;
+    }
+    postSurface(name, text, at);
+  } else if (op.name === "showPicker") {
+    // LLP 1069.002 D2, D9: the element's own picker, inside the press's activation; under the agent, a hold
+    const el = [...views.values()].find((el) => el.id === op.args?.[0] && el.type === "file");
+    if (agentMode) {
+      const r = ask({
+        op: "showPicker",
+        id: String(op.args?.[0] ?? "")
+      });
+      if (r.error) {
+        console.warn("exact:", r.error);
+      } else {
+        globalThis.exact.pickerOpened?.();
+      }
+    } else if (!el) {
+      log(`picker: refused: no file input with id "${op.args?.[0]}"`);
+    } else {
+      try {
+        el.showPicker();
+      } catch (e) {
+        log(`picker: refused: ${e.name}`);
+        const p = picker().then((m) => m.cancel(Number(el.dataset.view)));
+        inflight.add(p);
+        p.finally(() => inflight.delete(p));
+      }
+    }
+  } else if (op.name === "fastSeek" || op.name === "load") {
+    const el = [...views.values()].find((el) => el.id === op.args?.[0]), queue = () => ((el.exactMedia ??= {
+      props: {},
+      handlers: []
+    }).commands ??= []).push([op.name, op.args?.[1]]);
+    if (!(el instanceof HTMLMediaElement)) {
+      log(`${op.name} "${op.args?.[0]}" refused: ${el ? "not a video or audio" : "no live node with that id"}`);
+    } else if (op.name === "load" && el["exactApp-src"]) {
+      appSource(el, "src", el["exactApp-src"], queue);
+    } else {
+      queue();
+      syncMedia(el);
+    }
+  } else if (op.name === "format") {
+    // a media element's, by HTML's method names (podcast F8, F18): queued for media-glue.js `run`; a `load` of an `app:/` source resolves the file again first
+    const owner = host.incarnation, run = () => {
+      const el = [...views.values()].find((el) => el.id === op.args?.[0]);
+      if (host.inputReady && host.incarnation === owner) {
+        el?.exactMarkup?.format(op.args[1], op.args[2] ?? "");
+      }
+    };
+    if (host.markupModule) {
+      host.markupModule.then(run);
+    } else {
+      run();
+    }
+  } else if (op.name === "openURL") {
+    let opened = false;
+    const answer = op.args?.[1], targetMode = op.args?.[2], asked = host.incarnation;
+    if (!op.args?.length || op.args.length > 3 || typeof op.args[0] !== "string") {
+      console.error("exact: openURL requires a string, optionally an element id, and optionally target");
+    } else if (targetMode === "_self") {
+      try {
+        const parsed = new URL(op.args[0]);
+        if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+          throw Error("target=\"_self\" requires an absolute http or https URL");
+        }
+        if (agentMode) {
+          log(`openURL _self ${parsed.origin} (journaled, not navigated under the agent)`);
+        } else {
+          location.assign(parsed.href);
+        }
+        opened = true;
+      } catch (error) {
+        console.error("exact: openURL refused", String(error));
+      }
+    } else {
+      try {
+        // `change` at the element named second hears `opened` (handed to the browser) or `failed`, after the batch
+        const target = navigableURL(new URL(op.args[0]).href);
+        if (!target) {
+          throw Error("unsupported external URL scheme");
+        }
+        opened = openBlank(target, typeof answer === "string", log);
+      } catch (error) {
+        console.error("exact: openURL refused", String(error));
+      }
+    }
+    if (typeof answer === "string") {
+      queueMicrotask(() => {
+        const view = [...views].find(([, el]) => el.id === answer)?.[0];
+        if (host.incarnation === asked && view != null) {
+          send(host.wasm.exact_dispatch(view, 1, writeIn(opened ? "opened" : "failed"), now()));
+        }
+      });
+    }
+  } else if (op.name === "copyText") {
+    if (op.args?.length !== 1 || typeof op.args[0] !== "string") {
+      console.error("exact: copyText requires one string");
+    } else if (!navigator.clipboard?.writeText) {
+      console.error("exact: copyText unavailable; a secure clipboard context is required");
+    } else {
+      // Start inside the input dispatch while browser user activation
+      // is live. No clipboard read or focus/selection manipulation.
+      const pending = navigator.clipboard.writeText(op.args[0]).catch((error) => console.error("exact: copyText failed", String(error)));
+      inflight.add(pending);
+      pending.finally(() => inflight.delete(pending));
+    }
+  } else if (op.name === "saveFile") {
+    const [id, from, suggestedName, text, startIn] = op.args ?? [], r = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
+      command: "saveFile",
+      id,
+      from: from ?? undefined,
+      suggestedName,
+      text: text ?? undefined,
+      startIn: startIn ?? undefined,
+      agent: agentMode
+    }))))), chosen = r.present && typeof showSaveFilePicker === "function" ? (r.startIn?.startsWith("doc:/")
+      ? documentsGlue().then((m) => m.startIn(r.startIn, "saveFile")).then((at) => showSaveFilePicker({ suggestedName: r.suggestedName, ...(at && { startIn: at }) }))
+      : showSaveFilePicker({ suggestedName: r.suggestedName, ...(r.startIn && { startIn: r.startIn === "screenshots" ? "pictures" : r.startIn }) })) : null;
+    // LLP 1069.010 D3: the runner rules; the save picker starts inside the press's activation, else a download
+    if (r.present || r.view != null) {
+      chosen?.catch(() => {});
+      const p = picker().then((m) => m.save(r, chosen));
+      inflight.add(p);
+      p.finally(() => inflight.delete(p));
+    }
+  } else if (/^show(OpenFile|Directory|SaveFile)Picker$/.test(op.name)) {
+    // LLP 1069.010 D2: the runner rules; a browser without the picker refuses
+    const [id, second] = op.args ?? [], directory = op.name === "showDirectoryPicker", r = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
+      command: op.name,
+      id,
+      multiple: second === true,
+      suggestedName: !directory && typeof second === "string" ? second : undefined,
+      startIn: op.args?.[directory ? 1 : 2] ?? undefined,
+      agent: agentMode,
+      available: op.name === "showSaveFilePicker" || typeof globalThis[op.name] === "function"
+    })))));
+    if (r.present || r.view != null) {
+      const p = documentsGlue().then((m) => m.show(r, op.name));
+      inflight.add(p);
+      p.finally(() => inflight.delete(p));
+    }
+  } else if (op.name === "requestPermission") {
+    const [id, path, mode] = op.args ?? [], r = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
+      command: op.name,
+      id,
+      path,
+      mode
+    })))));
+    if (r.view != null) {
+      const asked = host.incarnation, p = documentsGlue().then(() => globalThis.exact.documents.permission(r.path, r.mode, (v) => {
+        if (host.incarnation === asked && views.has(r.view)) {
+          send(host.wasm.exact_dispatch(r.view, 1, writeIn(v), now()));
+        }
+      }));
+      inflight.add(p);
+      p.finally(() => inflight.delete(p));
+    }
+  } else if (op.name === "share") {
+    // LLP 1069.010.000 D7: the runner rules; the browser asks inside the press's activation
+    // LLP 1069.003: the runner rules (refused, or held for the agent, D6;
+    // a picture of an element refused on the web, LLP 1125 D12); else the
+    // browser's sheet, started inside the input dispatch while activation
+    // is live (D4); files are read first (picker-glue.js). The outcome is a journal line (D2).
+    const [title, text, url, files] = op.args ?? [], ruling = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
+      command: "share",
+      title,
+      text,
+      url,
+      files,
+      source: op.source,
+      agent: agentMode,
+      web: true
+    })))));
+    if (ruling.present && typeof navigator.share !== "function") {
+      log("share: refused: unavailable");
+    } else if (ruling.present && ruling.files?.length) {
+      const p = picker().then((m) => m.share({
+        title,
+        text,
+        url
+      }, ruling.files)).then(log, e => log(`share: refused: ${e?.name ?? e}`));
+      inflight.add(p);
+      p.finally(() => inflight.delete(p));
+    } else if (ruling.present) {
+      navigator.share(Object.fromEntries(Object.entries({
+        title,
+        text,
+        url
+      }).filter(([, v]) => v != null))).then(() => "share: shared", (e) => e?.name === "AbortError" ? "share: dismissed" : `share: refused: ${e?.name ?? e}`).then(log);
+    }
+  } else if (op.name === "showFile") {
+    // LLP 1069.012: runner validates `app:/` + `fs.read` or holds under agent;
+    // open an opener-severed tab synchronously only for passive inline extensions.
+    const [path, title] = op.args ?? [], ruling = JSON.parse(readOut(host.wasm.exact_command(writeIn(JSON.stringify({
+      command: "showFile",
+      path,
+      title,
+      source: op.source,
+      agent: agentMode
+    })))));
+    if (ruling.present) {
+      const base = String(ruling.path ?? "").split("/").pop() || "";
+      const ext = base.includes(".") ? base.toLowerCase().split(".").pop() : "";
+      const passive = /^(pdf|txt|log|md|markdown|csv|tsv|json|yaml|yml|css|png|jpe?g|gif|webp|avif|bmp|ico|mp3|wav|m4a|ogg|flac|mp4|webm|mov|m4v)$/.test(ext);
+      let tab = null;
+      if (passive && typeof globalThis.open === "function") {
+        tab = globalThis.open("", "_blank");
+        if (tab) { try { tab.opener = null; } catch {} }
+      }
+      const p = picker().then((m) => m.showFile(ruling.path, ruling.title, tab)).then(log, (e) => {
+        try { tab?.close?.(); } catch {}
+        log(`showFile: refused: ${e?.message ?? e}`);
+      });
+      inflight.add(p);
+      p.finally(() => inflight.delete(p));
+    }
+  } else if (/^(navigate|traverseHistory|stopLoading|captureScreenshot)$/.test(op.name) || op.name === "reload" && op.args?.[0] != null) {
+    frameNav().then((m) => m.command(op.name, op.args ?? [], log, [...views.values()].filter((e) => e instanceof HTMLIFrameElement && !retiredViews.has(e))));
+  } else if (op.name === "openDevTools") {
+    log(`openDevTools("${op.args?.[0]}") refused: a page cannot open the browser's developer tools; open them from the browser's menu`);
+  } else if (/^(start|stop)Trace_EXPERIMENTAL$/.test(op.name)) {
+    log(`${op.name} refused: the web host does not record traces; use the browser's performance panel`);
+  } else if (op.name === "exitFullscreen") {
+    /* a frame's (LLP 1020.002 D3) */
+    /* a frame's inspector (D11) */
+    /* the Apple hosts' */
+    if (document.fullscreenElement) {
+      document.exitFullscreen().catch((e) => log(`exitFullscreen: refused: ${e.name}`));
+    }
+  } else if (op.name === "panel") {
+    log("panel unsupported: route panels are available on macOS only");
+  } else if (["setBounds", "setAspectRatio", "setWindowAlwaysOnTop", "setWindowIgnoreMouseEvents"].includes(op.name)) {
+    log(`${op.name} refused: the browser has no such window command`);
+  } else if (op.name === "setWindowOpacity") {
+    log("setWindowOpacity refused: a page cannot change its window's opacity");
+  } else if (op.name === "hideWindow") {
+    log("hideWindow refused: a page cannot hide its window");
+  } else if (op.name === "startViewTransition") {
+    log("startViewTransition: cut: this host plays no view transition (exact-web-js does)");
+  } else if (!/^(playSound|playSounds|stopSounds|setSounds|sendMIDI|requestMIDIAccess)$/.test(op.name)) {
+    console.warn(`exact: unknown command ${op.name}`);
+  }
+  /* LLP 1069.010 */
+  // the voice table's and the MIDI queue's are the runner's own, played from its `sound` and `midi` ops (LLP 1096 D7, LLP 1125 D7)
 }
 const heldLinks = new WeakMap();
 const heldOutputs = new Map();
@@ -1377,32 +1445,51 @@ export function applyBatch(batch) {
       globalThis.exact.replacementChanged?.();
       // A commit may mount or update reactive drop/springload nodes during a stationary drag (LLP 1094.002 D2).
       globalThis.exact.documents?.refreshDrag?.();
-      settleGeometry();
+      const mode = host.reportingResize
+        ? (host.ownResizes?.delete(host.reportingResize) ? 1 : host.geometryRenew ? 2 : 3)
+        : 2;
+      if (mode === 2) host.geometryRenew = false;
+      settleGeometry(mode);
     }
     host.frameSampler?.batch(batch.seq, outer ? performance.now() - began : 0);
   }
 }
-// @ref LLP 1123 D6 — the page laid out a commit's batch: the runner answers again each geometry fact whose box it moved,
-// in a commit of its own, until a layout moves none or D6's bound holds them. Skip while a settle runs: its loop asks
-// again after each batch it applies, so a batch applied inside it loses nothing.
-let settling = false;
-export function settleGeometry() {
+// @ref LLP 1123 D6, D17 — re-answer geometry facts moved by a commit batch until layout settles or D6's bound holds.
+let settling = false, scrollFollowFrame = 0, scrollFollowListening = false;
+function ensureGeometryFollow() {
+  if (scrollFollowListening || typeof addEventListener !== "function") return;
+  scrollFollowListening = true;
+  addEventListener("scroll", () => {
+    if (!scrollFollowFrame && host.geometry && host.wasm?.exact_geometry_settled) {
+      scrollFollowFrame = requestAnimationFrame(() => {
+        scrollFollowFrame = 0;
+        const mode = host.geometryRenew ? 2 : 3;
+        host.geometryRenew = false;
+        settleGeometry(mode);
+      });
+    }
+  }, { capture: true, passive: true });
+  for (const type of ["pointerdown", "wheel", "keydown", "touchstart"]) addEventListener(type, () => { host.geometryRenew = true; }, { capture: true, passive: true });
+}
+export function settleGeometry(mode = 0) {
   if (settling || !host.wasm?.exact_geometry_settled || !host.geometry) return;
+  ensureGeometryFollow();
+  if (mode === 2) host.ownResizes?.clear();
   settling = true;
+  const boxSize = (e) => { const r = e.getBoundingClientRect(); return `${r.width},${r.height}`; };
   try {
-    for (let len; (len = host.wasm.exact_geometry_settled());) applyBatch(JSON.parse(readOut(len)));
-  } finally {
-    settling = false;
-  }
+    for (let next = mode, len; (len = host.wasm.exact_geometry_settled(next)); next = 0) {
+      const before = host.watchedResizes?.size ? [...host.watchedResizes].map((e) => [e, boxSize(e)]) : [];
+      applyBatch(JSON.parse(readOut(len)));
+      if (before.length) {
+        const own = (host.ownResizes ??= new Set());
+        for (const [e, s] of before) if (e.isConnected && boxSize(e) !== s) own.add(e);
+      }
+    }
+  } finally { settling = false; }
 }
-export function send(len) {
-  return sendBatch(len).timers;
-}
+export const send = (len) => sendBatch(len).timers;
 export function sendBatch(len) {
   host.sending++;
-  try {
-    return applyBatch(JSON.parse(readOut(len)));
-  } finally {
-    host.sending--;
-  }
+  try { return applyBatch(JSON.parse(readOut(len))); } finally { host.sending--; }
 }

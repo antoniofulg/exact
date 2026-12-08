@@ -28,11 +28,17 @@ impl<D: DataSource> Host<D> {
         self.commit(&timed, error)
     }
 
-    /// The agent's `prefer extension` (LLP 1124 D7), in one batch: a native
-    /// module source's preferred value, its readers asked again.
+    /// The agent's `prefer extension` (LLP 1124 D7) or `release source` (LLP 1103 D5a).
     pub fn extension(&mut self, json: &str) -> String {
+        if let Some(e) = exact_runner::agent::hold_conflict(json) {
+            return self.refused(Some(e.into()));
+        }
         let Some((receipts, reply)) = self.runner.extension_agent(json) else {
-            return self.finish(Batch::new(), Some("prefer extension: not a request".into()));
+            return match exact_runner::agent::release_source(&mut self.runner, json) {
+                Some(Ok(a)) => self.commit(&a.receipts, a.error.map(|e| format!("{e:?}"))),
+                Some(Err(e)) => self.refused(Some(e)),
+                None => self.finish(Batch::new(), Some("prefer extension: not a request".into())),
+            };
         };
         let error = reply.err();
         if receipts.is_empty() {

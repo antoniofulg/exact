@@ -12,13 +12,13 @@ use crate::LowerError;
 use contract_checking::{Checking, View};
 use contract_syntax::{Expr, FnDecl};
 use contract_types::{infer, Shapes, Ty};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// How deep a `fn` calling a `fn` is followed to a walk of its parameter.
 const DEPTH: usize = 4;
 
 struct Own<'a> {
-    fns: &'a [FnDecl],
+    fns: FnWalks<'a>,
     shapes: &'a Shapes,
     /// The file's own shapes: a router's tabs are records too, but each of
     /// their rows is a screen.
@@ -27,49 +27,88 @@ struct Own<'a> {
     out: Vec<LowerError>,
 }
 
-/// The receiver as written when `e` walks one: a roster walk's first
-/// argument, or an argument a `fn` walks, as its parameter.
-fn walked<'e>(e: &'e Expr, fns: &[FnDecl], depth: usize) -> Vec<(&'e Expr, String)> {
-    let Expr::Call(name, args, _) = e else {
-        return Vec::new();
-    };
-    if WALKS.contains(&name.as_str()) {
-        let how = if contract_syntax::idioms::is_method(name) {
-            format!("`.{name}`")
-        } else {
-            format!("`{name}(…)`")
-        };
-        return args.first().map(|a| (a, how)).into_iter().collect();
-    }
-    let Some(f) = fns.iter().find(|f| &f.name == name).filter(|_| depth > 0) else {
-        return Vec::new();
-    };
-    args.iter()
-        .zip(&f.params)
-        .filter(|(_, p)| walks(&f.body, &p.name, fns, depth - 1))
-        .map(|(a, _)| (a, format!("`{name}(…)`")))
-        .collect()
+/// Which parameters the file's `fn`s walk, each found once a pass. Asked
+/// afresh, every call site would walk a chain of helpers once per path
+/// through it, and a path picks one of a `fn`'s parameters at each call.
+struct FnWalks<'a> {
+    fns: &'a [FnDecl],
+    /// By `(f, p, depth)`, whether `fns[f]` walks its parameter `p` within
+    /// `depth` further calls: a walk a short chain reaches can be past
+    /// `DEPTH` through a longer one. At most `fns × parameters × DEPTH`.
+    answers: BTreeMap<(usize, usize, usize), bool>,
+    /// How many `fn` bodies were walked for an answer: one per answer.
+    bodies_walked: usize,
 }
 
-/// Whether `e` walks the parameter `name` (never rebound in a `fn` body
-/// but by an arrow, `let` or `match`, which are followed as `rows::reads`
-/// follows them).
-fn walks(e: &Expr, name: &str, fns: &[FnDecl], depth: usize) -> bool {
-    if walked(e, fns, depth)
-        .iter()
-        .any(|(a, _)| matches!(a, Expr::Ident(n, _) if n == name))
-    {
-        return true;
+impl FnWalks<'_> {
+    /// The receiver as written when `e` walks one: a roster walk's first
+    /// argument, or an argument a `fn` walks, as its parameter.
+    fn walked<'e>(&mut self, e: &'e Expr, depth: usize) -> Vec<(&'e Expr, String)> {
+        let Expr::Call(name, args, _) = e else {
+            return Vec::new();
+        };
+        if WALKS.contains(&name.as_str()) {
+            let how = if contract_syntax::idioms::is_method(name) {
+                format!("`.{name}`")
+            } else {
+                format!("`{name}(…)`")
+            };
+            return args.first().map(|a| (a, how)).into_iter().collect();
+        }
+        let fns = self.fns;
+        let Some(f) = fns
+            .iter()
+            .position(|f| &f.name == name)
+            .filter(|_| depth > 0)
+        else {
+            return Vec::new();
+        };
+        args.iter()
+            .take(fns[f].params.len())
+            .enumerate()
+            .filter(|&(p, _)| self.param(f, p, depth - 1))
+            .map(|(_, a)| (a, format!("`{name}(…)`")))
+            .collect()
     }
-    e.scoped_operands()
-        .any(|(x, binds)| !binds.contains(name) && walks(x, name, fns, depth))
+
+    /// Whether `fns[f]`'s body walks its parameter `p`, following calls
+    /// `depth` deep.
+    fn param(&mut self, f: usize, p: usize, depth: usize) -> bool {
+        debug_assert!(depth < DEPTH);
+        if let Some(&walked) = self.answers.get(&(f, p, depth)) {
+            return walked;
+        }
+        let fns = self.fns;
+        let walked = self.walks(&fns[f].body, &fns[f].params[p].name, depth);
+        self.bodies_walked += 1;
+        self.answers.insert((f, p, depth), walked);
+        // Finding an answer asks only for answers one call shallower, so
+        // this key is new: each answer is found by walking a body once.
+        debug_assert_eq!(self.answers.len(), self.bodies_walked);
+        walked
+    }
+
+    /// Whether `e` walks the parameter `name` (never rebound in a `fn` body
+    /// but by an arrow, `let` or `match`, which are followed as `rows::reads`
+    /// follows them).
+    fn walks(&mut self, e: &Expr, name: &str, depth: usize) -> bool {
+        if self
+            .walked(e, depth)
+            .iter()
+            .any(|(a, _)| matches!(a, Expr::Ident(n, _) if n == name))
+        {
+            return true;
+        }
+        e.scoped_operands()
+            .any(|(x, binds)| !binds.contains(name) && self.walks(x, name, depth))
+    }
 }
 
 impl Own<'_> {
     /// The walks `e` makes of a list in `rows` (each enclosing `for`'s list
     /// as written, and the name it starts from).
     fn expr(&mut self, e: &Expr, rows: &[(String, String)]) {
-        for (receiver, how) in walked(e, self.fns, DEPTH) {
+        for (receiver, how) in self.fns.walked(e, DEPTH) {
             let Some((list, _)) = path(receiver) else {
                 continue;
             };
@@ -131,13 +170,51 @@ pub(super) fn own_list(checking: &Checking<'_>) -> Vec<LowerError> {
     let Some(_) = checking.declarations().next() else {
         return Vec::new();
     };
+    pass(checking).out
+}
+
+/// The pass `own_list` runs, returned whole for a test to count its walks.
+fn pass<'a>(checking: &'a Checking<'_>) -> Own<'a> {
     let mut own = Own {
-        fns: checking.functions(),
+        fns: FnWalks {
+            fns: checking.functions(),
+            answers: BTreeMap::new(),
+            bodies_walked: 0,
+        },
         shapes: checking.shapes(),
         declared: checking.declared_shapes().collect(),
         seen: BTreeSet::new(),
         out: Vec::new(),
     };
     own.nodes(&checking.expanded());
-    own.out
+    own
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Two sites call a chain of four two-parameter `fn`s. With no answer
+    /// kept, a site walks 2 + 4 + 8 + 16 bodies; with answers kept for one
+    /// site, each site walks 8.
+    #[test]
+    fn each_fn_parameter_is_walked_once_a_pass_at_each_depth() {
+        let mut src = String::from("fn via1(a: number, b: number): number = a + b\n");
+        for i in 2..=4 {
+            src += &format!(
+                "fn via{i}(a: number, b: number): number = via{}(a, b)\n",
+                i - 1
+            );
+        }
+        src += "component App\n  view\n    column\n";
+        src += &"      text `${via4(1, 2)}`\n".repeat(2);
+        let file = contract_syntax::parse(&src).unwrap();
+        let checked = contract_types::check(&file, |_| false).unwrap();
+        let checking = Checking::new(&checked);
+        let walks = pass(&checking).fns;
+        // `via{n}` (index n - 1) is asked at depth n - 1, for both parameters.
+        let asked: Vec<_> = (0..4).flat_map(|f| [(f, 0, f), (f, 1, f)]).collect();
+        assert_eq!(walks.answers.keys().copied().collect::<Vec<_>>(), asked);
+        assert_eq!(walks.bodies_walked, asked.len());
+    }
 }

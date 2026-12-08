@@ -11,5 +11,6 @@ fn main() {
         eprintln!("exact-apple-painted: set EXACT_PLAN to a baked plan, or build the app's painted binary");
         std::process::exit(1);
     }
-    std::process::exit(exact_apple_painted::run::<()>("Exact", &plan, &compat));
+    let svc = exact_apple_painted::Services::default().with_fold_accents();
+    std::process::exit(exact_apple_painted::run::<()>("Exact", &plan, &compat, svc));
 }

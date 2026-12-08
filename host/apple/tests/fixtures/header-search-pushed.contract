@@ -1,5 +1,14 @@
-// HeaderSearchFieldIOSTests: a single stack whose home pushes a route with a
-// search in its header, over a page that does not scroll or over a scroller.
+// HeaderSearchFieldIOSTests and HeaderSearchEchoIOSTests: a single stack whose
+// home pushes a route with a search in its header, over a page that does not
+// scroll or over a scroller. The find route's page holds a field of its own,
+// and shows what the search hears in the column the search controls
+// (`aria-controls`), with a note there while it hears an odd count of
+// characters. Some texts typed in the search make the app write another
+// value, or change the find route's bar in the batch that echoes them: its
+// title, its placeholder, an item named by the search (`aria-labelledby`) and
+// the item's state. The page's buttons disable, hide and replace the search's
+// field, and make the search keep the person's draft, hearing it without
+// writing the field's value.
 routes nav
   home "/"
     find "/find"
@@ -7,10 +16,44 @@ routes nav
 
 component HeaderSearchPushed
   state query = ""
+  state heading = "Find"
+  state hint = "Search"
+  state adding = false
+  state note = ""
+  state locked = false
+  state hidden = false
+  state swapped = false
+  state heard = ""
+  state drafting = false
   action open(path: string)
     nav = push(nav, path)
+  action noted(v: string)
+    note = v
+  action lock
+    locked = true
+  action hide
+    hidden = true
+  action swap
+    hidden = false
+    swapped = true
+  action draft
+    drafting = !drafting
   action typed(v: string)
-    query = v
+    heard = v
+    if !drafting
+      query = v
+    if v == "upper"
+      query = "UPPER"
+    if v == "reset"
+      query = ""
+    if v == "retitle"
+      heading = "Found"
+    if v == "rehint"
+      hint = "Search more"
+    if v == "add"
+      adding = true
+    if v == "drop"
+      adding = false
   view
     main navigationKey=`${top(nav).id}` width="100%" height="100%"
       for e in stack(nav) key=e.id
@@ -25,10 +68,24 @@ component HeaderSearchPushed
         else if e.name == "find"
           column navigationKey=`${e.id}` position="absolute" inset=0 display="flex" flex-direction="column"
             header
-              text "Find" role="heading"
-              input type="search" value=query input=typed aria-label="Search find" testId="find-search"
+              text heading role="heading"
+              if adding
+                button "Add" press=typed("") disabled=(query == "dim") aria-labelledby="find-query" testId="find-add"
+              if swapped
+                input type="search" value=query input=typed placeholder=hint aria-controls="find-results" aria-label="Search find" testId="find-swapped"
+              else
+                input type="search" id="find-query" value=query input=typed placeholder=hint disabled=locked display=(hidden ? "none" : "block") aria-controls="find-results" aria-label="Search find" testId="find-search"
             column
               text "A page that does not scroll"
+              input value=note input=noted aria-label="Note" testId="find-note"
+              button "Lock" press=lock testId="find-lock"
+              button "Hide" press=hide testId="find-hide"
+              button "Swap" press=swap testId="find-swap"
+              button "Draft" press=draft testId=(drafting ? "find-drafting" : "find-draft")
+            column id="find-results" flex=1
+              text heard testId="find-heard"
+              if heard.length % 2 == 1
+                text "An odd count" testId="find-odd"
         else
           column navigationKey=`${e.id}` navigationScroll="rows" position="absolute" inset=0 display="flex" flex-direction="column"
             header

@@ -184,7 +184,7 @@ impl<D: DataSource> Runner<D> {
                 let value = self.restore_persisted(i, self.persist_initial[&i].clone(), false);
                 any |= !crate::compare::equivalent(&value, &self.slots[i]);
                 self.slots[i] = value;
-                self.settled = None;
+                self.replace_settled(None);
             }
         }
         any
@@ -273,8 +273,18 @@ impl<D: DataSource> Runner<D> {
     /// `name` is not a persisted root slot, or nothing decodable is kept.
     pub fn persisted(&self, name: &str) -> Option<Value> {
         let i = persisted_slot(&self.plan, name)?;
+        self.persisted_at(i)
+    }
+
+    /// What the store keeps for the plan's `i`th slot, decoded: `None` when
+    /// slot `i` is not a persisted root slot or nothing decodable is kept.
+    pub fn persisted_at(&self, i: usize) -> Option<Value> {
+        let row = self.plan.slots.get(i)?;
+        if row.owner.is_some() || !row.is_persisted() {
+            return None;
+        }
         let text = self.store.kept(&persist_key(&self.plan, i)?)?;
-        decode(&self.plan, self.plan.slots[i].ty, text)
+        decode(&self.plan, row.ty, text)
     }
 }
 

@@ -1089,6 +1089,7 @@ pub(super) fn signed_fixture() -> (Compat, Value, Vec<u8>) {
         window_controls_overlay: false,
         game: false,
         host_work: false,
+        data_crate_replay: Default::default(),
         embedded: json!({"seq":0,"genesis":true,"entryDigest":null,"plan":{"sha256":head.plan.sha256,"bytes":head.plan.bytes},"assets":assets}),
     };
     (

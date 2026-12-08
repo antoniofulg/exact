@@ -299,6 +299,7 @@ component App
   state sliding = false
   state opened: string[] = []
   state navToggled: string[] = []
+  state navScrolled = false
   state copied = false
   state linked = false
   state copiedId = ""
@@ -471,6 +472,8 @@ component App
     setScheme(value)
   action toggleNav(route: string)
     navToggled = navToggled.includes(route) ? navToggled.filter(x => x != route) : navToggled.concat([route])
+  action scrollNav(left: number, top: number)
+    navScrolled = top > 0
   action openSearch
     if searchOpen
       staleCloses = staleCloses + 1
@@ -593,9 +596,10 @@ component App
             text "Search" flex=1 text-align="left" font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-secondary)"
             text "⌘K" aria-hidden=true font-size="var(--text-sm)" font-weight=500 line-height=1.4 color="var(--color-text-secondary)"
         row width=266 box-sizing="border-box"
-          Tabs(nav=site, tab=tab, prefix="", raised=true)
-        scroll flex=1 min-height=0 min-width=266 box-sizing="border-box" overscroll-behavior="contain" padding-bottom="var(--exact-safe-area-inset-bottom)"
-          Sidebar(nav=site, current=top(nav).name, tab=tab, toggled=navToggled, toggle=toggleNav, prefix="", still=still)
+          Tabs(nav=site, tab=tab, prefix="", raised=navScrolled)
+        scroll scroll=scrollNav flex=1 min-height=0 min-width=266 box-sizing="border-box" overflow-x="hidden" overscroll-behavior="contain" padding-bottom="var(--exact-safe-area-inset-bottom)" testId="sidebar-list"
+          view width=266
+            Sidebar(nav=site, current=top(nav).name, tab=tab, toggled=navToggled, toggle=toggleNav, prefix="", still=still)
       column width=atLeast(wideFrom(), "calc(48px + var(--exact-safe-area-inset-left))") box-sizing="border-box" padding-left=atLeast(wideFrom(), "var(--exact-safe-area-inset-left)") translate=(still or not sidebar ? "0px 0" : "-6px 0") opacity=(sidebar ? 0 : 1) pointer-events=(sidebar ? "none" : "auto")
         transition=(not sidebarAnimated ? "none" : still ? (sidebar ? "none" : "opacity 120ms cubic-bezier(0.23, 1, 0.32, 1)") : sidebar ? "opacity 70ms cubic-bezier(0.23, 1, 0.32, 1), translate 100ms cubic-bezier(0.23, 1, 0.32, 1)" : "opacity 140ms 80ms cubic-bezier(0.23, 1, 0.32, 1), translate 160ms 80ms cubic-bezier(0.23, 1, 0.32, 1)")
         overflow="hidden" inert=(not wide or sidebar) padding-top=18 align-items="center" testId=(sidebar ? "sidebar-rail" : "sidebar-rail-shown") position="fixed" top=0 bottom=0 left=0

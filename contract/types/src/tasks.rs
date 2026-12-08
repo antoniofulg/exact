@@ -342,7 +342,12 @@ pub(crate) fn check_task(
     sink: &mut Sink,
 ) {
     match infer(&t.timer.0, scope, shapes) {
-        Ok(Ty::Number) => {}
+        Ok(Ty::Number | Ty::Unknown) => {}
+        Ok(ty) if t.is_computed_delay() => sink.push(TypeError {
+            id: "type-task-delay",
+            message: format!("an `after` delay is a number of milliseconds; this one is {ty}"),
+            span: t.timer.0.span(),
+        }),
         Ok(_) => sink.push(TypeError {
             id: "type-timer",
             message: "a task needs a number of milliseconds".into(),

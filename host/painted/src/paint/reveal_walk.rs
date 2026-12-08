@@ -43,6 +43,9 @@ pub(crate) struct VisiblePicture {
     pub on_screen: bool,
     pub rank: u32,
     pub zoom: f32,
+    /// Axis-aligned and unscaled by the transforms above it: its box is
+    /// where the picture's pixels are drawn.
+    pub on_pixel_grid: bool,
     pub decoding_sync: bool,
     pub depends_on_natural_size: bool,
 }
@@ -321,6 +324,7 @@ impl State<'_, '_> {
                     score_rect(pic.rect, pic.clip, self.scene.viewport, (0.0, 0.0));
                 pic.on_screen = on_screen;
                 pic.rank = rank;
+                pic.on_pixel_grid = false;
             }
             return;
         }
@@ -551,7 +555,9 @@ impl State<'_, '_> {
                 .props
                 .str(PropId::ImageSource)
                 .is_some_and(crate::image::is_symbol),
-            NodeType::Video => node.props.str(PropId::Poster).is_some(),
+            NodeType::Video => {
+                node.props.str(PropId::Poster).is_some() && !self.painter.poster_hidden(node)
+            }
             _ => false,
         };
         if !is_picture {
@@ -569,6 +575,7 @@ impl State<'_, '_> {
             on_screen,
             rank,
             zoom,
+            on_pixel_grid: !grid::changes_axes(ts),
             decoding_sync,
             depends_on_natural_size,
         });

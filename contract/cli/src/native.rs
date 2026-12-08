@@ -185,20 +185,26 @@ pub fn hatch_rows(manifest: &Manifest) -> Result<Vec<(String, u16)>, String> {
 /// What an app's Linux crate adds to its generated entry for its hatches,
 /// and the host call its `main` makes (LLP 1075.003.000.001 §5): the text of
 /// [`rust_hatches`] and `run_with_hatches`, or nothing and plain `run` when
-/// the app has no hatch files. The platform is the build target's own, so
-/// an Android or Windows build of the crate handles that platform's words.
+/// the app has no hatch files, each with the baked `Services` selected by
+/// `inputs`. The platform is the build target's own, so an Android or Windows
+/// build of the crate handles that platform's words.
 pub fn rust_hatch_entry(
     app_root: &Path,
     manifest: &Manifest,
     target: &str,
-) -> Result<(String, &'static str), String> {
+    host: &str,
+    inputs: &serde_json::Value,
+) -> Result<(String, String), String> {
     let hatches = watched_rust_hatches(app_root, manifest, hatch_platform(target))?;
+    let svc = format!("{host}::Services::default(){}", crate::fold_service(inputs));
     Ok(match hatches {
         Some(text) => (
             text,
-            "run_with_hatches::<AppData, hatches::ExactHatches>(PLAN, COMPAT, HatchKey::WORDS)",
+            format!(
+                "run_with_hatches::<AppData, hatches::ExactHatches>(PLAN, COMPAT, HatchKey::WORDS, {svc})"
+            ),
         ),
-        None => (String::new(), "run::<AppData>(PLAN, COMPAT)"),
+        None => (String::new(), format!("run::<AppData>(PLAN, COMPAT, {svc})")),
     })
 }
 
@@ -311,10 +317,24 @@ pub fn android_entry(
     let admit_agent = compat
         .as_ref()
         .is_some_and(|c| c["embedded"]["trust"].as_str() == Some("development"));
+    let fold = exact_runner::Capability::FoldAccents;
+    let known = match compat.as_ref().map(|c| &c["inputs"]) {
+        Some(i) => Some(crate::logic::inputs_link_fold_accents(i)),
+        None => (exact_runner::uses(plan).has(fold)
+            || manifest.json["link"]
+                .as_array()
+                .is_some_and(|a| a.iter().any(|n| n == "fold_accents")))
+        .then_some(true),
+    };
+    let fold_accents = if widgets::write(app_root, manifest, out_dir, known)? {
+        "Some(::exact_painted::fold_accents_bounded)"
+    } else {
+        "None"
+    };
     android_source(
         &out_dir.join("baked.rs"),
         &format!(
-            "fn exact_plan() -> &'static [u8] {{ {plan_bytes} }}\nfn exact_compat() -> &'static str {{ {compat_text} }}\nconst ADMIT_AGENT: bool = {admit_agent};\n"
+            "fn exact_plan() -> &'static [u8] {{ {plan_bytes} }}\nfn exact_compat() -> &'static str {{ {compat_text} }}\nconst ADMIT_AGENT: bool = {admit_agent};\nconst FOLD_ACCENTS: Option<::exact_painted::AccentFold> = {fold_accents};\n"
         ),
     )?;
     let text = match watched_rust_hatches(app_root, manifest, "android")? {
@@ -333,7 +353,6 @@ pub fn android_entry(
         }
     };
     android_source(&out_dir.join("hatches.rs"), &text)?;
-    widgets::write(app_root, manifest, out_dir)?;
     android_reach_with_compat(app_root, plan, out_dir, compat.as_ref())
 }
 
@@ -1068,6 +1087,233 @@ mod tests {
             "repeated keys in compat.json must be refused"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn android_entry_links_fold_accents_only_from_baked_capabilities() {
+        let dir = std::env::temp_dir().join(format!(
+            "exact-native-fold-link-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let out = dir.join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let manifest = Manifest {
+            json: serde_json::json!({}),
+            id: "test.android.fold".into(),
+            name: "Fold".into(),
+            declared: true,
+        };
+        let plain = crate::compile("component App\n  view\n    text \"Hi\"\n").unwrap();
+        let fold = crate::compile("component App\n  view\n    text foldAccents(\"é\")\n").unwrap();
+        let run = |plan: &exact_plan::Plan, compat: Option<&str>| -> String {
+            let path = out.join("compat.json");
+            match compat {
+                Some(text) => std::fs::write(&path, text).unwrap(),
+                None => {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            android_entry(&dir, &manifest, plan, &out).unwrap();
+            std::fs::read_to_string(out.join("baked.rs")).unwrap()
+        };
+
+        const BOUNDED: &str =
+            "const FOLD_ACCENTS: Option<::exact_painted::AccentFold> = Some(::exact_painted::fold_accents_bounded);";
+        const UNLINKED: &str = "const FOLD_ACCENTS: Option<::exact_painted::AccentFold> = None;";
+        assert!(run(&plain, None).contains(UNLINKED));
+        assert!(run(&fold, None).contains(BOUNDED));
+        assert!(run(
+            &fold,
+            Some(r#"{"inputs":{"androidLinked":{"uses":["format"]}}}"#)
+        )
+        .contains(UNLINKED));
+        assert!(run(
+            &plain,
+            Some(r#"{"inputs":{"androidLinked":{"uses":["format","fold_accents"]}}}"#)
+        )
+        .contains(BOUNDED));
+
+        // Ahead-of-use `link` without compat.json also links fold_accents.
+        let ahead_manifest = Manifest {
+            json: serde_json::json!({ "link": ["fold_accents"] }),
+            id: "test.android.fold".into(),
+            name: "Fold".into(),
+            declared: true,
+        };
+        let _ = std::fs::remove_file(out.join("compat.json"));
+        android_entry(&dir, &ahead_manifest, &plain, &out).unwrap();
+        assert!(std::fs::read_to_string(out.join("baked.rs"))
+            .unwrap()
+            .contains(BOUNDED));
+
+        // Android widgets pass fold_accents into widgets_jni! and link it when
+        // only a widget calls foldAccents (unpaired and paired module plans).
+        let widget_manifest = Manifest {
+            json: serde_json::json!({
+                "widgets": [{
+                    "kind": "summary",
+                    "component": "SummaryWidget",
+                    "props": "WidgetProps",
+                    "refresh": "widgetSummary",
+                    "families": ["systemSmall"],
+                    "title": "Summary",
+                    "description": "Summary",
+                    "preview": { "label": "Café" }
+                }]
+            }),
+            id: "test.android.fold".into(),
+            name: "Fold".into(),
+            declared: true,
+        };
+        std::fs::write(
+            dir.join("app.contract"),
+            "shape WidgetProps\n  label: string\n\ncomponent SummaryWidget\n  props\n    label: string\n  view\n    text foldAccents(label)\n\ncomponent App\n  view\n    text \"Hi\"\n",
+        )
+        .unwrap();
+        android_entry(&dir, &widget_manifest, &plain, &out).unwrap();
+        let baked = std::fs::read_to_string(out.join("baked.rs")).unwrap();
+        let widgets = std::fs::read_to_string(out.join("widgets.rs")).unwrap();
+        assert!(baked.contains(BOUNDED), "{baked}");
+        assert!(widgets.contains("fold_accents = true"), "{widgets}");
+
+        // Paired TypeScript module reads the pre-written plans/<kind>.plan.
+        std::fs::write(
+            out.join("app.module.json"),
+            r#"{"plans":{"summary":{"sha256":"0"}}}"#,
+        )
+        .unwrap();
+        android_entry(&dir, &widget_manifest, &plain, &out).unwrap();
+        let widgets = std::fs::read_to_string(out.join("widgets.rs")).unwrap();
+        assert!(widgets.contains("module = true"), "{widgets}");
+        assert!(widgets.contains("fold_accents = true"), "{widgets}");
+        let _ = std::fs::remove_file(out.join("app.module.json"));
+
+        // Plain widget with plain app links neither.
+        std::fs::write(
+            dir.join("app.contract"),
+            "shape WidgetProps\n  label: string\n\ncomponent SummaryWidget\n  props\n    label: string\n  view\n    text label\n\ncomponent App\n  view\n    text \"Hi\"\n",
+        )
+        .unwrap();
+        android_entry(&dir, &widget_manifest, &plain, &out).unwrap();
+        let baked = std::fs::read_to_string(out.join("baked.rs")).unwrap();
+        let widgets = std::fs::read_to_string(out.join("widgets.rs")).unwrap();
+        assert!(baked.contains(UNLINKED), "{baked}");
+        assert!(widgets.contains("fold_accents = false"), "{widgets}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rust_hatch_entry_emits_baked_services_for_run_and_run_with_hatches() {
+        let dir =
+            std::env::temp_dir().join(format!("exact-rust-hatch-entry-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = Manifest {
+            json: serde_json::json!({}),
+            id: "test.linux.hatch".into(),
+            name: "Hatch".into(),
+            declared: true,
+        };
+        let without = serde_json::json!({ "linked": ["format"] });
+        let with = serde_json::json!({ "linked": ["format", "fold_accents"] });
+        let (hatches, run) = rust_hatch_entry(
+            &dir,
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "exact_linux",
+            &without,
+        )
+        .unwrap();
+        assert!(hatches.is_empty());
+        assert_eq!(
+            run,
+            "run::<AppData>(PLAN, COMPAT, exact_linux::Services::default())"
+        );
+        let (_, run) = rust_hatch_entry(
+            &dir,
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "exact_linux_update",
+            &with,
+        )
+        .unwrap();
+        assert_eq!(
+            run,
+            "run::<AppData>(PLAN, COMPAT, exact_linux_update::Services::default().with_fold_accents())"
+        );
+        // Headless Android builds follow `androidLinked.uses` even when `linked` disagrees.
+        let android_dev_without = serde_json::json!({
+            "platform": "android",
+            "linked": ["format", "fold_accents"],
+            "androidLinked": { "uses": ["format"], "permissions": [], "extensions": [] },
+        });
+        let android_with = serde_json::json!({
+            "platform": "android",
+            "linked": ["format"],
+            "androidLinked": { "uses": ["format", "fold_accents"], "permissions": [], "extensions": [] },
+        });
+        let (_, run) = rust_hatch_entry(
+            &dir,
+            &manifest,
+            "aarch64-linux-android",
+            "exact_linux",
+            &android_dev_without,
+        )
+        .unwrap();
+        assert_eq!(
+            run,
+            "run::<AppData>(PLAN, COMPAT, exact_linux::Services::default())"
+        );
+        let (_, run) = rust_hatch_entry(
+            &dir,
+            &manifest,
+            "aarch64-linux-android",
+            "exact_linux",
+            &android_with,
+        )
+        .unwrap();
+        assert_eq!(
+            run,
+            "run::<AppData>(PLAN, COMPAT, exact_linux::Services::default().with_fold_accents())"
+        );
+
+        std::fs::create_dir_all(dir.join("modules/linux")).unwrap();
+        std::fs::write(
+            dir.join("modules/linux/hatches.rs"),
+            "pub struct ExactHatches;\n",
+        )
+        .unwrap();
+        let (hatches, run) = rust_hatch_entry(
+            &dir,
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "exact_linux",
+            &without,
+        )
+        .unwrap();
+        assert!(!hatches.is_empty());
+        assert_eq!(
+            run,
+            "run_with_hatches::<AppData, hatches::ExactHatches>(PLAN, COMPAT, HatchKey::WORDS, exact_linux::Services::default())"
+        );
+        let (_, run) = rust_hatch_entry(
+            &dir,
+            &manifest,
+            "x86_64-unknown-linux-gnu",
+            "exact_linux_update",
+            &with,
+        )
+        .unwrap();
+        assert_eq!(
+            run,
+            "run_with_hatches::<AppData, hatches::ExactHatches>(PLAN, COMPAT, HatchKey::WORDS, exact_linux_update::Services::default().with_fold_accents())"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

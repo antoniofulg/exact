@@ -3,11 +3,10 @@ use super::presented::press_mix;
 use super::{control, look, rgba, Painter, Rect4, Shape};
 use crate::text::{Paragraph, TextEngine};
 use exact_kernel::generated::metric;
-use exact_kernel::style::relative::{text_style, text_style_size, MEDIUM};
 use exact_kernel::{
     AxisOffer, ButtonFaceStyle, ButtonImagePlacement, ButtonMeasure, ButtonMeasureRequest,
-    ControlCornerStyle, ControlSize, Dimension, Display, NodeRef, NodeType, PropId, StyleId,
-    StyleProps, TextAlign, WhiteSpace,
+    ControlCornerStyle, Dimension, Display, NodeRef, NodeType, PropId, StyleId, StyleProps,
+    TextAlign, WhiteSpace,
 };
 use std::rc::Rc;
 use tiny_skia::Transform;
@@ -179,19 +178,9 @@ fn face_typography(
     let segment = rows.segment.is_some() && look::material();
     let tab_root = rows.neutral_tab_root;
     let tab_length = |id, em| tab_length(rows, id, em);
-    let scale = control_scale(rows.button.control_size);
+    let scale = exact_kernel::control::size_scale(rows.button.control_size);
     let said_size = rows.button.mask.has(StyleId::ControlSize).then(|| {
-        let style = match rows.button.control_size {
-            ControlSize::Mini | ControlSize::Small => "-exact-subheadline",
-            ControlSize::Medium | ControlSize::Large => "-exact-body",
-        };
-        let rem = text_style_size(text_style(style).expect("schema text style"), MEDIUM) / MEDIUM;
-        rem * rows.root_font_size
-            * if rows.button.control_size == ControlSize::Large {
-                18.0 / 16.0
-            } else {
-                1.0
-            }
+        exact_kernel::control::neutral_font_rem(rows.button.control_size) * rows.root_font_size
     });
     let type_of = |s: &StyleProps| {
         if material || segment {
@@ -304,7 +293,7 @@ pub(super) fn face_layout(
     let neutral_segment = rows.segment.is_some() && neutral;
     let tab_root = rows.neutral_tab_root;
     let tab_length = |id, em| tab_length(rows, id, em);
-    let scale = control_scale(rows.button.control_size);
+    let scale = exact_kernel::control::size_scale(rows.button.control_size);
     let (title_style, subtitle_style, symbol_style) = face_typography(rows, material_face, icon);
     let mut column = matches!(
         face.placement,
@@ -1122,7 +1111,7 @@ impl Painter {
         let [pt, pr, pb, pl] = layout.padding;
         // A checked Material segment's check, before the content in its
         // line (after it, right to left), as Compose places its icon.
-        let scale = control_scale(rows.button.control_size);
+        let scale = exact_kernel::control::size_scale(rows.button.control_size);
         let check = (material_segment.is_some() && checked).then(|| segment::check_room(scale));
         let room = check.unwrap_or(0.0);
         let (sw, sh) = layout.symbol_box;
@@ -1428,15 +1417,6 @@ impl Painter {
         );
         self.backend
             .text(&mut self.text.borrow_mut(), &p, &palette, origin, ts);
-    }
-}
-
-fn control_scale(size: ControlSize) -> f32 {
-    match size {
-        ControlSize::Mini => 0.75,
-        ControlSize::Small => 0.875,
-        ControlSize::Medium => 1.0,
-        ControlSize::Large => 1.125,
     }
 }
 

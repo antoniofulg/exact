@@ -39,6 +39,7 @@ const OWN_HEAD = [
   ['meta', (a) => folded(a.name)?.startsWith('exact-'), 'the web build'],
   ['link', (a) => rels(a).includes('canonical'), 'the Contract `head` element'],
   ['link', (a) => rels(a).some((rel) => rel === 'icon' || rel === 'manifest'), "app.json's icons and the web build's manifest.json"],
+  ['link', (a) => a['data-wasm'] !== undefined, 'the Wasm page renderer'],
   ['link', (a, origin) => rels(a).some((rel) => rel === 'preload' || rel === 'modulepreload') && ownFile(a.href, origin), 'the web build'],
   ['script', (a, origin) => ownFile(a.src, origin), 'the web build, which loads it once'],
   // `application/vnd.exact.checkpoint` and the other types of Exact's own data, which the runtime reads from the first

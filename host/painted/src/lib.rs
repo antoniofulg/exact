@@ -184,7 +184,7 @@ pub use app::Composed;
 /// thread, its folder held (LLP 1094.001 D8).
 #[cfg(target_os = "linux")]
 pub use exact_data::documents::Checked;
-pub use exact_runner::OWNER_STACK_BYTES;
+pub use exact_runner::{fold_accents_bounded, AccentFold, OWNER_STACK_BYTES};
 pub use hatches::Hatches;
 pub use host::{Host, HostError};
 pub use presenter::{Dropped, Presenter};
@@ -209,6 +209,22 @@ pub(crate) const PLATFORM: exact_runner::page::Platform = if cfg!(target_os = "a
     // The headless Linux host can also run on macOS.
     exact_runner::page::Platform::Linux
 };
+
+/// The painted host's runner links for `plan`, refusing a plan that calls
+/// `foldAccents` when this presenter did not link `fold_accents`.
+pub(crate) fn runner_links(
+    plan: &exact_plan::Plan,
+    fold_accents: Option<exact_runner::AccentFold>,
+) -> Result<exact_runner::RunnerLinks, HostError> {
+    if fold_accents.is_none() && exact_runner::uses(plan).has(exact_runner::Capability::FoldAccents)
+    {
+        return Err(HostError::Unlinked("fold_accents".into()));
+    }
+    Ok(exact_runner::RunnerLinks {
+        fold_accents,
+        ..exact_runner::RunnerLinks::NATIVE
+    })
+}
 
 /// A Contract source compiled and encoded once per test binary: the tests boot fresh presenters
 /// from a few constant sources many times, and a compile depends on nothing but its source.
@@ -353,6 +369,10 @@ pub(crate) fn own_process() -> bool {
         .env_remove("EXACT_AGENT_STORAGE_FRESH")
         .env_remove("EXACT_AGENT_PADS")
         .env_remove("EXACT_STORE")
+        .env_remove("EXACT_PLAN")
+        .env_remove("EXACT_DEV_PLAN")
+        .env_remove("EXACT_SMOKE")
+        .env_remove("EXACT_SHOT")
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stdout);
@@ -363,4 +383,246 @@ pub(crate) fn own_process() -> bool {
         String::from_utf8_lossy(&output.stderr)
     );
     false
+}
+
+#[cfg(test)]
+mod fold_link_tests {
+    use super::*;
+
+    fn fold_plan() -> Vec<u8> {
+        contract::compile("component App\n  view\n    text foldAccents(\"CALÉ\".toLowerCase())\n")
+            .unwrap()
+            .encode()
+    }
+
+    fn fold_widget_plan() -> Vec<u8> {
+        let manifest = contract::Manifest {
+            json: serde_json::json!({
+                "widgets": [{
+                    "kind": "w",
+                    "component": "W",
+                    "props": "WProps",
+                    "refresh": "refreshW",
+                    "families": ["systemSmall"],
+                    "title": "W",
+                    "description": "W",
+                    "preview": { "label": "CALÉ" }
+                }]
+            }),
+            id: "test.painted.fold".into(),
+            name: "Fold".into(),
+            declared: true,
+        };
+        let widget_decl = manifest.widgets().unwrap().remove(0);
+        contract::snapshot::compile(
+            "shape WProps\n  label: string\n\ncomponent W\n  props\n    label: string\n  view\n    text foldAccents(label.toLowerCase())\n",
+            &widget_decl,
+        )
+        .unwrap()
+        .encode()
+    }
+
+    #[test]
+    fn painted_host_refuses_fold_accents_until_linked_and_folds_once_linked() {
+        if !own_process() {
+            return;
+        }
+        let fold: &'static [u8] = Box::leak(fold_plan().into_boxed_slice());
+        let plain: &'static [u8] = Box::leak(
+            contract::compile("component App\n  view\n    text \"plain\"\n")
+                .unwrap()
+                .encode()
+                .into_boxed_slice(),
+        );
+        let with = r#"{"inputs":{"platform":"linux","linked":["format","fold_accents"]}}"#;
+        let without = r#"{"inputs":{"platform":"linux","linked":["format"]}}"#;
+        let android_with = r#"{"inputs":{"platform":"android","linked":["format"],"androidLinked":{"uses":["format","fold_accents"],"extensions":[],"permissions":[]}}}"#;
+        let android_dev_without = r#"{"inputs":{"platform":"android","linked":["format","fold_accents"],"androidLinked":{"uses":["format"],"extensions":[],"permissions":[]}}}"#;
+        let android_services = |fold_accents: Option<AccentFold>| app::Services {
+            fold_accents,
+            ..Default::default()
+        };
+
+        let boot_linked = || {
+            let (presenter, _) = app::boot_presenter_with_painter::<()>(
+                &mut app::Config::from_bake::<true>(
+                    fold,
+                    with,
+                    app::Services::with_image_downloads(executor::Executor::start)
+                        .with_fold_accents(),
+                ),
+                (320.0, 240.0),
+                presenter::PainterBoot::selected(presenter::PainterChoice::Cpu),
+            )
+            .expect("boot when services and compat admit fold_accents");
+            let root = presenter.host().roots()[0];
+            assert_eq!(
+                presenter.host().kernel().node(root).unwrap().text_runs()[0].text,
+                "cale"
+            );
+            presenter
+        };
+        let assert_android_static_boots_linked = || {
+            let (presenter, _) = app::boot_presenter_with_painter::<()>(
+                &mut app::Config::from_env_static(
+                    fold,
+                    android_with,
+                    android_services(Some(fold_accents_bounded)),
+                ),
+                (320.0, 240.0),
+                presenter::PainterBoot::selected(presenter::PainterChoice::Cpu),
+            )
+            .expect(
+                "static Android config boots when services and androidLinked admit fold_accents",
+            );
+            let root = presenter.host().roots()[0];
+            assert_eq!(
+                presenter.host().kernel().node(root).unwrap().text_runs()[0].text,
+                "cale"
+            );
+        };
+        let assert_unlinked_refuses = || {
+            assert!(matches!(
+                Host::boot_at(
+                    fold,
+                    (),
+                    Box::new(exact_kernel::MonospaceMeasurer::default()),
+                    320.0,
+                    240.0,
+                    None,
+                    None,
+                    "/",
+                ),
+                Err(HostError::Unlinked(ref name)) if name == "fold_accents"
+            ));
+            // Services::default() never carries fold_accents, and compat omitting
+            // fold_accents drops it even after an earlier linked boot.
+            for mut config in [
+                app::Config::from_bake::<true>(fold, with, app::Services::default()),
+                app::Config::from_bake::<true>(fold, without, app::Services::default()),
+                app::Config::from_env_static(fold, with, android_services(None)),
+                app::Config::from_env_static(fold, android_with, android_services(None)),
+                app::Config::from_env_static(
+                    fold,
+                    android_dev_without,
+                    android_services(Some(fold_accents_bounded)),
+                ),
+                app::Config::from_bake::<true>(
+                    fold,
+                    without,
+                    app::Services::with_image_downloads(executor::Executor::start)
+                        .with_fold_accents(),
+                ),
+                app::Config::from_bake::<true>(
+                    fold,
+                    android_dev_without,
+                    app::Services::with_image_downloads(executor::Executor::start)
+                        .with_fold_accents(),
+                ),
+            ] {
+                assert!(app::boot_presenter_with_painter::<()>(
+                    &mut config,
+                    (320.0, 240.0),
+                    presenter::PainterBoot::selected(presenter::PainterChoice::Cpu),
+                )
+                .is_err());
+            }
+        };
+
+        // Both orders: unlinked -> linked -> unlinked -> linked in one process.
+        assert_unlinked_refuses();
+        let mut linked_presenter = boot_linked();
+        assert_android_static_boots_linked();
+        assert_unlinked_refuses();
+        assert!(linked_presenter.reload(fold, ()).is_ok());
+        let (mut plain_presenter, _) = app::boot_presenter_with_painter::<()>(
+            &mut app::Config::from_bake::<true>(plain, without, app::Services::default()),
+            (320.0, 240.0),
+            presenter::PainterBoot::selected(presenter::PainterChoice::Cpu),
+        )
+        .expect("plain plan boots without fold_accents");
+        assert!(matches!(
+            plain_presenter.reload(fold, ()),
+            Err(HostError::Unlinked(ref name)) if name == "fold_accents"
+        ));
+        let _ = boot_linked();
+    }
+
+    #[test]
+    fn direct_presenter_boot_accepts_services_for_fold_accents() {
+        let specimen = contract::compile("component App\n  view\n    text foldAccents(\"Café\")\n")
+            .unwrap()
+            .encode();
+        assert!(matches!(
+            Presenter::boot_with(
+                &specimen,
+                (),
+                (320.0, 240.0),
+                1.0,
+                std::path::PathBuf::new(),
+                presenter::PainterChoice::Cpu,
+            ),
+            Err(HostError::Unlinked(ref name)) if name == "fold_accents"
+        ));
+        let (presenter, error) = Presenter::boot_with_services(
+            &specimen,
+            (),
+            (320.0, 240.0),
+            1.0,
+            std::path::PathBuf::new(),
+            presenter::PainterChoice::Cpu,
+            app::Services::default().with_fold_accents(),
+        )
+        .expect("direct boot with fold_accents service succeeds");
+        assert!(error.is_none(), "{error:?}");
+        let root = presenter.host().roots()[0];
+        assert_eq!(
+            presenter.host().kernel().node(root).unwrap().text_runs()[0].text,
+            "Cafe"
+        );
+        // A following default direct boot in the same process still refuses.
+        assert!(matches!(
+            Presenter::boot_with(
+                &specimen,
+                (),
+                (320.0, 240.0),
+                1.0,
+                std::path::PathBuf::new(),
+                presenter::PainterChoice::Cpu,
+            ),
+            Err(HostError::Unlinked(ref name)) if name == "fold_accents"
+        ));
+    }
+
+    #[test]
+    fn widgets_jni_fold_arm_links_fold_accents_independently() {
+        // Matches the `const FOLD_ACCENTS` item emitted into Android's `baked.rs`.
+        const _: Option<AccentFold> = Some(fold_accents_bounded);
+        const _: Option<AccentFold> = None;
+        let widget = fold_widget_plan();
+        let render_widget = |fold: Option<exact_runner::AccentFold>| {
+            snapshot::render(
+                snapshot::Entry {
+                    plan: &widget,
+                    kind: "w",
+                    props: None,
+                    configuration: None,
+                },
+                || (),
+                std::path::Path::new("/nonexistent"),
+                &[(158.0, 158.0)],
+                0.0,
+                1.0,
+                fold,
+            )
+        };
+        let err = render_widget(crate::widgets_jni!(@fold false)).unwrap_err();
+        assert!(err.contains("Unlinked(\"fold_accents\")"), "{err}");
+        let rendered = render_widget(crate::widgets_jni!(@fold true))
+            .expect("widget renders when @fold true passes fold_accents");
+        assert!(rendered.contains(r#""text":"cale""#), "{rendered}");
+        // A later unlinked widget render in the same process still refuses.
+        let err = render_widget(crate::widgets_jni!(@fold false)).unwrap_err();
+        assert!(err.contains("Unlinked(\"fold_accents\")"), "{err}");
+    }
 }

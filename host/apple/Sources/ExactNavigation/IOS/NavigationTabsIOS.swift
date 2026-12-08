@@ -177,6 +177,7 @@ extension NavigationHost {
         }() }
         tabOwner = holder
         ApplyProfile.time("nav.tabs.mount") { mount(holder, in: parent, at: p.root) }
+        syncSidebarControls(tabs.tablist)
         tint(tabs.tablist)
         // Kept under the agent too, where the authored tablist shows in the
         // bar's place: a real touch refuses it (LLP 1080.000 D7).
@@ -270,6 +271,9 @@ extension NavigationHost {
         container.willMove(toParent: nil)
         container.view.removeFromSuperview()
         container.removeFromParent()
+        #if os(iOS)
+        sidebarControls = SidebarControlsState()
+        #endif
         tabController = nil
         tabOwner = owned
         siblings.rowStacksHeld = false
@@ -460,6 +464,7 @@ extension NavigationHost {
             }
         }
         followSidebar(p)
+        syncSidebarControls(tabs.tablist)
         let navs = tabs.panels.compactMap { tabStacks[$0.id] }
         guard navs.count == tabs.panels.count else { return }
         // Write each other tab's routes where UIKit holds them: in More's
@@ -946,8 +951,11 @@ extension NavigationHost {
         // with it, which UIKit's animation carries to its end (iOS 27.1): it goes on to the top under the bar as it is
         // then, wherever it landed, unless a finger holds the list (a drag that took it dropped this)
         node?.afterScrollAnimation = { [weak sv] in
-            guard let sv, !sv.isTracking, abs(sv.contentOffset.y + sv.adjustedContentInset.top) > 0.5 else { return nil }
-            return PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv)
+            // Inside `scrollViewDidEndScrollingAnimation`, `isScrollAnimating` is still true for the finishing animation; check user/zoom motion here (`ScrollEndIOS` checks `scrollsItself` on the next turn)
+            guard let sv, !sv.isTracking, !sv.isDragging, !sv.isDecelerating, !sv.isZooming, !sv.isZoomBouncing,
+                  abs(sv.contentOffset.y + sv.adjustedContentInset.top) > 0.5 else { return nil }
+            let target = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv)
+            return PixelGrid.same(sv.contentOffset, target, in: sv) ? nil : target
         }
     }
 
@@ -966,14 +974,17 @@ extension NavigationHost {
         let start = sv.contentOffset
         NodeView.probingScroll = true
         defer { NodeView.probingScroll = false }
-        restAtTop(sv, in: c)
-        let top = sv.contentOffset.y
-        UIView.performWithoutAnimation {
-            sv.contentOffset = start
-            nav.navigationBar.setNeedsLayout()
-            nav.view.setNeedsLayout()
-            nav.navigationBar.layoutIfNeeded()
-            nav.view.layoutIfNeeded()
+        var top = start.y
+        SafeAreaSteps.stepping {
+            restAtTop(sv, in: c)
+            top = sv.contentOffset.y
+            UIView.performWithoutAnimation {
+                ScrollView.writingOffset { sv.contentOffset = start }
+                nav.navigationBar.setNeedsLayout()
+                nav.view.setNeedsLayout()
+                nav.navigationBar.layoutIfNeeded()
+                nav.view.layoutIfNeeded()
+            }
         }
         return top
     }
@@ -988,7 +999,9 @@ extension NavigationHost {
     /// pulled past its top and put at rest there, unanimated, and no frame
     /// shows the pull.
     func restAtTop(_ sv: UIScrollView, in c: RouteController) {
-        sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv, clamped: false)
+        ScrollView.writingOffset {
+            sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv, clamped: false)
+        }
         // tvOS has no large titles.
         #if !os(tvOS)
         guard c.navigationItem.barOpensAtTop, c.viewIfLoaded?.window != nil,
@@ -999,7 +1012,9 @@ extension NavigationHost {
             // UIKit grows the inset by what the pull opened of it.
             for _ in 0..<4 {
                 let top = sv.adjustedContentInset.top
-                sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -top - nav.navigationBar.frame.height), in: sv, clamped: false)
+                ScrollView.writingOffset {
+                    sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -top - nav.navigationBar.frame.height), in: sv, clamped: false)
+                }
                 // UIKit 26 can defer the bar's layout after an unanimated pull.
                 nav.navigationBar.setNeedsLayout()
                 nav.view.setNeedsLayout()
@@ -1007,7 +1022,9 @@ extension NavigationHost {
                 nav.view.layoutIfNeeded()
                 if sv.adjustedContentInset.top <= top + 0.5 { break }
             }
-            sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv, clamped: false)
+            ScrollView.writingOffset {
+                sv.contentOffset = PixelGrid.offset(CGPoint(x: sv.contentOffset.x, y: -sv.adjustedContentInset.top), in: sv, clamped: false)
+            }
         }
         #endif
     }
@@ -1064,6 +1081,9 @@ extension NavigationHost {
         }
         tabController = nil
         tabOwner = nil
+        #if os(iOS)
+        sidebarControls = SidebarControlsState()
+        #endif
         siblings.rowStacksHeld = false
         #if os(iOS)
         tabAccessoryHandingOff = false
@@ -1082,10 +1102,11 @@ extension NavigationHost {
         measuredTablist = nil
     }
 
-    /// After a batch: the projection, unless the batch only moved a list's
-    /// rows and nothing is owed; then what presentations inherit, the
-    /// authored tablist's covers, and, while the tab bar shows an accessory or
-    /// the tablist names one, its pass once the batch ends.
+    /// After a batch: the projection, unless the batch changed nothing it
+    /// reads (`classifyListRows`) and nothing is owed; then what
+    /// presentations inherit, the authored tablist's covers, and, while the
+    /// tab bar shows an accessory or the tablist names one, its pass once the
+    /// batch ends.
     func batchApplied(_ batch: Batch, rowsOnly: Bool) {
         if !rowsOnly || syncOwed { sync(batch) }
         else if batch.ops.isEmpty, !leaveToTabsChange({ $0.layout = true }) {

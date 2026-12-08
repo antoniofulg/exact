@@ -111,11 +111,11 @@ async function answer(name, [method, url, origin, params, headers, body, documen
 
 export function fetches(rows) {
   const reserved = (data.reserved ??= {});
-  for (const [name, row] of Object.entries(rows)) reserved[name] = (_, args, target, forced) => {
+  for (const [name, row] of Object.entries(rows)) reserved[name] = (_, args, target, forced, owner) => {
     // Its request is out until it settles (`plain`: held.js counts it, and a render waits for it, as for a
     // TypeScript source's fetch), and a header's secret makes its resource a store reader (rt.js `land`).
     const seen = { read: false, names: new Set() };
-    const call = { seen, reads: new Set(), plain: 1 };
+    const call = { seen, reads: new Set(), plain: 1, owner };
     // Who asked it, a tool, a wake or a package's event and not the app, is checked at each hop (LLP 1133.036 D6),
     // as a TypeScript source's fetch is (ts-data.js `call.origin`).
     const p = answer(name, row, args, forced, call, Origin.now()).finally(() => { call.plain = 0; call.recount?.(); });

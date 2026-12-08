@@ -18,6 +18,16 @@ test "the safe areas section opens its scenarios, each with its safe area" on we
   expect text "inset-sheet" == "Safe area: top 0 · right 16 · bottom 34 · left 24"
   tap "safe-done"
   clock settle
+  tap "safe-open-fitted"
+  clock settle
+  expect focused "safe-done"
+  expect text "inset-fitted" == "Safe area: top 0 · right 16 · bottom 34 · left 24"
+  expect tree has "safe-fitted-row-2"
+  tap "safe-fitted-more"
+  clock settle
+  expect tree has "safe-fitted-row-4"
+  tap "safe-done"
+  clock settle
   expect state nav.tabs.0.stack.length == 2
   // A popover reads the window's four insets, where a narrow sheet would read 0 at its top
   tap "safe-open-popover-end"

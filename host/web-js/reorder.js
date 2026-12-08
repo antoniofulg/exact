@@ -403,7 +403,7 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
     announcedTarget = next;
     for (const [list, targeted] of [[previous, false], [next, true]]) {
       if (list?.el.$reordertargetchange) queueMicrotask(() => {
-        if (Lists.get(list.view) === list) asPerson(() => commit(() => list.el.$reordertargetchange(targeted), "action"));
+        if (Lists.get(list.view) === list) asPerson(() => list.el.$reordertargetchange(targeted));
       });
     }
   }
@@ -459,10 +459,17 @@ export function install({ internals: { Collection, SizeIndex, Lists: windowed, V
   }
   function dispatchDrop(target, args, session = null) {
     const owner = ReorderOwner, token = owner.preview.token;
-    return asPerson(() => commit(() => target.el.$reorderdrop(...args), "action", ok => {
+    const settled = ok => {
       owner.settleDropAnchors(ok ? null : token);
       if (!ok && session && Session === session && session.phase === "holding") endSession(session, null, false);
+    };
+    let started = false;
+    const result = asPerson(() => target.el.$reorderdrop(action => {
+      started = true;
+      return commit(() => action(...args), "action", settled);
     }));
+    if (!started) settled(false);
+    return result;
   }
   const Reorder = {
     binding: reorderBinding,

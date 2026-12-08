@@ -59,16 +59,19 @@ final class KnobDrag {
         shown = nil
         shownAtEnd = tracking && (scroll.map { atEnd($0.contentView) } ?? false)
     }
-    /// The clip's offset and its maximum along the list's axis.
-    private func travel(_ clip: NSClipView) -> (at: CGFloat, maximum: CGFloat) {
-        let document = clip.documentView?.frame.size ?? .zero
-        return horizontal
-            ? (clip.bounds.minX, max(0, document.width - clip.bounds.width))
-            : (clip.bounds.minY, max(0, document.height - clip.bounds.height))
+    /// The clip's offset, minimum, and maximum along the list's axis.
+    private func travel(_ clip: NSClipView) -> (at: CGFloat, minimum: CGFloat, maximum: CGFloat) {
+        guard let r = scroll?.scrollRange else {
+            let document = clip.documentView?.frame.size ?? .zero
+            return horizontal
+                ? (clip.bounds.minX, 0, max(0, document.width - clip.bounds.width))
+                : (clip.bounds.minY, 0, max(0, document.height - clip.bounds.height))
+        }
+        return horizontal ? (clip.bounds.minX, r.minX, r.maxX) : (clip.bounds.minY, r.minY, r.maxY)
     }
     private func atEnd(_ clip: NSClipView) -> Bool {
-        let (at, maximum) = travel(clip)
-        return maximum > 0 && at >= maximum - 0.5
+        let (at, minimum, maximum) = travel(clip)
+        return maximum > minimum && at >= maximum - 0.5
     }
     private func point(_ clip: NSClipView, _ along: CGFloat) -> NSPoint {
         horizontal ? NSPoint(x: along, y: clip.bounds.minY) : NSPoint(x: clip.bounds.minX, y: along)
@@ -80,8 +83,8 @@ final class KnobDrag {
     /// reader is: after one, a reader at the end is still at the end.
     func admits(_ clip: NSClipView, correcting: Bool = false) -> Bool {
         guard tracking else { return true }
-        let (at, maximum) = travel(clip)
-        let edge = at <= 0.5 || at >= maximum - 0.5
+        let (at, minimum, maximum) = travel(clip)
+        let edge = at <= minimum + 0.5 || at >= maximum - 0.5
         if currentEventType() == .leftMouseUp, !edge { return false }
         shown = clip.bounds.origin
         if !correcting { shownAtEnd = atEnd(clip) }
@@ -93,8 +96,8 @@ final class KnobDrag {
             if let seen = shown, let scroll {
                 shown = nil
                 let clip = scroll.contentView
-                let maximum = travel(clip).maximum
-                let target = point(clip, shownAtEnd ? maximum : min(maximum, max(0, horizontal ? seen.x : seen.y)))
+                let (_, minimum, maximum) = travel(clip)
+                let target = point(clip, shownAtEnd ? maximum : min(maximum, max(minimum, horizontal ? seen.x : seen.y)))
                 if clip.bounds.origin != target {
                     clip.scroll(to: target)
                     scroll.reflectScrolledClipView(clip)
@@ -109,7 +112,7 @@ final class KnobDrag {
     func followEnd() {
         guard holdsEnd, let scroll else { return }
         let clip = scroll.contentView
-        let (at, maximum) = travel(clip)
+        let (at, _, maximum) = travel(clip)
         guard at != maximum else { return }
         clip.scroll(to: point(clip, maximum))
         scroll.reflectScrolledClipView(clip)
@@ -122,13 +125,72 @@ extension CollectionHost {
         return drag.admits(scroll.contentView, correcting: correcting)
     }
 
-    /// AppKit insets no list's port by a bar it runs under (iOS's
-    /// `portInsets`): nothing moves it.
-    func portInsets(_ id: UInt32) -> [Double]? { nil }
-    func batchPortInsets(_ id: UInt32) -> [Double]? { nil }
-    /// Where a batch finds the port (`batchStart`): `geometry`'s offset.
-    func batchOffset(_ id: UInt32) -> Double? { geometry(id)?.offset }
-    func keepStart(_ id: UInt32, at top: Double) {}
+    /// What a list draws through of its content insets on its main axis (LLP 1123 D13/D14).
+    private func drawnThrough(_ id: UInt32, _ node: NodeView, _ scroll: NSScrollView) -> NSEdgeInsets {
+        let r = node.reach
+        guard !NSEdgeInsetsEqual(r, NSEdgeInsetsZero) else { return NSEdgeInsetsZero }
+        let z = max(scroll.magnification, 0.01), i = scroll.contentInsets
+        let t = { (reach: CGFloat, inset: CGFloat) in max(0, min(reach / z, inset / z)) }
+        return entries[id]?.snapshot.horizontal == true
+            ? NSEdgeInsets(top: 0, left: t(r.left, i.left), bottom: 0, right: t(r.right, i.right))
+            : NSEdgeInsets(top: t(r.top, i.top), left: 0, bottom: t(r.bottom, i.bottom), right: 0)
+    }
+    /// A list's offset along its axis from its first item, negative in the start padding (LLP 1010 §6.9).
+    private func listOffset(_ node: NodeView, at: NSPoint, scroll: NSScrollView, through: NSEdgeInsets, horizontal: Bool,
+                            content: CGRect, clamped: Bool = true) -> CGFloat {
+        let z = max(scroll.magnification, 0.01), i = scroll.contentInsets
+        let offset = horizontal ? at.x + i.left / z - through.left - content.minX : at.y + i.top / z - through.top - content.minY
+        let start = horizontal ? max(0, node.padding("left")) + through.left : max(0, node.padding("top")) + through.top
+        return clamped ? max(-start, offset) : offset
+    }
+    /// What chrome covers of the list's port at its start and end (`drawnThrough`).
+    func covered(_ id: UInt32) -> [Double] {
+        guard let node = presenter?.views[id], let scroll = node.scroll else { return [0, 0] }
+        let band = drawnThrough(id, node, scroll)
+        return entries[id]?.snapshot.horizontal == true ? [Double(band.left), Double(band.right)] : [Double(band.top), Double(band.bottom)]
+    }
+    func reportCovered(_ id: UInt32, _ entry: Entry) {
+        let covered = covered(id)
+        guard covered != entry.covered, let runtime = presenter?.session?.runtime else { return }
+        entry.covered = covered
+        runtime.listCovered(id, start: covered[0], end: covered[1])
+    }
+    func portInsets(_ id: UInt32) -> [Double]? {
+        guard let node = presenter?.views[id], let scroll = node.scroll else { return nil }
+        let z = max(scroll.magnification, 0.01), i = scroll.contentInsets, through = drawnThrough(id, node, scroll)
+        return [Double(i.top / z - through.top), Double(i.left / z - through.left)]
+    }
+    func batchPortInsets(_ id: UInt32) -> [Double]? {
+        guard let node = presenter?.views[id], let scroll = node.scroll,
+              !animating.contains(id), !scroll.scrollsItself else { return nil }
+        let z = max(scroll.magnification, 0.01), i = scroll.contentInsets, through = drawnThrough(id, node, scroll)
+        return [Double(i.top / z - through.top), Double(i.left / z - through.left)]
+    }
+    /// Where a batch finds the port (`batchStart`): unclamped so top overscroll survives a batch.
+    func batchOffset(_ id: UInt32) -> Double? {
+        guard let node = presenter?.views[id], let scroll = node.scroll else { return nil }
+        let horizontal = entries[id]?.snapshot.horizontal == true
+        return Double(listOffset(node, at: scroll.contentView.bounds.origin, scroll: scroll,
+                                 through: drawnThrough(id, node, scroll), horizontal: horizontal,
+                                 content: node.laidOutContentBox(), clamped: false))
+    }
+    func keepStart(_ id: UInt32, at top: Double) {
+        guard let node = presenter?.views[id], let scroll = node.scroll, !animating.contains(id),
+              !scroll.scrollsItself else { return }
+        let clip = scroll.contentView, content = node.laidOutContentBox(), r = scroll.scrollRange
+        let z = max(scroll.magnification, 0.01), i = scroll.contentInsets, through = drawnThrough(id, node, scroll)
+        var target = clip.bounds.origin
+        if entries[id]?.snapshot.horizontal ?? false {
+            target.x = min(r.maxX, max(r.minX, CGFloat(top) + content.minX - i.left / z + through.left))
+        } else {
+            target.y = min(r.maxY, max(r.minY, CGFloat(top) + content.minY - i.top / z + through.top))
+        }
+        let at = clip.bounds.origin, half = scroll.scrollReadBackHalfPixel
+        if abs(at.x - target.x) > half || abs(at.y - target.y) > half {
+            clip.scroll(to: target)
+            scroll.reflectScrolledClipView(clip)
+        }
+    }
     /// The contiguous run of mounted rows that reaches into the port, in the
     /// document's coordinates and across its full cross size. Padding
     /// before the first item or after the last counts as covered. Nil when
@@ -140,11 +202,12 @@ extension CollectionHost {
         let horizontal = entry.snapshot.horizontal
         let lo = { (r: NSRect) in horizontal ? r.minX : r.minY }, hi = { (r: NSRect) in horizontal ? r.maxX : r.maxY }
         let port = scroll.contentView.bounds, whole = document.bounds
+        let portLo = max(lo(whole), lo(port))
         var frames = entry.snapshot.rows.compactMap { row -> (first: Bool, last: Bool, frame: NSRect)? in
             guard let view = presenter?.views[row.view], view.isDescendant(of: document) else { return nil }
             return (row.index == 0, row.index == entry.snapshot.count - 1, view.superview === document ? view.frame : view.convert(view.bounds, to: document))
-        }.sorted { lo($0.frame) < lo($1.frame) }
-        let origin = node.contentBox().minY
+        }
+        let origin = node.laidOutContentBox().minY
         frames += fixedSpans(id).map { (first: $0.first, last: $0.last, frame: NSRect(x: whole.minX, y: origin + CGFloat($0.start),
             width: whole.width, height: CGFloat($0.end - $0.start))) }
         frames.sort { lo($0.frame) < lo($1.frame) }
@@ -158,7 +221,7 @@ extension CollectionHost {
             }
             let first = frames[start].first ? lo(whole) : lo(frames[start].frame)
             let last = frames[end].last ? hi(whole) : reached
-            if first <= lo(port) + 0.5 && last > lo(port) {
+            if first <= portLo + 0.5 && last > portLo {
                 return horizontal
                     ? NSRect(x: first, y: whole.minY, width: last - first, height: whole.height)
                     : NSRect(x: whole.minX, y: first, width: whole.width, height: last - first)
@@ -290,32 +353,35 @@ extension CollectionHost {
               !node.isHiddenOrHasHiddenAncestor else { return nil }
         // Layout's port, not the one drawn on the pixel grid (`PixelGridMac.swift`): the runner lays rows to it.
         let clip = scroll.contentView.bounds, laid = node.layoutBounds.size
-        let bounds = CGRect(origin: clip.origin, size: CGSize(width: clip.width + laid.width - node.bounds.width, height: clip.height + laid.height - node.bounds.height))
-        let content = node.contentBox()
-        guard bounds.width.isFinite, bounds.height.isFinite else { return nil }
+        let z = max(scroll.magnification, 0.01), i = scroll.contentInsets, reach = node.reach
+        let through = drawnThrough(id, node, scroll)
+        let gutterW = max(0, scroll.frame.width / z - clip.width)
+        let gutterH = max(0, scroll.frame.height / z - clip.height)
+        let portWidth = max(0, laid.width - gutterW + (reach.left + reach.right) / z - (i.left / z - through.left) - (i.right / z - through.right))
+        let portHeight = max(0, laid.height - gutterH + (reach.top + reach.bottom) / z - (i.top / z - through.top) - (i.bottom / z - through.bottom))
+        let content = node.laidOutContentBox()
+        guard portWidth.isFinite, portHeight.isFinite else { return nil }
         let horizontal = entries[id]?.snapshot.horizontal ?? false
         // Animating to a smooth correction: where it is headed is the port
         // the runner plans from (`CollectionHost.animating`).
-        let at = (animating.contains(id) ? owedTargets[id] ?? animationTargets[id] : nil) ?? bounds.origin
+        let at = (animating.contains(id) ? owedTargets[id] ?? animationTargets[id] : nil) ?? clip.origin
         let measured = entries[id]?.snapshot.rows.first.flatMap { crossSize($0.view, horizontal: horizontal) }.map { CGFloat($0) }
         if horizontal {
-            let available = max(0, bounds.height - content.minY - (node.layoutBounds.height - content.maxY))
+            let available = max(0, portHeight - content.minY - (node.layoutBounds.height - content.maxY))
             let cross = measured ?? available
             guard cross.isFinite else { return nil }
-            let start = max(0, node.padding("left")), end = max(0, node.padding("right"))
-            // From the first item: negative in the padding before it, down
-            // to that padding (LLP 1010 §6.9).
-            return CollectionFacts(offset: Double(max(-start, at.x - content.minX)),
-                portMain: Double(max(0, bounds.width)), portCross: Double(max(0, bounds.height)),
+            let start = max(0, node.padding("left")) + through.left, end = max(0, node.padding("right")) + through.right
+            return CollectionFacts(offset: Double(listOffset(node, at: at, scroll: scroll, through: through, horizontal: true, content: content)),
+                portMain: Double(portWidth), portCross: Double(portHeight),
                 cross: Double(cross), measurements: [], focus: nil, interaction: nil,
                 paddingStart: Double(start), paddingEnd: Double(end))
         }
-        let available = max(0, bounds.width - content.minX - (node.layoutBounds.width - content.maxX))
+        let available = max(0, portWidth - content.minX - (node.layoutBounds.width - content.maxX))
         let width = measured ?? available
         guard width.isFinite else { return nil }
-        let start = max(0, node.padding("top")), end = max(0, node.padding("bottom"))
-        return CollectionFacts(offset: Double(max(-start, at.y - content.minY)),
-            portMain: Double(max(0, bounds.height)), portCross: Double(max(0, bounds.width)),
+        let start = max(0, node.padding("top")) + through.top, end = max(0, node.padding("bottom")) + through.bottom
+        return CollectionFacts(offset: Double(listOffset(node, at: at, scroll: scroll, through: through, horizontal: false, content: content)),
+            portMain: Double(portHeight), portCross: Double(portWidth),
             cross: Double(width), measurements: [], focus: nil, interaction: nil,
             paddingStart: Double(start), paddingEnd: Double(end))
     }
@@ -337,7 +403,7 @@ extension CollectionHost {
         let phase = HostPhases.shared.begin(.anchor)
         defer { HostPhases.shared.end(phase) }
         let clip = scroll.contentView, horizontal = entries[id]?.snapshot.horizontal ?? false
-        let content = node.contentBox()
+        let beforeFit = clip.bounds.origin
         if animating.contains(id), delta.isFinite, let headed = owedTargets[id] ?? animationTargets[id] {
             // The rows moved under a running animation: the document takes
             // the new extent, where it lands moves with them, and the
@@ -347,13 +413,34 @@ extension CollectionHost {
             owedTargets[id] = horizontal ? NSPoint(x: headed.x + CGFloat(delta), y: headed.y) : NSPoint(x: headed.x, y: headed.y + CGFloat(delta))
             return
         }
-        let now = start ?? Double(horizontal ? clip.bounds.minX - content.minX : clip.bounds.minY - content.minY)
+        let moving = scroll.scrollsItself
+        if moving {
+            fit(node, scroll, extent: extent, horizontal: horizontal)
+            guard delta != 0, delta.isFinite else { return }
+            let r = scroll.scrollRange
+            let startEdge = horizontal ? r.minX : r.minY, endEdge = horizontal ? r.maxX : r.maxY
+            var target = beforeFit
+            if horizontal { target.x += CGFloat(delta) } else { target.y += CGFloat(delta) }
+            let at = horizontal ? clip.bounds.minX : clip.bounds.minY
+            let to = horizontal ? target.x : target.y
+            if at > endEdge + 0.5, to < at, to >= endEdge - 0.5 { return }
+            if at < startEdge - 0.5, to > at, to <= startEdge + 0.5 { return }
+            let half = scroll.scrollReadBackHalfPixel
+            guard abs(target.x - clip.bounds.minX) > half || abs(target.y - clip.bounds.minY) > half else { return }
+            clip.scroll(to: target)
+            scroll.reflectScrolledClipView(clip)
+            return
+        }
+        let now = start ?? Double(listOffset(node, at: beforeFit, scroll: scroll, through: drawnThrough(id, node, scroll),
+                                             horizontal: horizontal, content: node.laidOutContentBox(), clamped: false))
         correct(id, top: now + (delta.isFinite ? delta : 0), extent: extent)
     }
     /// A smooth correction's target that arrived while one was animating.
     func landAnimation(_ id: UInt32) {
-        guard let target = owedTargets.removeValue(forKey: id), let scroll = presenter?.views[id]?.scroll else { return }
-        let clip = scroll.contentView
+        guard let raw = owedTargets.removeValue(forKey: id), let scroll = presenter?.views[id]?.scroll,
+              !scroll.scrollsItself else { return }
+        let clip = scroll.contentView, r = scroll.scrollRange
+        let target = NSPoint(x: min(r.maxX, max(r.minX, raw.x)), y: min(r.maxY, max(r.minY, raw.y)))
         let gap = abs(target.y - clip.bounds.minY) + abs(target.x - clip.bounds.minX)
         guard gap > 0.5 else { return }
         if gap > 24 && !ExactEnv.agentFreezes {
@@ -381,18 +468,21 @@ extension CollectionHost {
     /// newly measured row can be larger).
     private func fit(_ node: NodeView, _ scroll: NSScrollView, extent: Double, horizontal: Bool) {
         guard let document = scroll.documentView else { return }
-        let content = node.contentBox(), clip = scroll.contentView
+        let content = node.laidOutContentBox(), clip = scroll.contentView
+        let r = node.reach, z = max(scroll.magnification, 0.01)
         // Ending where its last edge is drawn on the pixel grid (`PixelGridMac.swift`).
-        let origin = node.grid?.origin ?? .zero, scale = presenter?.gridScale ?? 1
+        let origin = node.contentGridOrigin, scale = presenter?.gridScale ?? 1
         let size: NSSize
         if horizontal {
             let right = node.layoutBounds.width - content.maxX
             let width = PixelGrid.length(max(CGFloat(extent) + content.minX + right, node.content.width), from: origin, vertical: false, scale: scale)
-            size = NSSize(width: max(clip.bounds.width, width), height: document.frame.height)
+            let visible = max(0, clip.bounds.width - (r.left + r.right) / z)
+            size = NSSize(width: max(visible, width), height: document.frame.height)
         } else {
             let bottom = node.layoutBounds.height - content.maxY
             let height = PixelGrid.length(max(CGFloat(extent) + content.minY + bottom, node.content.height), from: origin, vertical: true, scale: scale)
-            size = NSSize(width: document.frame.width, height: max(clip.bounds.height, height))
+            let visible = max(0, clip.bounds.height - (r.top + r.bottom) / z)
+            size = NSSize(width: document.frame.width, height: max(visible, height))
         }
         if document.frame.size != size { document.setFrameSize(size) }
     }
@@ -402,8 +492,8 @@ extension CollectionHost {
     /// keeps, an anchor that did not move) would only clamp it. Clamping it
     /// snapped the bounce on every batch (a hover's, a poll's), which read as
     /// jitter at the end of a chat, as on iOS (`NodeView.followedTop`).
-    static func leavesRubberBand(at: CGFloat, wanted: CGFloat, maximum: CGFloat) -> Bool {
-        (at > maximum + 0.5 && wanted >= maximum - 0.5) || (at < -0.5 && wanted <= 0.5)
+    static func leavesRubberBand(at: CGFloat, wanted: CGFloat, minimum: CGFloat = 0, maximum: CGFloat) -> Bool {
+        (at > maximum + 0.5 && wanted >= maximum - 0.5) || (at < minimum - 0.5 && wanted <= minimum + 0.5)
     }
     /// While a `scrollIntoView` is under way on `id`, its document takes the
     /// trackpad's touches, and a finger coming down is the reader's gesture
@@ -426,8 +516,8 @@ extension CollectionHost {
     }
     func correct(_ id: UInt32, top: Double, extent: Double, smooth: Bool = false, authored: Bool = false, toEnd: Bool = false) {
         guard let node = presenter?.views[id], let scroll = node.scroll,
-              let document = scroll.documentView else { return }
-        let content = node.contentBox()
+              scroll.documentView != nil else { return }
+        let content = node.laidOutContentBox()
         let clip = scroll.contentView
         let horizontal = entries[id]?.snapshot.horizontal ?? false
         fit(node, scroll, extent: extent, horizontal: horizontal)
@@ -435,26 +525,32 @@ extension CollectionHost {
         // A `scrollIntoView`'s move is made whatever the knob or a rubber band
         // holds (LLP 1070.000 §2.6); the reader's motion after it takes over.
         let holdsEnd = !authored && KnobDrag.of(scroll)?.holdsEnd == true
+        guard authored || holdsEnd || !scroll.scrollsItself else { return }
+        let r = scroll.scrollRange, z = max(scroll.magnification, 0.01), i = scroll.contentInsets
+        let through = drawnThrough(id, node, scroll)
         let at = horizontal ? clip.bounds.minX : clip.bounds.minY
-        let wanted = CGFloat(top) + (horizontal ? content.minX : content.minY)
-        let maximum = max(0, horizontal ? document.frame.width - clip.bounds.width : document.frame.height - clip.bounds.height)
+        let wanted = CGFloat(top) + (horizontal ? content.minX - i.left / z + through.left : content.minY - i.top / z + through.top)
+        let minimum = horizontal ? r.minX : r.minY
+        let maximum = horizontal ? r.maxX : r.maxY
         // A running animation takes the correction as its own target or is stopped by it, below.
-        if !authored && !holdsEnd && !animating.contains(id) && Self.leavesRubberBand(at: at, wanted: wanted, maximum: maximum) { return }
-        let along = (holdsEnd || toEnd) ? maximum : min(maximum, max(0, wanted))
+        if !authored && !holdsEnd && !animating.contains(id) && Self.leavesRubberBand(at: at, wanted: wanted, minimum: minimum, maximum: maximum) { return }
+        let along = (holdsEnd || toEnd) ? maximum : min(maximum, max(minimum, wanted))
         let target = horizontal ? NSPoint(x: along, y: clip.bounds.minY) : NSPoint(x: clip.bounds.minX, y: along)
+        let half = scroll.scrollReadBackHalfPixel
+        let same = abs(clip.bounds.minX - target.x) <= half && abs(clip.bounds.minY - target.y) <= half
         // A smooth correction is AppKit's scroll animation (LLP 1070.000
         // §6.2), as UIKit's is on iOS; one already running goes on and
         // takes this target when it lands. Under Reduce Motion it lands at
         // once, as an element's reveal does (§14).
         if smooth && !ExactEnv.agentFreezes && !DisplayPreferences.reducedMotion && !holdsEnd && node.window != nil {
             if animating.contains(id) { owedTargets[id] = target; return }
-            guard clip.bounds.origin != target else { return }
+            guard !same else { return }
             animate(id, scroll, to: target)
             return
         }
         // An ordinary correction stops a running one, even where it already is
         if animating.contains(id) { stopAnimation(id) }
-        guard clip.bounds.origin != target else { return }
+        guard !same else { return }
         clip.scroll(to: target)
         scroll.reflectScrolledClipView(clip)
     }

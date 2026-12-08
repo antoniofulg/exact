@@ -533,6 +533,18 @@ pub(crate) fn host_name_declared(a: &Attr) -> Option<LowerError> {
     })
 }
 
+/// Why an ARIA attribute ruled out for good is refused, and what to write
+/// instead (expo/exact#2779).
+fn ruled_out_aria(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "aria-owns" => "Contract's tree is the accessibility tree, and no native host has a property that re-parents it; nest the items under their owner, or reorder across lists with `reorderFor` and `reorderGroup`",
+        "aria-autocomplete" => "no native platform has a counterpart; a combobox says what it is with `role=\"combobox\"`, `aria-expanded`, `aria-controls` and `aria-activedescendant` (docs/recipes/combobox.md)",
+        "aria-colcount" | "aria-colindex" | "aria-colindextext" => "each host counts the columns a table mounts (LLP 1166.001 D3); remove it",
+        "aria-rowindextext" => "a row's place is a whole number (LLP 1166.001 D3); write it as `aria-rowindex`",
+        _ => return None,
+    })
+}
+
 pub(crate) fn unknown_attr(tag: &str, a: &Attr) -> LowerError {
     if let Some(declared) = host_name_declared(a) {
         return declared;
@@ -619,7 +631,9 @@ pub(crate) fn unknown_attr(tag: &str, a: &Attr) -> LowerError {
                 .copied()
                 .filter(|n| tags::attr(n).is_some())
                 .collect();
-            let what = if ARIA.contains(&a.name.as_str()) {
+            let what = if let Some(why) = ruled_out_aria(&a.name) {
+                format!("is ARIA's, and Contract does not carry it: {why}")
+            } else if ARIA.contains(&a.name.as_str()) {
                 "is ARIA's, and Contract does not carry it yet".to_string()
             } else {
                 match tags::similar_attr(&a.name, false) {
@@ -1048,7 +1062,7 @@ fn lint_components(
                             };
                             if let Some(tags::AttrTarget::Prop(p)) = tags::attr(&a.name) {
                                 let out = set.as_deref_mut().unwrap_or(errors);
-                                out.extend(crate::roles::check_set_number_value(p, a).err());
+                                out.extend(crate::roles::check_aria_number_value(p, a).err());
                                 continue;
                             }
                             let check = |a: &contract_syntax::Attr| match tags::attr_valued(

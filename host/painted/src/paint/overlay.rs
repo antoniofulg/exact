@@ -2,6 +2,10 @@ use super::*;
 
 /// A desktop menu or confirmation painted over the page.
 pub(crate) struct TopSurface {
+    /// Its place in the top layer: a box whose `Picture::serial` is greater
+    /// may paint above it.
+    pub order: u32,
+    pub manual: bool,
     pub rect: Rect4,
     pub pixels: Arc<Pixmap>,
     pub modal: bool,

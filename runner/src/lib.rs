@@ -98,7 +98,7 @@ pub fn is_package_handler(source: &str) -> bool {
 }
 
 pub mod runner;
-pub use runner::{names_app, QueuedSendReplacer};
+pub use runner::{names_app, plan_tainted_for_bake, QueuedSendReplacer};
 pub mod sandbox;
 pub mod save_file;
 /// The picker's helpers a host shares (LLP 1069.002): types by name,
@@ -107,6 +107,8 @@ pub use runner::picker as picker_support;
 /// A received share's helpers a host shares (LLP 1133.024 D2, D3).
 pub use runner::picker::shared as share_in;
 pub mod canvas_performance;
+#[cfg(not(target_arch = "wasm32"))]
+mod fold;
 pub mod machine;
 pub mod midi;
 pub mod native_geometry;
@@ -136,9 +138,13 @@ pub mod wakelock;
 pub use delivery::Delivery;
 pub use exact_canvas;
 pub use exact_plan::{Items, Str, Value};
+#[cfg(not(target_arch = "wasm32"))]
+pub use fold::{fold_accents_bounded, AccentFold};
 pub use format::formatting;
 pub use head::Head;
-pub use instance::{Anchors, DocNode, DocTree, DocTreeError, ListLinks, SurfaceUpdate, LISTS};
+pub use instance::{
+    Anchors, DocNode, DocTree, DocTreeError, ListLinks, SurfaceUpdate, BROWSER_LISTS, LISTS,
+};
 pub use list_api::{set_bootstrap_extent, set_lead_scale};
 pub use list_api::{
     Align, AnchorCorrection, CollectionFeedback, CollectionFill, CollectionFixed, CollectionRow,
@@ -153,7 +159,7 @@ pub use request::{
     LongPoll, Message, Outcome, Placement, Redirect, Reply, Request, RequestClass, RequestOut,
     Response, RetryReader, Retrying, SocketOp, SocketOrigin, SocketSend, SurfaceOutcome,
     SurfaceRequest, Work, BODY_TO_HELD_BYTES, BODY_WRITTEN, LONG_POLL_REPLY, MAX_BODY_FROM_PATH,
-    MAX_BODY_TO_BYTES, MAX_HOST_WORK_BYTES, MAX_TIMEOUT_MS, NATIVE_URL,
+    MAX_BODY_TO_BYTES, MAX_HOST_WORK_BYTES, MAX_KEEPALIVE_BYTES, MAX_TIMEOUT_MS, NATIVE_URL,
 };
 pub use runner::{
     canvas_engine, launch_matches, press_writes_router, routing, virtual_frame, Advanced, Announce,
@@ -161,15 +167,16 @@ pub use runner::{
     Carried, Changed, Checkpoint, Command, Completion, CompletionCapability, CompletionReply,
     CompletionSubscription, Console, ControlValue, DataError, DataSource, DataSourceWrapper,
     DeviceLinks, DragDataItem, DrawReply, DrawRequest, Drawn, DropEffect, DropEvent, DueMode,
-    Event, FieldSelection, FormatLink, Geometry, GeometryLink, Hold, HoldAnswer, InFlight,
-    InputCommit, InputDetails, Interrupt, Intersection, KeyModifiers, KeyboardEvent, Limits,
-    ListTextPolicy, ListTextPosition, MouseEvent, Native, NativeCall, NativeHandler, Overlaid,
-    Picked, PickerLinks, PickerRequest, PointerEvent, PreloadWake, Report, Reporter, ResizeRect,
-    ResourceChange, RouteInspector, RouterChange, RouterLink, Routing, Runner, RunnerError,
-    RunnerLinks, ScrollEvent, SelectionDirection, SnapshotModule, SocketBuffer, SocketPublished,
-    SocketReader, SocketState, StackSplit, StreamCount, SurfaceAnswer, Target, Timed, UploadEnd,
-    UploadMark, WheelEvent, Write, BACKGROUND, JOURNAL_RING, MAX_CLOCK_MS, PICKED, QUEUE_BOUND,
-    RESIZE_UNDELIVERED, TIMER_FIRE_LIMIT, VIRTUAL_FRAME_MS,
+    Event, FaultSnapshot, FieldSelection, FormatLink, Geometry, GeometryLink, Hold, HoldAnswer,
+    InFlight, InputCommit, InputDetails, Interrupt, Intersection, KeyModifiers, KeyboardEvent,
+    Limits, ListTextPolicy, ListTextPosition, Measured, MouseEvent, Native, NativeCall,
+    NativeHandler, Overlaid, OwnedLaunch, Picked, PickerLinks, PickerRequest, PointerEvent,
+    PreloadWake, RenderHttpPolicy, RenderWeb, Report, Reporter, ResizeRect, ResourceChange,
+    RouteInspector, RouterChange, RouterLink, Routing, Runner, RunnerError, RunnerLinks,
+    ScrollEvent, SelectionDirection, SnapshotModule, SocketBuffer, SocketPublished, SocketReader,
+    SocketState, StackSplit, StreamCount, SurfaceAnswer, Target, Timed, UploadEnd, UploadMark,
+    WheelEvent, Write, BACKGROUND, JOURNAL_RING, MAX_CLOCK_MS, PICKED, QUEUE_BOUND,
+    RENDER_CREDENTIALS_REFUSAL, RESIZE_UNDELIVERED, TIMER_FIRE_LIMIT, VIRTUAL_FRAME_MS,
 };
 pub use runner::{AppState, Forma, GrantsData, LiveApplied, LiveRefusal, Place};
 pub use runner::{
@@ -186,7 +193,9 @@ pub mod forma {
     };
 }
 pub use secrets::{SecretLease, SecretWait, SharedSecrets};
-pub use store::{Socket, SocketCall, Store, StoreChange, StoreError, StoreReadSet, StoreWrite};
+pub use store::{
+    CallFacts, Socket, SocketCall, Store, StoreChange, StoreError, StoreReadSet, StoreWrite,
+};
 pub use uses::{svg_filters, svg_islands, uses, Capability, Uses};
 pub use viewport::{
     Contrast, Fold, Gamut, Hover, Pointer, Posture, Preferences, ScreenOrientation, ScreenReader,

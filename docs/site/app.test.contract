@@ -2,6 +2,7 @@ test "the home page has the hero, the agent prompt, the three principles, the se
   size 1440x900
   expect tree has "home-page"
   expect tree has "agent-pill"
+  tap "agent-pill"
   expect tree has "principles"
   expect tree has "principle-agent-native"
   expect tree has "principle-speed-is-king"

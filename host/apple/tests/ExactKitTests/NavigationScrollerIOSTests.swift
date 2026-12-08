@@ -320,14 +320,106 @@ final class NavigationScrollerIOSTests: XCTestCase {
             XCTAssertTrue(barItemLimits(hidden.coverage).isEmpty)
             XCTAssertFalse(hidden.elements.contains { $0["id"] as? UInt32 == reshape.id })
         }
+        do {
+            // A fading bar platter whose ancestor spring overshoots negative or rings below UIKit's 0.01 hit-test
+            // cutoff after UIKit stops exposing the departing control owes no `bar-items` coverage limit; note that
+            // `CALayer.opacity` is 32-bit `Float`, so assigning `0.01` rounds to `0.0099999998 < 0.01` (where UIKit's
+            // own `hitTest(_:with:)` returns nil), while `Float(0.01).nextUp` (`0.0100000007 >= 0.01`) is hit-tested
+            // and still owes coverage.
+            let wasAlpha = parent.alpha
+            let stand = UIAccessibilityElement(accessibilityContainer: parent)
+            stand.accessibilityLabel = "Other"
+            stand.accessibilityTraits = .button
+            stand.accessibilityFrameInContainerSpace = control.frame
+            parent.accessibilityElements = parent.subviews.map { $0 === control ? stand : $0 }
+            defer { parent.accessibilityElements = declared; parent.alpha = wasAlpha }
+            for alpha in [CGFloat(-0.009), CGFloat(0.0005), UIView.hitTestAlphaFloor] {
+                parent.alpha = alpha
+                let faded = try readAX(agent)
+                XCTAssertTrue(barItemLimits(faded.coverage).isEmpty, "alpha \(alpha) (stored \(parent.alpha)) is below UIKit's 0.01 hit-test cutoff")
+                XCTAssertFalse(faded.elements.contains { $0["id"] as? UInt32 == reshape.id }, "alpha \(alpha)")
+            }
+            parent.alpha = CGFloat(Float(UIView.hitTestAlphaFloor).nextUp)
+            let boundary = try readAX(agent)
+            XCTAssertEqual(barItemLimits(boundary.coverage).count, 1, "smallest CALayer opacity >= 0.01 still owes bar-items coverage")
+            XCTAssertFalse(boundary.elements.contains { $0["id"] as? UInt32 == reshape.id })
+        }
         checkBarButton("Reshape", testId: "reshape", id: reshape.id, in: try readAX(agent).elements)
     }
 
-    func testNavigationBarButtonJoinsItsAuthoredNode() throws {
+    /// A header's button and its heading each join what UIKit shows for them (LLP 1080.002 D5): the button's control,
+    /// and the title, large (Library, which UIKit can hang in the scroller the bar follows, beside a title view too) or
+    /// inline (Notes). A label that says the title in the scroller's content or in a subtitle view, a title view a
+    /// hatch sets, and a title clipped out of sight are not the heading's. A bar, or a scroller the title hangs in, too
+    /// crowded to search leaves the heading's coverage incomplete.
+    func testNavigationBarButtonAndTitleJoinTheirAuthoredNodes() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit places the navigation bar in a window") }
         guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit exposes the navigation bar buttons through its accessibility runtime") }
         let session = try fixture(scene, plan: "HEADER_FAMILY"), agent = Agent(session: session)
         let window = try XCTUnwrap(window)
+        @discardableResult func checkTitle(_ words: String, file: StaticString = #filePath, line: UInt = #line) throws -> UInt32 {
+            let route = try XCTUnwrap(session.presenter.navigationHost.activeRoute?.node, file: file, line: line)
+            let heading = try XCTUnwrap(session.presenter.views.values.first { $0.props["text"] == words && $0.isDescendant(of: route) }, file: file, line: line)
+            waitFor("UIKit shows the title \(words)") { session.presenter.navigation.drawnTitles().contains { $0.id == heading.id } }
+            let scoped = try readAX(agent, target: heading.id)
+            XCTAssertEqual(scoped.coverage["complete"] as? Bool, true, file: file, line: line)
+            XCTAssertEqual(scoped.elements.map { [$0["id"] as? UInt32, $0["via"] as? String, $0["name"] as? String] as [AnyHashable?] },
+                           [[heading.id, "owner", words]], file: file, line: line)
+            return heading.id
+        }
+        /// The title, while the item's subtitle view in `slot` shows a heading that says the same words.
+        func checkTitle(_ words: String, withSubtitleIn slot: ReferenceWritableKeyPath<UINavigationItem, UIView?>,
+                        file: StaticString = #filePath, line: UInt = #line) throws {
+            let item = try XCTUnwrap(session.presenter.navigationHost.activeRoute?.navigationItem, file: file, line: line)
+            let says = UILabel()
+            says.text = words
+            says.accessibilityTraits = .header
+            let subtitle = UIStackView(arrangedSubviews: [UISegmentedControl(items: ["All", "Mine", "Done", "Shared", "Old"]), says])
+            subtitle.axis = .vertical
+            item[keyPath: slot] = subtitle
+            waitFor("UIKit shows the subtitle view") { RouteGeometry.shownBar(says) != nil }
+            try checkTitle(words, file: file, line: line)
+            item[keyPath: slot] = nil
+            waitFor("UIKit takes the subtitle view away") { subtitle.window == nil }
+        }
+        let library = try XCTUnwrap(session.presenter.navigationHost.activeRoute?.contentScrollView(for: .top))
+        let content = UILabel(frame: CGRect(x: 16, y: library.bounds.midY, width: 200, height: 40))
+        content.text = "Library"
+        content.accessibilityTraits = .header
+        library.addSubview(content)
+        let heading = try checkTitle("Library")
+        content.removeFromSuperview()
+        if #available(iOS 26.0, *) { try checkTitle("Library", withSubtitleIn: \.largeSubtitleView) }
+        let title = try XCTUnwrap(agent.drawnBarBoxes()[heading]?.view as? UILabel)
+        let holder = try XCTUnwrap(title.superview), clips = holder.clipsToBounds
+        holder.clipsToBounds = true
+        title.transform = CGAffineTransform(translationX: 0, y: holder.bounds.maxY - title.frame.minY + 1)
+        XCTAssertTrue(title.convert(title.bounds, to: library).intersects(library.bounds), "out of sight only by its clipping view")
+        XCTAssertFalse(session.presenter.navigation.drawnTitles().contains { $0.id == heading })
+        holder.clipsToBounds = clips
+        title.transform = .identity
+        // A title in the bar (an iPhone Duo on iOS 27.2 shows it there) is found before the scroller is read.
+        let hung = title.isDescendant(of: library)
+        let crowd = (0...TitleLookupLimit.limit).map { _ in UIView() }
+        for view in crowd { view.isHidden = true; library.addSubview(view) }
+        let crowded = try readAX(agent, target: heading)
+        for view in crowd { view.removeFromSuperview() }
+        let gaps = (crowded.coverage["excluded"] as? [[String: Any]] ?? []).compactMap { $0["root"] as? String }
+        XCTAssertEqual(gaps, hung ? ["bar-title"] : [])
+        XCTAssertEqual(crowded.elements.contains { $0["id"] as? UInt32 == heading }, !hung)
+        // UIKit can still show the title large beside another title view (a tablist's segments, a hatch's own). An
+        // iPhone Duo on iOS 27.2 shows none.
+        let libraryItem = try XCTUnwrap(session.presenter.navigationHost.activeRoute?.navigationItem)
+        let segments = UISegmentedControl(items: ["All", "Mine"])
+        libraryItem.titleView = segments
+        waitFor("UIKit mounts the segments") { segments.window != nil && !agent.nativeInFlight() }
+        if says("Library", in: window) {
+            try checkTitle("Library")
+            XCTAssertTrue(agent.drawnBarBoxes()[heading]?.view is UILabel, "layout boxes the large title, not the segments")
+        } else {
+            XCTAssertFalse(session.presenter.navigation.drawnTitles().contains { $0.id == heading })
+        }
+        libraryItem.titleView = nil
         try press(session, "open")
         let route = try XCTUnwrap(session.presenter.navigationHost.activeRoute)
         let save = try node(session, "save")
@@ -338,6 +430,264 @@ final class NavigationScrollerIOSTests: XCTestCase {
         let shown = try readAX(agent)
         checkBarButton("Save", testId: "save", id: save.id, in: shown.elements)
         XCTAssertTrue(barItemLimits(shown.coverage).isEmpty)
+        let notes = try checkTitle("Notes")
+        let bar = try XCTUnwrap(route.navigationController?.navigationBar)
+        // A same-frame copy hidden from accessibility (Liquid Glass draws copies at one frame) must not hide the
+        // exposed title from `tree --ax` in either subview order.
+        let notesLabel = try XCTUnwrap(agent.drawnBarBoxes()[notes]?.view as? UILabel)
+        let hiddenCopy = UIControl(frame: notesLabel.convert(notesLabel.bounds, to: bar))
+        hiddenCopy.accessibilityElementsHidden = true
+        let copyLabel = UILabel(frame: hiddenCopy.bounds)
+        copyLabel.text = "Notes"
+        hiddenCopy.addSubview(copyLabel)
+        bar.insertSubview(hiddenCopy, at: 0)
+        try checkTitle("Notes")
+        XCTAssertNotNil(agent.drawnBarBoxes()[notes])
+        hiddenCopy.removeFromSuperview()
+        bar.addSubview(hiddenCopy)
+        try checkTitle("Notes")
+        XCTAssertNotNil(agent.drawnBarBoxes()[notes])
+        hiddenCopy.removeFromSuperview()
+        if #available(iOS 26.0, *) { try checkTitle("Notes", withSubtitleIn: \.subtitleView) }
+        // A bar too crowded to search leaves its heading's coverage incomplete.
+        let decoration = UIView(frame: bar.bounds)
+        for _ in 0...TitleLookupLimit.limit { decoration.addSubview(UIView()) }
+        bar.addSubview(decoration)
+        let barCrowded = try readAX(agent, target: notes)
+        decoration.removeFromSuperview()
+        XCTAssertEqual((barCrowded.coverage["excluded"] as? [[String: Any]] ?? []).compactMap { $0["root"] as? String }, ["bar-title"])
+        XCTAssertFalse(barCrowded.elements.contains { $0["id"] as? UInt32 == notes })
+
+        let hatch = UIButton(configuration: .plain())
+        hatch.configuration?.title = "Filter"
+        route.navigationItem.titleView = hatch
+        defer { route.navigationItem.titleView = nil }
+        waitFor("UIKit shows the hatch's title view") { RouteGeometry.shownBar(hatch) != nil }
+        XCTAssertFalse(session.presenter.navigation.drawnTitles().contains { $0.id == notes })
+        XCTAssertFalse(try readAX(agent).elements.contains { $0["id"] as? UInt32 == notes })
+        // An inline bar carrying a non-Exact `titleView` cannot draw `item.title`, so crowding it reports no gap.
+        bar.addSubview(decoration)
+        let hatchCrowded = try readAX(agent, target: notes)
+        decoration.removeFromSuperview()
+        XCTAssertEqual(hatchCrowded.coverage["complete"] as? Bool, true)
+        XCTAssertEqual((hatchCrowded.coverage["excluded"] as? [[String: Any]] ?? []).compactMap { $0["root"] as? String }, [])
+        XCTAssertFalse(session.presenter.navigation.drawnTitles().contains { $0.id == notes })
+    }
+
+    /// LLP 1080.002 D5: a level-1 heading whose plain subtitle says the same words still joins UIKit's title (in the
+    /// scroller or in the bar), and a level-1 heading drawn by `HeaderTitleView` joins only that view, never UIKit's
+    /// large title beside it.
+    func testLargeTitleWithEqualSubtitleAndLevelOneHeaderTitleView() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "UIKit places the navigation bar in a window") }
+        guard Presenter.axRuntimeLoaded else { throw missing("accessibility", "UIKit exposes the navigation bar title through its accessibility runtime") }
+        func mountRoute(subtitle: String? = nil, headingStyle: [String: Any] = [:], withScroll: Bool = true) throws -> (ExactSession, RouteController, UIWindow) {
+            self.session?.destroy()
+            window?.isHidden = true
+            let session = ExactApp.shared.makeSession(label: "title-edge-\(UUID().uuidString)")
+            self.session = session
+            let w = UIWindow(windowScene: scene)
+            w.frame = scene.coordinateSpace.bounds
+            let host = UIViewController()
+            w.rootViewController = host
+            w.makeKeyAndVisible()
+            window = w
+            let size = host.view.bounds.size
+            _ = session.boot(plan: Data(), size: size)
+            let p = session.presenter
+            let view = ExactView(session: session)
+            view.frame = host.view.bounds
+            host.view.addSubview(view)
+            var headerKids = [4]
+            var ops: [[String: Any]] = [
+                ["op": "create", "id": 1, "kind": "view", "props": ["navigationKey": "home", "navigationBack": "back"], "handlers": []],
+                ["op": "frame", "id": 1, "x": 0.0, "y": 0.0, "w": Double(size.width), "h": Double(size.height)],
+                ["op": "create", "id": 2, "kind": "view", "props": ["navigationKey": "home"], "handlers": []],
+                ["op": "frame", "id": 2, "x": 0.0, "y": 0.0, "w": Double(size.width), "h": Double(size.height)],
+                ["op": "create", "id": 3, "kind": "view", "props": ["semanticTag": "header"], "handlers": []],
+                ["op": "frame", "id": 3, "x": 0.0, "y": 0.0, "w": Double(size.width), "h": 44.0],
+                ["op": "create", "id": 4, "kind": "text", "props": ["text": "Library", "accessibilityRole": "heading", "accessibilityHeadingLevel": "1", "testId": "title"], "style": headingStyle, "handlers": []],
+                ["op": "frame", "id": 4, "x": 16.0, "y": 8.0, "w": 200.0, "h": 34.0],
+            ]
+            if let subtitle {
+                ops += [
+                    ["op": "create", "id": 5, "kind": "text", "props": ["text": subtitle], "handlers": []],
+                    ["op": "frame", "id": 5, "x": 16.0, "y": 42.0, "w": 200.0, "h": 16.0],
+                ]
+                headerKids.append(5)
+            }
+            var routeKids = [3]
+            if withScroll {
+                ops += [
+                    ["op": "create", "id": 6, "kind": "view", "style": ["overflow_y": "scroll"], "handlers": []],
+                    ["op": "frame", "id": 6, "x": 0.0, "y": 0.0, "w": Double(size.width), "h": Double(size.height)],
+                    ["op": "create", "id": 7, "kind": "text", "props": ["text": "Body"], "handlers": []],
+                    ["op": "frame", "id": 7, "x": 16.0, "y": 0.0, "w": 200.0, "h": 1200.0],
+                    ["op": "children", "id": 6, "ids": [7]],
+                    ["op": "content", "id": 6, "w": Double(size.width), "h": 1200.0],
+                ]
+                routeKids.append(6)
+            }
+            ops += [
+                ["op": "children", "id": 3, "ids": headerKids],
+                ["op": "children", "id": 2, "ids": routeKids],
+                ["op": "children", "id": 1, "ids": [2]],
+                ["op": "roots", "ids": [1]],
+            ]
+            p.apply(wireBatch(ops))
+            view.layoutIfNeeded()
+            let route = try XCTUnwrap(p.navigationHost.activeRoute)
+            if withScroll {
+                let sv = try XCTUnwrap(p.views[6]?.scrollView)
+                route.setContentScrollView(sv, for: .top)
+            }
+            waitFor("route mounts in window") { route.viewIfLoaded?.window != nil && RouteGeometry.shownBar(route.navigationController?.navigationBar) != nil }
+            route.navigationController?.view.layoutIfNeeded()
+            waitForMainQueue()
+            return (session, route, w)
+        }
+        final class CountingLabel: UILabel {
+            var reads = 0
+            override var text: String? {
+                get { reads += 1; return super.text }
+                set { super.text = newValue }
+            }
+        }
+        // 1. Equal heading and plain subtitle, with a scroller (large title in scroller) and without (large title in bar).
+        for withScroll in [true, false] {
+            let (session, route, w) = try mountRoute(subtitle: "Library", withScroll: withScroll)
+            let p = session.presenter
+            if withScroll { XCTAssertNotNil(route.contentScrollView(for: .top), "withScroll must register a top scroller") }
+            if #available(iOS 26.0, *) { XCTAssertEqual(route.navigationItem.subtitle, "Library") }
+            waitFor("UIKit renders the large title (scroll=\(withScroll))") { self.says("Library", in: w) }
+            XCTAssertTrue(p.navigation.drawnTitles().contains { $0.id == 4 }, "scroll=\(withScroll): large title must join heading")
+            let ax = p.axElements(roots: p.accessibilitySurfaces, scope: [4])
+            XCTAssertEqual((ax["coverage"] as? [String: Any])?["complete"] as? Bool, true, "scroll=\(withScroll): \(ax)")
+            let elements = ax["elements"] as? [[String: Any]] ?? []
+            XCTAssertEqual(elements.map { [$0["id"] as? UInt32, $0["via"] as? String, $0["name"] as? String] as [AnyHashable?] },
+                           [[UInt32(4), "owner", "Library"]], "scroll=\(withScroll): \(elements)")
+            // 1a. 300 same-frame sibling title labels beside a matching large subtitle must read each label's text at most once.
+            let titleLabel = try XCTUnwrap(Agent(session: session).drawnBarBoxes()[4]?.view as? UILabel)
+            let holder = try XCTUnwrap(titleLabel.superview)
+            let bar = try XCTUnwrap(route.navigationController?.navigationBar)
+            let inBar = titleLabel.isDescendant(of: bar)
+            if #available(iOS 26.0, *), !bar.traitCollection.placesVerticalBar {
+                XCTAssertEqual(inBar, !withScroll, "scroll=\(withScroll): iOS 26+ hosts large title in scroller when scrolled, else in bar")
+            }
+            let copies = (0..<300).map { _ -> CountingLabel in
+                let copy = CountingLabel(frame: titleLabel.frame)
+                copy.text = "Library"
+                copy.accessibilityTraits = .header
+                holder.addSubview(copy)
+                return copy
+            }
+            defer { for copy in copies { copy.removeFromSuperview() } }
+            for copy in copies { copy.reads = 0 }
+            let lookup: Result<[UILabel], TitleLookupLimit>? = inBar
+                ? bar.drawnTitleLabels("Library")
+                : route.contentScrollView(for: .top).flatMap { bar.drawnLargeTitleLabels("Library", in: $0) }
+            let matched = try XCTUnwrap(lookup, "scroll=\(withScroll) inBar=\(inBar)").get()
+            let totalReads = copies.reduce(0) { $0 + $1.reads }
+            for copy in copies { copy.removeFromSuperview() }
+            XCTAssertEqual(matched.count, 301, "scroll=\(withScroll): all 301 same-frame title labels must join without the subtitle")
+            XCTAssertLessThanOrEqual(totalReads, TitleLookupLimit.limit, "scroll=\(withScroll): label text reads (\(totalReads)) must stay within one bounded walk")
+        }
+        // 1b. iOS 26+ largeTitle != title with largeSubtitle == title must join the displayed largeTitle, never the subtitle,
+        // in both scroller-hosted and bar-hosted large presentations (and when largeTitle == largeSubtitle).
+        if #available(iOS 26.0, *) {
+            for withScroll in [true, false] {
+                for largeSubtitle in ["Library", "All books"] {
+                    let (session, route, w) = try mountRoute(withScroll: withScroll)
+                    let p = session.presenter
+                    route.navigationItem.largeTitle = "All books"
+                    route.navigationItem.largeSubtitle = largeSubtitle
+                    route.navigationController?.view.layoutIfNeeded()
+                    waitForMainQueue()
+                    waitFor("UIKit renders largeTitle and largeSubtitle=\(largeSubtitle) (scroll=\(withScroll))") {
+                        self.says("All books", in: w) && self.says(largeSubtitle, in: w)
+                    }
+                    let drawn = try XCTUnwrap(Agent(session: session).drawnBarBoxes()[4]?.view as? UILabel, "scroll=\(withScroll) sub=\(largeSubtitle)")
+                    XCTAssertEqual(drawn.text, "All books", "scroll=\(withScroll) sub=\(largeSubtitle): must match effective largeTitle, not largeSubtitle")
+                    let ax = p.axElements(roots: p.accessibilitySurfaces, scope: [4])
+                    XCTAssertEqual((ax["coverage"] as? [String: Any])?["complete"] as? Bool, true, "scroll=\(withScroll) sub=\(largeSubtitle): \(ax)")
+                    let elements = ax["elements"] as? [[String: Any]] ?? []
+                    XCTAssertEqual(elements.map { [$0["id"] as? UInt32, $0["via"] as? String, $0["name"] as? String] as [AnyHashable?] },
+                                   [[UInt32(4), "owner", "All books"]], "scroll=\(withScroll) sub=\(largeSubtitle): \(elements)")
+                    if withScroll, largeSubtitle == "Library",
+                       !(route.navigationController?.navigationBar.traitCollection.placesVerticalBar ?? false),
+                       let scroll = route.contentScrollView(for: .top) {
+                        // Scrolling down collapses to the inline bar title ("Library"), not `largeTitle`.
+                        scroll.contentOffset.y = 200
+                        route.navigationController?.view.layoutIfNeeded()
+                        waitForMainQueue()
+                        waitFor("UIKit collapses to inline title") {
+                            (Agent(session: session).drawnBarBoxes()[4]?.view as? UILabel)?.text == "Library"
+                        }
+                        let collapsed = p.axElements(roots: p.accessibilitySurfaces, scope: [4])
+                        XCTAssertEqual((collapsed["coverage"] as? [String: Any])?["complete"] as? Bool, true, "\(collapsed)")
+                        let collapsedElements = collapsed["elements"] as? [[String: Any]] ?? []
+                        XCTAssertEqual(collapsedElements.map { [$0["id"] as? UInt32, $0["via"] as? String, $0["name"] as? String] as [AnyHashable?] },
+                                       [[UInt32(4), "owner", "Library"]], "\(collapsedElements)")
+                    }
+                }
+            }
+            // 1c. A bar-hosted large title with empty `largeTitle` and `largeSubtitle == title` must not join the subtitle.
+            let (blankSession, blankRoute, blankWindow) = try mountRoute(subtitle: "Library", withScroll: false)
+            let blankPresenter = blankSession.presenter
+            let blankBar = try XCTUnwrap(blankRoute.navigationController?.navigationBar)
+            if !blankBar.traitCollection.placesVerticalBar {
+                blankRoute.navigationItem.largeTitle = ""
+                blankRoute.navigationItem.largeSubtitle = "Library"
+                blankRoute.navigationController?.view.layoutIfNeeded()
+                waitForMainQueue()
+                waitFor("UIKit renders bar-hosted largeSubtitle with blank largeTitle") {
+                    self.says("Library", in: blankWindow) && self.says(" ", in: blankWindow)
+                }
+                var hasHeaderSubtitle = false
+                var visited = 0
+                var pending: [UIView] = [blankBar]
+                while let view = pending.popLast(), visited < TitleLookupLimit.limit {
+                    visited += 1
+                    guard !view.isHidden, view.alpha > 0.01 else { continue }
+                    if let label = view as? UILabel, label.text == "Library", label.accessibilityTraits.contains(.header) {
+                        hasHeaderSubtitle = true
+                        break
+                    }
+                    pending += view.subviews
+                }
+                XCTAssertTrue(hasHeaderSubtitle, "precondition: bar must expose a visible .header largeSubtitle label saying Library")
+                XCTAssertNil(blankBar.drawnTitleLabels("Library"), "blank largeTitle must not match largeSubtitle in bar")
+                XCTAssertNil(Agent(session: blankSession).drawnBarBoxes()[4], "heading must get no box from largeSubtitle when largeTitle is empty")
+                let blankAX = blankPresenter.axElements(roots: blankPresenter.accessibilitySurfaces, scope: [4])
+                XCTAssertEqual((blankAX["coverage"] as? [String: Any])?["complete"] as? Bool, true, "\(blankAX)")
+                let blankElements = blankAX["elements"] as? [[String: Any]] ?? []
+                XCTAssertTrue(blankElements.isEmpty, "largeSubtitle must not join the heading when largeTitle is empty: \(blankElements)")
+            }
+        }
+        // 2. Non-pressable level-1 HeaderTitleView: joins only HeaderTitleView, never UIKit's large title beside it.
+        let (session, route, _) = try mountRoute(headingStyle: ["opacity": 0.99, "written": ["opacity"]], withScroll: true)
+        let p = session.presenter
+        let titleView = try XCTUnwrap(route.navigationItem.titleView as? HeaderTitleView)
+        waitFor("HeaderTitleView shows in the bar") { RouteGeometry.shownBar(titleView) != nil }
+        XCTAssertEqual(route.navigationItem.largeTitleDisplayMode, .always)
+        let titles = p.navigation.drawnTitles().filter { $0.id == 4 }
+        XCTAssertEqual(titles.count, 1, "must not join both HeaderTitleView and UIKit's large title")
+        let ax = p.axElements(roots: p.accessibilitySurfaces, scope: [4])
+        XCTAssertEqual((ax["coverage"] as? [String: Any])?["complete"] as? Bool, true, "\(ax)")
+        let elements = ax["elements"] as? [[String: Any]] ?? []
+        XCTAssertEqual(elements.map { [$0["id"] as? UInt32, $0["via"] as? String, $0["name"] as? String] as [AnyHashable?] },
+                       [[UInt32(4), "owner", "Library"]], "\(elements)")
+        XCTAssertTrue(Agent(session: session).drawnBarBoxes()[4]?.view === titleView)
+    }
+
+    /// Whether a label in sight in `window` says `words`, read without the title lookups under test.
+    private func says(_ words: String, in window: UIWindow) -> Bool {
+        var pending: [UIView] = [window]
+        while let view = pending.popLast() {
+            guard !view.isHidden, view.alpha > 0.01 else { continue }
+            if (view as? UILabel)?.text == words, view.convert(view.bounds, to: window).intersects(window.bounds) { return true }
+            pending += view.subviews
+        }
+        return false
     }
 
     private func readAX(_ agent: Agent, target: UInt32? = nil) throws -> (elements: [[String: Any]], coverage: [String: Any]) {

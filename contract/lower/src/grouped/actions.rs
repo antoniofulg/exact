@@ -2,7 +2,8 @@
 //! platform's list draws in the tint, and in its disclosure's grey.
 
 use super::{accessory, hidden, over, s, symbol, with, LABEL, MARK, TERTIARY};
-use contract_syntax::Node;
+use contract_syntax::{Attr, BinOp, Expr, Node, Span};
+use contract_types::{Scope, Ty};
 
 /// Whether a row's shown parts are an action cell's: one text, a symbol
 /// that is no accessory before it at most. A symbol an `if` shows (every
@@ -14,29 +15,90 @@ use contract_syntax::Node;
 /// branches, where the kernel sees the one that shows.
 pub(crate) const ACTION_MARK: &str = "ua:grouped-action";
 
-/// The mark for a `button` row (`button`), saying `acting`.
-pub(super) fn mark(
-    button: bool,
-    acting: bool,
-    span: contract_syntax::Span,
-) -> Option<contract_syntax::Attr> {
-    button.then(|| contract_syntax::Attr {
+/// Static action classification for a grouped `button` row, or the dynamic
+/// `aria-selected` expression to inspect once lowering knows its type.
+pub(super) enum RowAction {
+    Static(bool),
+    WhenAbsent(Expr),
+}
+
+pub(super) fn classify(button: bool, action_shape: bool, attrs: &[Attr]) -> Option<RowAction> {
+    if !button {
+        return None;
+    }
+    if !action_shape {
+        return Some(RowAction::Static(false));
+    }
+    match attrs
+        .iter()
+        .rev()
+        .find(|a| a.name == "aria-selected")
+        .map(|a| crate::controls::without_ascriptions(&a.value))
+    {
+        None | Some(Expr::None(_)) => Some(RowAction::Static(true)),
+        Some(Expr::Bool(..) | Expr::Str(..) | Expr::Some(..)) => Some(RowAction::Static(false)),
+        Some(expr) => Some(RowAction::WhenAbsent(expr.clone())),
+    }
+}
+
+/// The mark for a `button` row, carrying either its static classification or
+/// the dynamic `aria-selected` expression for [`resolve`].
+pub(super) fn mark(action: Option<RowAction>, span: Span) -> Option<Attr> {
+    let value = match action? {
+        RowAction::Static(acting) => Expr::Bool(acting, span),
+        RowAction::WhenAbsent(expr) => expr,
+    };
+    Some(Attr {
         name: ACTION_MARK.into(),
-        value: contract_syntax::Expr::Bool(acting, span),
+        value,
         span,
         written: crate::IMPLIED,
     })
 }
 
-/// The sheet's word on a row's attributes, if it gave one.
-pub(crate) fn said(attrs: &[contract_syntax::Attr]) -> Option<bool> {
-    attrs
-        .iter()
-        .find(|a| a.name == ACTION_MARK)
-        .and_then(|a| match a.value {
-            contract_syntax::Expr::Bool(b, _) => Some(b),
-            _ => None,
-        })
+/// Resolve the sheet's `ua:grouped-action` marker once `scope`/`locals` are
+/// known. For a dynamic `option<bool>` `aria-selected`, rewrites the sheet's
+/// `color` row to select action ink iff `aria-selected == none` and returns
+/// `Some(true)` so the kernel's live `!props.contains(AccessibilitySelected)`
+/// check classifies the row.
+pub(crate) fn resolve(
+    lower: &mut crate::Lowerer<'_>,
+    raw_attrs: &[Attr],
+    own_attrs: &[Attr],
+    sheet: &mut [Attr],
+    scope: &Scope,
+    locals: u16,
+) -> Option<bool> {
+    let attr = raw_attrs.iter().find(|a| a.name == ACTION_MARK)?;
+    if let Expr::Bool(b, _) = attr.value {
+        return Some(b);
+    }
+    let mut asm = crate::Asm::new();
+    let mut scratch = locals;
+    let is_option_bool = matches!(
+        crate::expr::compile(lower, &mut asm, &attr.value, scope, &mut scratch),
+        Ok(Ty::Option(inner)) if matches!(*inner, Ty::Bool | Ty::Unknown)
+    );
+    if !is_option_bool {
+        return Some(false);
+    }
+    let span = attr.span;
+    let absent = Expr::Binary(
+        BinOp::Eq,
+        attr.value.clone().into(),
+        Expr::None(span).into(),
+        span,
+    );
+    if let Some(color) = sheet.iter_mut().find(|a| a.name == "color") {
+        let plain = Expr::Ternary(
+            absent.into(),
+            super::action_ink(span).into(),
+            super::label_ink(span).into(),
+            span,
+        );
+        color.value = super::row_tint(own_attrs, plain, span);
+    }
+    Some(true)
 }
 
 pub(super) fn action_cell(children: &[Node]) -> bool {

@@ -66,7 +66,7 @@ component App
               text "item"
             button press=go("/a") testId="open-a"
               text "a"
-            dialog id="d"
+            dialog
               Boxed()
         if e.name == "item"
           column navigationKey=`${e.id}` position="absolute" inset=0

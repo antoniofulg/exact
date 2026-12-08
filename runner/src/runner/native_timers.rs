@@ -66,7 +66,7 @@ impl<D: DataSource> Runner<D> {
                     index: i as u32,
                     generation: t.generation,
                     due_ms: t.next_ms,
-                    interval_ms: self.timer_row(i).interval_ms,
+                    interval_ms: self.timer_interval_ms(i),
                     tolerance_ms: self.timer_row(i).tolerance_ms,
                     once: self.timer_row(i).once,
                 }
@@ -162,6 +162,7 @@ impl<D: DataSource> Runner<D> {
         if cutoff < nominal {
             return result;
         }
+        self.receive_announced();
         self.now_ms = self.now_ms.max(cutoff);
         match self.fire_timer(i, nominal, self.now_ms, cutoff, false) {
             Ok(receipt) => result.receipts.extend(receipt.map(|receipt| Timed {
@@ -198,6 +199,9 @@ pub(super) struct Timer {
     pub(super) next_ms: f64,
     /// Whether the task's gate holds (always, for `mount`).
     pub(super) armed: bool,
+    /// Armed interval in milliseconds (`row.interval_ms` for literal timers,
+    /// evaluated delay for computed `after`, 0 when idle / frame / change).
+    pub(super) interval_ms: u32,
     pub(super) generation: u64,
     pub(super) completion: OnceLock<CompletionReply>,
     /// The key it was armed with (`key=`), as `for` compares keys.
@@ -226,6 +230,7 @@ impl PartialEq for Timer {
             }
             && self.next_ms == other.next_ms
             && self.armed == other.armed
+            && self.interval_ms == other.interval_ms
             && self.generation == other.generation
             && self.key == other.key
             && self.base == other.base

@@ -114,7 +114,8 @@ test('the first seek after takeover runs outstanding firings at the sampled floo
 function withAdmissionHost(run) {
   const names = ['document', 'window', 'requestAnimationFrame', 'cancelAnimationFrame', 'requestIdleCallback', 'setTimeout', 'clearTimeout'];
   const originals = names.map(name => Object.getOwnPropertyDescriptor(globalThis, name));
-  let idle;
+  let idle, serial = 0;
+  const timeouts = new Map();
   Object.assign(globalThis, {
     document: { hidden: false, timeline: {}, documentElement: { append() {} },
       createElement() { return { style: {}, setAttribute() {} }; },
@@ -122,9 +123,17 @@ function withAdmissionHost(run) {
     window: { onscrollend: null },
     requestAnimationFrame() { return 1; }, cancelAnimationFrame() {},
     requestIdleCallback(callback) { idle = callback; return 1; },
-    setTimeout() { return 1; }, clearTimeout() {},
+    setTimeout(callback, delay) { timeouts.set(++serial, { callback, at: wall + delay }); return serial; },
+    clearTimeout(id) { timeouts.delete(id); },
   });
-  try { run(() => { const callback = idle; idle = null; expect(callback).toBeDefined(); callback(); }); }
+  const wake = at => {
+    const [id, timer] = [...timeouts.entries()].sort(([, a], [, b]) => a.at - b.at)[0] ?? [];
+    expect(timer?.at).toBe(at);
+    timeouts.delete(id);
+    wall = at;
+    timer.callback();
+  };
+  try { run(() => { const callback = idle; idle = null; expect(callback).toBeDefined(); callback(); }, wake); }
   finally {
     Mutations.length = 0;
     for (let i = 0; i < names.length; i++) {
@@ -133,6 +142,34 @@ function withAdmissionHost(run) {
     }
   }
 }
+
+test('an admitted idle task schedules the continuation and the gate it opens', async () => {
+  const { rt } = await import('./rt-link.js');
+  const { timerWaits } = await import('./timer-waits.js');
+  const { act, data, M, mut, sig, W, drive } = await import('./rt.js');
+  const { gated } = await import('./schedule.js');
+  const answer = data.answer;
+  try {
+    withAdmissionHost((idle, wake) => {
+      delete rt.timerWait; timerWaits(); clock.agent = true;
+      const open = sig(false, 'b'), fired = [];
+      const saved = mut('saved', sig(null, '?n'), [], 'n', 0, 1);
+      saved.then = act(n => { fired.push(n); }, ['n']);
+      data.answer = () => ({ v: 7 });
+      gated(200, act(() => { fired.push('gate'); }), true, false, open, null, 'gate');
+      every(800, act(() => { W(open, true); M(saved, 'saved', []); }), true, 'idle', 4);
+      clock.agent = false;
+      drive();
+      wake(800);
+      idle();
+      expect(fired).toEqual([]);
+      wake(800);
+      expect(fired).toEqual([7]);
+      wake(1000);
+      expect(fired).toEqual([7, 'gate']);
+    });
+  } finally { data.answer = answer; }
+});
 
 test('admission cancels a held instance when an earlier action changes its key', async () => {
   const { rt } = await import('./rt-link.js');

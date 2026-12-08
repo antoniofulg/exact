@@ -393,7 +393,11 @@ fn now(k: &Kernel, id: ViewId) -> [f32; 4] {
 
 /// The owner 2, 300 by 400 under `band`, holding the scroller 3, which fills it, passes the
 /// container region and has the styles `own`, with a box from 10 for each of `boxes`' styles.
-fn holding(own: &[(StyleId, &str)], boxes: &[&[(StyleId, &str)]], band: [f32; 4]) -> Kernel {
+pub(super) fn holding(
+    own: &[(StyleId, &str)],
+    boxes: &[&[(StyleId, &str)]],
+    band: [f32; 4],
+) -> Kernel {
     let ids = (10..10 + boxes.len() as u32).collect::<Vec<ViewId>>();
     let mut ops = create(3..=3);
     ops.extend(create(ids.iter().copied()));

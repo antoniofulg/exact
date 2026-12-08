@@ -34,6 +34,9 @@ extension Presenter {
         #if os(macOS)
         tabStart = nil
         #endif
+        if focusEvents.focused != id || focusEvents.blurring != nil {
+            session?.canvases.reconcileFocus(focused: views[id])
+        }
         focusEvents.focus(id)
         #if os(iOS)
         session?.view?.setNeedsLayout()
@@ -117,7 +120,7 @@ final class FocusEvents {
             let detached = afterBlur && presenter.textHost(state.node) == nil
             let detachedPath = detached ? Set(state.path.prefix { presenter.textHost($0) == nil }) : []
             for id in path where detached ? detachedPath.contains(id) : presenter.textHost(id) != nil {
-                presenter.onFocusEvent?(id, kind, state.name, related)
+                Self.allowingFocusScroll { presenter.onFocusEvent?(id, kind, state.name, related) }
                 if presenter.propagationStopped { break }
             }
         }
@@ -127,8 +130,16 @@ final class FocusEvents {
         presenter?.afterBatch { [weak presenter] in
             guard let presenter, !presenter.resetting,
                   (presenter.inlineText(id)?.handlers ?? presenter.views[id]?.handlers ?? []).contains(entering ? "focus" : "blur") else { return }
-            if entering { presenter.onFocus?(id) } else { presenter.onBlur?(id) }
+            Self.allowingFocusScroll { if entering { presenter.onFocus?(id) } else { presenter.onBlur?(id) } }
         }
+    }
+
+    private static func allowingFocusScroll(_ body: () -> Void) {
+        #if os(macOS)
+        body()
+        #else
+        ScrollView.allowingFocusScroll(body)
+        #endif
     }
 
     // (Nothing a reset moves is kept: the old tree's focus, never the replacing tree's to blur or skip.)

@@ -65,11 +65,23 @@ pub(crate) fn notification_service_tree(
     Some(optional_tree(path, outputs))
 }
 
+/// Where a bake writes. The helper has its own target directory. Other known
+/// bake destinations may also be beneath an external app: never broaden a
+/// watch over them.
+pub(crate) fn bake_outputs(out: &Path) -> Vec<PathBuf> {
+    let exact = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target");
+    let mut outputs = vec![out.to_path_buf(), exact];
+    for name in "EXACT_BAKE_OUTPUT CARGO_TARGET_DIR CARGO_BUILD_BUILD_DIR".split(' ') {
+        outputs.extend(std::env::var_os(name).map(PathBuf::from));
+    }
+    outputs
+}
+
 /// A missing Cargo input is perpetually dirty. Watch its nearest existing
 /// ancestor instead, unless Cargo's recursive scan would include build output.
 /// In that layout keep the conservative missing input: first creation must
 /// never be missed, and scanning our own outputs cannot make a build warm.
-pub(super) fn optional_tree(path: &Path, outputs: &[PathBuf]) -> PathBuf {
+pub(crate) fn optional_tree(path: &Path, outputs: &[PathBuf]) -> PathBuf {
     let mut parent = path;
     loop {
         match std::fs::symlink_metadata(parent) {

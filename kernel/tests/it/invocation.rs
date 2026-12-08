@@ -2,7 +2,7 @@
 //! Apple hosts' `InvocationTests.swift` reads too: `fixtures/invocation.tsv`.
 
 use exact_kernel::invocation::Action;
-use exact_kernel::{Invocation, Kernel, NodeType, Op, PropId, PropValue};
+use exact_kernel::{Invocation, Kernel, NodeType, Op, PopoverKind, PropId, PropValue};
 
 const TABLE: &str = include_str!("fixtures/invocation.tsv");
 
@@ -134,5 +134,71 @@ fn a_button_invokes_what_the_shared_table_says() {
             case[4] == "menu",
             "{why}: a menu"
         );
+    }
+
+    // `source` admits inline runs while `element` still refuses them, and prefers
+    // a view over a run when both share an id (`fixtures/invocation.tsv`: run 21
+    // and element 23 share `id=ra`; run 22 alone has `id=ronly`).
+    let resolved =
+        |key: Option<exact_kernel::NodeKey>| key.and_then(|k| kernel.node_by_key(k)).map(|n| n.id);
+    assert_eq!(exact_kernel::invocation::element(&kernel, "ronly"), None);
+    assert_eq!(
+        resolved(exact_kernel::invocation::source(&kernel, "ronly")),
+        Some(22)
+    );
+    assert_eq!(
+        resolved(exact_kernel::invocation::element(&kernel, "ra")),
+        Some(23)
+    );
+    assert_eq!(
+        resolved(exact_kernel::invocation::source(&kernel, "ra")),
+        Some(23)
+    );
+}
+
+#[test]
+fn popover_kind_matches_html_ascii_case_insensitively_and_defaults_invalid_to_manual() {
+    let mut kernel = Kernel::with_monospace();
+    let cases: &[(Option<&str>, Option<PopoverKind>)] = &[
+        (None, None),
+        (Some(""), Some(PopoverKind::Auto)),
+        (Some("auto"), Some(PopoverKind::Auto)),
+        (Some("AUTO"), Some(PopoverKind::Auto)),
+        (Some("Auto"), Some(PopoverKind::Auto)),
+        (Some("hint"), Some(PopoverKind::Hint)),
+        (Some("HINT"), Some(PopoverKind::Hint)),
+        (Some("Hint"), Some(PopoverKind::Hint)),
+        (Some("manual"), Some(PopoverKind::Manual)),
+        (Some("MANUAL"), Some(PopoverKind::Manual)),
+        (Some("bogus"), Some(PopoverKind::Manual)),
+        (Some(" auto"), Some(PopoverKind::Manual)),
+        (Some("hint "), Some(PopoverKind::Manual)),
+    ];
+    let mut ops = vec![Op::CreateView {
+        id: 1,
+        node_type: NodeType::View,
+    }];
+    let mut children = Vec::with_capacity(cases.len());
+    for (i, (raw, _)) in cases.iter().enumerate() {
+        let id = 2 + i as u32;
+        children.push(id);
+        ops.push(Op::CreateView {
+            id,
+            node_type: NodeType::View,
+        });
+        if let Some(word) = raw {
+            ops.push(Op::SetProp {
+                id,
+                prop: PropId::Popover,
+                value: PropValue::Str((*word).into()),
+            });
+        }
+    }
+    ops.push(Op::SetChildren { id: 1, children });
+    ops.push(Op::AttachRoot { id: 1 });
+    kernel.apply(0, 1, &ops).unwrap();
+    for (i, (raw, expected)) in cases.iter().enumerate() {
+        let node = kernel.node(2 + i as u32).unwrap();
+        assert_eq!(PopoverKind::of(&node), *expected, "raw={raw:?}");
     }
 }

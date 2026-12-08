@@ -279,26 +279,34 @@ fn state(r: &mut Runner<Oracle>, plan: &Plan, out: &mut Vec<String>) {
         if row.owner.is_some() || plan.locale == Some(id) || plan.format == Some(id) {
             continue;
         }
-        let name = plan.str(row.name);
-        if let Some(v) = r.slot(name) {
+        if let Some(v) = r.slot_at(i) {
+            let name = plan.str(row.name);
             out.push(format!("slot {name} {}", value(v)));
         }
     }
     // What the store keeps for each persisted state (LLP 1116 D5).
-    for row in plan.slots.iter().filter(|s| s.is_persisted()) {
+    for (i, row) in plan
+        .slots
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.is_persisted())
+    {
         let name = plan.str(row.name);
-        let kept = r.persisted(name).map_or("-".to_string(), |v| value(&v));
+        let kept = r.persisted_at(i).map_or("-".to_string(), |v| value(&v));
         out.push(format!("store {name} {kept}"));
     }
-    for d in &plan.derives {
-        let name = plan.str(d.name);
-        if let Some(v) = r.derive(name) {
+    for (i, d) in plan.derives.iter().enumerate() {
+        if d.unsettled {
+            continue;
+        }
+        if let Some(v) = r.derive_at(i) {
+            let name = plan.str(d.name);
             out.push(format!("derive {name} {}", value(v)));
         }
     }
-    for res in &plan.resources {
-        let name = plan.str(res.name);
-        if let Some(v) = r.resource(name) {
+    for (i, res) in plan.resources.iter().enumerate() {
+        if let Some(v) = r.resource_at(i) {
+            let name = plan.str(res.name);
             out.push(format!("resource {name} {}", value(v)));
         }
     }
@@ -364,6 +372,13 @@ pub struct Driver {
     plan: Plan,
     runner: Option<Runner<Oracle>>,
     oracle: Oracle,
+    /// Previous configuration without `command ` lines, reused as the next block's `before`.
+    last_state: Vec<String>,
+}
+
+fn strip_commands(mut lines: Vec<String>) -> Vec<String> {
+    lines.retain(|l| !l.starts_with("command "));
+    lines
 }
 
 /// A live runner's tree, read as `scripts/agent-test.mjs` reads a device's.
@@ -401,6 +416,7 @@ impl Driver {
     pub fn new(plan: Plan, oracle: Oracle) -> (Self, Vec<String>) {
         let kept = oracle.handle();
         let mut out = vec!["== boot".into()];
+        let mut last_state = Vec::new();
         let runner = match boot(plan.clone(), oracle) {
             Err(e) => {
                 out.extend(["outcome refused".into(), format!("# {e:?}")]);
@@ -413,7 +429,7 @@ impl Driver {
             Ok(mut r) => {
                 out.push("outcome ok".into());
                 trapped(&r, 0, &mut out);
-                for res in &plan.resources {
+                for (i, res) in plan.resources.iter().enumerate() {
                     // Only what the runner answers itself: one of the app's
                     // sources may be asked nothing at boot (a closed `when`,
                     // LLP 1161.002) and asked of the oracle later.
@@ -426,7 +442,7 @@ impl Driver {
                         let unanswered = r.resource_is_placeholder(name)
                             || r.failed_resources().iter().any(|(n, _)| *n == name)
                             || r.pending().iter().any(|(n, _)| n == name);
-                        if let Some(v) = r.resource(name).filter(|_| !unanswered).cloned() {
+                        if let Some(v) = r.resource_at(i).filter(|_| !unanswered).cloned() {
                             r.data()
                                 .facts
                                 .borrow_mut()
@@ -435,7 +451,10 @@ impl Driver {
                     }
                 }
                 r.data().command_types.borrow_mut().push(Vec::new());
-                state(&mut r, &plan, &mut out);
+                let mut boot_state = Vec::new();
+                state(&mut r, &plan, &mut boot_state);
+                out.extend(boot_state.iter().cloned());
+                last_state = strip_commands(boot_state);
                 Some(r)
             }
         };
@@ -444,6 +463,7 @@ impl Driver {
                 plan,
                 runner,
                 oracle: kept,
+                last_state,
             },
             out,
         )
@@ -479,9 +499,8 @@ impl Driver {
         if !self.live() {
             return Vec::new();
         }
+        let mut before = std::mem::take(&mut self.last_state);
         let r = self.runner.as_mut().expect("live runner");
-        let mut before = Vec::new();
-        state(r, &self.plan, &mut before);
         r.data().command_types.borrow_mut().push(Vec::new());
         let mut out = Vec::new();
         let mut due = None;
@@ -492,10 +511,7 @@ impl Driver {
                 let (block, after) = self.block("due", journaled, &result, receipts, ran, &before);
                 // The due work's commands are printed with it, not carried
                 // as part of the configuration the handler starts from.
-                before = after
-                    .into_iter()
-                    .filter(|l| !l.starts_with("command "))
-                    .collect();
+                before = strip_commands(after);
                 out.extend(block);
                 let r = self.runner.as_mut().expect("live runner");
                 journaled = r.journal_start() + r.journal().count();
@@ -528,10 +544,9 @@ impl Driver {
             }
         }
         let label = event.label();
-        out.extend(
-            self.block(&label, journaled, &result, receipts, ran, &before)
-                .0,
-        );
+        let (block, after) = self.block(&label, journaled, &result, receipts, ran, &before);
+        self.last_state = strip_commands(after);
+        out.extend(block);
         out
     }
 

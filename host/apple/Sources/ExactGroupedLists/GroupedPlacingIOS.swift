@@ -95,6 +95,7 @@ extension GroupedListView {
             default: return restore()
             }
         }
+        if !alone.isEmpty { restoredInPrepare = true }
         for row in alone where carried[row.id] != nil { sendHome(row) }
     }
 
@@ -159,7 +160,18 @@ extension GroupedListView {
     /// its parent's last `children` op put either side of it, in the box
     /// layout last gave it there, which a batch may have changed while it
     /// was carried.
+    /// Additional quiet-mount checks beyond `restoredInPrepare`, `resized`, and `superview`.
+    var needsQuietMount: Bool {
+        (!owner.scrollFrameDeferred && collection.frame != owner.scrollFrame)
+            || collection.alwaysBounceVertical != owner.scrollsVertically
+            || collection.bounces != (owner.style["overscroll_behavior_y"]?.string != "none")
+            || !unsized.isEmpty
+    }
+
     func sendHome(_ row: NodeView) {
+        #if DEBUG
+        host.testSendHomeCalls &+= 1
+        #endif
         guard host.presenter.views[row.id] === row, let place = carried[row.id] else {
             row.removeFromSuperview()
             return

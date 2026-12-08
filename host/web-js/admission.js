@@ -1,5 +1,5 @@
 import { rt } from './rt-link.js';
-import { bundledAsset, admittingGrant, admitsFetchHop, isSelfGrant, sameOriginRequest, selfWithoutPage, admitsNetwork, admitsSecret, coversPath, createGrantSet, grantError, grantWords, hasGrant, knownFolderPath, rawGrantText, scopedGrantSet, unionGrantSets, timeoutRefusal } from '../web/grant-admission.js';
+import { bundledAsset, admittingGrant, admitsFetchHop, isSelfGrant, sameOriginRequest, selfWithoutPage, admitsNetwork, admitsSecret, coversPath, createGrantSet, grantError, grantWords, hasGrant, knownFolderPath, rawGrantText, scopedGrantSet, unionGrantSets, timeoutRefusal, keepaliveRefusal } from '../web/grant-admission.js';
 import { answeredFetch, captureSyncRequest, countFault, countHoldTimeout, delayFixture, faultMessage, matchFault, matchHold, nextFetchSeq, parkFetch, recordFetch } from '../web/faults.js';
 import { redirectFor, reachRefusal, UNATTRIBUTED } from '../web/address-space.js';
 import { loadOnce } from '../web/load-once.js';
@@ -53,6 +53,94 @@ function ceilingOf(init) {
   return n;
 }
 
+const utf8 = new TextEncoder();
+// A string has at least as many UTF-8 bytes as UTF-16 code units, so past 64 Ki units its length settles the limit.
+const utf8Bytes = s => s.length > 65536 ? s.length : utf8.encode(s).byteLength;
+// The platform's own accessors, taken as this module loads: a body's own `size` or `toString` changes neither what
+// Fetch sends nor what is measured here. A server render has no Blob, File or FormData (render.mjs).
+const { Blob: PageBlob, File: PageFile, FormData: PageFormData, URLSearchParams: PageSearchParams } = globalThis;
+const accessor = (T, name) => T && Object.getOwnPropertyDescriptor(T.prototype, name)?.get;
+const TypedArray = Object.getPrototypeOf(Uint8Array);
+const bufferBytes = accessor(ArrayBuffer, 'byteLength'), viewBytes = accessor(TypedArray, 'byteLength'), viewBuffer = accessor(TypedArray, 'buffer'),
+  dataViewBytes = accessor(DataView, 'byteLength'), dataViewBuffer = accessor(DataView, 'buffer'), resizable = accessor(ArrayBuffer, 'resizable'),
+  growable = accessor(globalThis.SharedArrayBuffer, 'growable'), blobSize = accessor(PageBlob, 'size'), blobType = accessor(PageBlob, 'type'),
+  fileName = accessor(PageFile, 'name'), searchText = PageSearchParams.prototype.toString, formEntries = PageFormData?.prototype.entries,
+  streamLocked = accessor(ReadableStream, 'locked');
+// What the platform's `read` answers for `value` when `value` has its internal slot, whatever its realm; else
+// undefined. No look-alike object passes.
+const slotted = (read, value) => { if (!read) return undefined; try { return read.call(value); } catch { return undefined; } };
+
+// HTML's multipart/form-data encoding algorithm of `form`, as the Blob sent in its place, since the size of the
+// browser's own encoding is not known before it goes. Line breaks in names and string values become CRLF; CR, LF and
+// `"` in a name or filename are percent-escaped. The boundary is random, as a browser's is, and lowercase, as
+// `Blob.type` keeps it.
+function multipartBlob(form) {
+  const boundary = `----exactformboundary${Array.from(crypto.getRandomValues(new Uint8Array(8)), b => b.toString(16).padStart(2, '0')).join('')}`;
+  const crlf = s => s.replace(/\r\n|\r|\n/g, '\r\n'), escaped = s => s.replace(/\r/g, '%0D').replace(/\n/g, '%0A').replace(/"/g, '%22');
+  const parts = [];
+  for (const [name, value] of formEntries.call(form)) {
+    const head = `--${boundary}\r\nContent-Disposition: form-data; name="${escaped(crlf(name))}"`;
+    if (typeof value === 'string') parts.push(`${head}\r\n\r\n${crlf(value)}\r\n`);
+    else parts.push(`${head}; filename="${escaped(fileName.call(value))}"\r\nContent-Type: ${blobType.call(value) || 'application/octet-stream'}\r\n\r\n`, value, '\r\n');
+  }
+  parts.push(`--${boundary}--\r\n`);
+  return new PageBlob(parts, { type: `multipart/form-data; boundary=${boundary}` });
+}
+
+/** What Fetch's "extract a body" sends for `body`, and how many bytes, known now: `bytes` is null for a stream and
+ *  undefined for an object of no body type this realm can recognise. A FormData is sent as `multipartBlob` encodes it,
+ *  and a URLSearchParams as a copy taken now, so what goes is what was measured. */
+export function sentBody(body) {
+  if (typeof body !== 'object' && typeof body !== 'function') { const text = `${body}`; return { body: text, bytes: utf8Bytes(text) }; }
+  const size = slotted(blobSize, body);
+  if (size !== undefined) return { body, bytes: size };
+  // Its serialization is ASCII, so its length is its byte count.
+  const search = slotted(searchText, body);
+  if (search !== undefined) return { body: new PageSearchParams(search), bytes: search.length };
+  if (slotted(formEntries, body) !== undefined) { const blob = multipartBlob(body); return { body: blob, bytes: blobSize.call(blob) }; }
+  if (slotted(streamLocked, body) !== undefined) return { body, bytes: null };
+  // An ArrayBuffer or a view of one, as a render's module may have from its host's realm. One that can resize has no
+  // size known now: Fetch's WebIDL refuses it, but Bun's Fetch sends it at the size it has when it reads it.
+  for (const [byteLength, bufferOf] of [[bufferBytes], [viewBytes, viewBuffer], [dataViewBytes, dataViewBuffer]]) {
+    const bytes = slotted(byteLength, body);
+    if (bytes === undefined) continue;
+    const buffer = bufferOf ? bufferOf.call(body) : body;
+    return { body, bytes: slotted(resizable, buffer) || slotted(growable, buffer) ? undefined : bytes };
+  }
+  // A host realm's Blob or FormData in a render, or an object Fetch converts to its string: it goes as it is, for
+  // Fetch to extract.
+  return { body, bytes: undefined };
+}
+
+/** The bytes each Request the module's Request made sends (ts-fetch.js `ModuleRequest`), null for a stream and
+ *  undefined for a body of no size known when it was made: the size of a Request's own body is known only from what
+ *  made it. */
+export const requestBodies = new WeakMap();
+
+/** A TypeScript fetch's `keepalive`, read once from `init` (`Request::keepalive_refusal`): `null` when `init` leaves
+ *  it to a Request input that has none, `false` when `init` clears it, else `{ body }`, the body sent in `init`'s
+ *  place (`undefined` when it gives none, so a Request input's own goes). A request Fetch would not send keepalive is
+ *  a TypeError now, before a hold, a fixture or the network takes it. */
+export function keepaliveOf(input, init) {
+  const isRequest = input instanceof Request, asked = init?.keepalive;
+  if (asked === undefined ? !(isRequest && input.keepalive) : !asked) return asked === undefined ? null : false;
+  if (init?.exactStream !== undefined || init?.exactStreamOpen || init?.exactUploadProgress || init?.exactLongPoll !== undefined) throw new TypeError('keepalive: a stream cannot use keepalive');
+  const url = isRequest ? input.url : String(input);
+  if (/^[a-z][a-z0-9+.-]*:/i.test(url) && !/^https?:/i.test(url)) throw new TypeError('keepalive: only HTTP takes keepalive');
+  if (init?.exactBodyFrom !== undefined) throw new TypeError('keepalive: cannot be combined with exactBodyFrom');
+  if (init?.exactBodyTo !== undefined) throw new TypeError('keepalive: cannot be combined with exactBodyTo');
+  // A body of `null` is none, so a Request input's own goes, as Fetch takes it.
+  const given = init?.body, sent = given == null ? null : sentBody(given);
+  const bytes = sent ? sent.bytes : isRequest && input.body != null ? requestBodies.get(input) : 0;
+  if (bytes === null) throw new TypeError('keepalive: ReadableStream request bodies cannot use keepalive');
+  if (bytes === undefined) throw new TypeError(sent || requestBodies.has(input) ? "keepalive: this body's size is not known before it is sent; send a string, a Blob, FormData, URLSearchParams or bytes of a fixed length"
+    : "keepalive: this Request's body has no known size; make the Request with new Request() or request.clone()");
+  if (bytes > 65536) throw new TypeError('keepalive: request body exceeds 64 KiB');
+  return { body: sent?.body };
+}
+// For ts-fetch.js, whose tests stand in for this module but keep `fetchTarget`.
+Object.assign(fetchTarget, { keepaliveOf, sentBody, requestBodies });
+
 // Read a response's clone to its end, refused the moment it passes `limit`
 // (LLP 1109 D3: a response over its size limit is `refused` on every host).
 // A failed read lets both branches go at once: a branch's cancel settles only
@@ -97,8 +185,8 @@ export const signalDeadline = { arm: null, inspect: null, seq: () => AGENT_ADMIT
 // `read`: how the body is taken before the fetch answers, within the deadline (`exactBodyTo`'s writes it to a file).
 // `origin`: who asked it (LLP 1133.036 D6); a tool's, a wake's or the device's reach to a less public space is checked.
 // `decided`: `fetchOf` has already armed the signal's deadline before the file work, or found the request has none
-// (ts-fetch.js), so it is not weighed again.
-export async function fetchWith(set, input, init = {}, expires = null, redirect = redirectOf(input, init), read = within, origin = 'app', decided = false, forced, wait, seq = 0) {
+// (ts-fetch.js), so it is not weighed again. `kept`: what `keepaliveOf` answered for `init` when its caller read it.
+export async function fetchWith(set, input, init = {}, expires = null, redirect = redirectOf(input, init), read = within, origin = 'app', decided = false, forced, wait, seq = 0, kept = undefined) {
   let value, asset, deadline, signal, own, armed, relay;
   init ??= {};
   const rawDeadline = deadlineOf(init);
@@ -108,6 +196,7 @@ export async function fetchWith(set, input, init = {}, expires = null, redirect 
   const exactDeadlineAt = rawDeadline ? askedAt + rawDeadline.ms : null;
   let until = expires ?? (rawDeadline ? { at: performance.now() + rawDeadline.ms, ms: rawDeadline.ms } : null);
   const ceiling = ceilingOf(init);
+  if (kept === undefined) kept = keepaliveOf(input, init);
   try {
     asset = hostAsset(input, init);
     if (asset && globalThis.__exactRender && !globalThis.document?.URL) fetchURL(input);
@@ -132,13 +221,15 @@ export async function fetchWith(set, input, init = {}, expires = null, redirect 
   if (unreached) throw new FetchError('Refused', `NotAllowedError: ${unreached}`);
   redirect = redirectFor(origin, redirect);
   try {
-    const rest = ownWithout(init, ['method', 'exactBodyTo', 'exactTimeout', 'exactIndependentHttp', 'exactPreload', 'exactPrefetch', 'redirect', 'signal']);
+    const rest = ownWithout(init, ['method', 'keepalive', ...(kept ? ['body'] : []), 'exactBodyTo', 'exactTimeout', 'exactIndependentHttp', 'exactPreload', 'exactPrefetch', 'redirect', 'signal']);
+    if (kept?.body !== undefined) rest.body = kept.body;
     if (suppliedMethod !== undefined) rest.method = method;
     // A forced ask reloads unless the request stores nothing; Fetch allows only-if-cached same-origin (LLP 1162 D4).
     const cache = init.cache ?? input?.cache, sent = forced && cache !== 'no-store' ? 'reload' : cache;
     const mode = init.mode ?? (sent === 'only-if-cached' && 'same-origin');
     if (sent) rest.cache = sent;
     if (mode) rest.mode = mode;
+    if (kept !== null) rest.keepalive = !!kept;
     // The caller's signal, read once by name, as `fetch` reads its init's members (an inherited one too), else the
     // input `Request`'s (`null` clears the Request's, `undefined` keeps it, as `fetch` has them).
     const given = init.signal;
@@ -206,7 +297,7 @@ export async function fetchWith(set, input, init = {}, expires = null, redirect 
         relay = () => ended.abort(deadline.signal.reason);
         deadline.signal.addEventListener('abort', relay, { once: true });
         signal = own ? AbortSignal.any([own, ended.signal]) : ended.signal;
-        liveInit = { signal };
+        liveInit = kept ? { signal, keepalive: true } : { signal };
       } else signal = rest.signal;
       // By the clock, just before it goes out: grant work and a body read that
       // held the event loop past the deadline fire no timer first.
@@ -216,8 +307,18 @@ export async function fetchWith(set, input, init = {}, expires = null, redirect 
       until = null;
     }
     const admits = (url, render) => asset && bundledAsset(input, value, url) || admitsFetchHop(set, url, self, render, value);
+    const call = wait?.call, ticket = wait?.renderTicket;
+    const renderPost = globalThis.__exactRender && !safeMethod && (call || ticket);
+    if (renderPost && globalThis.__exactWaitHttp && rt.renderHttp) {
+      await globalThis.__exactWaitHttp(() => rt.renderHttp(call?.owner ?? ticket?.r, call?.fact || ticket?.fact), own);
+      if (isLetGo() || wait.active?.() === false) throw new FetchError('Aborted', 'the answer was let go before this fetch');
+    }
+    const dispatched = renderPost ? () => {
+      if (call) call.replayUnsafe = true;
+      if (ticket) ticket.replayUnsafe = true;
+    } : undefined;
     const response = fixture ? answeredFetch(fixture.response, checked) : await (globalThis.__exactRender
-      ? browserFetch(checked, liveInit, admits)
+      ? browserFetch(checked, liveInit, admits, dispatched)
       : liveInit ? browserFetch(checked, liveInit) : browserFetch(checked));
     if (fixture && !(delay && globalThis.__exactRender)) {
       recordFetch(fixture, heldSnapshot ?? captureSyncRequest(checked, rest.body), issueSeq || nextFetchSeq());
@@ -343,6 +444,8 @@ export function createRequestExecutor(appId, sourceSet, readBody = response => r
   return async (req, signal, controller, call) => {
     const deadlineWhy = timeoutRefusal(req);
     if (deadlineWhy) return { failed: 2, message: deadlineWhy };
+    const keepaliveWhy = keepaliveRefusal(req);
+    if (keepaliveWhy) return { failed: 2, message: keepaliveWhy };
     if (req.surface) throw new Error('surface work is not carried by the JS target');
     if (req.url === 'exact-share-ack:') {
       let id = null;
@@ -385,8 +488,8 @@ export function createRequestExecutor(appId, sourceSet, readBody = response => r
       // Its ceiling bounds the read inside `fetchWith` too, so an oversized body that never ends is refused, not awaited.
       // It goes out as the asking commit's origin (LLP 1133.036 D6): one it does not carry is not taken for the app's.
       const init = { method: req.method, headers: req.headers, cache: req.forced && req.cache !== 'no-store' ? 'reload' : req.cache, mode: req.mode, body: ['GET', 'HEAD'].includes(req.method) ? undefined : req.raw,
-        signal, ...(req.maxResponseBytes != null ? { exactIndependentHttp: { maxResponseBytes: req.maxResponseBytes } } : {}), ...(req.timeoutMs != null ? { exactTimeout: req.timeoutMs } : {}) };
-      const response = await fetchWith(admitted, req.url, init, null, redirectOf(req.url, init), within, req.origin ?? UNATTRIBUTED, false, undefined, { call, kind: req.held ? 'held' : undefined });
+        signal, ...(req.keepalive ? { keepalive: true } : {}), ...(req.maxResponseBytes != null ? { exactIndependentHttp: { maxResponseBytes: req.maxResponseBytes } } : {}), ...(req.timeoutMs != null ? { exactTimeout: req.timeoutMs } : {}) };
+      const response = await fetchWith(admitted, req.url, init, null, redirectOf(req.url, init), within, req.origin ?? UNATTRIBUTED, false, undefined, { call, kind: req.held ? 'held' : undefined, renderTicket: controller?.renderTicket, active: controller?.active });
       return { status: response.status, headers: [...response.headers], body: new Uint8Array(await readBody(response, req.maxResponseBytes)) };
     } catch (error) {
       if (globalThis.__exactRender && error?.renderDeferred) return { refused: error.message };

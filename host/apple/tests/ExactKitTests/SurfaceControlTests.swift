@@ -15,6 +15,8 @@ private var recoveryLength: UInt32 = 0
 private var replacementLost = true
 private var replacements = 0
 var controlEvents: [[String: Any]] = []
+private var onControlEvent: ((UInt32, [String: Any]) -> Void)?
+private var controlInputStatus: UInt32 = 0
 private var boundObjects: [NSDictionary] = []
 private var boundJSON: [Data] = []
 private var motionPreferences: [Bool] = []
@@ -115,8 +117,11 @@ final class SurfaceControlTests: XCTestCase {
             childrenMode: { _ in 0 }, readback: { _, _, _, _, _, _, _ in 0 },
             child: { _, _, _, _, _, _, _, _, _, _, _, _ in 0 }, childrenCount: { _, _ in 0 }, placement: { _, _, _, _ in 0 },
             shader: nil, validateShader: nil, clearShaders: nil, errorLen: { 0 }, errorPtr: { nil },
-            wantsInput: { _ in 1 }, input: { _, p, n in
-                controlEvents.append((try? JSONSerialization.jsonObject(with: Data(bytes:p!, count:n))) as? [String: Any] ?? [:]); return 0
+            wantsInput: { _ in 1 }, input: { sid, p, n in
+                let event = (try? JSONSerialization.jsonObject(with: Data(bytes:p!, count:n))) as? [String: Any] ?? [:]
+                controlEvents.append(event)
+                onControlEvent?(sid, event)
+                return controlInputStatus
             }, messages: nil, published: nil, agent: { _, _, _ in recoveryLength }, outPtr: { UnsafePointer(recoveryReply) })
         if let reducedMotion { m.followReducedMotion(reducedMotion) }
         s.surfaceHost.modules[""] = m; s.surfaceHost.attempted = [""]
@@ -571,6 +576,410 @@ final class SurfaceControlTests: XCTestCase {
         let reply=agent.contact("cancel",[:])
         XCTAssertEqual(reply["delivery"] as? String,"platform"); XCTAssertNil(agent.contact)
         XCTAssertNil(agent.contactWindow)
+        withExtendedLifetime(window) {}
+    }
+    func testSurfaceControlFocusKeepsHeldKeysAndExternalFocusOrEditorBlurs() {
+        let (s, canvas, jump) = fixture(); defer { s.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = s.presenter.viewport
+        let external = NodeView(id: 102, kind: "button", presenter: s.presenter)
+        external.frame = NSRect(x: 210, y: 0, width: 80, height: 40)
+        s.presenter.root.addSubview(external); s.presenter.views[102] = external
+        let editor = NSTextView(frame: NSRect(x: 110, y: 110, width: 80, height: 40))
+        canvas.addSubview(editor)
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        let down = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        let up = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 2, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        window.sendEvent(down)
+        XCTAssertTrue(jump.control("down", id: 1, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(window.firstResponder === jump)
+        XCTAssertTrue(jump.control("up", id: 1, point: CGPoint(x: 10, y: 10)))
+        waitForMainQueue()
+        window.sendEvent(up)
+
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "clicking a surface control inside the canvas must not blur held keys")
+        let keyPhases = controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "KeyW" }
+            .compactMap { $0["down"] as? Bool }
+        XCTAssertEqual(keyPhases, [true, false])
+
+        controlEvents = []
+        XCTAssertTrue(window.makeFirstResponder(external))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "leaving a surface control for external focus blurs")
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        XCTAssertTrue(window.makeFirstResponder(editor))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "focusing an editor inside the canvas blurs")
+        withExtendedLifetime(window) {}
+    }
+    func testMacModifierReleaseOnSurfaceControlAndFocusBoundaries() throws {
+        let (s, canvas, jump) = fixture(); defer { s.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 220), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = s.presenter.viewport
+        let external = NodeView(id: 102, kind: "button", presenter: s.presenter)
+        external.frame = NSRect(x: 210, y: 0, width: 80, height: 40)
+        s.presenter.root.addSubview(external); s.presenter.views[102] = external
+        let externalEditor = NSTextView(frame: NSRect(x: 210, y: 60, width: 80, height: 40))
+        s.presenter.root.addSubview(externalEditor)
+        let innerInput = NodeView(id: 103, kind: "input", presenter: s.presenter)
+        innerInput.frame = NSRect(x: 110, y: 110, width: 80, height: 30)
+        canvas.addSubview(innerInput); s.presenter.views[103] = innerInput
+        let innerField = try XCTUnwrap(innerInput.field)
+        let embeddedButton = NSButton(title: "Raw", target: nil, action: nil)
+        embeddedButton.frame = NSRect(x: 110, y: 10, width: 60, height: 30)
+        canvas.addSubview(embeddedButton)
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        let shiftDown = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [.shift, NSEvent.ModifierFlags(rawValue: UInt(NX_DEVICELSHIFTKEYMASK))], timestamp: 1, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56)!
+        let shiftUp = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 2, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56)!
+        window.sendEvent(shiftDown)
+        XCTAssertTrue(jump.control("down", id: 1, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(window.firstResponder === jump)
+        XCTAssertTrue(jump.control("up", id: 1, point: CGPoint(x: 10, y: 10)))
+        window.sendEvent(shiftUp)
+        waitForMainQueue()
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" })
+        let shiftEdges = controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "ShiftLeft" }
+            .compactMap { $0["down"] as? Bool }
+        XCTAssertEqual(shiftEdges, [true, false], "Shift release reaches the canvas through a focused surface control")
+
+        controlEvents = []
+        XCTAssertTrue(jump.controlKey("Space", down: true))
+        XCTAssertTrue(window.makeFirstResponder(external))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "control" && $0["phase"] as? String == "cancel" })
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "a keyboard-held control does not suppress external blur")
+
+        XCTAssertTrue(window.makeFirstResponder(jump))
+        controlEvents = []
+        XCTAssertTrue(jump.control("down", id: 5, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        waitForMainQueue()
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "an editor outside the canvas keeps a held pointer control")
+        XCTAssertTrue(jump.control("up", id: 5, point: CGPoint(x: 10, y: 10)))
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        XCTAssertTrue(window.makeFirstResponder(innerField))
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "same-turn return from an inner editor still blurs")
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        XCTAssertTrue(window.makeFirstResponder(embeddedButton))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "an embedded non-node NSButton does not count as canvas focus")
+
+        let radio = NodeView(id: 104, kind: "control", presenter: s.presenter)
+        radio.props["type"] = "radio"; radio.frame = NSRect(x: 110, y: 150, width: 30, height: 30)
+        canvas.addSubview(radio); s.presenter.views[104] = radio
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        XCTAssertTrue(window.makeFirstResponder(radio))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "focusing an in-canvas radio blurs the canvas")
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        let cmdDown = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [.command, NSEvent.ModifierFlags(rawValue: UInt(NX_DEVICELCMDKEYMASK))], timestamp: 3, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!
+        let cmdUp = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [], timestamp: 4, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 55)!
+        window.sendEvent(cmdDown)
+        XCTAssertTrue(jump.control("down", id: 6, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(jump.control("up", id: 6, point: CGPoint(x: 10, y: 10)))
+        window.sendEvent(cmdUp)
+        window.sendEvent(cmdDown)
+        window.sendEvent(cmdUp)
+        let metaEdges = controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "MetaLeft" }
+            .compactMap { $0["down"] as? Bool }
+        XCTAssertEqual(metaEdges, [true, false], "Command held from canvas releases once on a surface control without duplicating")
+
+        controlEvents = []
+        let keyDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 5, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        window.sendEvent(keyDown)
+        s.presenter.apply(wireBatch([["op": "destroy", "id": Int(jump.id)]]))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "destroying a focused surface control blurs the canvas")
+        withExtendedLifetime(window) {}
+    }
+
+    func testBlurSurfaceStopsAfterDestroyDuringCancelAndStaleViewCheck() {
+        let (s, canvas, jump) = fixture(); defer { onControlEvent = nil; s.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = s.presenter.viewport
+        XCTAssertTrue(jump.control("down", id: 1, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(jump.control("down", id: 2, point: CGPoint(x: 12, y: 10)))
+        controlEvents = []
+        onControlEvent = { _, event in
+            if event["t"] as? String == "control", event["phase"] as? String == "cancel" {
+                s.surfaceHost.destroy(view: canvas.id)
+            }
+        }
+        s.surfaceHost.blurSurface(of: canvas)
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "control" && $0["phase"] as? String == "cancel" }.count, 1, "destroying the surface during cancel stops further cancels")
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "destroying the surface during cancel must not deliver a post-destroy blur")
+
+        onControlEvent = nil
+        let replacement = NodeView(id: 100, kind: "canvas", presenter: s.presenter)
+        let entry = CanvasesHost.Entry(view: replacement, name: "world", values: Data("[]".utf8))
+        entry.id = 2; entry.wantsInput = true; entry.module = s.surfaceHost.modules[""]
+        s.surfaceHost.entries[100] = entry
+        controlEvents = []
+        s.surfaceHost.blurSurface(of: canvas)
+        XCTAssertTrue(controlEvents.isEmpty, "a stale view with a reused id must not blur the replacement surface")
+
+        let (s2, canvas2, jump2) = fixture(); defer { s2.destroy() }
+        let window2 = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 200, height: 200), styleMask: [.borderless], backing: .buffered, defer: false)
+        window2.contentView = s2.presenter.viewport
+        XCTAssertTrue(jump2.control("down", id: 1, point: CGPoint(x: 10, y: 10)))
+        controlEvents = []
+        onControlEvent = { _, event in
+            if event["t"] as? String == "control", event["phase"] as? String == "cancel" {
+                canvas2.canvasInput?.blur()
+            }
+        }
+        s2.surfaceHost.blurSurface(of: canvas2)
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "blur" }.count, 1, "re-entrant blur during cancelControls sends a single blur")
+        withExtendedLifetime((window, window2)) {}
+    }
+
+    func testUnfocusedHudRemovalKeepsCanvasDragAndExternalFocusReleasesHeldKeys() {
+        let (s, canvas, jump) = fixture(); defer { s.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 220), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = s.presenter.viewport
+        var above: NSView? = canvas.superview
+        while let v = above, v !== s.presenter.viewport { v.frame = s.presenter.viewport.bounds; above = v.superview }
+        let externalEditor = NSTextView(frame: NSRect(x: 210, y: 0, width: 100, height: 40))
+        s.presenter.root.addSubview(externalEditor)
+        let hudLabel = NodeView(id: 104, kind: "text", presenter: s.presenter)
+        hudLabel.frame = NSRect(x: 10, y: 120, width: 80, height: 20)
+        canvas.addSubview(hudLabel); s.presenter.views[104] = hudLabel
+
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        waitForMainQueue()
+        controlEvents = []
+        let start = canvas.convert(NSPoint(x: 150, y: 150), to: nil)
+        let moved = canvas.convert(NSPoint(x: 170, y: 150), to: nil)
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: start, modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        let drag = NSEvent.mouseEvent(with: .leftMouseDragged, location: moved, modifierFlags: [], timestamp: 2, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        let up = NSEvent.mouseEvent(with: .leftMouseUp, location: moved, modifierFlags: [], timestamp: 3, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
+        XCTAssertTrue(canvas.canvasInput?.pointer(down, phase: "down") == true)
+        XCTAssertTrue(window.firstResponder === externalEditor)
+        s.presenter.apply(wireBatch([["op": "destroy", "id": Int(hudLabel.id)]]))
+        waitForMainQueue()
+        XCTAssertTrue(canvas.canvasInput?.pointer(drag, phase: "move") == true)
+        XCTAssertTrue(canvas.canvasInput?.pointer(up, phase: "up") == true)
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "removing an unfocused HUD child must not blur an active canvas drag")
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "pointer" }.compactMap { $0["phase"] as? String }, ["down", "move", "up"])
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        let wDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 4, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        let shiftDown = NSEvent.keyEvent(with: .flagsChanged, location: .zero, modifierFlags: [.shift, NSEvent.ModifierFlags(rawValue: UInt(NX_DEVICELSHIFTKEYMASK))], timestamp: 5, windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "", isARepeat: false, keyCode: 56)!
+        window.sendEvent(wDown)
+        window.sendEvent(shiftDown)
+        XCTAssertTrue(jump.control("down", id: 7, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(jump.controlKey("Space", down: true))
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        waitForMainQueue()
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "held pointer control stays alive under external editor focus")
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "KeyW" }.compactMap { $0["down"] as? Bool }, [true, false], "held key is released when focus leaves even while a pointer control is held")
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "ShiftLeft" }.compactMap { $0["down"] as? Bool }, [true, false], "held modifier is released when focus leaves even while a pointer control is held")
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "control" && $0["id"] as? Int == NodeView.spaceContact && $0["phase"] as? String == "cancel" }, "keyboard control contact cancels when focus leaves")
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "control" && $0["id"] as? Int == 7 && $0["phase"] as? String == "cancel" }, "pointer control contact is not cancelled")
+        XCTAssertTrue(jump.control("up", id: 7, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "control" && $0["id"] as? Int == 7 && $0["phase"] as? String == "up" })
+        withExtendedLifetime(window) {}
+    }
+
+    func testReentrantControlDownCancelAndReleaseKeyboardSafety() throws {
+        let (s, canvas, jump) = fixture(); defer { onControlEvent = nil; controlInputStatus = 0; s.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 220), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = s.presenter.viewport
+        let externalEditor = NSTextView(frame: NSRect(x: 210, y: 0, width: 100, height: 40))
+        s.presenter.root.addSubview(externalEditor)
+        let externalButton = NSButton(title: "Ext", target: nil, action: nil)
+        externalButton.frame = NSRect(x: 210, y: 50, width: 80, height: 30)
+        s.presenter.root.addSubview(externalButton)
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        XCTAssertTrue(window.makeFirstResponder(externalButton))
+        var deliveredIds: [(UInt32, String)] = []
+        controlEvents = []
+        onControlEvent = { sid, event in
+            deliveredIds.append((sid, event["t"] as? String ?? ""))
+            if sid == 1, event["t"] as? String == "blur" {
+                s.surfaceHost.destroy(view: canvas.id)
+                let next = CanvasesHost.Entry(view: canvas, name: "world2", values: Data("[]".utf8))
+                next.id = 2; next.wantsInput = true; next.module = s.surfaceHost.modules[""]
+                s.surfaceHost.entries[canvas.id] = next
+                canvas.canvasInput = CanvasInputHost(view: canvas)
+            }
+        }
+        XCTAssertFalse(jump.control("down", id: 1, point: CGPoint(x: 10, y: 10)), "control down aborts when pending blur replaces its surface")
+        XCTAssertFalse(deliveredIds.contains { $0.1 == "control" }, "neither destroyed nor replacement surface receives the interrupted control down")
+        XCTAssertTrue(window.firstResponder === externalButton, "aborted control down does not steal focus from the external responder")
+
+        onControlEvent = nil
+        controlInputStatus = 1
+        XCTAssertFalse(jump.control("down", id: 9, point: CGPoint(x: 10, y: 10)))
+        XCTAssertFalse(s.surfaceHost.hasPointerControls(on: canvas.id), "refused control down rolls back pointer control registration")
+        controlInputStatus = 0
+
+        onControlEvent = nil
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        XCTAssertTrue(jump.control("down", id: 1, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(jump.control("down", id: 2, point: CGPoint(x: 12, y: 10)))
+        var cancelledContacts: [Int] = []
+        onControlEvent = { _, event in
+            if event["t"] as? String == "control", event["phase"] as? String == "cancel", let cid = event["id"] as? Int {
+                cancelledContacts.append(cid)
+                if cancelledContacts.count == 1 { canvas.canvasInput?.blur() }
+            }
+        }
+        s.surfaceHost.cancelControls(of: jump.id)
+        XCTAssertEqual(cancelledContacts.sorted(), [1, 2], "re-entrant blur during cancelControls(of:) cancels each contact once")
+
+        onControlEvent = nil
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        let aDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber, context: nil, characters: "a", charactersIgnoringModifiers: "a", isARepeat: false, keyCode: 0)!
+        let wDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 2, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        window.sendEvent(aDown)
+        window.sendEvent(wDown)
+        XCTAssertTrue(jump.control("down", id: 3, point: CGPoint(x: 10, y: 10)))
+        var replacementKeys: [String] = []
+        onControlEvent = { sid, event in
+            if sid == 3, event["t"] as? String == "key", let code = event["code"] as? String {
+                replacementKeys.append(code)
+            }
+            if sid == 2, event["t"] as? String == "key", event["code"] as? String == "KeyA", event["down"] as? Bool == false {
+                s.surfaceHost.destroy(view: canvas.id)
+                let next = CanvasesHost.Entry(view: canvas, name: "world3", values: Data("[]".utf8))
+                next.id = 3; next.wantsInput = true; next.module = s.surfaceHost.modules[""]
+                s.surfaceHost.entries[canvas.id] = next
+                canvas.canvasInput = CanvasInputHost(view: canvas)
+            }
+        }
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        waitForMainQueue()
+        XCTAssertTrue(replacementKeys.isEmpty, "a replacement surface mounted during releaseKeyboard receives no stale key releases")
+        withExtendedLifetime(window) {}
+    }
+
+    func testNestedCanvasRemovalInlineKeyViewAndSameTurnPointerUp() throws {
+        let (s, canvas, jump) = fixture(); defer { s.destroy() }
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 220), styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = s.presenter.viewport
+        var above: NSView? = canvas.superview
+        while let v = above, v !== s.presenter.viewport { v.frame = s.presenter.viewport.bounds; above = v.superview }
+        let externalEditor = NSTextView(frame: NSRect(x: 210, y: 0, width: 100, height: 40))
+        s.presenter.root.addSubview(externalEditor)
+
+        let hudGroup = NodeView(id: 199, kind: "row", presenter: s.presenter)
+        hudGroup.frame = NSRect(x: 10, y: 110, width: 80, height: 80)
+        canvas.addSubview(hudGroup); s.presenter.views[199] = hudGroup
+        let innerCanvas = NodeView(id: 200, kind: "canvas", presenter: s.presenter)
+        innerCanvas.frame = NSRect(x: 0, y: 0, width: 80, height: 80)
+        hudGroup.addSubview(innerCanvas); s.presenter.views[200] = innerCanvas
+        let innerChild = NodeView(id: 201, kind: "button", presenter: s.presenter)
+        innerChild.props["action"] = "shoot"; innerChild.frame = NSRect(x: 0, y: 0, width: 40, height: 40)
+        innerCanvas.addSubview(innerChild); s.presenter.views[201] = innerChild
+        let innerEntry = CanvasesHost.Entry(view: innerCanvas, name: "nested", values: Data("[]".utf8))
+        innerEntry.id = 2; innerEntry.wantsInput = true; innerEntry.module = s.surfaceHost.modules[""]
+        s.surfaceHost.entries[200] = innerEntry
+        innerCanvas.canvasInput = CanvasInputHost(view: innerCanvas)
+
+        XCTAssertTrue(window.makeFirstResponder(innerChild))
+        waitForMainQueue()
+        var outerEvents: [[String: Any]] = []
+        onControlEvent = { sid, event in if sid == 1 { outerEvents.append(event) } }
+        defer { onControlEvent = nil }
+        s.presenter.mouseChain.keepingFocus = true
+        let start = canvas.convert(NSPoint(x: 150, y: 150), to: nil)
+        let moved = canvas.convert(NSPoint(x: 170, y: 150), to: nil)
+        let down = NSEvent.mouseEvent(with: .leftMouseDown, location: start, modifierFlags: [], timestamp: 1, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        let drag = NSEvent.mouseEvent(with: .leftMouseDragged, location: moved, modifierFlags: [], timestamp: 2, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1)!
+        let up = NSEvent.mouseEvent(with: .leftMouseUp, location: moved, modifierFlags: [], timestamp: 3, windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 0)!
+        XCTAssertTrue(canvas.canvasInput?.pointer(down, phase: "down") == true)
+        s.presenter.mouseChain.keepingFocus = false
+        s.surfaceHost.destroy(view: 200)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        s.presenter.apply(wireBatch([["op": "destroy", "id": 201], ["op": "destroy", "id": 200], ["op": "destroy", "id": 199]]))
+        waitForMainQueue()
+        XCTAssertTrue(canvas.canvasInput?.pointer(drag, phase: "move") == true)
+        XCTAssertTrue(canvas.canvasInput?.pointer(up, phase: "up") == true)
+        XCTAssertFalse(outerEvents.contains { $0["t"] as? String == "blur" }, "destroying a nested canvas before its focused child resigns must not blur an unfocused outer canvas drag")
+        XCTAssertEqual(outerEvents.filter { $0["t"] as? String == "pointer" }.compactMap { $0["phase"] as? String }, ["down", "move", "up"])
+        onControlEvent = nil
+
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        waitForMainQueue()
+        controlEvents = []
+        XCTAssertTrue(jump.control("down", id: 8, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(s.surfaceHost.pressedControlKey("Space", down: true))
+        XCTAssertTrue(jump.control("up", id: 8, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(s.surfaceHost.pressedControlKey("Space", down: false))
+        let spacePhases = controlEvents.filter { $0["t"] as? String == "control" && $0["id"] as? Int == NodeView.spaceContact }
+            .compactMap { $0["phase"] as? String }
+        XCTAssertEqual(spacePhases, ["down", "up"], "Space pressed under external focus completes up after the pointer control lifts")
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        let wDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 4, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        window.sendEvent(wDown)
+        XCTAssertTrue(jump.control("down", id: 9, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        XCTAssertTrue(jump.control("up", id: 9, point: CGPoint(x: 10, y: 10)))
+        waitForMainQueue()
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "same-turn external focus plus pointer up reconciles without a full blur")
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "KeyW" }.compactMap { $0["down"] as? Bool }, [true, false])
+
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        XCTAssertTrue(jump.control("down", id: 10, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        XCTAssertTrue(s.surfaceHost.pressedControlKey("Space", down: true))
+        XCTAssertTrue(jump.control("up", id: 10, point: CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(s.surfaceHost.pressedControlKey("Space", down: false))
+        waitForMainQueue()
+        let sameTurnSpacePhases = controlEvents.filter { $0["t"] as? String == "control" && $0["id"] as? Int == NodeView.spaceContact }
+            .compactMap { $0["phase"] as? String }
+        XCTAssertEqual(sameTurnSpacePhases, ["down", "up"], "pressedControlKey reconciles pending blur before registering a new keyboard contact")
+
+        s.presenter.apply(wireBatch([
+            ["op": "create", "id": 106, "kind": "text"],
+            ["op": "paragraph", "id": 106, "runs": [
+                ["id": 107, "parent": 106, "paint": true, "props": ["text": "Help", "href": "/help"], "handlers": []]
+            ]],
+        ]))
+        let paragraph = try XCTUnwrap(s.presenter.views[106])
+        paragraph.frame = NSRect(x: 110, y: 10, width: 80, height: 24)
+        canvas.addSubview(paragraph)
+        let inlineLink = try XCTUnwrap(paragraph.syncInlineKeyViews().first)
+        XCTAssertTrue(window.makeFirstResponder(canvas))
+        controlEvents = []
+        window.sendEvent(wDown)
+        XCTAssertTrue(window.makeFirstResponder(inlineLink))
+        waitForMainQueue()
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "blur" }, "focusing an inline HUD link inside the canvas keeps held keys")
+        let wUp = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 5, windowNumber: window.windowNumber, context: nil, characters: "w", charactersIgnoringModifiers: "w", isARepeat: false, keyCode: 13)!
+        window.sendEvent(wUp)
+        XCTAssertEqual(controlEvents.filter { $0["t"] as? String == "key" && $0["code"] as? String == "KeyW" }.compactMap { $0["down"] as? Bool }, [true, false])
+        let spaceDown = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: [], timestamp: 6, windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!
+        let spaceUp = NSEvent.keyEvent(with: .keyUp, location: .zero, modifierFlags: [], timestamp: 7, windowNumber: window.windowNumber, context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49)!
+        controlEvents = []
+        window.sendEvent(spaceDown)
+        window.sendEvent(spaceUp)
+        XCTAssertFalse(controlEvents.contains { $0["t"] as? String == "key" && $0["code"] as? String == "Space" }, "Space on a focused inline HUD link does not forward to the canvas")
+        controlEvents = []
+        XCTAssertTrue(window.makeFirstResponder(externalEditor))
+        waitForMainQueue()
+        XCTAssertTrue(controlEvents.contains { $0["t"] as? String == "blur" }, "leaving an inline HUD link for external focus blurs the canvas")
         withExtendedLifetime(window) {}
     }
     #else

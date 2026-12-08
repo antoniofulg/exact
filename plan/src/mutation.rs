@@ -1,4 +1,4 @@
-use crate::{MutationsId, ParamsId, Plan, PlanError, TypeKind, TypesId};
+use crate::{MutationMode, MutationsId, ParamsId, Plan, PlanError, TypeKind, TypesId};
 
 impl Plan {
     pub(crate) fn validate_mutations(&self) -> Result<(), PlanError> {
@@ -15,6 +15,9 @@ impl Plan {
                 }
                 continue;
             };
+            if row.mode == MutationMode::Parallel {
+                return Err(bad("then"));
+            }
             let params = self.action(then).params;
             if params.len.checked_sub(u32::from(row.then_reply)) != Some(row.then_args.len) {
                 return Err(bad("then"));

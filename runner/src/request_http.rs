@@ -94,7 +94,192 @@ impl CacheMode {
     }
 }
 
+/// Maximum body bytes for a [`super::Request::keepalive`] request (64 KiB, WHATWG Fetch).
+pub const MAX_KEEPALIVE_BYTES: usize = 64 << 10;
+const _: () = assert!(MAX_KEEPALIVE_BYTES == 65_536);
+
+fn url_scheme(url: &str) -> Option<&str> {
+    url.split_once(':').map(|(s, _)| s).filter(|s| {
+        s.starts_with(|c: char| c.is_ascii_alphabetic())
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+    })
+}
+
 impl super::Request {
+    /// Ask the browser's `fetch` to outlive page teardown (`keepalive: true`;
+    /// LLP 1016 D4, LLP 1162). Validated no-op on native hosts.
+    pub fn keepalive(mut self) -> Self {
+        self.keepalive = true;
+        self
+    }
+
+    /// Why [`super::Request::keepalive`] is refused: non-HTTP work, a stream,
+    /// `body_from`/`body_to`, or a body over [`MAX_KEEPALIVE_BYTES`].
+    pub fn keepalive_refusal(&self) -> Option<&'static str> {
+        if !self.keepalive {
+            return None;
+        }
+        let non_http = self.storage.is_some()
+            || self.continuation.is_some()
+            || self.surface.is_some()
+            || self.listen.is_some()
+            || self.is_native()
+            || self.is_auth()
+            || self.is_share_ack()
+            || self.is_process();
+        if non_http {
+            Some("keepalive: only HTTP takes keepalive")
+        } else if self.stream
+            || self.socket
+            || self.bytes
+            || self.stream_open
+            || self.upload_progress
+            || self.long_poll.is_some()
+        {
+            Some("keepalive: a stream cannot use keepalive")
+        } else if url_scheme(&self.url)
+            .is_some_and(|s| !s.eq_ignore_ascii_case("http") && !s.eq_ignore_ascii_case("https"))
+        {
+            Some("keepalive: only HTTP takes keepalive")
+        } else if self.body_from.is_some() {
+            Some("keepalive: cannot be combined with exactBodyFrom")
+        } else if self.body_to.is_some() {
+            Some("keepalive: cannot be combined with exactBodyTo")
+        } else if self.body.len() > MAX_KEEPALIVE_BYTES {
+            Some("keepalive: request body exceeds 64 KiB")
+        } else {
+            None
+        }
+    }
+
+    /// Why this request's idle timeout is refused, if it is: zero, over
+    /// [`super::MAX_TIMEOUT_MS`], or on anything but a WebSocket, event or byte
+    /// stream, which an upload, a long poll and a listener are not (LLP
+    /// 1016.000 D11). A URL that names no scheme is the web's same-origin
+    /// HTTP, as an upload's is. Every host asks it with
+    /// [`super::Request::timeout_refusal`].
+    pub fn idle_timeout_refusal(&self) -> Option<&'static str> {
+        let ms = self.idle_timeout_ms?;
+        let taken = self.stream
+            && self.listen.is_none()
+            && self.long_poll.is_none()
+            && !self.upload_progress
+            && url_scheme(&self.url).is_none_or(|scheme| {
+                ["ws", "wss", "http", "https"]
+                    .iter()
+                    .any(|known| scheme.eq_ignore_ascii_case(known))
+            });
+        if ms == 0 || ms > super::MAX_TIMEOUT_MS {
+            Some("an idle timeout must be 1 to 3600000 ms")
+        } else if !taken {
+            Some("only a WebSocket, event or byte stream takes an idle timeout")
+        } else {
+            None
+        }
+    }
+
+    /// Why this request's deadline is refused, if it is: zero, over
+    /// [`super::MAX_TIMEOUT_MS`], on a stream that is not an upload, or on work
+    /// that is not HTTP.
+    pub fn timeout_refusal(&self) -> Option<&'static str> {
+        if let Some(why) = self.idle_timeout_refusal() {
+            return Some(why);
+        }
+        let ms = self.timeout_ms?;
+        if ms == 0 || ms > super::MAX_TIMEOUT_MS {
+            Some("a request timeout must be 1 to 3600000 ms")
+        } else if self.stream && !self.upload_progress {
+            Some("a stream has no timeout")
+        } else if self.storage.is_some()
+            || self.continuation.is_some()
+            || self.surface.is_some()
+            || self.is_native()
+            || self.is_auth()
+            || self.is_share_ack()
+        {
+            Some("only HTTP takes a timeout")
+        } else {
+            None
+        }
+    }
+
+    /// The request a seam that cannot carry this keepalive request sends in
+    /// its place, with its index for [`super::Request::refused_stand_in_at`]:
+    /// one every host refuses in the same words
+    /// ([`super::Request::timeout_refusal`], then
+    /// [`super::Request::keepalive_refusal`]) on the same lane, carrying
+    /// nothing else but the fetch its outcome answers. So its source's
+    /// `parse` sees the refusal a linked source's request gets. `None` when
+    /// neither rule refuses it, or when only its body's size does, which
+    /// every seam carries.
+    pub fn refused_stand_in(&self) -> Option<(u8, Self)> {
+        let refusal = |r: &Self| r.timeout_refusal().or(r.keepalive_refusal());
+        let why = refusal(self)?;
+        let ordered = self.is_ordered();
+        let (index, mut stand_in) = (0..)
+            .map_while(|index| Some((index, Self::refused_stand_in_at(index, ordered)?)))
+            .find(|(_, stand_in)| refusal(stand_in) == Some(why))?;
+        stand_in.fetch = self.fetch;
+        debug_assert_eq!(stand_in.is_ordered(), ordered);
+        Some((index, stand_in))
+    }
+
+    /// The stand-in [`super::Request::refused_stand_in`] names by `index`,
+    /// on the ordered lane or not; `None` past the last. Each is refused in
+    /// the words of one rule a keepalive request can break before its body
+    /// is weighed.
+    pub fn refused_stand_in_at(index: u8, ordered: bool) -> Option<Self> {
+        let http = Self::get("https://refused.invalid/");
+        let mut stand_in = match index {
+            0 => Self {
+                idle_timeout_ms: Some(0),
+                ..http
+            },
+            1 => Self {
+                idle_timeout_ms: Some(1),
+                ..http
+            },
+            2 => Self {
+                timeout_ms: Some(0),
+                ..http
+            },
+            3 => Self {
+                stream: true,
+                timeout_ms: Some(1),
+                ..http
+            },
+            4 => Self {
+                timeout_ms: Some(1),
+                ..Self::get(super::NATIVE_URL)
+            },
+            5 => Self::get(super::NATIVE_URL),
+            6 => Self {
+                stream: true,
+                ..http
+            },
+            7 => Self {
+                method: "POST".into(),
+                ..http
+            }
+            .body_from("app:/refused"),
+            8 => http.body_to("app:/refused"),
+            _ => return None,
+        }
+        .keepalive();
+        // An independent one takes a valid ceiling, which no host reads: each refuses it first.
+        if !ordered {
+            stand_in.http = super::HttpScheduling::Independent {
+                max_response_bytes: 1 << 20,
+            };
+        }
+        debug_assert!(stand_in
+            .timeout_refusal()
+            .or(stand_in.keepalive_refusal())
+            .is_some());
+        Some(stand_in)
+    }
+
     /// Start a preload alongside the caller's ordinary read on Apple, Linux,
     /// Windows and Android hosts (LLP 1162.000 D5).
     pub fn prefetch(mut self) -> Self {
@@ -171,5 +356,31 @@ impl super::Request {
             );
         }
         None
+    }
+}
+
+impl super::Request {
+    /// Whether the request may change something at its server: an `http:`
+    /// or `https:` request whose method is not safe (RFC 9110 §9.2.1), and
+    /// no stream, socket, long poll or held request. Once sent, it runs
+    /// to its end even if its answer is let go (LLP 1146 D2).
+    pub fn has_effects(&self) -> bool {
+        self.is_unsafe_http()
+            && self.storage.is_none()
+            && self.surface.is_none()
+            && !self.stream
+            && !self.socket
+            && self.long_poll.is_none()
+            && !self.is_held()
+    }
+
+    /// An HTTP request whose method can have effects, including a held request.
+    pub fn is_unsafe_http(&self) -> bool {
+        self.continuation.is_none()
+            && !["GET", "HEAD", "OPTIONS", "TRACE"]
+                .iter()
+                .any(|method| self.method.eq_ignore_ascii_case(method))
+            && exact_grants::origin_of(&self.url)
+                .is_ok_and(|origin| matches!(origin.scheme.as_str(), "http" | "https"))
     }
 }

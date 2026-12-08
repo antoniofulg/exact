@@ -261,6 +261,9 @@ pub struct Stats {
     pub delivery_cells: usize,
     pub pending_jobs: usize,
     pub subscribers: usize,
+    /// What [`SUBSCRIPTIONS`] bounds: the requests and the pictures pinned
+    /// without one.
+    pub subscriptions: usize,
     pub cold_entries: usize,
     pub dedup_hits: u64,
     pub cancelled: u64,

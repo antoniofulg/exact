@@ -34,7 +34,7 @@ private final class GlassBackground: NSGlassEffectView {
         let frame = CGRect(origin: .zero, size: bounds.size)
         if content.frame != frame { content.frame = frame }
         if frame.width > 0, frame.height > 0 {
-            let inner = CGRect(origin: .zero, size: owner.materialBox.size)
+            let inner = owner.materialBox
             if content.bounds != inner { content.bounds = inner }
         }
     }
@@ -55,8 +55,9 @@ extension NodeView {
     // AppKit owns accessibility/appearance adaptation, including Reduce
     // Transparency and Increase Contrast; do not freeze the effective appearance.
     var appliedMaterial: String {
-        guard let materialView, materialView.superview === self || (glassIsolation != nil && materialView.superview?.superview === glassIsolation) else {
-            if let filters = layer?.backgroundFilters, !filters.isEmpty {
+        let host = frameContentHost ?? self
+        guard let materialView, materialView.superview === host || (glassIsolation != nil && materialView.superview?.superview === glassIsolation) else {
+            if let filters = (backdropStand ?? layer)?.backgroundFilters, !filters.isEmpty {
                 let effects = filters.compactMap { ($0 as? CIFilter)?.name }
                     .filter { $0 == "CIGaussianBlur" || $0 == "CIColorMatrix" }
                 return "backgroundFilters(\(effects.joined(separator: ",")))"
@@ -80,28 +81,31 @@ extension NodeView {
             materialContent = nil
             materialKind = kind
             if let kind {
-                let content = MaterialContent(frame: bounds)
+                let box = materialBox
+                let content = MaterialContent(frame: box)
                 content.owner = self
                 content.autoresizingMask = [.width, .height]
                 let effect: NSView
                 let apple = Materials.resolve(kind) { [weak self] in self?.presenter?.session?.log($0) }
                 if apple == "glass" || apple == "glassClear", #available(macOS 26.0, *) {
-                    let glass = GlassBackground(frame: bounds)
+                    let glass = GlassBackground(frame: box)
                     glass.owner = self
                     glass.style = apple == "glass" ? .regular : .clear
                     effect = glass
                 } else {
                     // The table's material; AppKit's stand-in where it lacks
                     // the named one (ultra-thin draws popover), LLP 1053.000 D4.
-                    let blur = BlurBackground(frame: bounds)
+                    let blur = BlurBackground(frame: box)
                     blur.material = Materials.material(apple) ?? .popover
                     effect = blur
                 }
                 effect.autoresizingMask = [.width, .height]
                 effect.setAccessibilityElement(false)
                 content.setAccessibilityElement(false)
-                addSubview(effect, positioned: .below, relativeTo: subviews.first)
-                addSubview(content, positioned: .above, relativeTo: effect)
+                let host = frameContentHost ?? self
+                let below = web?.superview === host ? web : host.subviews.first
+                host.addSubview(effect, positioned: .below, relativeTo: below)
+                host.addSubview(content, positioned: .above, relativeTo: effect)
                 materialView = effect
                 materialContent = content
             }
@@ -110,6 +114,8 @@ extension NodeView {
             for child in children where child.superview !== container { container.addSubview(child) }
             old?.removeFromSuperview()
             oldContent?.removeFromSuperview()
+            frameHolder?.markContentNeedsDisplay()
+            if (old == nil) != (materialView == nil) { syncCoverAfterReachChange() }
         }
         if let blur = materialView as? NSVisualEffectView {
             let sheetGround = requested == nil && needsSheetMaterial

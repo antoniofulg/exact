@@ -500,7 +500,7 @@ fn b3a_overdue_removal_does_not_hold_input_on_other_presenter_entry_points() {
     ));
     assert!(p_status.set_focus(Some(id(&p_status, "b")), 0.).is_none());
     p_status.tick(20.);
-    p_status.status_press(id(&p_status, "go"), 0.);
+    p_status.status_press(id(&p_status, "go"), 0., false);
     assert_eq!(log(&p_status), "focus:b;focus:c;press;");
     assert_eq!(p_status.focus(), Some(id(&p_status, "c")));
 

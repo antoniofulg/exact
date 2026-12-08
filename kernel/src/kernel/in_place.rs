@@ -132,8 +132,9 @@ impl Kernel {
                 continue;
             };
             let props = self.arena.props(slot);
-            let fits = (props.str(PropId::NavigationDetent))
-                .is_some_and(|d| d.split_whitespace().any(|w| w == "fit-content"));
+            let fits = props.str(PropId::NavigationSizing) == Some("fitted")
+                || (props.str(PropId::NavigationDetent))
+                    .is_some_and(|d| d.split_whitespace().any(|w| w == "fit-content"));
             if props.presentation().is_none()
                 || props.str(PropId::NavigationKey).is_none()
                 || (fits && !trial_fits)

@@ -23,6 +23,16 @@ pub(crate) fn sheet_full_size(route: &exact_kernel::NodeRef<'_>) -> bool {
     route.props.presentation() == Some(exact_kernel::props::Presentation::Sheet)
         && route.props.str(PropId::NavigationFullSizeContent) == Some("true")
 }
+
+/// Effective detent specification for a sheet route: `navigationSizing="fitted"` resolves to
+/// `"fit-content"` (refusing explicit `navigationDetent` stops, LLP 1123 D7).
+pub(crate) fn sheet_detent<'a>(route: &'a exact_kernel::NodeRef<'_>) -> Option<&'a str> {
+    if route.props.str(PropId::NavigationSizing) == Some("fitted") {
+        Some("fit-content")
+    } else {
+        route.props.str(PropId::NavigationDetent)
+    }
+}
 /// The laid-out height of a sheet's `HostBlock`: its current visible height
 /// (`viewport_h - top`), clamped to `[shortest, tallest]` so pinned footers
 /// and scroll bounds fit at lower detents (matching iOS `UISheetPresentationController`;
@@ -280,6 +290,7 @@ pub(super) struct StagedSheet {
     span: (u32, u32),
     height: u32,
     top: u32,
+    scale: u32,
     sample: u64,
     policy: Option<exact_kernel::KeyboardPolicy>,
 }
@@ -871,6 +882,7 @@ impl<D: DataSource> Presenter<D> {
                     span,
                     height: self.sheet_allocation_height(s).to_bits(),
                     top: self.sheet_top_at(s, now).to_bits(),
+                    scale: self.sheet_scale(modal).to_bits(),
                     sample: self.sheet_sample(route, modal).key(),
                     policy,
                 })

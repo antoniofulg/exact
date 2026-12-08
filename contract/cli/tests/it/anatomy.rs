@@ -242,7 +242,7 @@ fn a_native_controls_part_is_the_control_group_alone() {
         got.iter().any(|(_, m)| m.contains("`control` group alone")),
         "{got:?}"
     );
-    // Its rows, its own or its classes': `accent-color` only on an input.
+    // Its rows, its own or its classes': `accent-color` and `-exact-control-size` on a single-line input.
     let src = "style Tinted\n  accent-color = \"#0a7aff\"\n  background-color = \"#ffffff\"\n\n".to_string()
         + &spell("  state on = false\n", &[("toggle", "control")], "    input type=\"checkbox\" switch checked=on aria-label=\"On\" part=\"toggle\" class=Tinted\n");
     let got = with(&src, id);
@@ -295,6 +295,232 @@ fn a_native_controls_part_is_the_control_group_alone() {
         "{:?}",
         with(&src, "lower-anatomy-row")
     );
+}
+
+#[test]
+fn control_parts_admit_control_size_on_select_and_input_only() {
+    let id = "lower-anatomy-control";
+    // Issue #3641 repro: SelectRow and InputRow with `-exact-control-size` on `part="control"`,
+    // directly, via class, conditional class, and bound prop, alongside `accent-color`.
+    let src = "\
+style Compact
+  -exact-control-size = \"small\"
+  accent-color = \"#0a7aff\"
+
+style Regular
+  -exact-control-size = \"medium\"
+
+component App
+  state picked = \"a\"
+  state query = \"\"
+  state dense = true
+  action pick(v: string)
+    picked = v
+  action edit(v: string)
+    query = v
+  view
+    column
+      SelectRow(id=\"pick\", title=\"Theme\", value=picked, size=\"small\", dense=dense, change=pick)
+        option \"A\" value=\"a\"
+        option \"B\" value=\"b\"
+      InputRow(title=\"Search\", value=query, dense=dense, input=edit)
+
+component SelectRow
+  props
+    id: string
+    title: string
+    value: string
+    size: enum<\"mini\", \"small\", \"medium\", \"large\">
+    dense: bool
+    change: action
+  slot
+  parts
+    control: control
+  view
+    row align-items=\"center\" justify-content=\"space-between\" gap=\"12px\"
+      text title font-size=\"0.875rem\" font-weight=500
+      select part=\"control\" testId=id value=value change=change aria-label=title -exact-control-size=size
+        children
+
+component InputRow
+  props
+    title: string
+    value: string
+    dense: bool
+    input: action
+  parts
+    control: control
+  view
+    row
+      text title
+      input part=\"control\" value=value input=input aria-label=title class=(dense ? Compact : Regular)
+";
+    assert!(errors(src).is_empty(), "{:?}", errors(src));
+
+    // All single-line input types admit `-exact-control-size` in `part="control"`.
+    for input_el in [
+        "input type=\"text\" value=\"a\" aria-label=\"t\" part=\"c\" -exact-control-size=\"mini\"",
+        "input type=\"search\" value=\"a\" aria-label=\"s\" part=\"c\" -exact-control-size=\"small\"",
+        "input type=\"date\" value=\"2026-01-01\" aria-label=\"d\" part=\"c\" -exact-control-size=\"medium\"",
+        "input type=\"checkbox\" checked=false aria-label=\"cb\" part=\"c\" -exact-control-size=\"small\"",
+        "input type=\"checkbox\" switch checked=false aria-label=\"sw\" part=\"c\" -exact-control-size=\"large\"",
+        "input type=\"range\" value=50 min=0 max=100 aria-label=\"r\" part=\"c\" -exact-control-size=\"small\"",
+        "input type=\"color\" value=\"#000000\" aria-label=\"col\" part=\"c\" -exact-control-size=\"small\"",
+    ] {
+        let src = spell("", &[("c", "control")], &format!("    {input_el}\n"));
+        assert!(errors(&src).is_empty(), "{input_el}: {:?}", errors(&src));
+    }
+
+    // `font-size` and `line-height` stay refused on `part="control"` for `select` and `input`.
+    for (el, bad) in [
+        (
+            "select part=\"c\" value=\"a\" aria-label=\"Pick\" font-size=\"0.875rem\"\n      option \"A\" value=\"a\"",
+            "font-size",
+        ),
+        (
+            "input part=\"c\" value=\"a\" aria-label=\"Name\" font-size=\"0.875rem\"",
+            "font-size",
+        ),
+        (
+            "input part=\"c\" value=\"a\" aria-label=\"Name\" line-height=\"1.2\"",
+            "line-height",
+        ),
+    ] {
+        let src = spell("", &[("c", "control")], &format!("    {el}\n"));
+        let got = with(&src, id);
+        assert_eq!(got.len(), 1, "{el}: {got:?}");
+        assert!(
+            got[0].1.contains(bad) && got[0].1.contains("-exact-control-size"),
+            "{el}: {got:?}"
+        );
+    }
+
+    // `textarea`, `progress`, and unsupported `input` types (e.g. `week`) still refuse
+    // `-exact-control-size` on `part="control"`, even when given a segmented `role`.
+    for el in [
+        "textarea part=\"c\" value=\"a\" aria-label=\"Notes\" -exact-control-size=\"small\"",
+        "textarea part=\"c\" value=\"a\" aria-label=\"Notes\" class=Compact",
+        "textarea part=\"c\" role=\"tablist\" value=\"a\" aria-label=\"Notes\" -exact-control-size=\"small\"",
+        "textarea part=\"c\" role=\"radiogroup\" value=\"a\" aria-label=\"Notes\" -exact-control-size=\"small\"",
+        "progress part=\"c\" aria-label=\"Loading\" -exact-control-size=\"small\"",
+        "progress part=\"c\" role=\"tablist\" aria-label=\"Loading\" -exact-control-size=\"small\"",
+        "input type=\"week\" part=\"c\" aria-label=\"Week\" -exact-control-size=\"small\"",
+        "input type=\"week\" part=\"c\" role=\"tablist\" aria-label=\"Week\" -exact-control-size=\"small\"",
+    ] {
+        let src = "style Compact\n  -exact-control-size = \"small\"\n\n".to_string()
+            + &spell("", &[("c", "control")], &format!("    {el}\n"));
+        let got = with(&src, id);
+        assert!(
+            got.iter()
+                .any(|(_, m)| m.contains("-exact-control-size")
+                    && m.contains("`accent-color` alone")),
+            "{el}: {got:?}"
+        );
+    }
+
+    // Prop-driven `input type=kind` on `part="control"` defers eligibility until
+    // instance lowering substitutes `kind`: supported kinds compile, unsupported refuse.
+    let prop_field = "\
+style Compact
+  -exact-control-size = \"small\"
+
+component App
+  state q = \"\"
+  state secret = true
+  action edit(v: string)
+    q = v
+  view
+    column
+      Field(kind=\"search\", value=q, input=edit)
+      KindField(kind=\"checkbox\")
+      KindField(kind=\"color\")
+      SecretField(kind=\"password\", secret=secret, value=q, input=edit)
+
+component Field
+  props
+    kind: string
+    value: string
+    input: action
+  parts
+    control: control
+  view
+    input part=\"control\" type=kind value=value input=input aria-label=\"Field\" -exact-control-size=\"small\"
+
+component KindField
+  props
+    kind: string
+  parts
+    control: control
+  view
+    input part=\"control\" type=kind aria-label=\"Kind\" -exact-control-size=\"small\"
+
+component SecretField
+  props
+    kind: string
+    secret: bool
+    value: string
+    input: action
+  parts
+    control: control
+  view
+    input part=\"control\" type=(secret ? kind : \"text\") value=value input=input aria-label=\"Secret\" class=Compact
+";
+    assert!(errors(prop_field).is_empty(), "{:?}", errors(prop_field));
+
+    for bad_field in [
+        "\
+component App
+  view
+    Field(kind=\"week\")
+
+component Field
+  props
+    kind: string
+  parts
+    control: control
+  view
+    input part=\"control\" type=kind aria-label=\"Week\" -exact-control-size=\"small\"
+",
+        "\
+style Compact
+  -exact-control-size = \"small\"
+
+component App
+  view
+    Field(kind=\"week\")
+
+component Field
+  props
+    kind: string
+  parts
+    control: control
+  view
+    input part=\"control\" type=kind aria-label=\"Week\" class=Compact
+",
+        "\
+component App
+  view
+    Field(kind=\"week\")
+
+component Field
+  props
+    kind: string
+  parts
+    control: control
+  view
+    input part=\"control\" type=kind aria-label=\"Week\"
+      @media (min-width: 600px)
+        -exact-control-size = \"small\"
+",
+    ] {
+        let got = with(bad_field, id);
+        assert!(
+            got.iter()
+                .any(|(_, m)| m.contains("-exact-control-size")
+                    && m.contains("`accent-color` alone")),
+            "{bad_field}: {got:?}"
+        );
+    }
 }
 
 /// LLP 1139 D5: the Forma IR file's `library` block, each component that

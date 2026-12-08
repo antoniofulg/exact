@@ -54,9 +54,9 @@ impl DataSource for Module {
     /// No launch's value: a render reads the build's, as the browser does
     /// (door 28 answers no name; LLP 1153.002 D2). No locale of this machine
     /// either: the same page is the same on every server (door 12 `locale`).
-    fn render_web(&mut self) {
+    fn render_web(&mut self, render: Option<std::sync::Arc<exact_runner::RenderWeb>>) {
         self.host.launch.clear();
-        self.host.render = true;
+        self.host.render = Some(render.unwrap_or_default());
         engine::pin_locale();
     }
 

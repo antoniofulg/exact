@@ -36,7 +36,7 @@ const APP = `component App
     log = \`\${log}leave:\${who}:\${e.types.join(",")};\`
   action dropped(who: string, e: DragEvent)
     let first = match e.items.at(0) { case some(it) => \`\${it.index}:\${it.type}=\${it.data}\`, case none => "none" }
-    let fileSuffix = match e.files.at(0) { case some(f) => \`:file=\${f}\`, case none => "" }
+    let fileSuffix = match e.files.at(0) { case some(f) => \`:file=\${f.path}\`, case none => "" }
     log = \`\${log}drop:\${who}:\${e.types.join(",")}:[\${first}]:\${e.text}\${fileSuffix};\`
   action allowChild
     childAccept = "x-exact/landmark"
@@ -663,11 +663,12 @@ for (const [runtime, runtimeMissing] of runtimes) {
               });
               ch.dispatchEvent(enterHidden);
               const dropPdf = new DragEvent('drop', { bubbles: true, cancelable: true });
+              const samplePdf = { name: 'sample.pdf', type: 'application/pdf' };
               Object.defineProperty(dropPdf, 'dataTransfer', {
                 value: {
                   types: ['Files'],
-                  items: [{ kind: 'file', type: 'application/pdf' }],
-                  files: [{ name: 'sample.pdf', type: 'application/pdf' }],
+                  items: [{ kind: 'file', type: 'application/pdf', getAsFile: () => samplePdf }],
+                  files: [samplePdf],
                   effectAllowed: 'copy',
                   dropEffect: 'copy',
                 },
@@ -690,7 +691,8 @@ for (const [runtime, runtimeMissing] of runtimes) {
                 ]),
               };
               document.body.appendChild(heldEl);
-              const dtH1 = { types: ['Files', 'text/plain'], items: [{ kind: 'file', type: 'text/plain' }, { kind: 'string', type: 'text/plain' }], files: [{ name: 'a.txt', type: 'text/plain' }], effectAllowed: 'copy', dropEffect: 'copy', getData: () => 'first' };
+              const aTxt = { name: 'a.txt', type: 'text/plain' };
+              const dtH1 = { types: ['Files', 'text/plain'], items: [{ kind: 'file', type: 'text/plain', getAsFile: () => aTxt }, { kind: 'string', type: 'text/plain' }], files: [aTxt], effectAllowed: 'copy', dropEffect: 'copy', getData: () => 'first' };
               const hEnter1 = new DragEvent('dragenter', { bubbles: true, cancelable: true, clientX: 20, clientY: 20 });
               Object.defineProperty(hEnter1, 'dataTransfer', { value: dtH1 });
               heldEl.dispatchEvent(hEnter1);

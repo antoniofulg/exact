@@ -509,6 +509,7 @@ fn d5_p0a_events_blob_file_formdata_request_and_response() {
     };
     assert_eq!(req_fetch.method, "POST");
     assert_eq!(req_fetch.body, b"payload-bytes");
+    assert!(req_fetch.keepalive);
     let rr: serde_json::Value = serde_json::from_str(&text(
         m.parse(
             &mut store,
@@ -525,12 +526,36 @@ fn d5_p0a_events_blob_file_formdata_request_and_response() {
     .unwrap();
     assert_eq!(rr["method"], "POST");
     assert_eq!(rr["header"], "stage1");
+    assert_eq!(rr["plainKeepalive"], false);
+    assert_eq!(rr["reqKeepalive"], true);
+    assert_eq!(rr["copyKeepalive"], true);
     assert_eq!(rr["copyText"], "payload-bytes");
     assert_eq!(rr["copyUsed"], true);
     // A fetch its own checks refuse leaves the request's body unread, as constructing a Request does.
     assert_eq!(
         rr["refusals"],
-        serde_json::json!(["TypeError", "TypeError"])
+        serde_json::json!([
+            "TypeError",
+            "TypeError",
+            "TypeError:keepalive: cannot be combined with exactBodyTo"
+        ])
+    );
+    assert_eq!(
+        rr["keepaliveRefusals"],
+        serde_json::json!([
+            "TypeError:keepalive: request body exceeds 64 KiB",
+            "TypeError:keepalive: request body exceeds 64 KiB",
+            "TypeError:keepalive: request body exceeds 64 KiB",
+            "TypeError:keepalive: request body exceeds 64 KiB",
+            "TypeError:keepalive: request body exceeds 64 KiB",
+            "TypeError:keepalive: request body exceeds 64 KiB",
+            "TypeError:keepalive: a stream cannot use keepalive",
+            "TypeError:keepalive: cannot be combined with exactBodyFrom",
+            "TypeError:keepalive: cannot be combined with exactBodyTo",
+            "TypeError",
+            "TypeError:keepalive: ReadableStream request bodies cannot use keepalive",
+            "TypeError:keepalive: only HTTP takes keepalive",
+        ])
     );
     assert_eq!(rr["reqUsedBefore"], false);
     assert_eq!(rr["reqUsedAfter"], true);

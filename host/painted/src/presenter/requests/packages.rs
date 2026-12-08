@@ -49,7 +49,7 @@ pub(crate) fn boot_roster(
     shell: Option<BootRoster>,
     packages: &[Entry],
     config_agent: bool,
-) -> (Option<&'static str>, Vec<String>, Vec<String>) {
+) -> (&'static str, Vec<String>, Vec<String>) {
     let (shell_target, mut real, mut under) = match shell {
         Some(roster) => (Some(roster.target), roster.real, roster.agent),
         None => (None, Vec::new(), Vec::new()),
@@ -61,9 +61,7 @@ pub(crate) fn boot_roster(
         real.extend(pkg_real);
         under.extend(pkg_under);
     }
-    let target =
-        shell_target.or_else(|| (!real.is_empty() || !under.is_empty()).then(default_target));
-    (target, real, under)
+    (shell_target.unwrap_or_else(default_target), real, under)
 }
 
 /// A call whose `admit` status probe is in flight or queued for the next turn.
@@ -116,7 +114,7 @@ pub(crate) fn install_boot_inbox<D: exact_runner::DataSource>(
     runner: &exact_runner::Runner<D>,
     inbox: Option<Arc<Mutex<ModuleInbox>>>,
 ) {
-    if let Some(inbox) = inbox.filter(|_| runner.has_boot_roster()) {
+    if let Some(inbox) = inbox.filter(|_| runner.has_boot_bindings()) {
         let handler = inbox_handler(inbox, Arc::new(|| {}));
         runner.native_slot().host_packages(Some(handler));
     }
@@ -658,7 +656,7 @@ impl<D: exact_runner::DataSource> super::Presenter<D> {
     /// of boot's first `after_commit` (LLP 1133 D7).
     pub(crate) fn prepare_boot_modules(&mut self, shell: bool) {
         self.requests.shell |= shell;
-        if self.host.runner().has_boot_roster() {
+        if self.host.runner().has_boot_bindings() {
             self.handle_modules();
             let queued = !self
                 .requests

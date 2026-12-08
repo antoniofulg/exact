@@ -398,3 +398,169 @@ fn inline_witness_reparented_ancestors_require_a_new_acknowledgement() {
     assert!(p.rect_of(group).is_some());
     assert!(p.rect_of(tail).is_some());
 }
+
+fn boot_inline_slop(source: &str) -> Presenter<Empty> {
+    let (p, error) = Presenter::boot_with_fixture_fonts(
+        &crate::test_plan(source),
+        Empty,
+        (340., 240.),
+        1.,
+        PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../apps/caltrain")),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    assert!(error.is_none(), "{error:?}");
+    p
+}
+
+fn inline_band(p: &mut Presenter<Empty>, inline_id: ViewId) -> (f32, f32, f32, f32) {
+    let r = p.rect_of(inline_id).expect("inline rect");
+    assert!(r.2 > 0.0 && r.3 > 0.0, "empty inline rect: {r:?}");
+    (r.0, r.1, r.0 + r.2, r.1 + r.3)
+}
+
+fn text_of<'a>(p: &'a Presenter<Empty>, name: &str) -> &'a str {
+    p.host
+        .kernel()
+        .node(id(p, name))
+        .unwrap()
+        .props
+        .str(PropId::Text)
+        .unwrap()
+}
+
+#[test]
+fn inline_run_mouse_release_uses_live_hit_slop_after_pointerdown() {
+    let shrink_src = r#"component App
+  state shrunk = false
+  state taps = 0
+  action onDown
+    shrunk = true
+  action onPress
+    taps = taps + 1
+  view
+    column padding=40 gap=24 width=300
+      text testId="p" width=240 font-size=20 line-height=1.2
+        text "ShrinkMe" testId="word" pointerdown=onDown press=onPress -exact-hit-slop=(shrunk ? "0px" : "8px 0px")
+      text `${taps}` testId="taps"
+"#;
+    let mut p = boot_inline_slop(shrink_src);
+    p.set_pointer_kind(PointerKind::Mouse);
+    let f1 = submit(&mut p).unwrap();
+    assert!(complete(&mut p, &f1));
+
+    let word = id(&p, "word");
+    let (x0, _, x1, y1) = inline_band(&mut p, word);
+    let (x, y) = ((x0 + x1) * 0.5, y1 + 4.0);
+    assert_eq!(p.hit(x, y), Some(word));
+    p.pointer_down(x, y, 0.).unwrap();
+    p.pointer_up(x, y, 16.).unwrap();
+    assert_eq!(
+        text_of(&p, "taps"),
+        "0",
+        "mouse release must cancel when pointerdown shrank inline slop to zero"
+    );
+
+    let grow_src = r#"component App
+  state grown = false
+  state taps = 0
+  action onDown
+    grown = true
+  action onPress
+    taps = taps + 1
+  view
+    column padding=40 gap=24 width=300
+      text testId="p" width=240 font-size=20 line-height=1.2
+        text "GrowMe" testId="word" pointerdown=onDown press=onPress -exact-hit-slop=(grown ? "10px 0px" : "0px")
+      text `${taps}` testId="taps"
+"#;
+    let mut gp = boot_inline_slop(grow_src);
+    gp.set_pointer_kind(PointerKind::Mouse);
+    let g1 = submit(&mut gp).unwrap();
+    assert!(complete(&mut gp, &g1));
+
+    let gword = id(&gp, "word");
+    let (gx0, gy0, gx1, gy1) = inline_band(&mut gp, gword);
+    let gx = (gx0 + gx1) * 0.5;
+    gp.pointer_down(gx, (gy0 + gy1) * 0.5, 0.).unwrap();
+    gp.pointer_up(gx, gy1 + 6.0, 16.).unwrap();
+    assert_eq!(
+        text_of(&gp, "taps"),
+        "1",
+        "mouse release must commit when pointerdown grew inline slop before acknowledgement"
+    );
+}
+
+#[test]
+fn inline_run_touch_and_published_hits_use_acknowledged_hit_slop() {
+    for feedback_style in ["", " -exact-press-opacity=0.5"] {
+        let src = format!(
+            r#"component App
+  state shrunk = false
+  state taps = 0
+  action onDown
+    shrunk = true
+  action onPress
+    taps = taps + 1
+  view
+    column padding=40 gap=20 width=300
+      text testId="p" width=240 font-size=20 line-height=1.2
+        text "HoldMe" testId="word" pointerdown=onDown press=onPress -exact-hit-slop=(shrunk ? "0px" : "8px 0px"){feedback_style}
+      text `${{taps}}` testId="taps"
+"#
+        );
+        let mut p = boot_inline_slop(&src);
+        p.set_pointer_kind(PointerKind::Touch);
+        let f1 = submit(&mut p).unwrap();
+        assert!(complete(&mut p, &f1));
+
+        let word = id(&p, "word");
+        let (x0, _, x1, y1) = inline_band(&mut p, word);
+        let (x, y) = ((x0 + x1) * 0.5, y1 + 4.0);
+        p.pointer_down(x, y, 0.).unwrap();
+        assert!(p.set_safe_area([1., 0., 0., 0.]).is_none());
+        assert_eq!(
+            p.hit(x, y),
+            Some(word),
+            "published hit must keep acknowledged slop after unrelated safe-area change ({feedback_style})"
+        );
+        p.pointer_up(x, y, 16.).unwrap();
+        assert_eq!(
+            text_of(&p, "taps"),
+            "1",
+            "touch release before frame ACK must use acknowledged slop ({feedback_style})"
+        );
+    }
+
+    let env_src = r#"component App
+  state shrunk = false
+  state taps = 0
+  action shrink
+    shrunk = true
+  action onPress
+    taps = taps + 1
+  view
+    column padding=40 gap=20 width=300
+      button testId="shrink" height=24 press=shrink
+        text "shrink"
+      text testId="p" width=240 font-size=20 line-height=1.2
+        text "EnvWord" testId="word" press=onPress -exact-hit-slop-left=(shrunk ? "0px" : "env(safe-area-inset-left)")
+      text `${taps}` testId="taps"
+"#;
+    let mut ep = boot_inline_slop(env_src);
+    assert!(ep.set_safe_area([0., 0., 0., 10.]).is_none());
+    let ef1 = submit(&mut ep).unwrap();
+    assert!(complete(&mut ep, &ef1));
+    let sr = ep.rect_of(id(&ep, "shrink")).unwrap();
+    let now = ep.host.now();
+    ep.pointer_down(sr.0 + 10.0, sr.1 + 10.0, now).unwrap();
+    ep.pointer_up(sr.0 + 10.0, sr.1 + 10.0, now + 16.).unwrap();
+    assert!(ep.set_safe_area([0., 0., 0., 14.]).is_none());
+    let eword = id(&ep, "word");
+    let (ex0, ey0, _, ey1) = inline_band(&mut ep, eword);
+    assert_eq!(
+        ep.hit(ex0 - 12.0, (ey0 + ey1) * 0.5),
+        Some(eword),
+        "published hit must reevaluate acknowledged env() slop without reading unacknowledged live style"
+    );
+}

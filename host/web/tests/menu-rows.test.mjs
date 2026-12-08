@@ -416,3 +416,111 @@ check('a cancelled command event, and a row its press disables by its fieldset, 
   await evaluate('new Promise(r => setTimeout(() => setTimeout(r)))');
   expect(await evaluate(`document.getElementById('picker').matches(':popover-open')`)).toBe(false);
 }), 60000);
+
+check('a popover whose own show hides its source stays open until that source is removed', () => inChrome(async (evaluate, press, until, enter) => {
+  await evaluate(`document.body.insertAdjacentHTML('beforeend',
+    '<div id="panel" popover="auto" style="inset:auto;left:20px;top:20px"><button id="in-panel" popovertarget="tip-child">In panel</button></div>' +
+    '<div id="tip" popover="hint" style="inset:auto;left:220px;top:20px">Tip<div id="tip-child" popover="hint" style="inset:auto;left:220px;top:80px">Child tip</div><div id="tip-auto" popover="auto" style="inset:auto;left:220px;top:140px">Auto child</div></div>')`);
+  const shown = `['panel', 'tip', 'tip-child', 'tip-auto'].filter(id => document.getElementById(id).matches(':popover-open'))`;
+  const frames = () => evaluate('new Promise(ok => requestAnimationFrame(() => requestAnimationFrame(() => requestAnimationFrame(ok))))');
+  const panelAndTip = async () => {
+    await evaluate(`document.getElementById('panel').showPopover(); document.getElementById('tip').showPopover();`);
+    await until(shown, ['panel', 'tip']);
+  };
+
+  // Keyboard-activated invoker inside closing auto panel opening a child hint of an independent hint.
+  await panelAndTip();
+  await enter('in-panel');
+  await until(shown, ['tip', 'tip-child']);
+  await frames();
+  expect(await evaluate(shown)).toEqual(['tip', 'tip-child']);
+  expect(await evaluate(`document.getElementById('in-panel').hasAttribute('data-exact-open')`)).toBe(true);
+  await evaluate(`document.getElementById('tip').hidePopover()`);
+  await until(shown, []);
+
+  // Programmatic showPopover({ source }) for an auto child of an independent hint from the closing panel.
+  await panelAndTip();
+  await evaluate(`document.getElementById('tip-auto').showPopover({ source: document.getElementById('in-panel') })`);
+  await until(shown, ['tip', 'tip-auto']);
+  await frames();
+  expect(await evaluate(shown)).toEqual(['tip', 'tip-auto']);
+  await evaluate(`document.getElementById('tip').hidePopover()`);
+  await until(shown, []);
+
+  // A <form popover> whose control is named "contains" holds the source just the same.
+  await evaluate(`document.body.insertAdjacentHTML('beforeend', '<form id="form-panel" popover="auto" style="inset:auto;left:20px;top:200px"><input name="contains"><button type="button" id="in-form" popovertarget="tip-child">In form</button></form>');
+    document.getElementById('form-panel').showPopover(); document.getElementById('tip').showPopover();`);
+  await until(shown, ['tip']);
+  expect(await evaluate(`document.getElementById('form-panel').matches(':popover-open')`)).toBe(true);
+  await enter('in-form');
+  await until(shown, ['tip', 'tip-child']);
+  await frames();
+  expect(await evaluate(shown)).toEqual(['tip', 'tip-child']);
+  await evaluate(`document.getElementById('tip').hidePopover(); document.getElementById('form-panel').remove()`);
+  await until(shown, []);
+
+  // A <form popover> whose controls shadow DOM properties (`hasAttribute`, `parentElement`, `getAttribute`,
+  // `matches`, `isConnected`, `popover`) must not throw in `live`, `routeInactive`, `syncMenuItem` or `sweep`.
+  await evaluate(`window.shadowErrors = []; window.addEventListener('error', e => window.shadowErrors.push(e.message));
+    document.body.insertAdjacentHTML('beforeend',
+      '<span id="unrelated-src">Unrelated</span>' +
+      '<form id="shadow-form" popover="auto" style="inset:auto;left:20px;top:200px">' +
+        '<input name="hasAttribute"><input name="parentElement"><input name="getAttribute">' +
+        '<input name="matches"><input name="isConnected"><input name="popover">' +
+        '<span id="in-shadow-form">In shadow form</span><button type="button" id="shadow-btn">Btn</button>' +
+      '</form>');
+    document.getElementById('shadow-form').showPopover();
+    document.getElementById('tip').showPopover();
+    document.getElementById('manual').showPopover({ source: document.getElementById('unrelated-src') });`);
+  await until(shown, ['tip']);
+  await evaluate(`document.getElementById('tip-child').showPopover({ source: document.getElementById('in-shadow-form') })`);
+  await until(shown, ['tip', 'tip-child']);
+  await frames();
+  expect(await evaluate(shown)).toEqual(['tip', 'tip-child']);
+  expect(await evaluate(`document.getElementById('manual').matches(':popover-open')`)).toBe(true);
+  expect(await evaluate(`window.shadowErrors`)).toEqual([]);
+  await evaluate(`document.getElementById('in-shadow-form').remove(); document.getElementById('unrelated-src').remove();`);
+  await until(shown, ['tip']);
+  await until(`document.getElementById('manual').matches(':popover-open')`, false);
+  expect(await evaluate(`window.shadowErrors`)).toEqual([]);
+  await evaluate(`document.getElementById('tip').hidePopover(); document.getElementById('shadow-form').remove()`);
+  await until(shown, []);
+
+  // A source hidden before the show was not hidden by it: the sweep closes its popover.
+  await panelAndTip();
+  await evaluate(`document.getElementById('in-panel').style.display = 'none'; document.getElementById('tip-child').showPopover({ source: document.getElementById('in-panel') })`);
+  await until(shown, ['tip']);
+  await evaluate(`document.getElementById('in-panel').removeAttribute('style'); document.getElementById('tip').hidePopover()`);
+  await until(shown, []);
+
+  // Spared its own show's hiding, a popover still closes when its source is removed, anchor-inset or not.
+  for (const [id, inset] of [['tip-child', false], ['tip-auto', true]]) {
+    await evaluate(`document.getElementById('tip-auto').toggleAttribute('data-exact-anchor-inset', ${inset})`);
+    await panelAndTip();
+    await evaluate(`document.getElementById('${id}').showPopover({ source: document.getElementById('in-panel') })`);
+    await until(shown, ['tip', id]);
+    await frames();
+    expect(await evaluate(shown)).toEqual(['tip', id]);
+    await evaluate(`document.getElementById('in-panel').remove()`);
+    await until(shown, ['tip']);
+    await evaluate(`document.getElementById('tip').hidePopover(); document.getElementById('panel').insertAdjacentHTML('beforeend', '<button id="in-panel" popovertarget="tip-child">In panel</button>')`);
+    await until(shown, []);
+  }
+
+  // Once its source shows again, that source's hiding closes it as any other's.
+  await panelAndTip();
+  await evaluate(`document.getElementById('tip-child').showPopover({ source: document.getElementById('in-panel') })`);
+  await until(shown, ['tip', 'tip-child']);
+  await evaluate(`document.body.append(document.getElementById('in-panel'))`);
+  await frames();
+  expect(await evaluate(shown)).toEqual(['tip', 'tip-child']);
+  await evaluate(`document.getElementById('in-panel').style.display = 'none'`);
+  await until(shown, ['tip']);
+  await evaluate(`const b = document.getElementById('in-panel'); b.removeAttribute('style'); document.getElementById('panel').append(b); document.getElementById('tip').hidePopover()`);
+  await until(shown, []);
+
+  // Hiding a visible source *after* opening still closes its popover on the sweep.
+  await evaluate(`document.getElementById('tip').showPopover({ source: document.getElementById('opener') }); document.getElementById('opener').style.display = 'none';`);
+  await until(shown, []);
+  await evaluate(`document.getElementById('opener').removeAttribute('style')`);
+}), 60000);

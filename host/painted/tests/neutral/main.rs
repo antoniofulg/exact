@@ -154,6 +154,7 @@ fn a_host_with_no_toolkit_under_it_draws_the_webs_neutral_look() {
     fields::focus_changes_during_flow_damage();
     fields::select_and_date_focus();
     fields::appearance_none_keeps_values();
+    fields::control_size_scales_neutral_select_and_inputs();
     invalid_non_fields_keep_their_accent_ring();
     disabled_glass_and_invalid_fields_follow_the_neutral_look();
     let plan = contract::compile(APP).unwrap();

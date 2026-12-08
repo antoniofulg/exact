@@ -60,13 +60,21 @@ fn it_is_information_like_forma_unreachable() {
 #[test]
 fn popover_anchor_insets_report_style_undrawn_from_schema_hosts() {
     let view = "component App\n  view\n    column\n      column popover=\"auto\" left=14 right=14 top=\"anchor(bottom)\"\n      column popover=\"auto\" left=14 right=14 top=\"anchor(center)\"\n      column popover=\"auto\" left=14 right=14 bottom=\"anchor(top)\"\n      column popover=\"auto\" left=14 right=14 top=\"anchor(bottom)\" inset=10\n      box position=\"fixed\" top=20 bottom=10\n";
-    // Web-only ships no undrawn host.
+    // Web and painted targets (Linux, Windows, Android) ship no undrawn host for literal block anchor() insets.
     assert_eq!(
         undrawn(&app("anchor-web", "\"web\": {}", view)),
         Vec::<String>::new()
     );
-    // Native targets read `anchor_top` / `anchor_bottom`'s `hosts` entries, counting
-    // distinct non-overridden declarations accurately across all hosts.
+    assert_eq!(
+        undrawn(&app(
+            "anchor-painted",
+            "\"linux\": {}, \"windows\": {}, \"android\": {}",
+            view
+        )),
+        Vec::<String>::new()
+    );
+    // Unsupported Apple targets (iOS, tvOS, macOS) read `anchor_top` /
+    // `anchor_bottom`'s `hosts` entries, counting distinct non-overridden declarations.
     let messages = undrawn(&app(
         "anchor-native",
         "\"ios\": {}, \"tvos\": {}, \"macos\": {}, \"linux\": {}, \"windows\": {}, \"android\": {}, \"web\": {}",
@@ -88,10 +96,12 @@ fn popover_anchor_insets_report_style_undrawn_from_schema_hosts() {
         messages[1]
     );
     for msg in &messages {
-        for host in ["ios", "tvos", "macos", "linux", "windows", "android"] {
+        for host in ["ios", "tvos", "macos"] {
             assert!(msg.contains(host), "missing {host} in {msg}");
         }
-        assert!(!msg.contains("host.web"), "unexpected web in {msg}");
+        for placed in ["host.web", "linux", "windows", "android"] {
+            assert!(!msg.contains(placed), "unexpected {placed} in {msg}");
+        }
     }
 
     // Literal anchor() arriving via a component prop reports style-undrawn on Apple targets too.
@@ -140,10 +150,16 @@ component App
             .collect::<Vec<_>>()
     };
 
-    // Web-only app gets no warning.
+    // Web and painted targets honour `:active transition`, so shipping them alone gets no warning.
     assert!(collect(&app("active-tr-web", "\"web\": {}", view)).is_empty());
+    assert!(collect(&app(
+        "active-tr-painted",
+        "\"linux\": {}, \"windows\": {}, \"android\": {}, \"web\": {}",
+        view,
+    ))
+    .is_empty());
 
-    // App shipping iOS and Linux gets one line for two buttons sharing one `style`, at its span.
+    // App shipping iOS and Linux gets one line for two buttons sharing one `style`, naming only iOS.
     let both = collect(&app(
         "active-tr-ios-linux",
         "\"ios\": {}, \"linux\": {}, \"web\": {}",
@@ -156,10 +172,7 @@ component App
             && both[0]
                 .message
                 .contains("120 ms both ways there, whatever `transition` says")
-            && both[0].message.contains("linux")
-            && both[0]
-                .message
-                .contains("the press goes in on the node's own `transition` there")
+            && !both[0].message.contains("linux")
             && !both[0].message.contains("host.web"),
         "{}",
         both[0].message
@@ -192,10 +205,16 @@ component App
     ));
     let lines: Vec<u32> = all.iter().map(|w| w.span.line).collect();
     assert_eq!(lines, vec![5, 20, 24, 28], "{all:?}");
-    for host in ["ios", "macos", "linux", "windows", "android"] {
+    for host in ["ios", "macos"] {
         assert!(all[0].message.contains(host), "missing {host}: {}", all[0]);
     }
-    assert!(!all[0].message.contains("host.web"), "{}", all[0]);
+    for host in ["linux", "windows", "android", "host.web"] {
+        assert!(
+            !all[0].message.contains(host),
+            "unexpected {host}: {}",
+            all[0]
+        );
+    }
 }
 
 #[test]
@@ -270,7 +289,7 @@ fn native_bake_compiles_return_the_active_transition_warning() {
 }
 
 #[test]
-fn box_transform_reports_style_undrawn_for_native_hosts_only() {
+fn box_transform_reports_style_undrawn_for_android_only() {
     let view = r#"component App
   view
     column
@@ -287,8 +306,8 @@ fn box_transform_reports_style_undrawn_for_native_hosts_only() {
 "#;
     assert_eq!(
         undrawn(&app(
-            "transform-desktop",
-            "\"web\": {}, \"linux\": {}, \"windows\": {}",
+            "transform-drawn",
+            "\"web\": {}, \"ios\": {}, \"tvos\": {}, \"macos\": {}, \"linux\": {}, \"windows\": {}",
             view
         )),
         Vec::<String>::new()
@@ -298,22 +317,19 @@ fn box_transform_reports_style_undrawn_for_native_hosts_only() {
         "\"ios\": {}, \"tvos\": {}, \"macos\": {}, \"linux\": {}, \"windows\": {}, \"android\": {}, \"web\": {}",
         view,
     ));
-    assert_eq!(messages.len(), 2, "{messages:?}");
-    for msg in &messages {
-        assert!(
-            msg.starts_with("`transform` is not drawn on ")
-                && msg.contains("expo/exact#3322")
-                && msg.contains("set 5 times, the first at line 4")
-                && msg.contains("`contract vocab transform`"),
-            "{msg}"
-        );
-    }
-    let joined = messages.join("\n");
-    for host in ["ios", "tvos", "macos", "android"] {
-        assert!(joined.contains(host), "missing {host} in {joined}");
-    }
-    for host in ["linux", "windows", "host.web"] {
-        assert!(!joined.contains(host), "unexpected {host} in {joined}");
+    assert_eq!(messages.len(), 1, "{messages:?}");
+    let msg = &messages[0];
+    assert!(
+        msg.starts_with("`transform` is not drawn on ")
+            && msg.contains("expo/exact#3322")
+            && msg.contains("set 5 times, the first at line 4")
+            && msg.contains("`contract vocab transform`"),
+        "{msg}"
+    );
+    assert!(msg.contains("android"), "missing android in {msg}");
+    // Apple, desktop painted and web hosts draw it (macOS best-effort, not refused).
+    for host in ["ios", "tvos", "macos", "linux", "windows", "host.web"] {
+        assert!(!msg.contains(host), "unexpected {host} in {msg}");
     }
     // Rewritten-only box transforms (including beside `@media scale` or `@media transform="none"`)
     // lower to individual rows and emit no warning.

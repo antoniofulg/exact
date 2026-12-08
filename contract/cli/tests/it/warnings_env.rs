@@ -617,12 +617,18 @@ fn value_moves_reader_handles_routes_overrides_media_and_templates() {
     );
     assert_eq!(ids(&fitted_root, id), [7, 8], "{fitted_root}");
 
-    // `navigationSizing="page"` keeps definite Y; `navigationWidthFollowsPreferredContentSize="true"` sizes to content on X.
+    // `navigationSizing="page"` keeps definite Y; `navigationSizing="fitted"` fits Y like `fit-content`;
+    // `navigationWidthFollowsPreferredContentSize="true"` sizes to content on X.
     let page_sheet = sided(
         "navigationPresentation=\"modal\" navigationSizing=\"page\"",
         "          column padding-top=\"var(--exact-safe-area-inset-top)\"\n",
     );
     assert_eq!(ids(&page_sheet, id), [0u32; 0], "{page_sheet}");
+    let fitted_sizing = sided(
+        "navigationPresentation=\"modal\" navigationSizing=\"fitted\" padding-top=\"var(--exact-safe-area-inset-top)\"",
+        "          column height=\"100%\" box-sizing=\"border-box\" padding-top=\"var(--exact-safe-area-inset-top)\"\n",
+    );
+    assert_eq!(ids(&fitted_sizing, id), [7, 8], "{fitted_sizing}");
     let pref_width = sided(
         "navigationPresentation=\"modal\" navigationWidthFollowsPreferredContentSize=\"true\"",
         "          column width=\"var(--exact-safe-area-inset-left)\"\n",

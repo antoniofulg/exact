@@ -23,8 +23,11 @@ const { arrangeDrags } = await import('./arrange.js');
 function board() {
   const binding = { handle: 1, list: 2, wrapper: 3, root: 4, rowEpoch: 5 };
   const geometry = { list: 2, revision: 1, scrollSequence: 1, scrollTop: 0, portWidth: 100, portHeight: 100, rowWidth: 100, totalExtent: 20 };
-  const targets = [];
-  const list = { hasAttribute: () => false, $reorderdrop() {}, $reordertargetchange(on) { targets.push(on); }, dataset: { reordergroup: 'cards' }, id: 'cards', isConnected: true };
+  const targets = [], drops = [];
+  const list = {
+    hasAttribute: () => false, $reorderdrop(run) { return run((...args) => drops.push(args)); },
+    $reordertargetchange(on) { targets.push(on); }, dataset: { reordergroup: 'cards' }, id: 'cards', isConnected: true,
+  };
   const grip = { hasAttribute: () => false, parentElement: list, dataset: { reorderfor: 'cards' }, isConnected: true, closest: () => null, getClientRects: () => [1] };
   class Collection {}
   const c = new Collection();
@@ -35,11 +38,11 @@ function board() {
   });
   list.$list = c;
   const Lists = new Map([[2, c]]), Views = new Map([[1, grip]]);
-  return { binding, geometry, targets, list, grip, c, lists: { internals: { Collection, Lists, Views, settled() {}, controller() {} } } };
+  return { binding, geometry, targets, drops, list, grip, c, lists: { internals: { Collection, Lists, Views, settled() {}, controller() {} } } };
 }
 
 test('grouped hold starts at release and clears the receiving list', async () => {
-  const { binding, geometry, targets, lists } = board();
+  const { binding, geometry, targets, drops, lists } = board();
   const timers = clock.timers.length, previous = clock.now;
   clock.now = 0;
   try {
@@ -50,6 +53,7 @@ test('grouped hold starts at release and clears the receiving list', async () =>
     expect(reorder.dropGroup(token, geometry, 3000)).toBe(true);
     expect(reorder.session().deadline).toBe(4000);
     expect(clock.timers.at(-1).due).toBe(4000);
+    expect(drops).toEqual([['a', null, ['cards', 'cards']]]);
     await Promise.resolve();
     expect(targets).toEqual([true, false]);
   } finally {

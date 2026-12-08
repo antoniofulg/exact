@@ -32,18 +32,37 @@ package enum SheetDetents {
     }
 
     /// Replacing the resting heights also chooses the initial one. Updating a
+    /// Effective detent specification for a sheet route or dialog: `navigationSizing="fitted"`
+    /// resolves to `"fit-content"` and refuses explicit `navigationDetent` stops (LLP 1123 D7).
+    @MainActor package static func effectiveDetent(
+        of node: NodeView,
+        explicit: String? = nil,
+        owner: String? = nil,
+        logConflict: Bool = false
+    ) -> String? {
+        let raw = explicit ?? node.props["navigationDetent"]
+        if node.props["navigationSizing"] == "fitted" {
+            if logConflict, let owner, let trimmed = raw?.trimmingCharacters(in: .whitespaces), !trimmed.isEmpty {
+                node.presenter?.session?.log("navigationSizing \"fitted\" on \(owner) refuses explicit navigationDetent \"\(trimmed)\"; the sheet fits its content")
+            }
+            return "fit-content"
+        }
+        return raw
+    }
+
     /// grabber on its own preserves the height the person dragged the sheet to.
     /// `above` is what the sheet shows over the node's content: a dialog's bar.
     @MainActor package static func select(
         on sheet: UISheetPresentationController,
         node: NodeView,
         owner: String,
+        detent explicit: String? = nil,
         maximum: CGFloat? = nil,
         observedMaximum: ((CGFloat) -> Void)? = nil,
         fitted: FittedSheetTransaction? = nil,
         above: @escaping () -> CGFloat = { 0 }
     ) {
-        let value = node.props["navigationDetent"]
+        let value = effectiveDetent(of: node, explicit: explicit, owner: owner, logConflict: true)
         var refused: [(Substring, DetentRefusal)] = []
         let heights = detents(value, refused: { refused.append(($0, $1)) }, observedMaximum: observedMaximum, fitted: fitted) { [weak node] in
             node?.fitContentHeight.map { $0 > 0 ? $0 + above() : $0 }
@@ -96,7 +115,7 @@ package enum SheetDetents {
         active: ActiveSummary?,
         else follows: String
     ) -> UISheetPresentationController.Detent.Identifier? {
-        let value = node.props["navigationDetent"]
+        let value = effectiveDetent(of: node)
         let effective = keptDetents(value, refused: nil).isEmpty ? "large" : value
         if let found = resolveIdentifier(of: word, in: effective, active: active) { return found }
         node.presenter?.session?.log("\(attribute) \"\(word)\" on \(owner) names none of the detents the sheet kept from navigationDetent \"\(value ?? "")\"; \(follows)")
@@ -123,7 +142,7 @@ package enum SheetDetents {
         fitted: FittedSheetTransaction? = nil,
         above: CGFloat = 0
     ) -> ActiveSummary {
-        let kept = keptDetents(node.props["navigationDetent"], refused: nil)
+        let kept = keptDetents(effectiveDetent(of: node), refused: nil)
         guard isTerminalContent(kept), let last = kept.last else {
             return ActiveSummary(activeCount: max(1, sheet.detents.count), terminalContentIdentifier: nil, droppedIdentifiers: [], droppedWords: [])
         }

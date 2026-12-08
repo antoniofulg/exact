@@ -7,7 +7,8 @@ use super::*;
 
 /// [`graph_base`]'s result: the Contract sources loaded and scoped, and what the rest of the graph is folded from.
 pub struct GraphBase {
-    pub(super) root_key: PathBuf,
+    /// The root by its name in the app's directory, a link not followed: the compile looks for its design beside it.
+    pub(super) root: PathBuf,
     pub(super) sources: Sources,
     /// The loaded sources, the root first.
     pub(super) base: Vec<Source>,
@@ -20,7 +21,7 @@ pub struct GraphBase {
     pub(super) identities: Vec<String>,
     pub(super) errors: Vec<CompileError>,
     /// The app's directory, which the library's files are read by (LLP 1139 D0: a private package's,
-    /// only where its design is, so read with the designs).
+    /// only where its design is, so read with the designs), and the `assets/` of the app's icons are in.
     pub(super) app_root: PathBuf,
 }
 
@@ -31,7 +32,7 @@ impl GraphBase {
     /// writes into the views (`motion::tokens`), each from the function the load calls, as text. A value no param or
     /// motion token reads (a colour) leaves it as it was.
     pub fn design_facts(&self) -> String {
-        let root = self.root_key.as_path();
+        let root = self.root.as_path();
         // (A package design that can't be read, a link out of its package with the same bytes, fails the load,
         // design or none: said first, in every case.)
         let read = packages::read(&self.sources, false);
@@ -81,7 +82,7 @@ impl GraphBase {
     /// The graph from these sources and the design files as they are on disk now: the app's design, its packages'
     /// designs, and the icon SVGs those name (each source, consulted path and owner a design file decides).
     pub fn tail(&self) -> SourceGraph {
-        let root_key = &self.root_key;
+        let root = self.root.as_path();
         let mut sources = self.base.clone();
         let (images, missing_images): (Vec<_>, Vec<_>) =
             self.images.iter().cloned().partition(|p| p.is_file());
@@ -108,7 +109,7 @@ impl GraphBase {
             .collect();
         // The app's design is a source too: a capture copies it, a watcher
         // watches it (LLP 1121 D2).
-        let design = design_path(root_key);
+        let design = design_path(root);
         // An icon token's SVG too, which the build reads (LLP 1121 D10).
         let text = match design
             .as_ref()
@@ -129,9 +130,10 @@ impl GraphBase {
                 exact_forma::check_design(d, &contract_lower::forma_vocab()).ok()
             })
             .map(|folding| {
-                let app = root_key.parent().unwrap_or(Path::new("."));
-                let home =
-                    |i| contract_lower::icons::Home::of(i, Some(app), &package_designs, &params);
+                // The app's under the directory the build reads its assets
+                // in, beside a linked root rather than its target.
+                let app = Some(self.app_root.as_path());
+                let home = |i| contract_lower::icons::Home::of(i, app, &package_designs, &params);
                 // A package's file, by its root (a Contract component's
                 // package may ship no design).
                 let all = packages::packages(&self.sources).0;
@@ -187,22 +189,21 @@ impl GraphBase {
             .into_iter()
             .partition(|(p, o, _)| o.is_some() && p.is_file());
         let missing = missing.into_iter().map(|(p, ..)| p);
-        sources.extend(design.map(|path| Source {
-            path,
-            origin: Origin::App,
-        }));
+        // Where an app with no design would have it is looked for too.
+        let unmade_design = match design {
+            Some(path) => {
+                sources.push(Source {
+                    path,
+                    origin: Origin::App,
+                });
+                None
+            }
+            None => searches_app_design(root).then(|| root.with_file_name("app.forma")),
+        };
         // The strings tables, which every compile reads (LLP 1060 D3: the plan is
-        // a function of `strings/*.json` too).
+        // a function of `strings/*.json` too), and the directory it lists them in.
         let strings = self.app_root.join("strings");
-        let mut tables: Vec<PathBuf> = std::fs::read_dir(&strings)
-            .map(|entries| {
-                entries
-                    .filter_map(|e| e.ok().map(|e| e.path()))
-                    .filter(|p| p.extension().is_some_and(|e| e == "json"))
-                    .collect()
-            })
-            .unwrap_or_default();
-        tables.sort();
+        let tables = SourceGraph::tables_in(&strings).unwrap_or_default();
         sources.extend(tables.into_iter().map(|path| Source {
             path: path.canonicalize().unwrap_or(path),
             origin: Origin::App,
@@ -241,8 +242,22 @@ impl GraphBase {
             sources,
             packages: self.sources.packages.clone(),
             consulted,
+            looked_for: (unmade_design.into_iter())
+                .chain(crate::Manifest::paths_in(&self.app_root))
+                .chain(code_files(&self.app_root))
+                .chain([crate::surface::declaration(&self.app_root)])
+                .collect(),
+            listed: vec![strings],
             errors: self.errors.clone(),
             owners,
         }
+    }
+}
+
+impl SourceGraph {
+    /// The files a build reads in a directory [`SourceGraph::listed`]
+    /// names: the strings tables, its `.json` files, sorted.
+    pub fn tables_in(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
+        crate::strings::listed(dir)
     }
 }

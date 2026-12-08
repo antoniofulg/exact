@@ -36,7 +36,7 @@ final class HeaderSearchResults: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         visibilityChanged()
-        host?.presenter.owners.publish()
+        host?.presenter.owners.publishSearchResults()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -62,7 +62,7 @@ final class HeaderSearchResults: UIViewController {
             guard host.splitPrimaryExposed, !search.placesResultsInDetail || host.presenter.dialogs.top == nil,
                   search.controller.isActive, search.controller.showsSearchResultsController else { return false }
         }
-        return sequence(first: view, next: \.superview).allSatisfy { !$0.isHidden && $0.alpha > 0.01 }
+        return view.isHitTestVisibleInAncestry()
     }
 
     private func visibilityChanged() {
@@ -76,28 +76,34 @@ final class HeaderSearchResults: UIViewController {
         return (root, mount, mount.bounds.isEmpty ? owner.surface.bounds : mount.bounds, visible)
     }
 
-    private var containsFocus: Bool {
-        guard let root, let presenter = host?.presenter else { return false }
-        return [presenter.focusedNode, presenter.keyboardEditor].compactMap { $0 }.contains {
-            $0 === root || $0.isDescendant(of: root)
-        }
+    /// Whether the results hold the session's focus, or nil where nothing holds it, as when a batch removed the result
+    /// that held it.
+    private var focusInResults: Bool? {
+        guard let presenter = host?.presenter else { return nil }
+        let holders = [presenter.focusedNode, presenter.keyboardEditor].compactMap { $0 }
+        guard !holders.isEmpty else { return nil }
+        guard let root else { return false }
+        return holders.contains { $0 === root || $0.isDescendant(of: root) }
     }
 
-    /// A remove or hide can resign the result's responder before the binding is updated.
-    func prepare(_ batch: Batch) {
-        guard visible, let root, let owner,
-              batch.ops.contains(where: { op in
-                  (op.id == root.id && (op.op == .style || op.op == .destroy))
-                      || (op.id == owner.search?.field?.id && op.op == .props)
-              }) else { return }
-        focusedBeforeChange = containsFocus
+    /// Whether the focus goes back to the search control as the results go: they hold it, or nothing holds it and they
+    /// did when a batch last read it (`readFocus`).
+    private var returnsFocus: Bool { focusInResults ?? focusedBeforeChange }
+
+    /// Marks whether the results hold the focus before a batch a projection follows: the projection can bind other
+    /// results or hide them (`bind`, `publishVisibility`), and the batch can resign a result's responder as it applies,
+    /// before then. While nothing holds the focus the mark stays, so a projection a transition holds still finds it
+    /// after later batches.
+    func readFocus() {
+        guard visible, root != nil, let inResults = focusInResults else { return }
+        focusedBeforeChange = inResults
     }
 
     /// The results root is physically mounted here and keeps its authored parent for input and inheritance.
     func bind(_ next: NodeView?) {
         guard root !== next, let owner, let host else { return }
         let previous = root
-        let restoreFocus = focusedBeforeChange || containsFocus
+        let restoreFocus = returnsFocus
         focusedBeforeChange = false
         root = next
         if let previous {
@@ -216,7 +222,7 @@ final class HeaderSearchResults: UIViewController {
                 owner.search?.returnAccessibilityFocus()
             }
         }
-        if wasVisible && !visible, focusedBeforeChange || containsFocus {
+        if wasVisible && !visible, returnsFocus {
             owner.search?.returnAccessibilityFocus()
         }
         focusedBeforeChange = false

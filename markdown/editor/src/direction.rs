@@ -53,7 +53,7 @@ pub(crate) fn auto_of(source: &str, styled: &md::Styled) -> Vec<u8> {
         )
         .chain(styled.atoms.iter().map(|a| range(&a.range)))
         .chain(
-            crate::link_destinations(source, styled)
+            crate::link_destinations(styled)
                 .into_iter()
                 .flat_map(|[o, oe, c, ce]| [(o, oe), (c, ce)]),
         )

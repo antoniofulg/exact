@@ -99,6 +99,7 @@ extension CanvasesHost {
         guard let m = e.module else { e.controls.removeAll(); return }
         let owners=e.controls; e.controls.removeAll()
         for (contact,owner) in owners {
+            guard isCurrent(e) else { return }
             _ = input(e,m,["t":"control","name":owner.name,"phase":"cancel","id":contact,"x":owner.position.x,"y":owner.position.y])
         }
     }
@@ -120,7 +121,7 @@ extension CanvasesHost {
     func pressedControlKey(_ code: String, down: Bool, canvas: UInt32? = nil, timestamp: Double? = nil) -> Bool {
         guard ["Space","Enter","NumpadEnter"].contains(code), !modules.isEmpty else {return false}
         cancelMovedControls()
-        let contact=code == "Space" ? 4294967294 : 4294967293
+        let contact = code == "Space" ? NodeView.spaceContact : NodeView.enterContact
         let candidates=entries.values.filter {canvas == nil || $0.view.id == canvas}.sorted {$0.view.id < $1.view.id}
         if let e=candidates.first(where: {$0.controls[contact] != nil}), let owner=e.controls[contact], let m=e.module {
             if down {return true}
@@ -129,10 +130,17 @@ extension CanvasesHost {
         }
         guard down else {return false}
         for e in candidates {
-            if let id=e.controls.keys.filter({$0 < 4294967293}).sorted().first, let owner=e.controls[id], let m=e.module {
-                e.controls[contact]=owner
-                return input(e,m,["t":"control","name":owner.name,"phase":"down","id":contact,"x":owner.position.x,"y":owner.position.y],timestamp:timestamp)
-            }
+            guard isCurrent(e),
+                  e.controls.keys.contains(where: { $0 < NodeView.firstReservedContact }) else { continue }
+            (e.view.canvasInput as? CanvasInputHost)?.reconcileBlurIfPending()
+            guard isCurrent(e),
+                  e.controls[contact] == nil,
+                  let id = e.controls.keys.filter({ $0 < NodeView.firstReservedContact }).sorted().first,
+                  let owner = e.controls[id], let m = e.module else { continue }
+            e.controls[contact] = owner
+            let ok = input(e, m, ["t": "control", "name": owner.name, "phase": "down", "id": contact, "x": owner.position.x, "y": owner.position.y], timestamp: timestamp)
+            if !ok, isCurrent(e) { e.controls.removeValue(forKey: contact) }
+            return ok
         }
         return false
     }

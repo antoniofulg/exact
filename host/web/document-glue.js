@@ -61,6 +61,16 @@ function documentBoot(options) {
   let { views, dispatch, log = console.warn } = options;
   let holding = true, adopted, adopting = null, releaseAfterComposition = null, restoringFocus = false;
   const held = [], events = [], composing = new Set(), wakeOff = [];
+  // A field's ended composition, recorded once its committing `input`s are (Firefox and WebKit send them after
+  // compositionend, in its task), with the value they leave, and before any later event, as the runtime delivers it
+  // (navigation/controls.js `compositionSession`). Release waits for it.
+  const ending = new Map();
+  const ended = el => {
+    if (!ending.has(el)) return;
+    const value = ending.get(el);
+    ending.delete(el);
+    enqueue(el, "compositionend", value);
+  };
   const script = document.querySelector('script[type="application/vnd.exact.checkpoint"]');
   const interaction = script?.dataset.activate === "interaction";
   let start;
@@ -70,6 +80,7 @@ function documentBoot(options) {
     script.textContent = await fetch(script.dataset.src).then(r => r.ok ? r.text() : "").catch(() => "");
   });
   const hears = (el, kind) => (el?.dataset.exactOn ?? "").split(" ").includes(kind);
+  const hearsComposition = el => hears(el, "compositionstart") || hears(el, "compositionend");
   const identity = el => ({ id: Number(el.dataset.view), tag: el.localName,
     name: el.getAttribute("name"), test: el.getAttribute("data-testid"), type: el.getAttribute("type"),
     text: /^(input|textarea)$/.test(el.localName) ? null : el.textContent });
@@ -87,22 +98,23 @@ function documentBoot(options) {
     const event = { at: identity(el), kind, value, scope };
     const previous = events.at(-1);
     // Consecutive edits carry their latest value; action ordering is preserved.
-    if (kind === "input" && previous?.kind === kind && previous.at.id === event.at.id) events.pop();
+    if ((kind === "input" || kind === "compositionupdate") && previous?.kind === kind && previous.at.id === event.at.id) events.pop();
     events.push(event); start();
   };
   const record = event => {
-    if (!holding || !usable(event.target)) return;
+    if (!holding) return;
+    const committing = event.type === "input" && ending.has(event.target) && /composition/i.test(event.inputType ?? "");
+    if (committing) ending.set(event.target, event.target.value);
+    else for (const el of [...ending.keys()]) ended(el);
+    if (!usable(event.target)) return;
     const els = chain(event.target);
     if (event.type === "click") {
       // Real links navigate before activation, including modified clicks.
       if (event.button > 0 || event.target.closest("a[href]")) return;
       const el = els.find(el => hears(el, "press"));
       if (el) {
-        // The inline capture script keeps the sample beside the control it identified.
-        const sample = event.p ?? event;
-        const click = sample.type === "click";
-        const detail = click ? sample.detail ?? 0 : 0;
-        const device = click && ["mouse", "pen", "touch"].includes(sample.pointerType) ? sample.pointerType : "";
+        const detail = event.detail ?? 0;
+        const device = ["mouse", "pen", "touch"].includes(event.pointerType) ? event.pointerType : "";
         enqueue(el, "press", detail || device ? `0,0,,${detail},${device}` : "");
       }
     } else if (event.type === "input" || event.type === "change") {
@@ -110,6 +122,11 @@ function documentBoot(options) {
       // when it is committed; a checkbox's value is whether it is checked.
       const el = els.find(el => hears(el, event.type));
       if (el) enqueue(el, event.type, el.type === "checkbox" ? String(el.checked) : el.value);
+      // A composing field's text, which its end passes if the app ends the composition as it replays, is kept though
+      // the field hears no `input`. It is not dispatched.
+      if (el !== event.target && composing.has(event.target) && hearsComposition(event.target)) enqueue(event.target, "compositionupdate", event.target.value);
+      // A commit, not WebKit's deletion before it, ends the session.
+      if (committing && !/^delete/i.test(event.inputType)) ended(event.target);
     } else if (event.type === "focusin" || event.type === "focusout") {
       const kind = event.type === "focusin" ? "focus" : "blur";
       if (hears(event.target, kind)) enqueue(event.target, kind);
@@ -137,17 +154,74 @@ function documentBoot(options) {
       // A key's release, kind 43, as glue.js's `keyup` sends it.
       for (const el of els) if (hears(el, "keyup")) enqueue(el, "keyup", keyChord(event));
     } else if (event.type === "compositionstart") {
-      composing.add(event.target); start();
+      const el = event.target;
+      composing.add(el); start();
+      if (hearsComposition(el)) enqueue(el, "compositionstart", el.value);
     } else if (event.type === "compositionend") {
-      composing.delete(event.target);
-      // The final input event follows compositionend in the same task.
-      setTimeout(() => { if (!composing.size && releaseAfterComposition) page.release(...releaseAfterComposition); }, 0);
+      const el = event.target;
+      composing.delete(el);
+      if (hearsComposition(el)) ending.set(el, el.value);
+      setTimeout(() => {
+        if (holding) ended(el);
+        if (!composing.size && !ending.size && releaseAfterComposition) page.release(...releaseAfterComposition);
+      }, 0);
     }
   };
   const intent = event => {
     if (!holding || !usable(event.target) || event.target.closest("a[href]")) return;
     if (chain(event.target).some(el => ["press", "input", "change", "focus", "blur", "focusin", "focusout", "key", "submit"].some(kind => hears(el, kind)))) start();
   };
+  // Take over the inline listeners while the runtime loads. A detached anchor
+  // can miss an address change, so refresh it again before a native link action.
+  globalThis.exact?.taps?.(true);
+  const links = new AbortController();
+  const capture = { capture: true, signal: links.signal };
+  const refreshLink = link => {
+    if (!(link instanceof HTMLAnchorElement)) return;
+    const authored = link.dataset.exactHref;
+    if (!/^[\0- ]*[#?]/.test(authored)) return;
+    if (location.pathname[0] === "/" && location.origin !== "null") {
+      const url = new URL(authored, location.href);
+      if (link.href !== url.href) link.href = url.href;
+    } else if (link.getAttribute("href") !== authored) {
+      link.setAttribute("href", authored);
+    }
+  };
+  const linkAction = event => refreshLink(event.composedPath().find(node => node instanceof HTMLAnchorElement));
+  for (const kind of ["click", "pointerover", "pointerdown", "auxclick", "contextmenu", "dragstart", "focusin"]) {
+    globalThis.addEventListener?.(kind, linkAction, capture);
+  }
+  let lastAddress;
+  const refreshLinks = () => {
+    if (!holding) return;
+    const address = location.href.split("#", 1)[0];
+    if (lastAddress === address) return;
+    lastAddress = address;
+    document.querySelectorAll("a[data-exact-href]").forEach(refreshLink);
+  };
+  if (typeof location === "object") {
+    globalThis.addEventListener?.("popstate", refreshLinks, capture);
+    if (globalThis.navigation?.currentEntry) globalThis.navigation.addEventListener("currententrychange", refreshLinks, capture);
+    else if (typeof history === "object") {
+      for (const method of ["pushState", "replaceState"]) {
+        const owner = Object.hasOwn(history, method) ? history : Object.getPrototypeOf(history);
+        const descriptor = Object.getOwnPropertyDescriptor(owner, method);
+        if (!descriptor?.writable || typeof descriptor.value !== "function") continue;
+        const original = descriptor.value;
+        const wrapped = function (...args) {
+          const result = original.apply(this, args);
+          if (this === history) refreshLinks();
+          return result;
+        };
+        Object.defineProperty(owner, method, { ...descriptor, value: wrapped });
+        links.signal.addEventListener("abort", () => {
+          const current = Object.getOwnPropertyDescriptor(owner, method);
+          if (current?.writable && current.value === wrapped) Object.defineProperty(owner, method, descriptor);
+        }, { once: true });
+      }
+    }
+    refreshLinks();
+  }
   const kinds = ["click", "input", "change", "focusin", "focusout", "keydown", "keyup", "compositionstart", "compositionend"];
   for (const kind of kinds) root.addEventListener(kind, record, true);
   for (const kind of ["pointerdown", "keydown", "focusin"]) root.addEventListener(kind, intent, true);
@@ -156,7 +230,15 @@ function documentBoot(options) {
   const wakes = el => el.matches?.('[popover][role="menu"]') || el.querySelector?.(':scope > [data-alertpart="message"]');
   root.addEventListener("beforetoggle", event => { if (holding && event.newState === "open" && wakes(event.target)) start(); }, true);
   if (root.querySelector('dialog[open] > [data-alertpart="message"]' + ((globalThis.CSS?.supports?.("selector(:popover-open)") ?? true) ? ', [popover][role="menu"]:popover-open' : ''))) start(); // one opened before this loaded
-  for (const event of options.early?.splice(0) ?? []) record(event);
+  // Both capture and the ordinary glue queue the browser event before this entry owns replay.
+  for (const event of options.early?.splice(0) ?? []) {
+    if (event.type === "click") {
+      record(event);
+    } else if ((event.key === "Enter" || event.key === " ") && event.target instanceof Element) {
+      const target = event.target.closest("[data-exact-on~=press]");
+      if (target && !target.matches("a,button,input,select,summary,textarea")) record({ type: "click", target });
+    }
+  }
   if (!interaction) {
     // Beside the wasm: now, when its download began at the first paint;
     // otherwise after the glue's own fetch, which it makes as this resolves.
@@ -179,19 +261,77 @@ function documentBoot(options) {
       }
     }
   }
+  // A composition replays through its field's session in the runtime (navigation/controls.js `compositionSession`),
+  // open from its start, with what the app has heard of it, until its end. One the app ends as it replays (a handler,
+  // the field's or another view's, takes the focus or the field's editing) ends there, as it would live, and one that
+  // begins in a read-only field begins none; its recorded edits and end replay no more. If that end left the text the
+  // app heard, the field's later events replay. Otherwise they were made over text the app refused and replay no more,
+  // and once the replay is over the field shows the text the app heard, unless a handler wrote it a value. No
+  // composition is in progress at release, so its session is not shut.
+  const compositions = new Map();
+  // A refused composition's field: the text the app heard of it, and whether its recorded end has passed.
+  const refused = new Map();
+  const refuse = (id, heard) => refused.set(id, { heard, ended: false });
+  // While events replay: the focus moves that the handler of the event replaying commands (`page.aim`), and each field
+  // a handler has written a value to (`page.wrote`).
+  let aims = null, written = null;
   const replay = event => {
     if (event.scope?.exactStopped && event.kind !== "submit") return;
     if (event.scope?.defaultPrevented && event.kind === "submit") return;
     const at = event.at;
     const el = at && views.get(at.id);
+    const refusal = refused.get(at?.id);
+    if (refusal && /^(input|change|composition)/.test(event.kind)) {
+      if (event.kind === "compositionend" && !refusal.ended) {
+        refusal.ended = true;
+        if (event.value === refusal.heard) refused.delete(at.id);
+      }
+      return;
+    }
+    const handles = kind => !!el?.exactHandlers?.includes(kind);
+    // A composition's start and end are recorded for a field that hears either.
+    const heard = /^composition/.test(event.kind) ? handles("compositionstart") || handles("compositionend") : handles(event.kind);
     // Validate the whole key path before its first action can change its text.
     // Later phases keep those elements; other queued events still check labels.
     const targets = event.scope?.identities && (event.scope.targets ??= new Map(event.scope.identities
       .filter(at => matches(views.get(at.id), at)).map(at => [at.id, views.get(at.id)])));
-    if ((!targets || targets.get(at.id) === el) && matches(el, at, !!targets) && el.exactHandlers?.includes(event.kind) && usable(el)) {
+    if (!((!targets || targets.get(at.id) === el) && matches(el, at, !!targets) && heard && usable(el))) {
+      return log(`document: an early ${event.kind} was dropped (view ${at.id} is not what received it)`);
+    }
+    const s = el.$compose;
+    if (s && event.kind === "compositionstart") {
+      s.pre = s.shut = false;
+      // As live, a read-only field begins none, and takes none of its edits.
+      if (el.readOnly) return refuse(at.id, event.value);
+      s.open = true;
+      compositions.set(at.id, s);
+    }
+    const session = s && compositions.get(at.id) === s && s.open ? s : null;
+    // A key's payload is its chord, not the field's text.
+    if (session && /^(compositionstart|compositionupdate|input)$/.test(event.kind)) session.heard = event.value;
+    if (session && event.kind === "compositionend") { session.open = false; session.heard = undefined; compositions.delete(at.id); }
+    // What the app has heard of each open composition before the handler runs.
+    const focused = document.activeElement, known = new Map([...compositions].map(([id, s]) => [id, s.heard]));
+    aims = [];
+    if (handles(event.kind)) {
       const box = at.type === "checkbox";
-      dispatch(at.id, { press: 0, change: box ? 24 : 1, input: box ? 25 : 23, focus: 4, blur: 5, focusin: 46, focusout: 47, key: 6, keycapture: 44, keyup: 43, submit: 7 }[event.kind], event.value ?? "", event.scope);
-    } else log(`document: an early ${event.kind} was dropped (view ${at.id} is not what received it)`);
+      dispatch(at.id, { press: 0, change: box ? 24 : 1, input: box ? 25 : 23, focus: 4, blur: 5, focusin: 46, focusout: 47, key: 6, keycapture: 44, keyup: 43, submit: 7, compositionstart: 74, compositionend: 75 }[event.kind], event.value ?? "", event.scope);
+    }
+    const moves = aims;
+    aims = null;
+    // A session the runtime closed as the handler ran (its field's blur) was ended by the app, and so was one whose
+    // field the handler's focus commands took the focus from, as they did where the field held it when the event was
+    // made: adoption, or the person, can have moved it since, and then they fire no blur there. The first move away
+    // ends it, though a later one brings the focus back.
+    for (const [id, open] of [...compositions]) {
+      const field = views.get(id);
+      const left = moves.some(([to, from]) => (to ? to !== field : from === undefined || from === field?.id));
+      if (open.open && field && !left && usable(field) && !field.readOnly && (document.activeElement === focused || document.activeElement === field)) continue;
+      compositions.delete(id);
+      refuse(id, known.get(id));
+      open.close();
+      open.shut = false;
+    }
   };
   const page = {
     started,
@@ -203,12 +343,17 @@ function documentBoot(options) {
     get adopting() { return adopting; },
     get restoringFocus() { return restoringFocus; },
     hold(batch) { if (holding) held.push(batch); return holding; },
+    /** A focus command moved the focus (navigation/focus.js `runFocusCommands`). */
+    aim(to, from) { aims?.push([to, from]); },
+    /** A batch wrote a value to the field `el` (wasm/views.js `writeValue`). */
+    wrote(el) { written?.add(el); },
     /** `onAdopted` runs once the held batches are applied, which a composition can defer past this call. */
     release(apply, inputReady = Promise.resolve(), onAdopted = () => {}) {
       if (!holding) return;
-      if (composing.size) { releaseAfterComposition = [apply, inputReady, onAdopted]; return; }
+      if (composing.size || ending.size) { releaseAfterComposition = [apply, inputReady, onAdopted]; return; }
       releaseAfterComposition = null;
       holding = false;
+      links.abort();
       for (const kind of kinds) root.removeEventListener(kind, record, true);
       for (const kind of ["pointerdown", "keydown", "focusin"]) root.removeEventListener(kind, intent, true);
       for (const off of wakeOff.splice(0)) off();
@@ -237,9 +382,15 @@ function documentBoot(options) {
       inputReady.then(() => {
         for (const edit of edits) {
           const el = views.get(edit.at.id);
-          if (matches(el, edit.at) && events.some(event => (event.kind === "input" || event.kind === "change") && event.at.id === edit.at.id)) el.value = edit.value;
+          if (matches(el, edit.at) && events.some(event => /^(input|change|composition)/.test(event.kind) && event.at.id === edit.at.id)) el.value = edit.value;
         }
+        written = new Set();
         for (const event of events.splice(0)) replay(event);
+        for (const [id, { heard }] of refused) {
+          const el = views.get(id);
+          if (el && !written.has(el)) el.value = heard;
+        }
+        written = null;
         for (const edit of edits) {
           const el = views.get(edit.at.id);
           if (!matches(el, edit.at)) continue;

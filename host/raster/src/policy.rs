@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 mod release;
 #[path = "policy_reveal.rs"]
 mod reveal;
-use reveal::{demote_if_needed, has_reveal_interest};
+use reveal::{demote_if_needed, has_reveal_interest, reclaim_for_decode, Garbage, Reclaim};
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 fn identity() -> u64 {
@@ -89,7 +89,7 @@ impl Drop for RasterLease {
         // A detached displayed backing remains in the dedup index while pinned.
         // Final unpin must also bound cold metadata without waiting for new work.
         if let Some(gate) = self.image.gate.upgrade() {
-            let mut garbage = Vec::new();
+            let mut garbage = Garbage::new();
             let mut state = gate.state.lock().unwrap();
             self.image.unpin();
             if self.image.output.pins() == 0 {
@@ -146,6 +146,9 @@ struct Entry {
     /// Pending-queue class this entry was admitted under; running and ready
     /// entries keep their class until released (LLP 1145 D6).
     class: AdmissionClass,
+    /// Optional decode (a zoomed picture's part or whole) excluded from
+    /// ordinary [`RasterSession::covering`] reuse until an ordinary request asks.
+    optional: bool,
 }
 /// Whether a picture nothing holds stays cached, cold.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -384,7 +387,7 @@ impl Gate {
     /// acquired atomically before returning.
     pub fn next_decode(&self) -> Option<DecodePermit> {
         loop {
-            let mut garbage = Vec::new();
+            let mut garbage = Garbage::new();
             let mut parked_wakes = Vec::new();
             let mut state = self.inner.state.lock().unwrap();
             if state.running >= state.running_limit {
@@ -394,9 +397,13 @@ impl Gate {
             let mut sessions: Vec<_> = state.sessions.keys().copied().collect();
             sessions.sort_by_key(|id| (*id <= state.last_session, *id));
             let mut selected = None;
+            let mut reveal_pending = false;
             // Reveal decodes run ahead of all ordinary queued work across every
             // session in the process through the existing permits (LLP 1145 D6).
             'passes: for reveal_only in [true, false] {
+                if !reveal_only && reveal_pending {
+                    break;
+                }
                 for &id in &sessions {
                     let session = state.sessions.get_mut(&id).unwrap();
                     if session.closed || session.paused || session.cells >= delivery_cells {
@@ -424,30 +431,21 @@ impl Gate {
                     candidates.sort_unstable();
                     for (_, _, _, key) in candidates {
                         let cost = session.entries[&key].demand.cost;
-                        let available = session.account.available();
-                        if cost.peak().unwrap() > available {
-                            let mut short = cost.peak().unwrap() - available;
-                            let cold = session.cold_keys();
-                            // Evict nothing for a decode that would not fit after all.
-                            let reclaimable: u64 =
-                                cold.iter().map(|key| session.entries[key].bytes()).sum();
-                            if short > reclaimable {
-                                short = 0;
-                            }
-                            for cold in cold {
-                                if short == 0 {
-                                    break;
+                        let peak = cost.peak().unwrap();
+                        let (budget, used, cold_bytes) = session.account.admission_snapshot();
+                        let short = peak.saturating_add(used).saturating_sub(budget);
+                        if short > 0 {
+                            match reclaim_for_decode(session, short, cold_bytes, &mut garbage) {
+                                Reclaim::Evicted => break 'passes,
+                                Reclaim::Pending => {
+                                    reveal_pending |= reveal_only;
+                                    continue;
                                 }
-                                short = short.saturating_sub(session.entries[&cold].bytes());
-                                remove_entry(session, cold, &mut garbage);
-                                session.evicted += 1;
+                                Reclaim::Insufficient => {}
                             }
                             let entry = session.entries.get_mut(&key).unwrap();
                             let was_waiting = matches!(entry.phase, Phase::Queued { budget: true });
                             entry.phase = Phase::Queued { budget: true };
-                            if !garbage.is_empty() {
-                                break 'passes;
-                            }
                             if !was_waiting || reveal_only {
                                 parked_wakes.push(session.session_wake.clone());
                             }
@@ -623,19 +621,19 @@ impl RasterSession {
     /// Same-view replacement validates all candidate metadata/capacity first.
     /// Temporary budget pressure retains the queued request and wakes on free.
     pub fn request(&self, demand: Demand) -> Result<RequestId, Refusal> {
-        self.subscribe(demand, false, true, false)
+        self.subscribe(demand, false, true, false, false)
     }
     /// [`RasterSession::request`] for pixels that are their holders' alone
     /// (a canvas's picture): once the last request and lease let go, they
     /// leave the session instead of staying cold, unless a view's
     /// [`RasterSession::request`] for the same key keeps them.
     pub fn request_held(&self, demand: Demand) -> Result<RequestId, Refusal> {
-        self.subscribe(demand, false, false, false)
+        self.subscribe(demand, false, false, false, false)
     }
     /// Subscribe to a published bitmap while it is cached. Eviction returns
     /// `Stale` so the caller can request its file at the size it needs.
     pub fn request_cached(&self, demand: Demand) -> Result<RequestId, Refusal> {
-        self.subscribe(demand, true, false, false)
+        self.subscribe(demand, true, false, false, false)
     }
     fn subscribe(
         &self,
@@ -643,9 +641,10 @@ impl RasterSession {
         cached_only: bool,
         kept: bool,
         reveal: bool,
+        optional: bool,
     ) -> Result<RequestId, Refusal> {
         validate(demand)?;
-        let mut garbage = Vec::new();
+        let mut garbage = Garbage::new();
         let mut state = self.owner.gate.inner.state.lock().unwrap();
         let session = state
             .sessions
@@ -657,15 +656,23 @@ impl RasterSession {
         if session.paused {
             return Err(Refusal::Paused);
         }
-        if cached_only
-            && !session
+        let ready_bytes = cached_only.then(|| {
+            session
                 .entries
                 .get(&demand.key)
-                .is_some_and(|entry| matches!(entry.phase, Phase::Ready { .. }))
-        {
-            return Err(Refusal::Stale);
-        }
-        if demand.cost.peak()? > session.account.budget() {
+                .filter(|entry| matches!(entry.phase, Phase::Ready { .. }))
+                .map(Entry::bytes)
+                .ok_or(Refusal::Stale)
+        });
+        let required = match ready_bytes {
+            Some(bytes) if optional => bytes?,
+            Some(bytes) => {
+                bytes?;
+                demand.cost.peak()?
+            }
+            None => demand.cost.peak()?,
+        };
+        if required > session.account.budget() {
             return Err(Refusal::TooLarge);
         }
         let previous = session.views.get(&demand.view).copied();
@@ -680,9 +687,11 @@ impl RasterSession {
                 let was_reveal = b.reveal;
                 b.demand = demand;
                 b.reveal = reveal;
+                let entry = session.entries.get_mut(&demand.key).unwrap();
                 if kept {
-                    session.entries.get_mut(&demand.key).unwrap().retain = Retain::Kept;
+                    entry.retain = Retain::Kept;
                 }
+                entry.optional &= optional;
                 let mut ejected = Vec::new();
                 if was_reveal && !reveal {
                     demote_if_needed(session, demand.key, &mut ejected);
@@ -755,6 +764,7 @@ impl RasterSession {
             if kept {
                 entry.retain = Retain::Kept;
             }
+            entry.optional &= optional;
             session.dedup_hits += 1;
         } else {
             session.entries.insert(
@@ -767,6 +777,7 @@ impl RasterSession {
                     touched: identity(),
                     retain: if kept { Retain::Kept } else { Retain::Held },
                     class,
+                    optional,
                 },
             );
         }
@@ -796,36 +807,32 @@ impl RasterSession {
         let from = RasterKey {
             source,
             generation,
-            pixels: PixelSize {
-                width: 0,
-                height: 0,
-            },
+            pixels: PixelSize::default(),
             variant: 0,
             crop: Crop::default(),
+        };
+        let max_px = PixelSize {
+            width: u32::MAX,
+            height: u32::MAX,
         };
         let to = RasterKey {
             source,
             generation,
-            pixels: PixelSize {
-                width: u32::MAX,
-                height: u32::MAX,
-            },
+            pixels: max_px,
             variant: u32::MAX,
             crop: Crop {
                 x: u32::MAX,
                 y: u32::MAX,
-                full: PixelSize {
-                    width: u32::MAX,
-                    height: u32::MAX,
-                },
+                full: max_px,
             },
         };
         session
             .entries
             .range(from..=to)
             .filter(|(key, entry)| {
-                // A part of the picture serves only the view it was cut for.
-                key.variant == variant
+                // A part or optional decode serves only views that asked for it.
+                !entry.optional
+                    && key.variant == variant
                     && key.crop.whole()
                     && key.pixels.width >= at_least.width
                     && key.pixels.height >= at_least.height
@@ -882,7 +889,7 @@ impl RasterSession {
         Some(lease)
     }
     pub fn cancel(&self, request: RequestId) -> bool {
-        let mut garbage = Vec::new();
+        let mut garbage = Garbage::new();
         let mut state = self.owner.gate.inner.state.lock().unwrap();
         let Some(session) = state.sessions.get_mut(&self.id()) else {
             return false;
@@ -911,7 +918,7 @@ impl RasterSession {
         request.is_some_and(|id| self.cancel(id)) || requeued
     }
     pub fn retire_generation(&self, generation: u64) {
-        let mut garbage = Vec::new();
+        let mut garbage = Garbage::new();
         let mut state = self.owner.gate.inner.state.lock().unwrap();
         if let Some(session) = state.sessions.get_mut(&self.id()) {
             let ids: Vec<_> = session
@@ -1001,7 +1008,7 @@ impl RasterSession {
     /// replaced or deleted): its cold pictures go now, and those still held
     /// go when their last request and lease let go.
     pub fn forget_source(&self, source: u64, generation: u64) {
-        let mut garbage = Vec::new();
+        let mut garbage = Garbage::new();
         let mut state = self.owner.gate.inner.state.lock().unwrap();
         if let Some(s) = state.sessions.get_mut(&self.id()) {
             let keys: Vec<_> = s
@@ -1023,7 +1030,7 @@ impl RasterSession {
         self.owner.gate.inner.wake.notify();
     }
     fn trim_cold(&self, bytes: u64, generation: Option<u64>) {
-        let mut garbage = Vec::new();
+        let mut garbage = Garbage::new();
         let mut state = self.owner.gate.inner.state.lock().unwrap();
         if let Some(s) = state.sessions.get_mut(&self.id()) {
             let cold: Vec<_> = s
@@ -1083,7 +1090,7 @@ impl RasterSession {
             gate: Arc::downgrade(&self.owner.gate.inner),
             session: self.id(),
         });
-        let mut garbage = Vec::new();
+        let mut garbage = Garbage::new();
         let mut state = self.owner.gate.inner.state.lock().unwrap();
         let session = state
             .sessions
@@ -1112,6 +1119,7 @@ impl RasterSession {
                 touched: identity(),
                 retain: Retain::Lent,
                 class: AdmissionClass::Ordinary,
+                optional: false,
             },
         );
         enforce_cold_limit(session, &mut garbage);
@@ -1175,6 +1183,7 @@ impl RasterSession {
             stats.delivery_cells = s.cells;
             stats.pending_jobs = s.pending();
             stats.subscribers = s.requests.len();
+            stats.subscriptions = s.requests.len() + s.pinned_unsubscribed();
             stats.cold_entries = s.cold_count();
             stats.dedup_hits = s.dedup_hits;
             stats.cancelled = s.cancelled;
@@ -1333,7 +1342,7 @@ enum Clear {
     Shutdown,
 }
 fn clear(gate: &Gate, id: u64, mode: Clear) {
-    let mut garbage = Vec::new();
+    let mut garbage = Garbage::new();
     let mut session_wake = None;
     let mut state = gate.inner.state.lock().unwrap();
     if let Some(s) = state.sessions.get_mut(&id) {
@@ -1363,7 +1372,7 @@ fn clear(gate: &Gate, id: u64, mode: Clear) {
     }
     gate.inner.wake.notify();
 }
-fn remove_entry(s: &mut SessionState, key: RasterKey, garbage: &mut Vec<Arc<Image>>) {
+fn remove_entry(s: &mut SessionState, key: RasterKey, garbage: &mut Garbage) {
     if let Some(e) = s.entries.remove(&key) {
         match e.phase {
             Phase::Decoding(control) => {
@@ -1376,7 +1385,6 @@ fn remove_entry(s: &mut SessionState, key: RasterKey, garbage: &mut Vec<Arc<Imag
                 if !e.requests.is_empty() {
                     image.unpin();
                 }
-                image.cached(false);
                 garbage.push(image);
             }
             _ => {}
@@ -1389,7 +1397,7 @@ fn cancel_request(
     s: &mut SessionState,
     request: RequestId,
     keep: bool,
-    garbage: &mut Vec<Arc<Image>>,
+    garbage: &mut Garbage,
 ) -> bool {
     let Some(binding) = s.requests.remove(&request) else {
         return false;
@@ -1432,7 +1440,7 @@ fn cancel_request(
     }
     true
 }
-fn enforce_cold_limit(s: &mut SessionState, garbage: &mut Vec<Arc<Image>>) {
+fn enforce_cold_limit(s: &mut SessionState, garbage: &mut Garbage) {
     // Under the limit (most calls) nothing is gathered. Over it, the oldest
     // `excess` are selected, not the whole list sorted; which go is the same.
     let excess = s.cold_count().saturating_sub(COLD_ENTRIES);

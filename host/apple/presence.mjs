@@ -79,7 +79,7 @@ function macProfileNeedEntries(compat, app = null) {
     effect: 'getClientCapabilities().available is false and create and get fail NotSupportedError' });
   const callbacks = (compat?.reach?.auth?.callbacks ?? []).filter((callback) => {
     const url = new URL(callback);
-    return url.protocol === 'https:' && !webAuthCallback(url);
+    return url.protocol === 'https:' && !webAuthCallback(url, app?.manifest);
   });
   if (callbacks.length) needs.push({ kind: 'auth-callback', entitlement: DOMAINS, lines: callbacks.map((callback) => `auth.callback ${callback}`).join(', '), mandatory: true,
     effect: 'HTTPS auth sessions fail association validation' });

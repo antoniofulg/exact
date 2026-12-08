@@ -41,6 +41,12 @@ extension NodeView {
         contentBox(in: layoutBounds)
     }
 
+    /// The CSS content box in laid-out border-box coordinates (origin `(0, 0)`), independent of any
+    /// iOS `laidOutOrigin` reach/cover shift. Used by scroll-content coordinate spaces (`CollectionIOS`).
+    package func laidOutContentBox() -> CGRect {
+        contentBox(in: CGRect(origin: .zero, size: grid?.layout.size ?? bounds.size))
+    }
+
     /// The content box as drawn: each edge on the device pixel its absolute
     /// position rounds to, as the box's own edges are (Chromium paints an
     /// image into its content box snapped so). A picture placed at layout's
@@ -79,6 +85,7 @@ extension NodeView {
     func applyKernelContentBox(_ box: CGRect?, padding: [CGFloat?]?) {
         let moved = kernelContentBox != box
         kernelContentBox = box; kernelPadding = padding
+        if moved, usesContentTransformBox { applyTransform() }
         // Flow exclusion shapes are translated by `-contentBox().origin`, so a
         // same-width origin shift invalidates the cached flow layout.
         if moved, !flowShapes.isEmpty { cachedTextLayout = nil }
@@ -111,7 +118,18 @@ extension NodeView {
         if props["listMarker"] != nil { layoutProseMarker() }
         guard kind == "svg" || kind == "canvas2d", let presenter else { return }
         let box = contentBox()
-        if kind == "svg" { presenter.svg?.place(id, in: box); return }
+        if kind == "svg" {
+            #if os(macOS)
+            let hadCursor = hasSvgShapeCursor
+            presenter.svg?.place(id, in: box)
+            let hasCursor = hasSvgShapeCursor
+            if hasCursor != hadCursor { presenter.noteCursorRects(self) }
+            if tracking != nil || hasCursor { syncHoverTracking() }
+            #else
+            presenter.svg?.place(id, in: box)
+            #endif
+            return
+        }
         let outer = laidOutBox
         let radii = BorderPaint.contentRadii(cornerSizes(in: outer), outer: outer, inner: box)
         presenter.canvas2d.place(id, in: box, radii: radii) { [weak self] natural in

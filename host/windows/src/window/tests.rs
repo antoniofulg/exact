@@ -1,6 +1,8 @@
 use super::*;
-use winit::platform::windows::WindowAttributesExtWindows;
+use winit::{event_loop::EventLoop, platform::windows::WindowAttributesExtWindows};
 
+#[path = "wake_tests.rs"]
+mod wake_tests;
 #[path = "web_tests.rs"]
 mod web_tests;
 #[path = "wheel_tests.rs"]
@@ -94,10 +96,7 @@ fn present<D: DataSource>(p: &mut Presenter<D>, window: &exact_ink::device::d3d1
 #[ignore = "native Windows desktop, system caret blink enabled, EXACT_INK_DEVICE=d3d11"]
 #[allow(deprecated)]
 fn direct_window_blinks_without_a_softbuffer_surface() {
-    let events = EventLoop::<crate::accessibility::Event>::with_user_event()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
+    let events = wake::event_loop(|_| false).unwrap();
     let window = Rc::new(
         events
             .create_window(
@@ -133,9 +132,12 @@ fn direct_window_blinks_without_a_softbuffer_surface() {
     let mut caret = crate::caret::Caret::default();
     caret.presented(owned.hwnd() as isize, p.caret_frame(), 1., None, started);
     let due = caret.deadline().expect("system caret blink enabled");
+    let proxy = events.create_proxy();
+    let wakes = wake::Wakes::new(proxy.clone()).unwrap();
     let mut state = App {
         service_causes: 0,
-        proxy: events.create_proxy(),
+        proxy,
+        wakes,
         accessibility: None,
         name: "Ink caret regression".into(),
         title: WindowTitle::default(),
@@ -255,10 +257,7 @@ fn hiding_a_resident_window_releases_its_painter_and_preserves_its_canvas_and_ed
     }
 
     let size = [240u32, 120u32];
-    let mut events = EventLoop::<crate::accessibility::Event>::with_user_event()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
+    let mut events = wake::event_loop(|_| false).unwrap();
     let plan = contract::compile(
         r#"component App
   view
@@ -450,10 +449,7 @@ fn a_shown_window_reveals_the_still_its_canvas_asked_for() {
     std::fs::write(&disk, &encoded).unwrap();
     let path = format!("app:/tmp/{name}");
 
-    let mut events = EventLoop::<crate::accessibility::Event>::with_user_event()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
+    let mut events = wake::event_loop(|_| false).unwrap();
     let plan = contract::compile(
         r#"component App
   state path = ""
@@ -633,9 +629,11 @@ fn test_app<D: DataSource>(
     p: Presenter<D>,
 ) -> App<D> {
     let started = Instant::now();
+    let wakes = wake::Wakes::new(proxy.clone()).unwrap();
     App {
         service_causes: 0,
         proxy,
+        wakes,
         accessibility: None,
         name: "Frame scheduling regression".into(),
         title: WindowTitle::default(),
@@ -713,10 +711,36 @@ pub(crate) fn run_carrier_tests(events: EventLoop<crate::accessibility::Event>) 
     let plan = contract::compile("component App\n  view\n    text \"idle\"\n")
         .unwrap()
         .encode();
-    let mut app = windowless_app(events.create_proxy(), &plan);
+    let proxy = events.create_proxy();
     let mut checked = false;
+    // The wake dispatch test runs first, over the loop's iterations, and the
+    // rest in the turn it ends in: several of them end the loop. Winit runs
+    // its first `AboutToWait` before it dispatches a message, so the dispatch
+    // test starts at its second, once the events the caller left (`modal.rs`'s
+    // wakes) are dispatched.
+    let mut settled = false;
+    let mut dispatch = None;
     events.run(|event, events| {
-        if !matches!(event, winit::event::Event::AboutToWait) { return; }
+        if checked {
+            return;
+        }
+        let Some(phase) = dispatch.as_mut() else {
+            if matches!(event, winit::event::Event::AboutToWait) {
+                if std::mem::replace(&mut settled, true) {
+                    dispatch = Some(wake_tests::Dispatch::start(events, proxy.clone()));
+                } else {
+                    events.set_control_flow(ControlFlow::Poll);
+                }
+            }
+            return;
+        };
+        if !phase.observe(&event, events) {
+            return;
+        }
+        dispatch = None;
+        // The fixture's clock starts here: the dispatch test can outlast
+        // the 500 ms timer below.
+        let mut app = windowless_app(proxy.clone(), &plan);
         let now = Instant::now();
         let retry = now + Duration::from_secs(1);
         app.presenter.as_mut().unwrap().frame();
@@ -850,6 +874,7 @@ pub(crate) fn run_carrier_tests(events: EventLoop<crate::accessibility::Event>) 
             Some(&exact_runner::Value::Number(1.)),
         );
         wheel_tests::run(events, app.proxy.clone());
+        wake_tests::run(events, app.proxy.clone());
         web_tests::run(events, app.proxy.clone());
         file_drop::tests::shell_selection_over_an_editor(events, app.proxy.clone()).unwrap();
         file_drop::tests::drag_out_and_in_round_trip(events, app.proxy.clone()).unwrap();
@@ -1354,10 +1379,7 @@ fn newly_drawable_windows_discard_occlusion_deadlines_but_keep_cadence() {
 #[ignore = "native Windows desktop, EXACT_INK_DEVICE=d3d11"]
 #[allow(deprecated)]
 fn a_hidden_window_reaches_first_pixel_without_a_present() {
-    let events = EventLoop::<crate::accessibility::Event>::with_user_event()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
+    let events = wake::event_loop(|_| false).unwrap();
     let window = Rc::new(
         events
             .create_window(
@@ -1401,10 +1423,7 @@ fn a_hidden_window_reaches_first_pixel_without_a_present() {
 fn beforeunload_sees_an_edit_the_native_editor_still_holds() {
     use windows_sys::Win32::UI::WindowsAndMessaging::{MSG, WM_CHAR, WM_LBUTTONDOWN};
     std::env::set_var("EXACT_INK_RICHEDIT", "1");
-    let events = EventLoop::<crate::accessibility::Event>::with_user_event()
-        .with_any_thread(true)
-        .build()
-        .unwrap();
+    let events = wake::event_loop(|_| false).unwrap();
     let window = Rc::new(
         events
             .create_window(

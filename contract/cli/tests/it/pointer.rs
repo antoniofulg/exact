@@ -373,8 +373,9 @@ fn a_press_hears_where_the_pointer_was() {
 /// A board's input as a canvas editor hears it (studio diary R3, R17, R19,
 /// R22): a `contextmenu` at its point, a `wheel` (⌘-scroll and a pinch,
 /// a Control-held wheel) that it claims with `preventDefault()`, files
-/// dropped as `doc:` handles, and `beforeunload` asking before the window
-/// closes while there are unsaved changes.
+/// dropped as `Picked` records whose `path` is a `doc:` handle, and
+/// `beforeunload` asking before the window closes while there are unsaved
+/// changes.
 #[test]
 fn a_board_hears_its_menu_point_its_wheel_its_drop_and_its_unload() {
     const BOARD: &str = r#"component App
@@ -389,7 +390,7 @@ fn a_board_hears_its_menu_point_its_wheel_its_drop_and_its_unload() {
       zoom = zoom - e.deltaY / 100
       preventDefault()
   action took(e: DragEvent)
-    dropped = `${e.files.length} ${e.files.join("+")} ${e.offsetX}`
+    dropped = `${e.files.length} ${e.files.map(f => `${f.path}:${f.name}:${f.type}:${f.size}`).join("+")} ${e.offsetX}`
   action leaving
     if dirty
       preventDefault()
@@ -432,36 +433,78 @@ fn a_board_hears_its_menu_point_its_wheel_its_drop_and_its_unload() {
             38,
             concat!(
                 "12,30,112,130,Shift\n",
-                r#"[["doc:/3/plan.board","doc:/4/b.board"],"","",["files"],[]]"#
+                r#"[[["doc:/3/plan.board","plan.board","application/octet-stream",12],["doc:/4/b.board","b.board","application/octet-stream",34]],"","",["files"],[]]"#
             ),
         ),
     )
     .unwrap();
     assert_eq!(
         r.slot("dropped"),
-        Some(&Value::str("2 doc:/3/plan.board+doc:/4/b.board 12"))
+        Some(&Value::str(
+            "2 doc:/3/plan.board:plan.board:application/octet-stream:12+doc:/4/b.board:b.board:application/octet-stream:34 12"
+        ))
     );
     assert!(
         Event::of_host_kind(
             38,
             concat!(
                 "12,30,12,30\n",
-                r#"[["/tmp/plan.board"],"","",["files"],[]]"#
+                r#"[[["/tmp/plan.board","plan.board","application/octet-stream",12]],"","",["files"],[]]"#
             )
         )
         .is_err(),
         "only minted handles drop"
     );
-    // A folder is a handle as a file is (`fs.stat` tells them apart).
+    assert!(
+        Event::of_host_kind(
+            38,
+            concat!(
+                "12,30,12,30\n",
+                r#"[["doc:/3/plan.board"],"","",["files"],[]]"#
+            )
+        )
+        .is_err(),
+        "bare handles are refused on kind 38's web wire"
+    );
+    // A folder drops with empty type and size 0.
     r.dispatch(
         world,
         event(
             38,
-            concat!("0,0,0,0\n", r#"[["doc:/5/photos"],"","",["files"],[]]"#),
+            concat!(
+                "0,0,0,0\n",
+                r#"[[["doc:/5/photos","photos","",0]],"","",["files"],[]]"#
+            ),
         ),
     )
     .unwrap();
-    assert_eq!(r.slot("dropped"), Some(&Value::str("1 doc:/5/photos 0")));
+    assert_eq!(
+        r.slot("dropped"),
+        Some(&Value::str("1 doc:/5/photos:photos::0 0"))
+    );
+    // The runner refuses to dispatch a drop with an unread/negative/fractional size,
+    // mismatched handle name, positive size with folder-only empty type, or non-doc path.
+    let bad_drop = exact_runner::DropEvent::parse(concat!(
+        "0,0,0,0\n",
+        r#"[[["doc:/5/a.txt","a.txt","text/plain",1]],"","",["files"],[]]"#
+    ))
+    .unwrap();
+    for size in [-1.0, 1.5, f64::NAN] {
+        let mut d = bad_drop.clone();
+        d.files[0].size = size;
+        assert!(r.dispatch(world, Event::Drop(d)).is_err());
+    }
+    let mut wrong_name = bad_drop.clone();
+    wrong_name.files[0].name = "other.txt".into();
+    assert!(r.dispatch(world, Event::Drop(wrong_name)).is_err());
+    let mut folder_with_size = bad_drop.clone();
+    folder_with_size.files[0].mime.clear();
+    assert!(r.dispatch(world, Event::Drop(folder_with_size)).is_err());
+    for path in ["/tmp/a.txt", "doc:/oops/a.txt", "doc:/1/../a.txt"] {
+        let mut bad_path = bad_drop.clone();
+        bad_path.files[0].path = path.into();
+        assert!(r.dispatch(world, Event::Drop(bad_path)).is_err(), "{path}");
+    }
     r.take_commands();
     r.dispatch(world, event(36, "")).unwrap();
     assert!(

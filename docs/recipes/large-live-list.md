@@ -1,4 +1,4 @@
-# Recipe for a large live list
+# Recipe: a large live list
 
 Use a bounded window when rows change individually and the history exceeds
 one answer. The [sample](../../apps/large-live-list/) seeds 100,000 messages.

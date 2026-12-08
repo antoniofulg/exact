@@ -157,17 +157,38 @@ async function formDataTest(): Promise<string> {
 }
 
 async function requestResponseTest(): Promise<string> {
+  const plainReq = new Request("https://fixture.exact.test/plain");
   const req = new Request("https://fixture.exact.test/req", {
     method: "post",
     headers: { "x-tag": "stage1" },
     body: new Blob(["payload-bytes"], { type: "application/octet-stream" }),
+    keepalive: true,
   });
   const copy = req.clone();
   const copyText = await copy.text();
   const copyUsed = copy.bodyUsed;
+  const overBytes = new Uint8Array(65537).fill(97);
   const refusals = [
     await fetch(req, { method: "GET" }).then(() => "sent", (e) => e.name),
     await fetch(req, { redirect: "bogus" as RequestRedirect }).then(() => "sent", (e) => e.name),
+    await fetch(req, { exactBodyTo: "app:/a" } as RequestInit).then(() => "sent", (e) => `${e.name}:${e.message}`),
+  ];
+  const keepaliveRefusals = [
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: "a".repeat(65537), keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: "é".repeat(32769), keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: overBytes, keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: new Blob([overBytes]), keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: new File([overBytes], "a.bin"), keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: new URLSearchParams([["k", "a".repeat(65536)]]), keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { exactStream: () => "x", keepalive: true } as RequestInit).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", exactBodyFrom: "app:/a", keepalive: true } as RequestInit).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { exactBodyTo: "app:/a", keepalive: true } as RequestInit).then(() => "sent", (e) => `${e.name}:${e.message}`),
+    await fetch("https://fixture.exact.test/k", { method: "POST", body: new ReadableStream(), keepalive: true }).then(() => "sent", (e) => e.name),
+    (() => {
+      try { new Request("https://fixture.exact.test/k", { method: "POST", body: new ReadableStream(), keepalive: true }); return "ok"; }
+      catch (e: any) { return `${e.name}:${e.message}`; }
+    })(),
+    await fetch("ftp://fixture.exact.test/x", { keepalive: true }).then(() => "sent", (e) => `${e.name}:${e.message}`),
   ];
   const reqUsedBefore = req.bodyUsed;
   const res = await fetch(req);
@@ -178,9 +199,13 @@ async function requestResponseTest(): Promise<string> {
   return JSON.stringify({
     method: req.method,
     header: req.headers.get("x-tag"),
+    plainKeepalive: plainReq.keepalive,
+    reqKeepalive: req.keepalive,
+    copyKeepalive: copy.keepalive,
     copyText,
     copyUsed,
     refusals,
+    keepaliveRefusals,
     reqUsedBefore,
     reqUsedAfter,
     blobSize: resBlob.size,

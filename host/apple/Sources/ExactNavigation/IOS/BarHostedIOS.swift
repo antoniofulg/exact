@@ -642,8 +642,8 @@ final class BarHosted: LiftedNodes {
 
     /// A presented opacity carried `node` across the alpha below which it holds no stop of its own
     /// (`HostedItemView.hidesStops`), which moves its words into or out of the readout the bar hosts it in, if
-    /// any: that readout is named again now, as a batch of presented values alone (`applyPresentOnly`) or of
-    /// a list's rows (`refreshNames`) names none.
+    /// any: that readout is named again now, as a batch of presented values alone (`applyPresentOnly`) or one
+    /// that changes nothing the projection reads (`refreshNames`) names none.
     func faded(_ node: NodeView, alphaBefore: CGFloat) {
         guard !hosted.isEmpty, HostedItemView.hidesStops(alpha: alphaBefore) != HostedItemView.hidesStops(alpha: node.alpha),
               let view = sequence(first: node as UIView, next: \.superview).lazy.compactMap({ $0 as? HostedItemView }).first,
@@ -661,9 +661,10 @@ final class BarHosted: LiftedNodes {
         }
     }
 
-    /// Name each readout again once the batch is applied and its controls are made. A rows-only batch
-    /// (`onlyListRows`) skips naming unless an `aria-labelledby` reads words from elsewhere or a
-    /// readout's inert/hidden state changed since the last pass; fades name directly (`faded`).
+    /// Name each readout again once the batch is applied and its controls are made. A batch that changes
+    /// nothing the projection reads (`onlyListRows`), which holds the readouts' header, skips naming unless an
+    /// `aria-labelledby` reads words from elsewhere or a readout's inert/hidden state changed since the last
+    /// pass; fades name directly (`faded`).
     func refreshNames(rowsOnly: Bool) {
         let all = !rowsOnly || !presenter.chrome.ids("accessibilityLabelledBy").isEmpty
         for id in hosted.keys {

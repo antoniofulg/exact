@@ -128,10 +128,12 @@ fn length(text: &str) -> Option<Dimension> {
 
 /// The values of the custom properties one node's lengths read, each with
 /// its `var()`s substituted where it is declared; a property that is
-/// undeclared or invalid there is absent. A node reads few, so a list
-/// holds them, and one that reads none allocates nothing.
+/// undeclared is absent, while an invalid or cyclic declaration keeps its
+/// `None` value beside its raw provenance flag so reservations still reject
+/// raw reads through it (LLP 1123 D5). A node reads few, so a list holds
+/// them, and one that reads none allocates nothing.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct Resolved(pub(crate) Vec<(Arc<str>, Node, bool)>);
+pub struct Resolved(pub(crate) Vec<(Arc<str>, Option<Node>, bool)>);
 
 impl Resolved {
     /// `name`'s value at the node; `None` where it is undeclared or invalid.
@@ -139,7 +141,7 @@ impl Resolved {
         self.0
             .iter()
             .find(|(n, ..)| &**n == name)
-            .map(|(_, v, _)| v)
+            .and_then(|(_, v, _)| v.as_ref())
     }
 
     /// Whether `name`'s value read a raw observation where it was declared or in a declaration

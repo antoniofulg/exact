@@ -83,6 +83,9 @@ internal object Headless {
 internal object Setup {
     var development: Boolean = false
         private set
+    /** Whether the app opted into `quiet_push_when_shown` (LLP 1133.004 §9 P5): its readers then learn the visit of
+     * each frame ([Native.visit]), and a push in front is not posted over the visit its tap opens ([PushLocation]). */
+    @Volatile var quietPush: Boolean = false
 
     /** Write exact2's environment as the application alone decides it. */
     fun environment(app: Context, intent: android.content.Intent? = null) {
@@ -93,6 +96,7 @@ internal object Setup {
         android.system.Os.setenv("TMPDIR", app.cacheDir.absolutePath, false)
         val meta = app.packageManager.getApplicationInfo(app.packageName, android.content.pm.PackageManager.GET_META_DATA).metaData
         development = meta?.getBoolean("dev.exact.development", false) == true
+        quietPush = meta?.getBoolean("dev.exact.quiet_push_when_shown", false) == true
         if (development) {
             DevLoop.atLaunch(app, intent)?.let { android.system.Os.setenv("EXACT_DEV_PLAN", it, true) }
         }

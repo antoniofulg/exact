@@ -4,17 +4,17 @@ import { homedir, tmpdir } from 'node:os';
 import { relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bakedEntryAssets, nativeManifestMetadata } from './app.mjs';
-import { admitHead, binaryInputFile, authenticatedReleaseFloor, readCohortReceiptBlob, recoverCohort } from './deploy-heads.mjs';
+import { admitHead, binaryInputFile, originFloor, readCohortReceiptBlob, recoverCohort } from './deploy-heads.mjs';
 import { verifyRetiredHead } from './verify-heads.mjs';
 import { needsMarkAdvance, readMark, resolveKeysDir, verifyMarksWritable } from './deploy-marks.mjs';
-import { canonicalJson } from './deploy-signing.mjs';
+import { canonicalJson, parseJson, stringifyExactJson } from './deploy-signing.mjs';
 import { directoryInputNames, watchOutput } from './cargo-dep-info.mjs';
 import { filesystem, filesystemRead, filesystemTree } from './filesystem.mjs';
 import { appleAssetCatalogInventory, launchImageInventory, nativeResourceInventory } from '../host/apple/assets.mjs';
 import { notificationServiceInputChanges, notificationServiceSourceRoot } from './notification-service.mjs';
 import { appdropOrigin, blobPath, channelOf, channelOrigin, checkAppdropSigning, sha256, streamPath, validateChannel } from './origin.mjs';
 import { addedSwiftPackageInputs, swiftPackageInputChanged } from './package-libraries.mjs';
-import { publishedModule } from './publisher.mjs';
+import { publishedModule, streamHeadValidator } from './publisher.mjs';
 import { retainBinarySources } from './source-compat.mjs';
 import { streamBundle, unbundledTextures } from './texture-families.mjs';
 
@@ -24,6 +24,7 @@ function harness({
   computed,
   env = {},
   writable = true,
+  origin = {},
 } = {}) {
   const root = fs.mkdtempSync(resolve(tmpdir(), 'exact-push-flags-'));
   const app = {
@@ -102,21 +103,23 @@ function harness({
     },
     cohortReceipt: (b) => ({ version: 1, compat: b.compat, binary: 'binary', sources: {} }),
     classifyArtifacts: classify,
-    openOrigin: (spec) => ({ writable, list: async () => [], describe: () => spec }),
+    openOrigin: (spec) => ({ writable, list: async () => [], describe: () => spec, ...origin }),
     appdropOrigin,
     channelOrigin,
     checkAppdropSigning,
     sha256,
     blobPath,
     streamPath,
-    authenticatedReleaseFloor,
+    originFloor,
     recoverCohort,
-    canonicalJson,
+    canonicalJson, parseJson, stringifyExactJson,
     defaultRelease: () => 'r-fixture',
     admitHead,
     readCohortReceiptBlob,
     verifyRetiredHead,
     publishedModule,
+    streamHeadValidator,
+    validateCohort() {},
     publishedSignature: () => null,
     requireReleasePins() {},
     async publishStream({ row }) {
@@ -251,4 +254,15 @@ test('--check and EXACT_PUSH_CHECK classify without publishing, handle frozen/un
       await expect(pusher({ _: ['fixture'], watch: true })).rejects.toThrow('--check cannot be combined with --watch');
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   }
+});
+
+test('--check against an https origin, which cannot list its history, classifies every stream and allocates nothing', async () => {
+  const { root, logs, published, pusher } = harness({ writable: false, origin: { kind: 'https', list: async () => null } });
+  try {
+    expect(await pusher({ _: ['fixture'], check: true })).toBe(0);
+    expect(published).toEqual([]);
+    expect(logs).toContain('  ios 1111aaaa — check: can take this update');
+    expect(logs).toContain('  macos 2222bbbb — check: can take this update');
+    expect(logs).toContain('check only: nothing published (2 of 2 stream(s) can take it)');
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

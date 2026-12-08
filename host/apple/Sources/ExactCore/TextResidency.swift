@@ -17,8 +17,12 @@ package enum TextMetricKey {
     private static func fields(_ r: Run, _ h: inout Hasher) {
         fields(r.size, r.weight, r.family, r.italic, r.lineHeight, r.letterSpacing, r.numeric, r.ligatures, r.stretch, r.variations, r.features, &h)
         // Only an expanded Markdown run has these; a plain run hashes as
-        // its request's does (LLP 1045 D4).
-        if r.indent != 0 || r.hang { h.combine(r.indent); h.combine(r.hang) }
+        // its request's does (LLP 1045 D4, D5).
+        if r.indent != 0 || r.continuationIndent != 0 || r.hang {
+            h.combine(r.indent); h.combine(r.continuationIndent); h.combine(r.hang)
+        }
+        if r.baselineOffset != 0 { h.combine(r.baselineOffset) }
+        if r.ignoresStrut { h.combine(true) }
         // An image's box (LLP 1011.002), as its request's hashes.
         if let b = r.box { h.combine(b) }
         edges(Float(r.inlineStart), Float(r.inlineEnd), &h)
@@ -56,6 +60,8 @@ package enum TextMetricKey {
         if !spec.emergencyBreaks.isEmpty { h.combine(spec.emergencyBreaks) }
         h.combine(spec.textBoxTrim); h.combine(spec.textBoxOver); h.combine(spec.textBoxUnder)
         h.combine(spec.balance ? 1 : 0)
+        // Only an editor's spec has it, never a request's plain runs.
+        if spec.textKitLines { h.combine(true) }
         return h.finalize()
     }
     package static func hash(_ request: ExactMeasureRequest) -> Int {
@@ -99,12 +105,14 @@ package enum TextMetricKey {
             && InlineBox(raw) == owned.box
             && CGFloat(raw.inline_start) == owned.inlineStart && CGFloat(raw.inline_end) == owned.inlineEnd
             && InlineCloneEdges(raw) == owned.cloneEdges
+            && owned.indent == 0 && owned.continuationIndent == 0 && !owned.hang
+            && owned.baselineOffset == 0 && !owned.ignoresStrut
     }
     package static func matches(_ request: ExactMeasureRequest, _ geometry: Spec) -> Bool {
         // An expanded Markdown request has more runs than its one source run;
         // its geometry is keyed by the request hash and never borrowed by runs.
         // Auto hyphenation's soft hyphens are in the geometry, not the request.
-        guard request.markup == 0, !Spec.insertsHyphens(Int(request.hyphens), wrap: Int(request.overflow_wrap)) else { return false }
+        guard request.markup == 0, !geometry.textKitLines, !Spec.insertsHyphens(Int(request.hyphens), wrap: Int(request.overflow_wrap)) else { return false }
         guard request.count == geometry.runs.count, Int(request.align) == geometry.align,
               Int(request.line_clamp) == geometry.lineClamp, Int(request.overflow_wrap) == geometry.overflowWrap,
               Int(request.direction) == geometry.direction, (request.natural != 0) == geometry.natural,

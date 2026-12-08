@@ -522,4 +522,253 @@ uint32_t test_texture_alpha(void) { return texture_pixel[3]; }
         drop(p);
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
+
+    /// On an attached display, the popover opening probe honors `Each` canvas
+    /// child placements: a source marked `Placement::Hidden` at open places the
+    /// card unanchored (`y=0`) while hidden, then anchors to the canvas child's
+    /// placed rect once revealed; a visible `Each` child uses its placed rect
+    /// (`y=0..20`) rather than its layout rect (`y=260..280`).
+    #[test]
+    fn anchor_probe_honors_canvas_child_placements() {
+        use crate::presenter::{PainterChoice, Presenter};
+        use crate::surfaces::{tests, Abi, Canvas};
+        let (probe, compat) = tests::fixture();
+        let source = r##"component App
+  state visY = -1
+  action open
+    showPopover("card", source="src")
+  action openVis
+    showPopover("card-vis", source="src-vis")
+  action measureVis
+    visY = frame("card-vis").y
+  view
+    main height="100%"
+      canvas testId="canvas" position="absolute" left=0 top=0 width=200 height=400
+        box id="src" testId="src" position="absolute" left=100 top=260 width=40 height=20
+        box id="src-vis" testId="src-vis" position="absolute" left=100 top=260 width=40 height=20
+      column id="card" testId="card" popover="manual" padding=0 border-width=0 left=14 width=372 top="anchor(bottom)" height=80
+        text "Card"
+      column id="card-vis" testId="card-vis" popover="manual" padding=0 border-width=0 left=14 width=372 top="anchor(bottom)" height=80
+        text "Visible"
+"##;
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &crate::test_plan(source),
+            (),
+            (400., 600.),
+            1.,
+            probe.parent().unwrap().into(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.serve_overlays();
+        let id = |p: &Presenter<()>, name: &str| {
+            p.host
+                .kernel()
+                .node_by_key(p.host.kernel().find_by_test_id(name)[0])
+                .unwrap()
+                .id
+        };
+        let (canvas, card) = (id(&p, "canvas"), id(&p, "card"));
+        p.surfaces
+            .abis
+            .insert(String::new(), Abi::open_path(&probe, &compat, "").unwrap());
+        p.surfaces.canvases.insert(
+            canvas,
+            Canvas {
+                performance: false,
+                id: 1,
+                name: "probe".into(),
+                artifact: String::new(),
+                owner: true,
+                since: 0,
+                held: Default::default(),
+                restored_controls: None,
+                restore_error: None,
+                restore_input: false,
+                restore_bytes: None,
+                restore_logged: false,
+                uploaded: None,
+            },
+        );
+        let hide_child = |p: &Presenter<()>, index: u32| unsafe {
+            p.surfaces.abis[""].symbol::<unsafe extern "C" fn(u32)>(b"test_hide_child")(index);
+        };
+        // Mark the canvas's child `src` (index 0) as Placement::Hidden before opening.
+        hide_child(&p, 0);
+        let init = p.display_frame().unwrap();
+        assert!(p.display_complete(&init));
+        let receipt = p.host.runner_mut().act("open", vec![]).unwrap();
+        let timed = exact_runner::Timed {
+            at_ms: p.host.now(),
+            receipt,
+        };
+        assert_eq!(p.host.commit(&[timed], None), None);
+        assert_eq!(p.after_commit(), None);
+        p.run_commands(|| ());
+        let opened = p.display_frame().unwrap();
+        assert!(p.display_complete(&opened));
+        assert_eq!(p.rect_of(card).map(|r| r.1), Some(0.));
+
+        // Later revealing the child in the canvas anchors the open card to its placed rect (y=0..20).
+        hide_child(&p, u32::MAX);
+        p.dirty = true;
+        let revealed = p.display_frame().unwrap();
+        assert!(p.display_complete(&revealed));
+        let got = p.rect_of(card);
+        assert_eq!(
+            got.map(|r| r.1),
+            Some(20.),
+            "card opened while canvas child was hidden must anchor once revealed: {got:?}"
+        );
+
+        // A visible Each canvas child uses its placed rect (y=0..20), not its layout rect (y=260..280).
+        for action in ["openVis", "measureVis"] {
+            let receipt = p.host.runner_mut().act(action, vec![]).unwrap();
+            let timed = exact_runner::Timed {
+                at_ms: p.host.now(),
+                receipt,
+            };
+            assert_eq!(p.host.commit(&[timed], None), None);
+            assert_eq!(p.after_commit(), None);
+            p.run_commands(|| ());
+        }
+        assert_eq!(
+            p.host.runner().slot("visY"),
+            Some(&exact_runner::Value::Number(20.))
+        );
+        let vis_frame = p.display_frame().unwrap();
+        assert!(p.display_complete(&vis_frame));
+        assert_eq!(p.rect_of(id(&p, "card-vis")).map(|r| r.1), Some(20.));
+    }
+
+    /// `Painter::apart` propagates `unculled_geometry`, so an `anchor()` card
+    /// whose source is culled by `clip-path="inset(100%)"` or a turned
+    /// `backface-visibility="hidden"` inside a placed (`Each`) or composited
+    /// (`Composite`) canvas child recovers its border box instead of falling
+    /// back to `y = 0`.
+    #[test]
+    fn anchor_probe_recovers_culled_sources_inside_placed_and_composited_canvas_children() {
+        use crate::presenter::{PainterChoice, Presenter};
+        use crate::surfaces::{tests, Abi, Canvas};
+        let run_action = |p: &mut Presenter<()>, name: &str| {
+            let receipt = p.host.runner_mut().act(name, vec![]).unwrap();
+            let timed = exact_runner::Timed {
+                at_ms: p.host.now(),
+                receipt,
+            };
+            assert_eq!(p.host.commit(&[timed], None), None);
+            assert_eq!(p.after_commit(), None);
+            p.run_commands(|| ());
+        };
+        let id = |p: &Presenter<()>, name: &str| {
+            p.host
+                .kernel()
+                .node_by_key(p.host.kernel().find_by_test_id(name)[0])
+                .unwrap()
+                .id
+        };
+        let make_canvas = || Canvas {
+            performance: false,
+            id: 1,
+            name: "probe".into(),
+            artifact: String::new(),
+            owner: true,
+            since: 0,
+            held: Default::default(),
+            restored_controls: None,
+            restore_error: None,
+            restore_input: false,
+            restore_bytes: None,
+            restore_logged: false,
+            uploaded: None,
+        };
+        let source = r##"component App
+  action openClip
+    showPopover("card-clip", source="src-clip")
+  action openBack
+    showPopover("card-back", source="src-back")
+  view
+    main height="100%"
+      canvas testId="canvas" position="absolute" left=0 top=0 width=200 height=400
+        box position="absolute" left=40 top=120 width=40 height=20 clip-path="inset(100%)"
+          box id="src-clip" testId="src-clip" width=40 height=20
+        box id="src-back" testId="src-back" position="absolute" left=40 top=180 width=40 height=20 rotate="y 180deg" backface-visibility="hidden"
+      column id="card-clip" testId="card-clip" popover="manual" padding=0 border-width=0 left=14 width=372 top="anchor(bottom)" height=60
+        text "Clip"
+      column id="card-back" testId="card-back" popover="manual" padding=0 border-width=0 left=14 width=372 top="anchor(bottom)" height=60
+        text "Back"
+"##;
+        let plan = crate::test_plan(source);
+
+        // 1. Placed (`Each`) canvas children: probe.c maps each child to y=0..20.
+        let (probe, compat) = tests::fixture();
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &plan,
+            (),
+            (400., 600.),
+            1.,
+            probe.parent().unwrap().into(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.serve_overlays();
+        let canvas = id(&p, "canvas");
+        p.surfaces
+            .abis
+            .insert(String::new(), Abi::open_path(&probe, &compat, "").unwrap());
+        p.surfaces.canvases.insert(canvas, make_canvas());
+        let init = p.display_frame().unwrap();
+        assert!(p.display_complete(&init));
+        run_action(&mut p, "openClip");
+        run_action(&mut p, "openBack");
+        let frame = p.display_frame().unwrap();
+        assert!(p.display_complete(&frame));
+        assert_eq!(
+            p.rect_of(id(&p, "card-clip")).map(|r| r.1),
+            Some(20.),
+            "clipped source in placed canvas child must anchor at y=20"
+        );
+        assert_eq!(
+            p.rect_of(id(&p, "card-back")).map(|r| r.1),
+            Some(20.),
+            "backface-hidden source in placed canvas child must anchor at y=20"
+        );
+
+        // 2. Composited (`Composite`) canvas children: layout y=120..140 and y=180..200.
+        let (_probe, path, compat) = composite_module();
+        let (mut p, error) = Presenter::boot_with_fixture_fonts(
+            &plan,
+            (),
+            (400., 600.),
+            1.,
+            path.parent().unwrap().into(),
+            PainterChoice::Cpu,
+        )
+        .unwrap();
+        assert!(error.is_none(), "{error:?}");
+        p.serve_overlays();
+        let canvas = id(&p, "canvas");
+        p.surfaces
+            .abis
+            .insert(String::new(), Abi::open_path(&path, &compat, "").unwrap());
+        p.surfaces.canvases.insert(canvas, make_canvas());
+        let init = p.display_frame().unwrap();
+        assert!(p.display_complete(&init));
+        run_action(&mut p, "openClip");
+        run_action(&mut p, "openBack");
+        let frame = p.display_frame().unwrap();
+        assert!(p.display_complete(&frame));
+        assert_eq!(
+            p.rect_of(id(&p, "card-clip")).map(|r| r.1),
+            Some(140.),
+            "clipped source in composited canvas child must anchor at y=140"
+        );
+        assert_eq!(
+            p.rect_of(id(&p, "card-back")).map(|r| r.1),
+            Some(200.),
+            "backface-hidden source in composited canvas child must anchor at y=200"
+        );
+    }
 }

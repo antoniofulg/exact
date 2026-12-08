@@ -634,35 +634,128 @@ export function bakedSettings(baked, app) {
   return { ...(record.env ? {settings:{dir:app,env:redactSettings(record.env)}} : {}), ...(typescriptSources ? {typescriptSources} : {}) };
 }
 
+const COMPAT_NEEDLE = Buffer.from('{"id":"');
+const COMPAT_HEADER = /^\{"id":"[0-9a-f]{32}","inputs":$/;
+
+/** Extract baked `compat.json` records embedded in executable or library bytes. */
+export function scanEmbeddedCompat(bytes) {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes, 'utf8');
+  const identities = [];
+  let cursor = 0;
+  while (cursor < buf.length) {
+    const at = buf.indexOf(COMPAT_NEEDLE, cursor);
+    if (at === -1 || at + 50 > buf.length) break;
+    cursor = at + COMPAT_NEEDLE.length;
+    if (!COMPAT_HEADER.test(buf.toString('latin1', at, at + 50))) continue;
+    let depth = 0, quoted = false, escaped = false;
+    for (let i = at; i < buf.length; i++) {
+      const b = buf[i];
+      if (b === 0) break;
+      if (quoted) {
+        if (escaped) escaped = false;
+        else if (b === 0x5c) escaped = true;
+        else if (b === 0x22) quoted = false;
+      } else if (b === 0x22) quoted = true;
+      else if (b === 0x7b || b === 0x5b) depth++;
+      else if (b === 0x7d || b === 0x5d) {
+        if (--depth === 0) {
+          try { identities.push(JSON.parse(buf.toString('utf8', at, i + 1))); } catch { /* malformed means no identity */ }
+          cursor = i + 1;
+          break;
+        }
+      }
+    }
+  }
+  return identities;
+}
+
+/** Validate that embedded compatibility records agree on one compatibility id and optional `appId`. */
+export function singleEmbeddedCompat(records, appId) {
+  if (!records.length) return { present: false, compat: null };
+  const id = records[0]?.id;
+  if (records.some(m => !m?.inputs || m.id !== id || (appId && m.inputs.app !== appId))) {
+    return { present: true, compat: null };
+  }
+  return { present: true, compat: records[0] };
+}
+
 // A native build's settings (a Linux or Android executable, the Canvas reader's APK) are bound to the executable a
 // successful build made: `<executable>.settings.json` holds its digest beside its backend and inlined settings. The bake's own
 // receipt cannot stand in, as an interrupted rebuild writes a new one and leaves the old executable.
 const digest = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 
-/** After `executable` of the app `app` (its directory and manifest) built: its backend and inlined settings,
- * bound to it by its digest. `baked` is the bake's output directory, where the build knows it; else the one the
- * executable's dep-info names (`<executable>.d`), whose bytecode it embeds. */
+/** After `executable` of the app `app` (its directory and manifest) built: its backend, baked grants and inlined
+ * settings, bound to it by its digest. `baked` is the bake's output directory, where the build knows it; else the one
+ * the executable's dep-info names (`<executable>.d`), whose bytecode or `compat.json` it embeds. */
 export function recordBuiltSettings(executable, app, baked = null) {
-  if (!baked) {
+  const fromDepInfo = !baked;
+  let embeddedBytecode = false;
+  if (fromDepInfo) {
     let line = '';
-    try { line = readFileSync(`${executable}.d`, 'utf8').split('\n')[0]; } catch { /* no dep-info */ }
-    const bytecode = line.slice(line.indexOf(': ') + 2).split(/(?<!\\) /).map((path) => path.replace(/\\ /g, ' ')).find((path) => /[\\/]build[\\/][^\\/]+[\\/][0-9a-f]{16}[\\/]out[\\/]app\.hbc$/.test(path));
-    baked = bytecode ? dirname(bytecode) : null;
+    try { line = readFileSync(`${executable}.d`, 'utf8').split(/\r?\n/)[0].trimEnd(); } catch { /* no dep-info */ }
+    const at = line.indexOf(': ');
+    const deps = at < 0 ? [] : line.slice(at + 2).split(/(?<!\\) /).map((path) => path.replace(/\\ /g, ' '));
+    const hbc = deps.find((path) => /[\\/]build[\\/][^\\/]+(?:[\\/]|-)[0-9a-f]{16}[\\/]out[\\/]app\.hbc$/.test(path));
+    const found = hbc ?? deps.find((path) => /[\\/]build[\\/][^\\/]+(?:[\\/]|-)[0-9a-f]{16}[\\/]out[\\/]compat\.json$/.test(path));
+    embeddedBytecode = Boolean(hbc);
+    baked = found ? dirname(isAbsolute(found) ? found : resolve(app.workspace ?? app.dir ?? '.', found)) : null;
   }
+  const bytes = readFileSync(executable);
+  let staged = null;
+  if (baked && existsSync(resolve(baked, 'compat.json'))) staged = JSON.parse(readFileSync(resolve(baked, 'compat.json'), 'utf8'));
+  // Cargo can rewrite OUT_DIR before another build records its executable. Read the grants and
+  // digest from the same bytes, and accept the staged TypeScript metadata only for that bake.
+  const embedded = fromDepInfo ? singleEmbeddedCompat(scanEmbeddedCompat(bytes), app.id) : null;
+  const compat = fromDepInfo ? embedded.compat : staged;
+  if (embedded?.present && !compat || fromDepInfo && staged && !compat) return;
+  const inputs = compat?.inputs;
+  const grants = typeof inputs?.grantCeiling === 'string' && (!app.id || inputs.app === app.id) ? inputs.grantCeiling : null;
+  const rustGrants = grants !== null && typeof inputs.javascriptGrants === 'string' && typeof inputs.rustGrants === 'string' ? inputs.rustGrants : null;
+  // Read TypeScript metadata only when this build actually embeds the module, never from a stale
+  // `app.module.json` left in Cargo's OUT_DIR by an earlier TypeScript build.
+  const embedsTs = compat ? compatHasTypescript(compat) === true
+    : fromDepInfo ? embeddedBytecode : Boolean(baked && existsSync(resolve(baked, 'app.module.json')));
+  if (fromDepInfo && embedsTs && compat && (staged?.id !== compat.id || compatHasTypescript(staged) !== true)) return;
+  const hasModule = embedsTs && Boolean(baked && existsSync(resolve(baked, 'app.module.json')));
   let backendOrigin = null;
-  try { backendOrigin = JSON.parse(readFileSync(resolve(baked, 'app.module.json'), 'utf8')).backendOrigin ?? null; } catch { /* no TypeScript backend */ }
-  const {settings,typescriptSources} = baked ? bakedSettings(baked, app.dir) : {};
-  if (!app.manifest?.env?.length && !backendOrigin && !typescriptSources) return;
-  writeFileSync(`${executable}.settings.json`, JSON.stringify({ sha256: digest(executable), env:settings?.env ?? {}, backendOrigin, typescriptSources }));
+  if (hasModule) try { backendOrigin = JSON.parse(readFileSync(resolve(baked, 'app.module.json'), 'utf8')).backendOrigin ?? null; } catch { /* no TypeScript backend */ }
+  const { settings, typescriptSources } = embedsTs && baked ? bakedSettings(baked, app.dir) : {};
+  if (!app.manifest?.env?.length && !backendOrigin && !typescriptSources && !embedsTs && grants === null) return;
+  writeFileSync(`${executable}.settings.json`, JSON.stringify({
+    sha256: createHash('sha256').update(bytes).digest('hex'),
+    env: settings?.env ?? {},
+    backendOrigin,
+    typescriptSources,
+    ...(embedsTs || grants !== null ? { typescript: embedsTs } : {}),
+    ...(grants !== null ? { grants } : {}),
+    ...(rustGrants !== null ? { rustGrants } : {}),
+  }));
 }
 
-/** The backend and settings recorded for `executable`, or null where no record is bound to
- * it: none written, or one written for another build of it. */
-export function boundSettings(executable) {
-  try {
-    const record = JSON.parse(readFileSync(`${executable}.settings.json`, 'utf8'));
-    return record.sha256 === digest(executable) ? record : null;
-  } catch { return null; }
+/** Whether the compatibility record describes a TypeScript bake. An incomplete record may be inconclusive. */
+export function compatHasTypescript(compat) {
+  const inputs = compat?.inputs;
+  if (compat?.embedded?.typescript === true || typeof inputs?.javascriptGrants === 'string'
+    || typeof inputs?.typescriptModule === 'string' || inputs?.hermesBytecode != null) return true;
+  if (inputs && Object.hasOwn(inputs, 'grantCeiling')) return false;
+  return undefined;
+}
+
+/** Whether the selected build owns the native TypeScript backend. */
+export const buildHasTypescript = (build) => build?.typescript
+  ?? (typeof build?.backendOrigin === 'string' ? true : compatHasTypescript(build?.compat));
+
+/** Read settings bound to the selected executable's bytes, including for a Cargo hard link. */
+export function boundSettings(executable, sha = null, ordinary = null) {
+  for (const path of [executable, ordinary]) {
+    if (!path) continue;
+    try {
+      const record = JSON.parse(readFileSync(`${path}.settings.json`, 'utf8'));
+      sha ??= digest(executable);
+      if (record.sha256 === sha) return record;
+    } catch { /* no readable record bound to the executable */ }
+  }
+  return null;
 }
 
 /** A web build's settings and module/checker inputs: from the JS capture, or the paired native build. */

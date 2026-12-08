@@ -207,7 +207,7 @@ final class BuiltInControlKinds: ControlKinding {
         #if !os(tvOS)
         if let s = control as? UISwitch {
             (s as? ExactSwitch)?.owner = owner
-            if let on, s.isOn != on { s.setOn(on, animated: s.window != nil) }
+            if let on, s.isOn != on { s.setOn(on, animated: s.window != nil && owner.presenter?.showed(owner) == true) }
             assign(s, \.onTintColor, owner.accentUIColor())
             return
         }
@@ -250,13 +250,19 @@ final class BuiltInControlKinds: ControlKinding {
     func observation(_ control: UIControl) -> [String: Any] {
         let size = [InspectionValue.r2(control.bounds.width), InspectionValue.r2(control.bounds.height)]
         if let value = host.valueObservation(control) { return value.merging(["size": size]) { a, _ in a } }
+        let authoredSize = host.presenter.views[UInt32(control.tag)]?.style["control_size"]?.string
         #if os(tvOS)
         let on = (control as? ExactCheckbox)?.isOn ?? false
-        return ["view": "checkbox", "on": on, "size": size]
+        var out: [String: Any] = ["view": "checkbox", "on": on, "size": size]
         #else
         let on = (control as? UISwitch)?.isOn ?? (control as? ExactCheckbox)?.isOn ?? false
-        return ["view": control is UISwitch ? "UISwitch" : control is ExactRadio ? "radio" : "checkbox", "on": on, "size": size]
+        let name = control is UISwitch ? "UISwitch" : control is ExactRadio ? "radio" : "checkbox"
+        var out: [String: Any] = ["view": name, "on": on, "size": size]
         #endif
+        if authoredSize != nil {
+            out["standIns"] = ["-exact-control-size": "UIKit \(out["view"] ?? "control") has no controlSize API; keeps platform size"]
+        }
+        return out
     }
 
     func syncProgress() { host.syncProgress() }

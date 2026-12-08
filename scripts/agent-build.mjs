@@ -27,11 +27,12 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { slashRelative, within } from './paths.mjs';
 import { fileURLToPath } from 'node:url';
 import { appleArtifacts, appleRunBinary } from '../host/apple/build.mjs';
+import { selectedAppleBuild } from '../host/apple/link.mjs';
 import { compilerError, compilerWarnings, warningLines, depInfoInputs, newerThan, notBuildInput, otherHosts, packagedBuildChanges, receiptChanges, refuseBackendOrigin, refuseStale, staleError } from './agent-launch.mjs';
 import { CONFIG_JSON, DECLARATIONS, moduleGraph } from './module-graph.mjs';
 import { bakeOutput, bakeTarget, claimLive, developmentBuildEnv, executableName, resolveApp, shaderWatchRoots } from './app.mjs';
 import { bakeTool, linkedBakeDir } from './linked-plan.mjs';
-import { childValue, launchNames } from '../js/bake/src/__exact_env.mjs';
+import { buildHasTypescript, childValue, launchNames } from '../js/bake/src/__exact_env.mjs';
 import { simulatorLaunch } from '../host/apple/devices.mjs';
 
 const ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
@@ -50,18 +51,34 @@ const shown = file => relative(process.cwd(), file).startsWith('..') ? file : re
  * during the run belong to the next run (LLP 1012.001.000 D1: once a drive).
  * `hashed` skips only binary input hashes already compared by a caller.
  * `launch` is the app's launch environment (`pendingBuildInputs`). */
-export function nativeBuild(host, app, { sample = false, checked = null, hashed = null, launch } = {}) {
+export function nativeBuild(host, app, { sample = false, checked = null, hashed = null, launch, env = process.env, built: explicitBuilt } = {}) {
   const ios = host === 'ios';
-  const built = ios ? appleArtifacts(app, { destination: 'ios-simulator', host: sample }).bundle : appleRunBinary(app, sample);
+  const iosPaths = ios ? appleArtifacts(app, { destination: 'ios-simulator', host: sample, env }) : null;
+  const built = explicitBuilt ? resolve(explicitBuilt) : ios ? iosPaths.bundle : appleRunBinary(app, sample, env);
   if (!existsSync(built)) return { built, missing: true, changed: [] };
-  const receipt = receiptPath(host, app, { sample });
-  const backendOrigin = receipt ? JSON.parse(readFileSync(receipt, 'utf8')).build?.backendOrigin : null;
+  const receipts = explicitBuilt
+    ? (ios
+      ? [resolve(dirname(built), 'receipt.json'), resolve(built, 'receipt.json')]
+      : [
+          ...(built === appleRunBinary(app, sample, env) ? [resolve(appleArtifacts(app, { host: sample, env }).products, 'receipt.json')] : []),
+          /\.app\/Contents\/MacOS\/[^/]+$/.test(built) ? resolve(built, '../../Resources/receipt.json') : resolve(dirname(built), 'receipt.json'),
+        ])
+    : receiptPaths(iosPaths ?? appleArtifacts(app, { host: sample, env }), ios);
+  const receipt = receipts.find(existsSync);
+  const executable = ios ? resolve(built, iosPaths.executable) : built;
+  const receiptBuild = existsSync(resolve(app.dir, 'app.ts')) ? selectedAppleBuild(executable, receipts, app.id) : null;
+  const backendOrigin = receiptBuild?.backendOrigin ?? null;
+  const typescript = buildHasTypescript(receiptBuild);
   let prior = null;
   try { prior = checked ? JSON.parse(checked) : null; } catch { /* a malformed check requires a full check */ }
   const digest = receipt && (prior || hashed) ? digestOf(receipt) : null;
   const same = typeof prior?.receipt === 'string' && prior.receipt === digest
     && (prior.plan === null || (typeof prior.plan === 'string' && overrideFilesPresent(prior.plan)));
-  const bundled = !ios && !sample && receipt ? resolve(appleArtifacts(app).bundle, 'Contents/Resources/receipt.json') : null;
+  const bundled = !ios && !sample && receipt
+    ? (explicitBuilt && /\.app\/Contents\/MacOS\/[^/]+$/.test(built)
+      ? resolve(built, '../../Resources/receipt.json')
+      : resolve(appleArtifacts(app, { env }).bundle, 'Contents/Resources/receipt.json'))
+    : null;
   let bundleStale = false;
   if (bundled) {
     try {
@@ -73,13 +90,13 @@ export function nativeBuild(host, app, { sample = false, checked = null, hashed 
   }
   const changed = same || (bundleStale && receipt === bundled) ? [] : receiptChanges(receipt, app, { hashed: !!hashed && hashed === digest, launch });
   if (bundleStale) changed.push(bundled);
-  return { built, receipt, changed, backendOrigin, ...(same ? { checked: true, plan: prior.plan } : {}) };
+  return { built, receipt, changed, backendOrigin, ...(typescript !== undefined ? { typescript } : {}), ...(same ? { checked: true, plan: prior.plan } : {}) };
 }
 
 /** Whether the macOS build a drive of `app` launches signs the App Sandbox (`mac --sandbox`, LLP 1030.005 D4), as
  * its receipt's entitlements say. */
-export function macSandboxed(app) {
-  try { return /<key>com\.apple\.security\.app-sandbox<\/key>\s*<true\/>/.test(JSON.parse(readFileSync(receiptPath('macos', app), 'utf8')).entitlements ?? ''); } catch { return false; }
+export function macSandboxed(app, env = process.env) {
+  try { return /<key>com\.apple\.security\.app-sandbox<\/key>\s*<true\/>/.test(JSON.parse(readFileSync(receiptPath('macos', app, { env }), 'utf8')).entitlements ?? ''); } catch { return false; }
 }
 
 /** The App Group the macOS build a drive of `app` launches keeps its files in, or null: its `ExactAppGroup`, which a
@@ -87,20 +104,20 @@ export function macSandboxed(app) {
  * names the binary a drive launches instead, in its own bundle or in none. */
 export function macAppGroup(app, env = process.env) {
   try {
-    const bundle = env.EXACT_MAC_BIN ? resolve(env.EXACT_MAC_BIN, '../../..') : appleArtifacts(app).bundle;
+    const bundle = env.EXACT_MAC_BIN ? resolve(env.EXACT_MAC_BIN, '../../..') : appleArtifacts(app, { env }).bundle;
     const read = spawnSync('plutil', ['-extract', 'ExactAppGroup', 'raw', '-o', '-', resolve(bundle, 'Contents/Info.plist')], { encoding: 'utf8' });
     return read.status === 0 && read.stdout.trim() || null;
   } catch { return null; }
 }
 
 /** The receipt of the build a drive of `app` on `host` (`ios`, else macOS) launches, or undefined without one. */
-export function receiptPath(host, app, { sample = false } = {}) {
-  if (host === 'ios') {
-    const paths = appleArtifacts(app, { destination: 'ios-simulator', host: sample });
-    return [resolve(paths.products, 'receipt.json'), resolve(paths.bundle, 'receipt.json')].find(existsSync);
-  }
-  return [resolve(appleArtifacts(app, { host: sample }).products, 'receipt.json'), resolve(appleArtifacts(app, { host: sample }).bundle, 'Contents/Resources/receipt.json')].find(existsSync);
+export function receiptPath(host, app, { sample = false, env = process.env } = {}) {
+  const ios = host === 'ios';
+  const paths = appleArtifacts(app, { destination: ios ? 'ios-simulator' : 'macos', host: sample, env });
+  return receiptPaths(paths, ios).find(existsSync);
 }
+
+const receiptPaths = (paths, ios) => [resolve(paths.products, 'receipt.json'), resolve(paths.bundle, ios ? 'receipt.json' : 'Contents/Resources/receipt.json')];
 
 /** Why a drive must build first, or null when it need not: no build yet, or
  * one older than its sources (up to three named, from the app's directory). */
@@ -277,7 +294,7 @@ export function planSources(app, graph = graphOf(app)) {
 }
 
 /** Where a plan-only edit's bake is kept: beside the build it runs on. */
-export const overrideDir = (host, app) => resolve(appleArtifacts(app, host === 'ios' ? { destination: 'ios-simulator' } : {}).namespace, 'plan');
+export const overrideDir = (host, app, env = process.env) => resolve(appleArtifacts(app, { ...(host === 'ios' ? { destination: 'ios-simulator' } : {}), env }).namespace, 'plan');
 
 function overrideFilesPresent(plan) {
   const dir = dirname(plan);
@@ -288,11 +305,11 @@ function overrideFilesPresent(plan) {
 
 /** The run's checked plan, or, for an unchecked build, an override whose receipt
  * and sources still match a plan-only edit. Returns null without an override. */
-export function planOverride(host, app, state, graph) {
+export function planOverride(host, app, state, graph, env = process.env) {
   if (state.checked && !state.changed.length) return state.plan ? { plan: state.plan, dir: dirname(state.plan) } : null;
   graph ??= graphOf(app);
   if (state.missing || !state.receipt || !state.changed.length || !state.changed.every(path => planSource(path, app, graph))) return null;
-  const dir = overrideDir(host, app);
+  const dir = overrideDir(host, app, env);
   let record; try { record = JSON.parse(readFileSync(resolve(dir, 'override.json'), 'utf8')); } catch { return null; }
   if (record.version !== 1 || record.receipt !== digestOf(state.receipt)) return null;
   if (JSON.stringify(record.sources) !== JSON.stringify(planSources(app, graph))) return null;

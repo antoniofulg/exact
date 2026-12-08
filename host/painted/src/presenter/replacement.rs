@@ -222,7 +222,17 @@ impl<D: DataSource> Presenter<D> {
     /// `pointer_up` here: its routing took the touch (Android's reader, a
     /// second finger on Windows) or the system cancelled it.
     pub fn pointer_released(&mut self) {
-        self.buttons_released(1);
+        self.buttons_released(self.pointer_kind.press_bit());
+    }
+
+    /// Every direct touch and pen contact on the window ended (Windows `Touches`).
+    pub fn touches_released(&mut self) {
+        self.buttons_released(pointer::DIRECT_BUTTONS);
+    }
+
+    /// Every primary contact of `kind` on the window ended with no `pointer_up` here.
+    pub fn device_released(&mut self, kind: PointerKind) {
+        self.buttons_released(kind.press_bit());
     }
 
     /// The shell's word that buttons `bits` (as [`Presenter::pointer_aux`]
@@ -231,8 +241,19 @@ impl<D: DataSource> Presenter<D> {
     pub fn buttons_released(&mut self, bits: u32) {
         self.pressed &= !bits;
         self.pointers.cancelled &= !bits;
-        if bits & 1 != 0 {
+        if self
+            .agent_contact
+            .kind()
+            .is_some_and(|k| bits & k.press_bit() != 0)
+        {
             self.agent_contact = crate::agent::contact::AgentContact::None;
+        }
+        if bits & pointer::PRIMARY_BUTTONS != 0
+            && !self.touching
+            && self.pressed & pointer::DIRECT_BUTTONS == 0
+        {
+            self.pointers
+                .clear_page_down(self.pointers.fingers.is_empty());
         }
     }
 
@@ -242,13 +263,23 @@ impl<D: DataSource> Presenter<D> {
     /// scroll, a field or a hosted view takes a touch that is still down,
     /// and no up follows it here ([`Presenter::set_touching`] says when the
     /// finger lifts).
-    pub fn reader_touch(
+    pub fn reader_touch_device(
         &mut self,
         action: i32,
-        x: f32,
-        y: f32,
-        now: f64,
-        at: f64,
+        (x, y): (f32, f32),
+        device: &'static str,
+        (now, at): (f64, f64),
+    ) -> Result<(), String> {
+        self.reader_touch_with_crossing(action, (x, y), device, (now, at), None)
+    }
+
+    pub(crate) fn reader_touch_with_crossing(
+        &mut self,
+        action: i32,
+        (x, y): (f32, f32),
+        device: &'static str,
+        (now, at): (f64, f64),
+        crossing: Option<i32>,
     ) -> Result<(), String> {
         if action != 2 {
             self.top.lift = None;
@@ -262,27 +293,49 @@ impl<D: DataSource> Presenter<D> {
                         }
                     }
                 }
-                self.pointer_down_at(x, y, now, at).map(|_| ())
+                self.pointer_down_counted(x, y, now, at, (1, device))
+                    .map(|_| ())
             }
             1 => {
                 self.reader.lifting_touch = true;
                 self.reader.height_scroll_release = None;
+                if crossing.is_some_and(|word| word != 0) {
+                    self.disarm_plain_press();
+                }
                 let result = self.pointer_up_at(x, y, now, at);
                 self.reader.lifting_touch = false;
                 result.map(|_| ())
             }
-            // Drag-out hands the contact to the shell and closes its menu at presentation time.
-            2 if self.lift_moved(x, y, now) => Ok(()),
-            2 => self.pointer_move_at(x, y, now, at).map(|_| ()),
+            2 => self.reader_move(x, y, now, at, crossing),
             4 => {
                 self.long_press(x, y, now);
                 Ok(())
             }
             _ => {
-                self.pointer_released();
-                self.pointer_cancel(now)
+                let bits = self.pointer_kind.press_bit()
+                    | self.contact_owner().map_or(0, PointerKind::press_bit);
+                let r = self.pointer_cancel(now);
+                self.buttons_released(bits);
+                r
             }
         }
+    }
+
+    pub(crate) fn reader_move(
+        &mut self,
+        x: f32,
+        y: f32,
+        now: f64,
+        at: f64,
+        crossing: Option<i32>,
+    ) -> Result<(), String> {
+        // Drag-out hands the contact to the shell and closes its menu at presentation time.
+        if self.lift_moved(x, y, now) {
+            return Ok(());
+        }
+        use super::contact::crossing::Slop;
+        let slop = crossing.map_or(Slop::Local, Slop::from_reader);
+        self.pointer_move_with_slop(x, y, now, at, slop).map(|_| ())
     }
 
     /// Whether a touch is down on the shell's view, for a shell that routes
@@ -292,6 +345,9 @@ impl<D: DataSource> Presenter<D> {
     /// replacement was waiting, and so wants a turn.
     pub fn set_touching(&mut self, on: bool) -> bool {
         self.touching = on;
+        if !on && self.pressed & pointer::DIRECT_BUTTONS == 0 {
+            self.pointers.clear_page_down(true);
+        }
         let freed = !on && self.host.end_drag_layers();
         if freed {
             self.dirty = true;
@@ -322,7 +378,7 @@ impl<D: DataSource> Presenter<D> {
     pub(super) fn replacement_blocked(&self) -> bool {
         let runner = self.host.runner();
         if self.activation_failed.is_some() {
-            runner.has_pending()
+            runner.has_replacement_pending()
         } else {
             runner.holds_replacement()
         }
@@ -483,6 +539,7 @@ impl<D: DataSource> Presenter<D> {
                     self.viewport.1,
                     Some(&carried),
                     Some(self.host.runner().delivery().clone()),
+                    self.fold_accents,
                 )
             },
         )?;
@@ -504,7 +561,10 @@ impl<D: DataSource> Presenter<D> {
         let faults = self.host.runner().faults().clone();
         host.install_presence();
         self.host = host;
-        self.host.runner_mut().share_faults(&faults);
+        match carried.fault_snapshot() {
+            Some(snap) => self.host.runner_mut().share_faults_spent(&faults, &snap),
+            None => self.host.runner_mut().share_faults(&faults),
+        }
         // The old executor lets go of everything, then says which uploads had
         // begun to go out; the rest never left (LLP 1016.000 D10).
         self.executor.forget(|_| false);
@@ -512,14 +572,14 @@ impl<D: DataSource> Presenter<D> {
         self.executor = self.host.executor_with(self.start_executor);
         self.host.runner_mut().uploads_started(&started);
         self.images.reset();
+        self.text = candidate_text.clone();
+        self.brush.text = candidate_text;
         self.replaced();
         if self.display.new_session() {
             self.painted = false;
         }
         self.activation_failed = None;
         self.module = module;
-        self.text = candidate_text.clone();
-        self.brush.text = candidate_text;
         self.restore_focus(kept);
         let e = self.after_commit();
         Ok(e)
@@ -782,5 +842,94 @@ mod tests {
         p.reader_fling_ended(scroller);
         p.resume_reload();
         assert_eq!(p.replacement_pending(), None);
+    }
+
+    #[test]
+    fn a_superseded_post_holds_module_replacement_until_settlement_decides() {
+        #[derive(Clone)]
+        struct PostSource {
+            keeps: bool,
+        }
+        impl DataSource for PostSource {
+            fn query(&mut self, name: &str, _: &[Value]) -> Result<Value, DataError> {
+                Err(DataError::UnknownSource(name.into()))
+            }
+            fn answer(
+                &mut self,
+                _: &mut exact_runner::Store,
+                _: &str,
+                _: &[Value],
+            ) -> Result<exact_runner::Answer, DataError> {
+                Ok(exact_runner::Answer::Later(
+                    exact_runner::Request::post_json("https://example.test/write", "{}"),
+                ))
+            }
+            fn parse(
+                &mut self,
+                _: &mut exact_runner::Store,
+                _: &str,
+                _: &[Value],
+                _: exact_runner::Outcome,
+            ) -> Result<exact_runner::Answer, DataError> {
+                Ok(exact_runner::Answer::Now(Value::Number(1.0)))
+            }
+            fn keep_sent(
+                &mut self,
+                _: &exact_runner::Store,
+                let_go: &[exact_runner::InFlight<'_>],
+                _: bool,
+            ) -> Vec<Option<u64>> {
+                let_go.iter().map(|_| self.keeps.then_some(77)).collect()
+            }
+            fn replacement(&self, _: &[u8], _: &str, _: Vec<u8>) -> Result<Self, DataError> {
+                Ok(self.clone())
+            }
+        }
+        let plan = crate::test_plan(
+            "component App\n  resource n = feed(\"n\") as shape number\n  view\n    text `${n}`\n",
+        );
+        for keeps in [false, true] {
+            let mut l = exact_runner::time::Launch::NONE;
+            l.faults = Some(String::new());
+            let (mut p, error) = exact_runner::time::launching_with(l, || {
+                Presenter::boot_with(
+                    &plan,
+                    PostSource { keeps },
+                    (200., 200.),
+                    1.,
+                    PathBuf::new(),
+                    PainterChoice::Cpu,
+                )
+            })
+            .unwrap();
+            assert!(error.is_none());
+            p.painted = true;
+            assert!(p.host.runner().has_pending());
+
+            let armed = exact_runner::agent::handle(
+                p.host.runner(),
+                r#"{"op":"prefer","faults":{"answerSource":"feed","value":5}}"#,
+            );
+            assert!(!armed.contains("\"error\""), "{armed}");
+            assert!(!p.host.runner().has_pending(), "keeps={keeps}");
+            assert!(p.replacement_blocked(), "keeps={keeps}");
+            p.activation_failed = Some("failed".into());
+            assert!(p.replacement_blocked(), "keeps={keeps}");
+            p.activation_failed = None;
+
+            let module = Some(crate::delivery::Module {
+                receipt: String::new(),
+                bytes: Vec::new(),
+            });
+            assert_eq!(
+                p.reload_module(&plan, PostSource { keeps }, module, false)
+                    .unwrap(),
+                ReloadResult::Held("requests"),
+                "keeps={keeps}"
+            );
+
+            assert!(p.land_then().1.is_none());
+            assert_eq!(p.replacement_blocked(), keeps, "keeps={keeps}");
+        }
     }
 }

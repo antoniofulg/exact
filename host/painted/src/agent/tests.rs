@@ -18,6 +18,8 @@ mod exit;
 mod overrun;
 mod passwords;
 mod polls;
+// Transactional `prefer` across all groups and refusal sites.
+mod prefer;
 // A canvas input's samples across a seek.
 mod sensors;
 // A button's declared chord, pressed before the focus's key handlers.
@@ -1402,4 +1404,77 @@ fn surface_refusals_keep_the_host_and_subsystem_on_the_wire() {
     let clean: serde_json::Value =
         serde_json::from_str(&handle(&mut p, r#"{"op":"state"}"#)).unwrap();
     assert!(clean["refused"].is_null());
+}
+
+#[test]
+fn a_source_hold_is_kept_across_reloads_and_released() {
+    let hold = r#"{"\u006fp":"prefer","op":"settle","f\u0061ults":{"hold\u0053ource":"feed"}}"#;
+    let quit = r#"{"\u006fp":"prefer","op":"quit","faults":{"holdSource":"feed"}}"#;
+    let save = r#"{"\u006fp":"prefer","op":"saveWindow","faults":{"holdSource":"feed"}}"#;
+    let ready = r#"{"\u006fp":"prefer","op":"ready","faults":{"releaseSource":"feed"}}"#;
+    let rel = r#"{"\u006fp":"prefer","op":"tap","resize":{},"faults":{"releaseSource":"feed"}}"#;
+    assert!([hold, quit, save, ready, rel]
+        .into_iter()
+        .all(|q| stdio::carrier_op(q).is_none()));
+    let init = crate::test_plan("component App\n  view\n    text \"init\"\n");
+    let plan = crate::test_plan("component App\n  resource item = feed() as shape number transient\n  view\n    text `${pending(item)}:${current(item)}:${item}`\n");
+    let mut l = exact_runner::time::Launch::NONE;
+    l.faults = Some(String::new());
+    let b = || Presenter::boot_with(&init, Echo, (300., 300.), 1., "".into(), PainterChoice::Cpu);
+    let (mut p, e) = exact_runner::time::launching_with(l, b).unwrap();
+    let call = |p: &mut _, q| serde_json::from_str::<serde_json::Value>(&handle(p, q)).unwrap();
+    assert!(e.is_none() && call(&mut p, hold)["faults"][0]["family"] == "holdSource");
+    assert!(call(&mut p, save)["faults"][0]["family"] == "holdSource");
+    for hits in [1u64, 2] {
+        p.reload(&plan, Echo).unwrap();
+        assert!(call(&mut p, r#"{"op":"clock","data":true}"#)["error"].is_null());
+        let s = call(&mut p, r#"{"op":"state"}"#);
+        assert!(s["pending"][0]["hold"] == "source" && s["faults"][0]["hits"] == hits);
+        assert!(handle(&mut p, r#"{"op":"tree"}"#).contains("true:false:0"));
+    }
+    let old = r#"{"op":"prefer","faults":{"hold":"/old"}}"#;
+    let mix = r#"{"op":"prefer","extension":{},"faults":{"releaseSource":"feed"}}"#;
+    let dup = r#"{"op":"prefer","faults":{"releaseSource":"feed"},"faults":{"release":"/old"}}"#;
+    assert!(call(&mut p, old)["error"].is_null() && handle(&mut p, mix).contains("combined"));
+    let f = call(&mut p, dup)["faults"].clone();
+    assert!(f.as_array().unwrap().len() == 1 && f[0]["prefix"] == "/old" && f[0]["armed"] == true);
+    assert!(handle(&mut p, r#"{"op":"tree"}"#).contains("false:true:1"));
+    assert!(call(&mut p, r#"{"op":"state"}"#)["pending"] == serde_json::json!([]));
+    assert!(handle_for_window_at_native_scale(&mut p, rel, 1.).contains("no hold is armed"));
+}
+
+#[test]
+fn buffered_answer_source_runs_due_change_action_across_clocks() {
+    let plan = crate::test_plan("component App\n  state applied = 0\n  resource n = feed(\"n\") as shape number\n  action apply\n    applied = n\n  task react key=n\n    change(apply)\n  view\n    text `${n}:${applied}`\n");
+    let ops = [
+        (r#"{"op":"clock","land":true}"#, 0.0, None),
+        (r#"{"op":"clock","data":true}"#, 0.0, Some(true)),
+        (r#"{"op":"clock","to":100}"#, 100.0, None),
+        (r#"{"op":"clock","settle":true}"#, 0.0, Some(true)),
+    ];
+    for (op, expected_clock, expected_settled) in ops {
+        let mut l = exact_runner::time::Launch::NONE;
+        l.faults = Some(String::new());
+        let b =
+            || Presenter::boot_with(&plan, Echo, (300., 300.), 1., "".into(), PainterChoice::Cpu);
+        let (mut p, e) = exact_runner::time::launching_with(l, b).unwrap();
+        assert!(e.is_none());
+        let call = |p: &mut _, q| serde_json::from_str::<serde_json::Value>(&handle(p, q)).unwrap();
+        assert_eq!(
+            call(&mut p, r#"{"op":"clock","data":true}"#)["settled"],
+            true
+        );
+        let armed = exact_runner::agent::handle(
+            p.host().runner(),
+            r#"{"op":"prefer","faults":{"answerSource":"feed","value":5}}"#,
+        );
+        assert!(serde_json::from_str::<serde_json::Value>(&armed).unwrap()["error"].is_null());
+        let reply: serde_json::Value = serde_json::from_str(&answer(&mut p, op)).unwrap();
+        assert!(reply["error"].is_null(), "{op}: {reply}");
+        assert_eq!(reply["clock"], expected_clock, "{op}: {reply}");
+        if let Some(settled) = expected_settled {
+            assert_eq!(reply["settled"], settled, "{op}: {reply}");
+        }
+        assert!(answer(&mut p, r#"{"op":"tree"}"#).contains("5:5"), "{op}");
+    }
 }

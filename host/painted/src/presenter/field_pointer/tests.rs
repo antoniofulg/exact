@@ -205,6 +205,18 @@ fn selection_drag_retires_on_cancel_value_change_or_focus_loss() {
 
 #[test]
 fn word_and_paragraph_units_preserve_unicode_and_password_privacy() {
+    assert_eq!(
+        [0, 1, 2, 3, 4, 5, 6].map(Unit::for_clicks),
+        [
+            Unit::Character,
+            Unit::Character,
+            Unit::Word,
+            Unit::Paragraph,
+            Unit::Character,
+            Unit::Word,
+            Unit::Paragraph,
+        ]
+    );
     assert_eq!(range("🦀 two", 0, Unit::Word), (0, 2));
     let value = "café 🦀 two\r\nnext\u{2029}last";
     assert_eq!(range(value, 2, Unit::Word), (0, 4));

@@ -285,7 +285,7 @@ impl<D: DataSource> Presenter<D> {
             hidden: &|id| host.route_hidden_memo(id, &shows, &mut memo.borrow_mut()),
             roots: &roots,
             presented: &presented,
-            scaled_presented: host.scaled_presented(),
+            transformed_presented: host.transformed_presented(),
             paths: &|id| host.presented_path(id),
             filters: &|id| host.presented_filter(id),
             clips: &|id| host.presented_clip(id),
@@ -421,6 +421,7 @@ impl<D: DataSource> Presenter<D> {
             self.host.flow_damage.clear();
         }
         if self.last_frame_succeeded && !deferred {
+            let mut published = Vec::new();
             if let Some(region) = self.host.content_region() {
                 // Replay clamps against the selected picture BEFORE drawing.
                 // Publish precisely those offsets only after backend success;
@@ -431,10 +432,17 @@ impl<D: DataSource> Presenter<D> {
                             self.brush.region_scroll_bounds(region, n.key).is_some()
                         }) && (offset != (0., 0.) || self.scroll.contains_key(&b.id))
                         {
-                            self.scroll.insert(b.id, offset);
+                            let before = self.scroll.insert(b.id, offset).unwrap_or_default();
+                            if before != offset {
+                                published.push(b.id);
+                            }
                         }
                     }
                 }
+            }
+            for id in published {
+                self.publish_scroll_offset(id);
+                self.queue_clamped_scroll(id);
             }
         }
         #[cfg(any(target_os = "android", test))]
@@ -446,6 +454,7 @@ impl<D: DataSource> Presenter<D> {
             crate::canvas::stream::set_finished_logical_groups(
                 model_scroll.as_ref().unwrap_or(&self.scroll),
             );
+            crate::canvas::stream::label(self.host.router_op().map_or("", |op| op.url.as_str()));
         }
         if !deferred
             && !feedback_before

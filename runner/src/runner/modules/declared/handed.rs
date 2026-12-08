@@ -215,7 +215,6 @@ impl<D: DataSource> Runner<D> {
             .str(self.plan.sources[row.source.0 as usize].name)
             .to_owned();
         let listed = super::Listed {
-            registered_by: None,
             reference,
             source,
             fields,

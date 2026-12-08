@@ -36,7 +36,7 @@ import { within } from '../../scripts/paths.mjs';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { sourceDateEpoch, sourceProvenance, writeInstallPages } from '../../scripts/install-page.mjs';
-import { sealEnvelope } from '../../scripts/deploy-signing.mjs';
+import { parseJson, sealEnvelope, stringifyExactJson } from '../../scripts/deploy-signing.mjs';
 import { compilerWarnings, oneScheme, webInputDigests, webInputPresent } from '../../scripts/agent-launch.mjs';
 import { webBuildFailure } from '../../scripts/app-cli.mjs';
 import { webPackageBinding, webPackageEntries } from '../../js/bake/src/package-config.mjs';
@@ -169,6 +169,11 @@ export function webSourceRoots(app, js, render = 'rust') {
   closure(recorded ?? webMetadata(SDK_ROOT), WEB_CRATES);
   const names = [];
   const data = rustDataOf(app.manifest);
+  // The JS build of an app with a Rust module bakes through exact-logic-bake (web-js/module.mjs `bakeRustPlan`),
+  // which no set holds.
+  const hasRust = Boolean(data || app.manifest.rust?.module);
+  const baker = js && !missing && hasRust ? ['exact-logic-bake'] : [];
+  if (baker.length) closure(webMetadata(SDK_ROOT), baker);
   if (data) names.push(data.krate);
   if (app.crate) {
     if (!js || authoredWebBake(resolve(app.dir, 'web'))) names.push(app.crate('web'));
@@ -229,7 +234,7 @@ export function webSourceRoots(app, js, render = 'rust') {
     if (kinds.some(k => builtKind.has(k))) return true;
     if (!kinds.includes('bin') || target['required-features']?.length) return false;
     if (renderBin && target.name === renderBin) return true;
-    return rootNames.has(pkg.name) && WEB_CRATES.includes(pkg.name);
+    return rootNames.has(pkg.name) && (WEB_CRATES.includes(pkg.name) || baker.includes(pkg.name));
   };
   const targetsOf = [];
   for (const { packages, rootNames } of workspaces) {
@@ -417,6 +422,9 @@ if (!explicitOut && outOption && !checkOnly) requireWebOutput(outOption);
 const app = resolveApp(process.argv.slice(2).find((a) => !a.startsWith('-')));
 if ((app.manifest.host?.web?.base ?? '/') !== '/' && (target === '--wasm' || bakeOnly || app.manifest.game)) {
   throw new Error('host.web.base: the wasm target and native update store require /; build a standalone JS site');
+}
+if (app.manifest.host?.web?.authCallback !== undefined && (target === '--wasm' || app.manifest.game)) {
+  throw new Error('host.web.authCallback: the wasm target returns to /.exact/auth/callback; remove the key or build the JS target');
 }
 const outRoot = explicitOut && outPath(explicitOut);
 const dist = outRoot ?? (outOption ? resolveOutputParent(outOption.path) : webDist(app));
@@ -750,7 +758,7 @@ if (!bakeOnly) {
   if (typeof exports.exact_compat !== 'function') throw new Error('the web wasm exposes no baked receipt');
   const compatLen = exports.exact_compat();
   const embeddedCompat = Buffer.from(new Uint8Array(exports.memory.buffer, exports.exact_out(), compatLen)).toString('utf8');
-  if (JSON.stringify(JSON.parse(embeddedCompat)) !== JSON.stringify(bakedReceipt)) throw new Error('the emitted receipt differs from the wasm receipt');
+  if (stringifyExactJson(parseJson(embeddedCompat)) !== stringifyExactJson(bakedReceipt)) throw new Error('the emitted receipt differs from the wasm receipt');
 }
 // Storage is an app capability, including apps whose only logic is Rust.
 if (pairedModule || /^\s*(?:fs\.|sqlite\.)/m.test(bakedReceipt.inputs.grantCeiling ?? '')) {
@@ -771,7 +779,7 @@ if (rustPackage(app) && rustPolicy(app.manifest, 'web', buildEnv.EXACT_UPDATE_TR
   pairedRust = rustCards(files);
   copyHostFiles('rust');
 }
-writeFileSync(resolve(stage, 'bake.json'), JSON.stringify(buildReceipt) + '\n');
+writeFileSync(resolve(stage, 'bake.json'), stringifyExactJson(buildReceipt) + '\n');
 const sealed = sealEnvelope({ ...webEnvelope(app, planBytes, copiedAssets), ...(pairedModule ? { module: pairedModule } : {}), ...(pairedRust ? { rust: pairedRust } : {}) });
 if (sealed.index) writeFileSync(resolve(stage, 'assets.json'), sealed.index);
 writeFileSync(resolve(stage, 'exact.json'), sealed.bytes);

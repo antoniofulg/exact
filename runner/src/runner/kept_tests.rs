@@ -348,7 +348,7 @@ fn async_activation_is_provisional_and_a_context_change_supersedes_its_full_requ
         "the committed activation consumes admission"
     );
     assert_eq!(state(&r).args, [Value::str("A")]);
-    assert_eq!(r.pending[0].args, full("A", "100", 0.));
+    assert_eq!(r.pending.iter().next().unwrap().args, full("A", "100", 0.));
     provisional(&r);
     r.act("tick", vec![Value::Number(1.)]).unwrap();
     assert_eq!(r.data.asks.len(), 1, "an identical full ask is reused");
@@ -356,7 +356,7 @@ fn async_activation_is_provisional_and_a_context_change_supersedes_its_full_requ
     let second = r.take_requests().remove(0).ticket;
     assert_ne!(first, second);
     assert!(!r.holds(first));
-    assert_eq!(r.pending[0].args, full("A", "200", 0.));
+    assert_eq!(r.pending.iter().next().unwrap().args, full("A", "200", 0.));
     assert_eq!(state(&r).args, [Value::str("A")]);
     provisional(&r);
     assert!(r
@@ -391,7 +391,7 @@ fn identical_transport_keeps_its_ticket_but_parses_with_the_latest_full_argument
     assert_eq!(r.data.asks.len(), 3);
     assert!(r.take_requests().is_empty());
     assert!(r.holds(ticket));
-    assert_eq!(r.pending[0].args, full("A", "200", 2.));
+    assert_eq!(r.pending.iter().next().unwrap().args, full("A", "200", 2.));
     provisional(&r);
     r.fulfill(ticket, Outcome::Storage(vec![])).unwrap();
     assert_eq!(r.data.parses, [full("A", "200", 2.)]);

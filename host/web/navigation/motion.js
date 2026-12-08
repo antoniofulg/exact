@@ -160,6 +160,7 @@ export function afterPaintPieces(load, o) {
   }
   collections.jump = call("collections", "jump");
   collections.restyled = () => live?.collections.restyled();
+  collections.reportRelativeScroll = (...args) => live?.collections.reportRelativeScroll(...args);
   collections.fireOwedScrolls = async () => await live?.collections.fireOwedScrolls() ?? {
     fired: false,
     owed: 0

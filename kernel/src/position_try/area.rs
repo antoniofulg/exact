@@ -64,14 +64,13 @@ type Rect = (f32, f32, f32, f32);
 const DEFAULT_FALLBACKS: &str = "flip-block, flip-inline, flip-block flip-inline";
 
 /// The selected option belongs to one opening and survives anchor movement and resize.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct History {
     choice: usize,
     inputs: Option<Options>,
     scroll: Option<(f32, f32)>,
 }
-
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Options {
     area: Option<PositionArea>,
     fallbacks: String,

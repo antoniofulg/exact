@@ -139,7 +139,7 @@ async function inChrome(test, width = 600, motion = false) {
       const at = id ? await evaluate(`(() => { const r = document.getElementById(${JSON.stringify(id)}).getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`) : { x: 1, y: 1 };
       await call('Input.dispatchMouseEvent', { type: 'mouseMoved', ...at });
     };
-    await test(evaluate, press, key, move);
+    await test(evaluate, press, key, move, call);
   } finally {
     await suite.close();
     server.close();
@@ -373,7 +373,7 @@ check('a focus the commit set is left alone, and another tab is no arrival', () 
   expect(await evaluate(`pop(); document.activeElement.blur(); push('t2', '/timer'); focus()[0]`)).toBe('title-t2');
 }), 60000);
 
-check('a modal route is a dialog to assistive technology: the focus moves in, and returns on close', () => inChrome(async (evaluate, press, key) => {
+check('a modal route is a dialog to assistive technology: the focus moves in, and returns on close', () => inChrome(async (evaluate, press, key, _move, call) => {
   // LLP 1115.000 D4.5. The sheet is `role="dialog"` and `aria-modal`, named by its header's heading; the focus is on
   // that heading, inside it, and the route it covers is inert.
   const sheet = id => `(r => [r.getAttribute('role'), r.getAttribute('aria-modal'), r.getAttribute('aria-labelledby'), r.getAttribute('data-exact-dialog')])(document.getElementById('route-${id}'))`;
@@ -388,6 +388,16 @@ check('a modal route is a dialog to assistive technology: the focus moves in, an
   // Its Cancel closes it (so does Escape, navigation.js's), and the focus returns to the button that opened it.
   await press('back');
   expect(await evaluate(`[focus()[0], stack.length, document.getElementById('tabs').inert]`)).toEqual(['add', 1, false]);
+  // A modal inspector shown as a wide trailing column is non-modal and drops dialog ARIA until the window narrows
+  await evaluate(`push('1', '/item/1'); push('insp', '/insp', { sheet: true, heading: 'Info' }); document.getElementById('route-insp').setAttribute('data-navigationinspector', 'true'); show()`);
+  expect(await evaluate(sheet('insp'))).toEqual(['dialog', 'true', 'title-insp', 'named']);
+  await call('Emulation.setDeviceMetricsOverride', { width: 2200, height: 900, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  expect(await evaluate(`[document.getElementById('route-insp').getAttribute('data-exact-split'), ...${sheet('insp')}]`)).toEqual(['inspector', null, null, null, null]);
+  await call('Emulation.setDeviceMetricsOverride', { width: 600, height: 900, deviceScaleFactor: 1, mobile: false });
+  await evaluate(`new Promise(r => requestAnimationFrame(() => requestAnimationFrame(r)))`);
+  expect(await evaluate(`[document.getElementById('route-insp').getAttribute('data-exact-split'), ...${sheet('insp')}]`)).toEqual([null, 'dialog', 'true', 'title-insp', 'named']);
+  await evaluate('pop(); pop()');
   await evaluate(`document.getElementById('add').focus()`);
   await enter(key);
   expect(await evaluate('focus().slice(0, 2)')).toEqual(['title-add', true]);
@@ -397,6 +407,8 @@ check('a modal route is a dialog to assistive technology: the focus moves in, an
   // What the author wrote wins: a role of their own, or a label, is left as written; a sheet with no heading has no name.
   expect(await evaluate(`push('own', '/own', { sheet: true, role: 'region' }); ${sheet('own')}`)).toEqual(['region', null, null, null]);
   expect(await evaluate(`pop(); push('said', '/said', { sheet: true }); document.getElementById('route-said').setAttribute('aria-label', 'Said'); show(); ${sheet('said')}`)).toEqual(['dialog', 'true', null, '']);
+  expect(await evaluate(`(() => { pop(); push('same', '/same', { sheet: true }); const r = document.getElementById('route-same'); r.exactAuthoredLabelledBy = 'title-same'; r.setAttribute('aria-label', 'Fallback'); show(); return ${sheet('same')}; })()`)).toEqual(['dialog', 'true', 'title-same', '']);
+  expect(await evaluate(`(() => { const r = document.getElementById('route-same'); r.exactAuthoredLabelledBy = null; r.removeAttribute('aria-labelledby'); r.removeAttribute('aria-label'); show(); return ${sheet('same')}; })()`)).toEqual(['dialog', 'true', 'title-same', 'named']);
   expect(await evaluate(`pop(); push('bare', '/bare', { sheet: true, heading: '' }); ${sheet('bare')}`)).toEqual(['dialog', 'true', null, '']);
   // A route that is no longer modal is no longer a dialog, and a pushed route never was.
   expect(await evaluate(`document.getElementById('route-bare').removeAttribute('navigationPresentation'); show(); ${sheet('bare')}`)).toEqual([null, null, null, null]);

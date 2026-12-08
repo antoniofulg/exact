@@ -62,13 +62,22 @@ pub(crate) fn decode(style: &mut StyleProps, r: &mut Reader<'_>) -> Result<(), D
                         }
                         TranslateLength::Viewport(unit, n)
                     }
+                    2 => decode_rem_axis(r)?,
                     _ => return Err(DecodeError::InvalidRelativeLength),
                 };
             }
-            if !axes.iter().any(|a| a.reads_viewport()) {
+            if !axes.iter().any(|a| a.is_relative()) {
                 return Err(DecodeError::InvalidRelativeLength);
             }
             style.relative.put(id, Some(LengthSpec::Translate(axes)));
+            continue;
+        }
+        if tag == 9 {
+            if id != StyleId::TranslateZ {
+                return Err(DecodeError::InvalidRelativeLength);
+            }
+            let z = decode_rem_axis(r)?;
+            style.relative.put(id, Some(LengthSpec::TranslateZ(z)));
             continue;
         }
         let unit = match tag {
@@ -118,6 +127,21 @@ pub(crate) fn decode(style: &mut StyleProps, r: &mut Reader<'_>) -> Result<(), D
         style.relative.put(id, Some(LengthSpec::Scaled(unit, n)));
     }
     Ok(())
+}
+
+fn decode_rem_axis(r: &mut Reader<'_>) -> Result<TranslateLength, DecodeError> {
+    let px = r.f64()?;
+    let rem = r.f64()?;
+    if !px.is_finite()
+        || (px == 0.0 && px.is_sign_negative())
+        || (rem == 0.0 && rem.is_sign_negative())
+    {
+        return Err(DecodeError::InvalidRelativeLength);
+    }
+    match TranslateLength::rem(px, rem) {
+        Some(axis @ TranslateLength::Rem { .. }) => Ok(axis),
+        _ => Err(DecodeError::InvalidRelativeLength),
+    }
 }
 
 #[cfg(test)]
@@ -339,7 +363,7 @@ mod tests {
             [(1, Some(255), 50.0), (0, None, 0.0)],
             [(0, None, f32::NAN), (1, vh, 50.0)],
             [(0, None, 0.0), (1, vh, f32::INFINITY)],
-            [(2, None, 0.0), (1, vh, 50.0)],
+            [(3, None, 0.0), (1, vh, 50.0)],
         ] {
             assert_eq!(
                 decode_axes(StyleId::Translate, bad),
@@ -347,5 +371,72 @@ mod tests {
             );
         }
         assert!(decode_tag8(StyleId::Translate, &|w| w.u8(1)).is_err());
+
+        // Tag 8 axis kind 2 (Rem) and Tag 9 (TranslateZ Rem) round-trip and refuse malformed.
+        for id in [StyleId::Translate, StyleId::PressTranslate] {
+            let mut style = StyleProps::default();
+            style
+                .set_dynamic(
+                    id,
+                    &StyleValue::Text("calc(1048576rem - 16777217px) 0.5rem".into()),
+                )
+                .unwrap();
+            round_trip(style);
+        }
+        let mut z_style = StyleProps::default();
+        z_style
+            .set_dynamic(
+                StyleId::TranslateZ,
+                &StyleValue::Text("0 0 calc(2rem - 6px)".into()),
+            )
+            .unwrap();
+        round_trip(z_style);
+
+        for (px, rem) in [
+            (0.0, 0.0),
+            (-0.0, 1.0),
+            (0.0, -0.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (0.0, f64::INFINITY),
+            (0.0, 1e38),
+        ] {
+            let err = decode_tag8(StyleId::Translate, &|w| {
+                w.u8(2);
+                w.f64(px);
+                w.f64(rem);
+                w.u8(0);
+                w.f32(0.0);
+            });
+            assert_eq!(err, Err(DecodeError::InvalidRelativeLength));
+
+            let mut z = StyleProps::default();
+            z.mask.set(StyleId::TranslateZ);
+            let mut w = Writer::new();
+            w.u16(1);
+            w.u32(StyleId::TranslateZ.bit());
+            w.u8(9);
+            w.f64(px);
+            w.f64(rem);
+            assert_eq!(
+                decode(&mut z, &mut Reader::new(w.as_slice())),
+                Err(DecodeError::InvalidRelativeLength)
+            );
+        }
+        // Tag 9 on non-TranslateZ rows is refused.
+        for bad_row in [StyleId::Translate, StyleId::PressTranslate, StyleId::Width] {
+            let mut s = StyleProps::default();
+            s.mask.set(bad_row);
+            let mut w = Writer::new();
+            w.u16(1);
+            w.u32(bad_row.bit());
+            w.u8(9);
+            w.f64(-4.0);
+            w.f64(1.0);
+            assert_eq!(
+                decode(&mut s, &mut Reader::new(w.as_slice())),
+                Err(DecodeError::InvalidRelativeLength)
+            );
+        }
     }
 }

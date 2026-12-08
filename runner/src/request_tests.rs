@@ -149,6 +149,7 @@ fn a_request_has_effects_only_when_its_method_is_unsafe_over_http() {
     assert!(with(
         |r| (r.method, r.url) = ("delete".into(), "HTTP://example.test/x".into())
     ));
+    assert!(with(|r| r.url = " \tht\ntp:example.test/x ".into()));
     for safe in ["GET", "HEAD", "OPTIONS", "TRACE"] {
         assert!(!with(|r| r.method = safe.into()), "{safe}");
     }
@@ -276,5 +277,107 @@ fn a_failure_summary_lowers_its_kind_as_unicode_would() {
             message: "no".into(),
         };
         assert_eq!(outcome.summary(), format!("{}: no", name.to_lowercase()));
+    }
+}
+
+#[test]
+fn keepalive_refusal_matrix_and_equality() {
+    use super::MAX_KEEPALIVE_BYTES;
+    assert_eq!(MAX_KEEPALIVE_BYTES, 65_536);
+
+    let url = "https://example.test/beacon";
+    let base = Request::post_json(url, "{}");
+    assert!(!base.keepalive);
+    assert_ne!(base, base.clone().keepalive());
+
+    // keepalive == false never refuses, even with >64 KiB body or non-HTTP/stream flags.
+    let mut big_plain = Request::post_json("ftp://example.test/x", "");
+    big_plain.body = vec![b'x'; MAX_KEEPALIVE_BYTES + 1];
+    big_plain.stream = true;
+    assert_eq!(big_plain.keepalive_refusal(), None);
+
+    // Valid plain HTTP requests up to 65_536 bytes (any method, relative URL, timeout, independent).
+    let mut exact_64k = Request::post_json(url, "");
+    exact_64k.body = vec![b'a'; MAX_KEEPALIVE_BYTES];
+    for ok in [
+        Request::get(url).keepalive(),
+        Request::get("/beacon?at=12:30").keepalive(),
+        exact_64k.keepalive(),
+        Request::post_json("http://127.0.0.1:9/b", "{}")
+            .timeout(5_000)
+            .independent_http(4096)
+            .keepalive(),
+    ] {
+        assert_eq!(ok.keepalive_refusal(), None, "{ok:?}");
+    }
+
+    // 65_537 bytes refused.
+    let mut over_64k = Request::post_json(url, "");
+    over_64k.body = vec![b'a'; MAX_KEEPALIVE_BYTES + 1];
+    assert_eq!(
+        over_64k.keepalive().keepalive_refusal(),
+        Some("keepalive: request body exceeds 64 KiB")
+    );
+
+    // Streams refused.
+    let stream = |r: Request| match super::Answer::stream(r) {
+        super::Answer::Later(r) => r,
+        _ => unreachable!(),
+    };
+    let mut bytes_req = Request::get(url).keepalive();
+    bytes_req.bytes = true;
+    for bad in [
+        stream(Request::get(url)).keepalive(),
+        Request::socket("wss://example.test/ws").keepalive(),
+        stream(Request::get(url).stream_open()).keepalive(),
+        stream(Request::post_json(url, "x").upload_progress()).keepalive(),
+        stream(Request::get(url).long_poll("c", "s")).keepalive(),
+        bytes_req,
+    ] {
+        assert_eq!(
+            bad.keepalive_refusal(),
+            Some("keepalive: a stream cannot use keepalive"),
+            "{bad:?}"
+        );
+    }
+
+    // body_from / body_to refused.
+    assert_eq!(
+        Request::post_json(url, "")
+            .body_from("app:/data/a")
+            .keepalive()
+            .keepalive_refusal(),
+        Some("keepalive: cannot be combined with exactBodyFrom")
+    );
+    assert_eq!(
+        Request::get(url)
+            .body_to("app:/data/a")
+            .keepalive()
+            .keepalive_refusal(),
+        Some("keepalive: cannot be combined with exactBodyTo")
+    );
+
+    // Non-HTTP work and non-HTTP URL schemes refused.
+    struct DummyWork;
+    impl crate::HostWork for DummyWork {}
+    for bad in [
+        Request::storage(b"{}".to_vec()).keepalive(),
+        Request::continuation::<DummyWork>(1).keepalive(),
+        Request::capture_surface("s").keepalive(),
+        Request::capture_canvas("s", "app:/a.png").keepalive(),
+        Request::listen("unix:/tmp/a.sock", Default::default()).keepalive(),
+        Request::native(vec![]).keepalive(),
+        Request::auth(vec![]).keepalive(),
+        Request::share_ack(vec![]).keepalive(),
+        Request::process(vec![], false, 1024).keepalive(),
+        Request::get("ftp://example.test/x").keepalive(),
+        Request::get("wss://example.test/ws").keepalive(),
+        Request::get("exact-activity:").keepalive(),
+    ] {
+        assert_eq!(
+            bad.keepalive_refusal(),
+            Some("keepalive: only HTTP takes keepalive"),
+            "{bad:?}"
+        );
     }
 }

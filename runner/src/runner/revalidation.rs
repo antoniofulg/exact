@@ -9,6 +9,9 @@ impl<D: DataSource> Runner<D> {
     /// (LLP 1027 D4): the first frame showed a value a reader of only the
     /// final frame never sees (LLP 1102 §3.17).
     pub(super) fn revalidated(&mut self, i: usize, shown: Option<&ResourceState>, answer: &Value) {
+        self.resources[i].source_fault_value = self.source_fault_ask.take() == Some(i);
+        self.resources[i].source_fault_failure = false;
+        self.resources[i].fault_row = false;
         let Some(shown) = shown.filter(|_| self.resources[i].stale) else {
             return;
         };

@@ -327,6 +327,7 @@ impl Machine {
                     on_screen: true,
                     rank: id,
                     zoom: 1.0,
+                    on_pixel_grid: true,
                     decoding_sync: false,
                     depends_on_natural_size: false,
                 });

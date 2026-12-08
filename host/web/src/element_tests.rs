@@ -870,14 +870,7 @@ fn empty_aria_and_field_hints_are_omitted_by_schema_kind() {
         PropId::EnterKeyHint,
         PropId::InputMode,
     ];
-    let kept = [
-        PropId::AccessibilityInvalid,
-        PropId::AccessibilityControls,
-        PropId::AccessibilityLabelledBy,
-        PropId::AccessibilityLabel,
-        PropId::AccessibilityOrientation,
-        PropId::WritingSuggestions,
-    ];
+    let kept = [PropId::AccessibilityInvalid, PropId::WritingSuggestions];
     let (mut str_aria, mut bool_aria) = (0, 0);
     for prop in PropId::ALL {
         if prop.kind() == PropKind::Str {
@@ -886,8 +879,11 @@ fn empty_aria_and_field_hints_are_omitted_by_schema_kind() {
                 continue;
             };
             if kept.contains(&prop) {
-                assert!(!super::omits_empty(prop, name), "{prop:?} ({name})");
-                assert_eq!(super::attr_value(prop, name, ""), Some(""));
+                assert!(
+                    !super::omits_empty(prop, NodeType::TextInput),
+                    "{prop:?} ({name})"
+                );
+                assert_eq!(super::attr_value(prop, NodeType::TextInput, ""), Some(""));
                 let empty = written(NodeType::TextInput, prop, PropValue::Str("".into()));
                 assert_eq!(
                     empty.get(name.as_str()).map(String::as_str),
@@ -896,9 +892,12 @@ fn empty_aria_and_field_hints_are_omitted_by_schema_kind() {
                 );
             } else if name.starts_with("aria-") || hints.contains(&prop) {
                 str_aria += usize::from(name.starts_with("aria-"));
-                assert!(super::omits_empty(prop, name), "{prop:?} ({name})");
-                assert_eq!(super::attr_value(prop, name, ""), None);
-                assert_eq!(super::attr_value(prop, name, "0"), Some("0"));
+                assert!(
+                    super::omits_empty(prop, NodeType::TextInput),
+                    "{prop:?} ({name})"
+                );
+                assert_eq!(super::attr_value(prop, NodeType::TextInput, ""), None);
+                assert_eq!(super::attr_value(prop, NodeType::TextInput, "0"), Some("0"));
                 let empty = written(NodeType::TextInput, prop, PropValue::Str("".into()));
                 assert_eq!(empty.get(name.as_str()), None, "{prop:?} ({name})");
             }
@@ -906,12 +905,19 @@ fn empty_aria_and_field_hints_are_omitted_by_schema_kind() {
             let sample = written(NodeType::TextInput, prop, PropValue::Bool(false));
             if let Some((name, _)) = sample.iter().find(|(k, _)| k.starts_with("aria-")) {
                 bool_aria += 1;
-                assert!(!super::omits_empty(prop, name), "{prop:?} ({name})");
+                assert!(
+                    !super::omits_empty(prop, NodeType::TextInput),
+                    "{prop:?} ({name})"
+                );
                 assert_eq!(sample.get(name.as_str()).map(String::as_str), Some("false"));
             };
         }
     }
-    assert!(str_aria >= 13 && bool_aria >= 6, "{str_aria}/{bool_aria}");
+    assert!(str_aria >= 17 && bool_aria >= 6, "{str_aria}/{bool_aria}");
+    assert!(!super::omits_empty(
+        PropId::AccessibilityLabel,
+        NodeType::Image
+    ));
     let img = written(
         NodeType::Image,
         PropId::AccessibilityLabel,

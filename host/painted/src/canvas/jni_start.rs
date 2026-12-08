@@ -78,6 +78,7 @@ macro_rules! canvas_jni_start {
                 scale,
                 hatches(),
                 updates,
+                FOLD_ACCENTS,
             )?;
             FRAME_MEDIA_GRANTS.store(
                 host.frame_media_grants(),

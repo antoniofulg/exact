@@ -79,6 +79,7 @@ test('a page wider than the device reads no keyboard in mobile Chromium', async 
     const page = await context.newPage();
     const server = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch(request) {
       const path = new URL(request.url).pathname;
+      if (path === '/agent-parameters.js') return new Response(Bun.file(resolve(import.meta.dir, '../agent-parameters.js')), { headers: { 'content-type': 'text/javascript' } });
       if (path === '/environment.js' || /^\/[\w-]+\.js$/.test(path)) return new Response(Bun.file(resolve(import.meta.dir, '../navigation' + path)), { headers: { 'content-type': 'text/javascript' } });
       return new Response('<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><body style="margin:0;width:780px;height:2000px" tabindex="-1"></body>', { headers: { 'content-type': 'text/html' } });
     } });

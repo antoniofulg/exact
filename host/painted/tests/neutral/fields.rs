@@ -353,3 +353,177 @@ pub(super) fn bare_size_and_empty_date_regressions() {
     }
     assert!(failures.is_empty(), "{}", failures.join("; "));
 }
+
+/// LLP 1069.011.001 D8 (#3641): under the neutral look, `-exact-control-size`
+/// scales native `select` and single-line `input` controls via `rem` (0.875 /
+/// 1.0 / 1.125 matching Web Neutral), works inside LLP 1139 `part="control"`,
+/// overrides a grouped row's implied body font while yielding to authored
+/// `font-size`, tracks `setRootFontSize`, and restores on clear.
+pub(super) fn control_size_scales_neutral_select_and_inputs() {
+    use exact_kernel::StyleId;
+    let source = r##"style Compact
+  -exact-control-size = "small"
+component App
+  state dense = true
+  action toggle
+    dense = !dense
+  action bigRoot
+    setRootFontSize(20)
+  view
+    column width=420 height=900 align-items="flex-start" gap=6 font-size=22
+      SelectRow(id="sel-mini", size="mini")
+      SelectRow(id="sel-small", size="small")
+      SelectRow(id="sel-medium", size="medium")
+      SelectRow(id="sel-large", size="large")
+      input value="Ada" -exact-control-size="mini" testId="in-mini"
+      input value="Ada" -exact-control-size="small" testId="in-small"
+      input value="Ada" -exact-control-size="medium" testId="in-medium"
+      input value="Ada" -exact-control-size="large" testId="in-large"
+      input value="Ada" -exact-control-size="small" font-size=24 testId="in-authored"
+      input value="Ada" -exact-control-size="small" font-size="1em" padding-left="1em" testId="in-em"
+      select -exact-control-size="small" font-size="1em" padding-left="1em" testId="sel-em" aria-label="Em"
+        option "Alpha"
+      input value="Ada" class=(dense ? Compact : none) testId="in-dyn"
+      input type="checkbox" -exact-control-size="small" testId="cb-small"
+      input type="checkbox" -exact-control-size="large" testId="cb-large"
+      input type="checkbox" switch -exact-control-size="small" testId="sw-small"
+      input type="checkbox" switch -exact-control-size="large" testId="sw-large"
+      input type="radio" -exact-control-size="small" testId="ra-small"
+      input type="radio" -exact-control-size="large" testId="ra-large"
+      input type="range" value=50 -exact-control-size="small" width=160 testId="rg-small"
+      input type="range" value=50 -exact-control-size="large" width=160 testId="rg-large"
+      input type="date" -exact-control-size="small" testId="dt-small"
+      input type="date" -exact-control-size="large" testId="dt-large"
+      input type="file" id="f1" -exact-control-size="small" testId="fl-small"
+      input type="file" id="f2" -exact-control-size="large" testId="fl-large"
+      list appearance="auto" listStyle="inset-grouped" width=360
+        section
+          row
+            text "Grouped"
+            select -exact-control-size="small" testId="grp-sel" aria-label="Grouped"
+              option "Alpha"
+            input value="Hi" -exact-control-size="small" testId="grp-in"
+      button "Toggle" press=toggle testId="toggle"
+      button "BigRoot" press=bigRoot testId="big-root"
+component SelectRow
+  props
+    id: string
+    size: string
+  parts
+    control: control
+  view
+    row align-items="center" gap=8
+      text "Choice"
+      select part="control" testId=id -exact-control-size=size aria-label="Choice"
+        option "Option One" value="one"
+"##;
+    let plan = contract::compile(source).unwrap();
+    let (mut p, error) = Presenter::boot_with(
+        &plan.encode(),
+        (),
+        (420.0, 900.0),
+        1.0,
+        std::path::PathBuf::new(),
+        PainterChoice::Cpu,
+    )
+    .unwrap();
+    let _roles = p.host().runner().bind_roles();
+    assert!(error.is_none(), "{error:?}");
+    p.frame();
+
+    let font = |p: &Presenter<()>, name: &str| {
+        p.host()
+            .kernel()
+            .node(id(p, name))
+            .unwrap()
+            .computed_row(StyleId::FontSize, |s| s.font_size)
+    };
+    // Exact rem parity with Web Neutral (independent of ancestor font-size=22).
+    assert_eq!(font(&p, "sel-mini"), 14.0);
+    assert_eq!(font(&p, "sel-small"), 14.0);
+    assert_eq!(font(&p, "sel-medium"), 16.0);
+    assert_eq!(font(&p, "sel-large"), 18.0);
+    assert_eq!(font(&p, "in-mini"), 14.0);
+    assert_eq!(font(&p, "in-small"), 14.0);
+    assert_eq!(font(&p, "in-medium"), 16.0);
+    assert_eq!(font(&p, "in-large"), 18.0);
+    // Authored font-size wins (including relative `1em` against the 22px parent);
+    // grouped-row implied body font yields.
+    assert_eq!(font(&p, "in-authored"), 24.0);
+    assert_eq!(font(&p, "in-em"), 22.0);
+    assert_eq!(font(&p, "sel-em"), 22.0);
+    for name in ["in-em", "sel-em"] {
+        assert_eq!(
+            p.host()
+                .kernel()
+                .node(id(&p, name))
+                .unwrap()
+                .style
+                .padding_left,
+            exact_kernel::Dimension::Points(22.0),
+            "{name}: 1em padding reads resolved authored font"
+        );
+    }
+    assert_eq!(font(&p, "grp-sel"), 14.0);
+    assert_eq!(font(&p, "grp-in"), 14.0);
+
+    // Heights scale strictly small < medium < large across all control kinds.
+    assert!(super::size(&mut p, "sel-small").1 < super::size(&mut p, "sel-medium").1);
+    assert!(super::size(&mut p, "sel-medium").1 < super::size(&mut p, "sel-large").1);
+    assert!(super::size(&mut p, "in-small").1 < super::size(&mut p, "in-medium").1);
+    assert!(super::size(&mut p, "in-medium").1 < super::size(&mut p, "in-large").1);
+    for (small, large) in [
+        ("cb-small", "cb-large"),
+        ("sw-small", "sw-large"),
+        ("ra-small", "ra-large"),
+        ("rg-small", "rg-large"),
+        ("dt-small", "dt-large"),
+        ("fl-small", "fl-large"),
+    ] {
+        assert!(
+            super::size(&mut p, small).1 < super::size(&mut p, large).1,
+            "{small} {:?} vs {large} {:?}",
+            super::size(&mut p, small),
+            super::size(&mut p, large)
+        );
+    }
+
+    // Dynamic clear restores ancestor inherited font-size (22).
+    assert_eq!(font(&p, "in-dyn"), 14.0);
+    let dyn_small_h = super::size(&mut p, "in-dyn").1;
+    p.tap(id(&p, "toggle")).unwrap();
+    p.frame();
+    assert_eq!(font(&p, "in-dyn"), 22.0);
+    assert!(super::size(&mut p, "in-dyn").1 > dyn_small_h);
+
+    // Host text scaling (Windows 150% text scale) keeps Neutral root-relative
+    // rem sizing (21 / 24 / 27 px at 24 px root, never Material's 0.75 = 18 px),
+    // returns cleanly at 1.0x, and preserves subsequent setRootFontSize scaling.
+    assert_eq!(p.set_text_scale(1.5), None);
+    p.frame();
+    assert_eq!(font(&p, "sel-mini"), 21.0);
+    assert_eq!(font(&p, "sel-small"), 21.0);
+    assert_eq!(font(&p, "sel-medium"), 24.0);
+    assert_eq!(font(&p, "sel-large"), 27.0);
+    assert_eq!(font(&p, "in-mini"), 21.0);
+    assert_eq!(font(&p, "in-small"), 21.0);
+    assert_eq!(font(&p, "in-medium"), 24.0);
+    assert_eq!(font(&p, "in-large"), 27.0);
+    assert_eq!(p.set_text_scale(1.0), None);
+    p.frame();
+    assert_eq!(font(&p, "sel-mini"), 14.0);
+    assert_eq!(font(&p, "in-mini"), 14.0);
+
+    // setRootFontSize(20) scales Neutral rem controls proportionally (17.5 / 20 / 22.5).
+    let sel_small_before = super::size(&mut p, "sel-small").1;
+    p.tap(id(&p, "big-root")).unwrap();
+    p.run_commands(<()>::default);
+    p.frame();
+    assert_eq!(font(&p, "sel-mini"), 17.5);
+    assert_eq!(font(&p, "sel-small"), 17.5);
+    assert_eq!(font(&p, "sel-medium"), 20.0);
+    assert_eq!(font(&p, "sel-large"), 22.5);
+    assert_eq!(font(&p, "in-mini"), 17.5);
+    assert_eq!(font(&p, "in-small"), 17.5);
+    assert!(super::size(&mut p, "sel-small").1 > sel_small_before);
+}

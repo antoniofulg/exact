@@ -117,7 +117,8 @@ internal class Requests(private val activity: ExactActivity) {
                     BACK -> back(words[body] != 0)
                     PAD_INPUT -> padInput = words[body] != 0
                     // The second word, from D8 on: the hosted field the keyboard is for (0: one exact2 paints).
-                    KEYBOARD -> view?.keyboard(words[body], if (i - body > 1) words[body + 1] else 0)
+                    KEYBOARD -> view?.keyboard(words[body], if (i - body > 1) words[body + 1] else 0,
+                        i - body > 2 && words[body + 2] != 0)
                     SURFACE -> surfaces?.told(words, body)
                     // `wakelock="screen"` (LLP 1125 D11): the platform's own view attribute.
                     KEEP_SCREEN_ON -> view?.keepScreenOn = words[body] != 0

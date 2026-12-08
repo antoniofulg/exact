@@ -13,6 +13,7 @@ import { resolve } from 'node:path';
 import { BESIDE } from './beside.mjs';
 import { lockHeld } from './build-lock.mjs';
 import { buildTreeFileAsync } from './serve.mjs';
+import { cleanURL, pageHref, webPathQuery } from './navigation/urls.js';
 import { withoutBase } from '../web-js/route-pattern.js';
 
 export function buildBase(dist) {
@@ -263,6 +264,27 @@ export function withGenerationBase(html, id, base = '/') {
   return text.includes(from) ? text.replace(from, `<base href="${base}${PREFIX.slice(1)}${id}/">`) : text;
 }
 
+/** A prebuilt page's links use the request address even when scripts are disabled (LLP 1007 §4). */
+export function withPageReferences(body, { route, immutable }, target) {
+  const bytes = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  if (immutable || !route.endsWith('.html') || !bytes.includes('data-exact-href="')) return bytes;
+  const address = webPathQuery(target);
+  const entities = { amp: '&', lt: '<', gt: '>', quot: '"', '#13': '\r' };
+  let changed = false;
+  const html = new HTMLRewriter().on('a[data-exact-href]', {
+    element(link) {
+      if (link.namespaceURI !== 'http://www.w3.org/1999/xhtml') return;
+      const authored = cleanURL(link.getAttribute('data-exact-href').replace(/&(amp|lt|gt|quot|#13);/g, (_, key) => entities[key]));
+      if (authored[0] !== '#' && authored[0] !== '?') return;
+      const href = pageHref(authored, address, target.origin).replaceAll('&', '&amp;');
+      if (link.getAttribute('href') === href) return;
+      link.setAttribute('href', href);
+      changed = true;
+    },
+  }).transform(bytes.toString());
+  return changed ? Buffer.from(html) : bytes;
+}
+
 /** The files of the tree at `dir` that no dot hides, by name: what a build's server sends by name beside its declared
  * dot paths (serve.mjs `treeFile`), a site's own `llms.txt`, a page's Markdown and each chunk among them. */
 export function treeNames(dir, under = '') {
@@ -312,5 +334,5 @@ export async function servedFile(dist, pathname, accept = '', { base = buildBase
   // (under the mount, or the generation, the request names)
   if (found.status === 301) return { status: 301, location: pathname.slice(0, pathname.length - location.length) + found.location };
   const body = found.route.endsWith('.html') && found.id ? withGenerationBase(found.body, found.id, base) : found.body;
-  return { status: found.status ?? 200, route: found.route, body, id: found.id, render: found.render, location, immutable: found.immutable };
+  return { status: found.status ?? 200, route: found.route, body, id: found.id, render: found.render, location, immutable: found.immutable, callback: found.callback };
 }

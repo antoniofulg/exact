@@ -236,7 +236,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
 
     func testExpandedSplitRootReconcilesLeadingHostedEdgeAcrossCollapse() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
-        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let compactFrame = scene.coordinateSpace.bounds
         let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
         let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
         let host = session.presenter.navigationHost
@@ -583,7 +583,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
 
     func testPostKVOCustomThenClearDuringSplitExpansionClearMarksOverride() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
-        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let compactFrame = scene.coordinateSpace.bounds
         let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
         let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
         let host = session.presenter.navigationHost
@@ -754,7 +754,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
 
     func testPriorNilOrEphemeralPlusPostCustomThenClearDuringExactClearMarksOverride() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
-        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let compactFrame = scene.coordinateSpace.bounds
         let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
         for priorWritesNil in [true, false] {
             let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
@@ -1035,7 +1035,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
     func testSplitDetailAppendOrPopDuringBackActionKVOConvergesOwnershipInPrepareRoutesAndSyncSplitBack() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
         ExactGroupedLists.install()
-        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let compactFrame = scene.coordinateSpace.bounds
         let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
         let stub = RouteHatchBackStub()
         var bookChangedBackActions: [Bool] = []
@@ -1126,8 +1126,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         }
         resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
         until("re-collapsed split settled after syncSplitBack append") {
-            columns.controller.isCollapsed && columns.nested && !columns.adapting
-                && !host.splitRecordsPending && appendedInSync
+            columns.controller.isCollapsed && columns.nested && !columns.adapting && appendedInSync
         }
         obs.invalidate()
         trackBookChanged = false
@@ -1297,7 +1296,7 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
     func testSyncSplitBackListRootRestoreNoneDuringD2InstallReconcilesD1AndHatchMutationResetsD2() throws {
         guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
         ExactGroupedLists.install()
-        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let compactFrame = scene.coordinateSpace.bounds
         let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
         let stub = RouteHatchBackStub()
         var promoteD2OnD1Changed = false

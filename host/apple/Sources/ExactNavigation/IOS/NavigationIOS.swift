@@ -200,15 +200,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// whether the hatches are being replayed for a cold launch's objects.
     var stacks: [ObjectIdentifier: NavigationStack] = [:]
     var stackCount = 0
-    struct PreparePass {
-        var depth = 0
-        var epoch: UInt64 = 0
-        var routes: [RouteController] = []
-        var splitListRoot: RouteController?
-        var baselineNavRoutes: [RouteController] = []
-    }
     var preparePasses: [ObjectIdentifier: PreparePass] = [:]
-    var prepareSweepDeferCount: [ObjectIdentifier: Int] = [:]
+    var prepareSweeps: [ObjectIdentifier: PrepareSweepState] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
@@ -1411,6 +1404,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         let id = ObjectIdentifier(nav)
         stackWriteRefusals.removeValue(forKey: id)
         exhaustedStackWrites.removeValue(forKey: id)
+        prepareSweeps.removeValue(forKey: id)
         unwatchPops(nav)
         guard let stack = stacks.removeValue(forKey: id) else { return }
         stack.retire()
@@ -1473,7 +1467,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         lastTransition = "idle"; reselected = nil; tabsHeld = false
         stackWriteRefusals.removeAll()
         exhaustedStackWrites.removeAll()
-        prepareSweepDeferCount.removeAll()
+        prepareSweeps.removeAll()
         if clearFocus { presenter.cancelPendingFocus() }
         #if os(iOS)
         scrollsToTopSelection?.scrollsToTop = false

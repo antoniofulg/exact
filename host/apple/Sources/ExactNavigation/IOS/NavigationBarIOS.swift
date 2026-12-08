@@ -487,13 +487,6 @@ extension NavigationHost {
     }
 
     /// Which detail route supplies the Back appearance for a split's list root.
-    enum SplitDetailProjection {
-        /// Read the detail column's currently installed first route.
-        case installed
-        /// Project from the incoming first detail route before `split.show(...)` installs it (or `nil` to clear).
-        case incoming(RouteController?)
-    }
-
     /// Project each route of a stack into its navigation item when its
     /// authored source changed, then run the route hatch — before UIKit lays
     /// the stack out (LLP 1075.003 §3.2, §3.5 "projected defaults"). A plain
@@ -505,20 +498,32 @@ extension NavigationHost {
         let nav = stack as? UINavigationController
         let initialNavRoutes = nav?.stackRoutes.compactMap { $0 as? RouteController } ?? []
         let initialFront = nav?.stackFront.count ?? 0
+        // A split's detail column counts as pushed, its first route included (LLP 1127 D7)
+        let columns = nav.flatMap { n in (split?.detail === n ? split : nil) ?? tabSplits.values.first { $0.detail === n } }
+        let detail = columns != nil
+        let initialListRoot = liveSplitListRoot(columns)
         var pass = preparePasses[stackID] ?? PreparePass()
         pass.depth += 1
         let depth = pass.depth
         let installedChanged = nav != nil && depth > 1
             && !initialNavRoutes.elementsEqual(pass.baselineNavRoutes, by: ===)
+        let splitDetailOverride = depth > 1 && splitDetail != .installed && splitDetail != pass.splitDetail
+        let listRootOverrideChanged = depth > 1 && splitListRoot != nil && splitListRoot !== pass.splitListRoot
+        let liveListRootChanged = depth > 1 && columns != nil && initialListRoot !== pass.baselineListRoot
         let updatesAuthoritative = replacesRoutes || depth == 1 || installedChanged
+            || splitDetailOverride || listRootOverrideChanged || liveListRootChanged
         if updatesAuthoritative {
             pass.epoch &+= 1
             pass.routes = routes
             pass.baselineNavRoutes = initialNavRoutes
+            pass.baselineListRoot = initialListRoot
             if let splitListRoot {
                 pass.splitListRoot = splitListRoot
-            } else if replacesRoutes || depth == 1 {
+            } else if replacesRoutes || depth == 1 || liveListRootChanged {
                 pass.splitListRoot = nil
+            }
+            if splitDetail != .installed || replacesRoutes || depth == 1 {
+                pass.splitDetail = splitDetail
             }
         }
         preparePasses[stackID] = pass
@@ -540,6 +545,7 @@ extension NavigationHost {
             seenNavFront: initialFront,
             activeRoutes: authoritativeRoutes,
             activeListRoot: preparePasses[stackID]?.splitListRoot,
+            activeSplitDetail: preparePasses[stackID]?.splitDetail ?? splitDetail,
             activeFront: initialFront
         )
         snap.rebuildIndices()
@@ -555,9 +561,6 @@ extension NavigationHost {
             #endif
         }
         followTablist(authoritativeRoutes, in: stack)
-        // A split's detail column counts as pushed, its first route included (LLP 1127 D7)
-        let columns = nav.flatMap { n in (split?.detail === n ? split : nil) ?? tabSplits.values.first { $0.detail === n } }
-        let detail = columns != nil
 
         struct ProjectedPosition: Equatable {
             let index: Int
@@ -571,10 +574,11 @@ extension NavigationHost {
         func positionKey(at idx: Int) -> ProjectedPosition {
             let next: RouteController? = if let nav {
                 snap.activeRoutes.indices.contains(idx + 1) ? snap.activeRoutes[idx + 1]
-                    : idx == 0 ? splitFirstDetail(of: nav, splitDetail) : nil
+                    : idx == 0 ? splitFirstDetail(of: nav, snap.activeSplitDetail) : nil
             } else {
                 nil
             }
+            let effectiveListRoot = snap.activeListRoot ?? liveSplitListRoot(columns)
             #if os(iOS)
             let ownsBack = routerOwnsBack(at: idx, in: columns,
                                           detailRoutes: detail ? snap.activeRoutes : nil,
@@ -589,7 +593,7 @@ extension NavigationHost {
                 index: idx,
                 count: snap.activeRoutes.count,
                 front: snap.activeFront,
-                listRootID: snap.activeListRoot.map(ObjectIdentifier.init),
+                listRootID: effectiveListRoot.map(ObjectIdentifier.init),
                 ownsBack: ownsBack,
                 expandedSplitRoot: expandedSplitRoot,
                 successorID: next.map(ObjectIdentifier.init)
@@ -597,6 +601,7 @@ extension NavigationHost {
         }
         var projectedPositions: [ObjectIdentifier: ProjectedPosition] = [:]
         var deferredIDs = Set<ObjectIdentifier>()
+        var progressedIDs = Set<ObjectIdentifier>()
         var pending = routes
         var sweep = 0
         while !pending.isEmpty && sweep < 4 {
@@ -606,29 +611,21 @@ extension NavigationHost {
                 guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 var activeIndex = 0
                 func syncRoutePosition(force: Bool) -> Bool {
-                    refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, force: force)
+                    refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: force)
                     guard let newIndex = snap.activeIndices[ObjectIdentifier(c)] else { return false }
                     activeIndex = newIndex
-                    let nextPushed = activeIndex + snap.activeFront > 0 || detail
-                    let pushedChanged = c.pushed != nextPushed
-                    c.pushed = nextPushed
+                    // The bar is each route's (LLP 1115.000 D5.2, D5.3): its header,
+                    // the system Back alone on a pushed route with none of its own,
+                    // or no bar where the route says so or has nothing to go back to.
+                    c.pushed = activeIndex + snap.activeFront > 0 || detail
                     #if os(iOS)
                     c.expandedSplitRoot = activeIndex == 0 && snap.activeFront == 0 && columns.map { !$0.nested && !$0.settledCollapsed } == true
                     #endif
-                    if pushedChanged { c.followAllocation() }
+                    c.followAllocation()
                     return true
                 }
                 guard syncRoutePosition(force: false) else { continue }
                 c.arriving = nav
-                // The bar is each route's (LLP 1115.000 D5.2, D5.3): its header,
-                // the system Back alone on a pushed route with none of its own
-                // (no header, a hidden one, one that is not a bar's), or no bar
-                // where the route says so or has nothing to go back to.
-                c.pushed = activeIndex + snap.activeFront > 0 || detail
-                #if os(iOS)
-                c.expandedSplitRoot = activeIndex == 0 && snap.activeFront == 0 && columns.map { !$0.nested && !$0.settledCollapsed } == true
-                #endif
-                c.followAllocation()
                 func resolveRouteHeader() -> (transparent: Bool, shape: HeaderShape?, bar: NavigationRules.Bar, shows: Bool, authoredBack: Bool, canGoBack: Bool) {
                     let transparent = RouteGeometry.transparentBar(c.node)
                     let (shape, bar) = barShape(of: c, in: nav)
@@ -688,10 +685,15 @@ extension NavigationHost {
                 }
                 let usedPos = positionKey(at: activeIndex)
                 let source = barSource(\.source)
+                var wroteItem = false
                 #if os(iOS)
                 if let nav {
-                    let next = snap.activeRoutes.indices.contains(activeIndex + 1) ? snap.activeRoutes[activeIndex + 1] : activeIndex == 0 ? splitFirstDetail(of: nav, splitDetail) : nil
-                    if projectBack(c, before: next, heading: shows ? shape?.title : nil, in: nav) { snap.dirty = true }
+                    let next = snap.activeRoutes.indices.contains(activeIndex + 1) ? snap.activeRoutes[activeIndex + 1] : activeIndex == 0 ? splitFirstDetail(of: nav, snap.activeSplitDetail) : nil
+                    if projectBack(c, before: next, heading: shows ? shape?.title : nil, in: nav) {
+                        snap.dirty = true
+                        wroteItem = true
+                    }
+                    guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 }
                 #endif
                 // The hatch runs again after anything Exact wrote to the item (the
@@ -707,6 +709,8 @@ extension NavigationHost {
                         project(shape, into: c, shows: shows)
                     }
                     snap.dirty = true
+                    wroteItem = true
+                    guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
                 }
                 #if os(iOS)
                 reconcileHostedBarEdges(c)
@@ -747,6 +751,18 @@ extension NavigationHost {
                 #else
                 c.titleInk.update(color, fonts: fonts, item: c.navigationItem, bar: nav?.navigationBar, transparent: transparent)
                 #endif
+                guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
+                if wroteItem {
+                    refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
+                    let postWriteHeader = resolveRouteHeader()
+                    guard let liveIdx = snap.activeIndices[ObjectIdentifier(c)],
+                          positionKey(at: liveIdx) == usedPos,
+                          postWriteHeader.canGoBack == canGoBack,
+                          postWriteHeader.authoredBack == authoredBack else {
+                        projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                        continue
+                    }
+                }
                 if hatchRoute(c, in: stack, source: source, scroll: scroll, afterHatch: {
                     #if os(iOS)
                     if let family {
@@ -758,9 +774,10 @@ extension NavigationHost {
                     snap.dirty = true
                 }
                 projectedPositions[ObjectIdentifier(c)] = usedPos
+                progressedIDs.insert(ObjectIdentifier(c))
             }
             guard updatesAuthoritative else { break }
-            refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, force: true)
+            refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
             pending = snap.activeRoutes.enumerated().compactMap { idx, r in
                 let id = ObjectIdentifier(r)
                 let pos = positionKey(at: idx)
@@ -769,41 +786,17 @@ extension NavigationHost {
                 return isProjectableRoute(r, wasManaged: wasManaged) ? r : nil
             }
         }
-        if !pending.isEmpty, updatesAuthoritative {
-            let deferredCount = prepareSweepDeferCount[stackID] ?? 0
-            if deferredCount < 4 {
-                prepareSweepDeferCount[stackID] = deferredCount + 1
-                DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak stack] in
-                    guard let self, presenter != nil, let stack,
-                          self.prepareSweepDeferCount[stackID] != nil else { return }
-                    let liveRoutes = stack.stackRoutes.compactMap { $0 as? RouteController }
-                    guard !liveRoutes.isEmpty else {
-                        self.prepareSweepDeferCount.removeValue(forKey: stackID)
-                        return
-                    }
-                    self.prepareRoutes(liveRoutes, in: stack)
-                }
-            }
-        } else if pending.isEmpty {
-            prepareSweepDeferCount.removeValue(forKey: stackID)
+        if depth == 1 {
+            finishPrepareSweeps(stackID: stackID, stack: stack, pending: pending,
+                                updatesAuthoritative: updatesAuthoritative, progressedIDs: progressedIDs)
         }
-        let finalRoutes = preparePasses[stackID]?.routes ?? routes
+        let finalRoutes = (preparePasses[stackID]?.routes ?? routes).filter { !$0.ended }
         coverLifted(finalRoutes)
         keepExit(finalRoutes, in: nav)
         // A route's header shown or hidden in place; a push or pop sets the
         // bar in `willShow` instead, with UIKit's transition.
         if let nav, nav.transitionCoordinator == nil, let top = nav.topViewController as? RouteController, finalRoutes.contains(top) {
             showBar(nav, animated: nav.view.window != nil)
-        }
-    }
-
-    /// The detail column's first route, whose authored Back control the list column's root carries as UIKit's Back
-    /// item for it: the installed one where the split shows N1, else none, or the one about to be installed
-    func splitFirstDetail(of nav: UINavigationController, _ splitDetail: SplitDetailProjection = .installed) -> RouteController? {
-        guard let columns = split?.list === nav ? split : tabSplits.values.first(where: { $0.list === nav }) else { return nil }
-        switch splitDetail {
-        case .installed: return columns.showsDetail ? columns.detailRoutes.first : nil
-        case .incoming(let detail): return detail
         }
     }
 

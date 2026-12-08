@@ -106,6 +106,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         var registered: Bool
         var stackRevision: UInt64
         var routes: [WeakRouteBox]
+        var baselineRoutes: [WeakRouteBox]
         var splitDetail: WeakSplitDetail
         weak var splitListRoot: RouteController?
         var replacesRoutes: Bool
@@ -121,6 +122,15 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var rightItemsKVODepth = 0
     #if os(iOS)
     var searchControllerKVODepth = 0
+    /// Incremented whenever `c.search` is attached or detached so `writePriorSafe` distinguishes
+    /// actual search ownership changes from unchanged route refreshes during `.prior` KVO.
+    var searchEpoch: UInt64 = 0
+    /// True while Exact's initial `navigationItem.searchController` attach was interrupted or overflowed.
+    var searchControllerAttachPending = false
+    /// True while `searchField` is synchronously inside its `searchController` write to coalesce refreshes.
+    var attachingSearchController = false
+    /// Detached `UISearchController` left behind after a `.prior` overflow bounce, cleared on the next pass.
+    weak var pendingDetachedSearchController: UISearchController?
     #endif
     /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from title/bar observers abort stale outer writes.
     var projectEpoch: UInt64 = 0

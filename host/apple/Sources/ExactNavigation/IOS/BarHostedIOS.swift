@@ -368,14 +368,19 @@ final class BarHosted: LiftedNodes {
             // menu, the bar's glass (`hidesSharedBackground` stays false), its accessibility, and an
             // overflow `menuRepresentation` that acts (LLP 1094.002 D5).
             let label = i.label ?? (i.title.isEmpty ? nil : i.title)
-            entry.item.accessibilityLabel = label
             if let epoch, let isLive {
+                let labelDepth: (@MainActor () -> Int)? = depths.map { d in { d.accessibilityLabelKVODepth } }
+                guard navigation.writePriorSafe(entry.item, \.accessibilityLabel, to: label,
+                                                epoch: epoch, isLive: isLive, kvoDepth: labelDepth, onOverflow: onOverflow) else {
+                    return false
+                }
                 let enabledDepth: (@MainActor () -> Int)? = depths.map { d in { d.enabledKVODepth } }
                 guard navigation.writePriorSafe(entry.item, \.isEnabled, to: !i.disabled,
                                                 epoch: epoch, isLive: isLive, kvoDepth: enabledDepth, onOverflow: onOverflow) else {
                     return false
                 }
             } else {
+                entry.item.accessibilityLabel = label
                 entry.item.isEnabled = !i.disabled
             }
             if i.disabled || i.accessibilityDisabled { entry.item.accessibilityTraits.insert(.notEnabled) }

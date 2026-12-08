@@ -1041,7 +1041,11 @@ extension NavigationHost {
             } else {
                 (stack as? PlainTab)?.show(nil)
                 stackPrepareRevisions.removeObject(forKey: stack)
-                if stack !== owner { stackPrepareRevisions.removeObject(forKey: owner) }
+                prepareSweeps[ObjectIdentifier(stack)] = nil
+                if stack !== owner {
+                    stackPrepareRevisions.removeObject(forKey: owner)
+                    prepareSweeps[ObjectIdentifier(owner)] = nil
+                }
             }
         }
         releaseMore()

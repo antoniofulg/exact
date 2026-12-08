@@ -212,7 +212,6 @@ extension NavigationHost {
         // is kept and replayed once the outer setter finishes so ownership tracking never sees partial writes.
         if route.writingBackAction || route.inBackActionKVO {
             route.pendingBackProjection = (canGoBack, ownsBack, isLiveRoute(route))
-            route.deferredPrepareAfterBackKVO = nil
             let origin = route.stack ?? route.arriving
             route.pendingBackOriginStack = origin
             route.pendingBackOriginRegistered = (origin as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
@@ -302,23 +301,32 @@ extension NavigationHost {
         }
         if let deferredPrepare {
             route.reconcileHostedBarEdges()
-            guard let targetStack = deferredPrepare.stack,
-                  !stackIsRetired(targetStack, expectedOrigin: targetStack, expectedRegistered: deferredPrepare.registered),
-                  stackPrepareRevision(of: targetStack) == deferredPrepare.stackRevision else { return }
-            if deferredPrepare.replacesRoutes {
-                let targetRoutes = deferredPrepare.routes.compactMap(\.route)
-                if targetRoutes.contains(where: { $0 === route }) {
-                    prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
-                                  splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: true)
+            if let targetStack = deferredPrepare.stack,
+               !stackIsRetired(targetStack, expectedOrigin: targetStack, expectedRegistered: deferredPrepare.registered),
+               stackPrepareRevision(of: targetStack) == deferredPrepare.stackRevision {
+                let currentInstalled = targetStack.stackRoutes.compactMap { $0 as? RouteController }
+                if deferredPrepare.replacesRoutes {
+                    let targetRoutes = deferredPrepare.routes.compactMap(\.route)
+                    let baseline = deferredPrepare.baselineRoutes.compactMap(\.route)
+                    let unchangedFromDeferral = currentInstalled.elementsEqual(baseline, by: ===)
+                        || currentInstalled.elementsEqual(targetRoutes, by: ===)
+                    if unchangedFromDeferral {
+                        if targetRoutes.contains(where: { $0 === route }) {
+                            prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
+                                          splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: true)
+                        }
+                    } else if currentInstalled.contains(where: { $0 === route }) {
+                        prepareRoutes(currentInstalled, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
+                                      splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
+                    }
+                    return
+                }
+                if currentInstalled.contains(where: { $0 === route }) {
+                    prepareRoutes(currentInstalled, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
+                                  splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
                 }
                 return
             }
-            let liveRoutes = targetStack.stackRoutes.compactMap { $0 as? RouteController }
-            if liveRoutes.contains(where: { $0 === route }) {
-                prepareRoutes(liveRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
-                              splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
-            }
-            return
         }
         var mutated = false
         if let pending {
@@ -696,11 +704,13 @@ extension NavigationHost {
         if c.inBackActionKVO {
             let registered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
             c.pendingBackProjection = nil
+            let installed = stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) }
             c.deferredPrepareAfterBackKVO = deferredPrepare?() ?? RouteController.DeferredPrepareAfterBackKVO(
                 stack: stack,
                 registered: registered,
                 stackRevision: stackPrepareRevision(of: stack),
-                routes: stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) },
+                routes: installed,
+                baselineRoutes: installed,
                 splitDetail: .installed,
                 splitListRoot: nil,
                 replacesRoutes: false
@@ -1286,14 +1296,24 @@ extension NavigationHost {
         // (or appends to `accessibilityLabel` when `aria-pressed` owns the value) unless the item's content name already includes it.
         let paintedBadgeText = i.paintsAuthoredBadge && !i.nameIncludesBadge ? i.itemBadge?.accessibilityText : nil
         let baseLabel = i.label ?? (i.title.isEmpty ? nil : i.title)
+        let targetLabel: String?
         if let pressed = i.pressed {
             item.accessibilityTraits.insert(.toggleButton)
             item.accessibilityValue = pressed == "mixed" ? "2" : pressed == "true" ? "1" : "0"
-            item.accessibilityLabel = paintedBadgeText.map { text in baseLabel.map { "\($0), \(text)" } ?? text } ?? baseLabel
+            targetLabel = paintedBadgeText.map { text in baseLabel.map { "\($0), \(text)" } ?? text } ?? baseLabel
         } else {
             item.accessibilityTraits.remove(.toggleButton)
             item.accessibilityValue = paintedBadgeText
-            item.accessibilityLabel = baseLabel
+            targetLabel = baseLabel
+        }
+        if let epoch, let isLive {
+            let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.accessibilityLabelKVODepth } }
+            guard writePriorSafe(item, \.accessibilityLabel, to: targetLabel, epoch: epoch, isLive: isLive, kvoDepth: depth,
+                                 onOverflow: onOverflow),
+                  stillCurrent?() != false else { return item }
+        } else {
+            item.accessibilityLabel = targetLabel
+            if stillCurrent?() == false { return item }
         }
         // A plain item's face in its authored `color`, else in its own accent; a prominent item's
         // tint is its fill, which `color` is not and its accent is. A painted face keeps the bar's.

@@ -316,14 +316,31 @@ extension NavigationHost {
 extension RouteController {
     func detachSearch() {
         guard let search else { return }
+        searchEpoch &+= 1
         self.search = nil
+        searchControllerAttachPending = false
         search.field = nil
         search.editorBoundsObservation = nil
         search.results?.bind(nil)
         search.close()
-        navigationItem.searchController = nil
-        if let replacement = self.search, navigationItem.searchController !== replacement.controller {
-            navigationItem.searchController = replacement.controller
+        if self.search == nil, navigationItem.searchController === search.controller {
+            if let host {
+                _ = host.writePriorSafe(
+                    navigationItem, \.searchController, to: nil,
+                    epoch: { self.searchEpoch },
+                    isLive: { [weak host, weak self] in
+                        guard let host, let self else { return false }
+                        return host.isLiveRoute(self)
+                    },
+                    kvoDepth: { self.searchControllerKVODepth },
+                    onOverflow: { [weak self, weak controller = search.controller] in
+                        guard let self, self.search == nil else { return }
+                        self.pendingDetachedSearchController = controller
+                    }
+                )
+            } else {
+                navigationItem.searchController = nil
+            }
         }
     }
 }

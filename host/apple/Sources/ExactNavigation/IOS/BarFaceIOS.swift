@@ -373,6 +373,7 @@ final class BarItemKVODepths {
     var enabledKVODepth = 0
     var titleKVODepth = 0
     var accessibilityIdentifierKVODepth = 0
+    var accessibilityLabelKVODepth = 0
     private var observations: [NSKeyValueObservation] = []
 
     init(item: UIBarButtonItem, trackTitle: Bool) {
@@ -389,6 +390,13 @@ final class BarItemKVODepths {
                     guard let self else { return }
                     if change.isPrior { self.accessibilityIdentifierKVODepth += 1 }
                     else { self.accessibilityIdentifierKVODepth = max(0, self.accessibilityIdentifierKVODepth - 1) }
+                }
+            },
+            item.observe(\.accessibilityLabel, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.accessibilityLabelKVODepth += 1 }
+                    else { self.accessibilityLabelKVODepth = max(0, self.accessibilityLabelKVODepth - 1) }
                 }
             },
         ]

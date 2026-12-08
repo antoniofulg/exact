@@ -885,6 +885,7 @@ extension NavigationHost {
                         registered: wasRegistered,
                         stackRevision: passRevision,
                         routes: snap.activeRoutes.map(RouteController.WeakRouteBox.init),
+                        baselineRoutes: stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) },
                         splitDetail: .init(snap.activeSplitDetail),
                         splitListRoot: snap.activeListRoot,
                         replacesRoutes: passReplacesRoutes
@@ -917,11 +918,18 @@ extension NavigationHost {
             guard updatesAuthoritative else { break }
             refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
             let retryIDs = preparePasses[stackID]?.retryRouteIDs ?? []
+            let currentRevision = preparePasses[stackID]?.revision ?? stackPrepareRevision(of: stack)
             pending = snap.activeRoutes.enumerated().compactMap { idx, r in
                 let id = ObjectIdentifier(r)
                 let pos = positionKey(at: idx)
+                #if os(iOS)
+                let staleDeferredBack = r.deferredPrepareAfterBackKVO?.stack === stack
+                    && r.deferredPrepareAfterBackKVO?.stackRevision != currentRevision
+                #else
+                let staleDeferredBack = false
+                #endif
                 guard !deferredIDs.contains(id),
-                      projectedPositions[id] != pos || retryIDs.contains(id) else { return nil }
+                      projectedPositions[id] != pos || retryIDs.contains(id) || staleDeferredBack else { return nil }
                 let wasManaged = isLiveRoute(r)
                 return isProjectableRoute(r, wasManaged: wasManaged) ? r : nil
             }
@@ -1269,9 +1277,24 @@ extension NavigationHost {
                 self.coversChanged()
             }
         }
+        if field == nil, c.search == nil, let stale = c.pendingDetachedSearchController {
+            c.pendingDetachedSearchController = nil
+            if c.navigationItem.searchController === stale {
+                _ = writePriorSafe(c.navigationItem, \.searchController, to: nil,
+                                   epoch: { c.searchEpoch }, isLive: isLive,
+                                   kvoDepth: { c.searchControllerKVODepth })
+                guard stillCurrent() else { return }
+            }
+        }
         guard let field else { return }
+        c.pendingDetachedSearchController = nil
         let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
                                              detailPlacement: field.props["searchResultsPlacement"] == "detail")
+        let onAttachOverflow: @MainActor () -> Void = { [weak c, weak controller = search.controller] in
+            guard let c else { return }
+            if c.search == nil { c.pendingDetachedSearchController = controller }
+            else { c.searchControllerAttachPending = true }
+        }
         if c.search !== search {
             if #available(iOS 26.0, *) {
                 c.navigationItem.searchBarPlacementAllowsExternalIntegration = !search.paired
@@ -1282,23 +1305,41 @@ extension NavigationHost {
                 }
             }
             search.field = field
+            c.searchEpoch &+= 1
             c.search = search
-            guard writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
-                                 epoch: { c.prepareEpoch }, isLive: isLive,
-                                 kvoDepth: { c.searchControllerKVODepth }),
-                  stillCurrent() else { return }
+            c.searchControllerAttachPending = true
+            c.attachingSearchController = true
+            let attached = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
+                                          epoch: { c.searchEpoch }, isLive: isLive,
+                                          kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
+            c.attachingSearchController = false
+            if attached, c.search === search {
+                c.searchControllerAttachPending = false
+            }
+            guard attached, stillCurrent() else { return }
+        } else if c.searchControllerAttachPending, !c.attachingSearchController {
+            search.field = field
+            if c.navigationItem.searchController !== search.controller {
+                c.attachingSearchController = true
+                let attached = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
+                                              epoch: { c.searchEpoch }, isLive: isLive,
+                                              kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
+                c.attachingSearchController = false
+                if attached, c.search === search {
+                    c.searchControllerAttachPending = false
+                }
+                guard attached, stillCurrent() else { return }
+            } else {
+                c.searchControllerAttachPending = false
+            }
+        }
+        if !c.searchControllerAttachPending {
             c.definesPresentationContext = true
             #if EXACT_AGENT
             if #available(iOS 26.0, *), search.paired {
                 c.navigationItem.searchBarPlacementBarButtonItem.accessibilityIdentifier = "exact-search-button-\(field.id)"
             }
             #endif
-        } else if c.navigationItem.searchController !== search.controller {
-            search.field = field
-            guard writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
-                                 epoch: { c.prepareEpoch }, isLive: isLive,
-                                 kvoDepth: { c.searchControllerKVODepth }),
-                  stillCurrent() else { return }
         }
         search.field = field
         if #available(iOS 26.0, *) {

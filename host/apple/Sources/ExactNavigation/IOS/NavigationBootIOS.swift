@@ -79,7 +79,7 @@ extension NavigationHost {
             adoptedTablist = tabs.tablist.id
             tablistAppearanceNone = true
         }
-        prepareRoutes(p.chosen, in: holder)
+        prepareRoutes(p.chosen, in: holder, replacesRoutes: true)
         holder.show(p.chosen.last)
         parent.addChild(holder)
         holder.view.frame = ownerFrame(holder, in: p.root)
@@ -112,7 +112,7 @@ extension NavigationHost {
               p.chosen.last === holder.route,
               p.tabs?.panels.map(\.id) ?? [] == tabPanels,
               p.tabs?.tablist.id == adoptedTablist else { beginBootTransfer(); return false }
-        prepareRoutes(p.chosen, in: holder)
+        prepareRoutes(p.chosen, in: holder, replacesRoutes: true)
         fitOwner()
         placeOwner()
         holder.view.layoutIfNeeded()

@@ -198,7 +198,7 @@ extension NavigationHost {
         }
         let nav = makeNavigation(first: routes.first?.node, lazy: routes.isEmpty)
         if !routes.isEmpty {
-            prepareRoutes(routes, in: nav)
+            prepareRoutes(routes, in: nav, replacesRoutes: true)
             nav.setViewControllers(routes, animated: false)
             watchPops(nav)
         }
@@ -218,7 +218,7 @@ extension NavigationHost {
             nav.setNavigationBarHidden(hidden, animated: false)
             stacks[ObjectIdentifier(nav)]?.hidBar = hidden
         }
-        prepareRoutes(routes, in: stack)
+        prepareRoutes(routes, in: stack, replacesRoutes: true)
         if let plain = stack as? PlainTab { return plain.show(routes.first) }
         guard let nav else { return }
         if !nav.stackRoutes.elementsEqual(routes, by: ===) { writeStack(nav.stackFront + routes, in: nav, animated: false) }

@@ -200,6 +200,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var preparePassDepth: [ObjectIdentifier: Int] = [:]
     var preparePassEpoch: [ObjectIdentifier: UInt64] = [:]
     var latestPreparedRoutes: [ObjectIdentifier: [RouteController]] = [:]
+    var latestSplitListRoot: [ObjectIdentifier: RouteController] = [:]
+    var latestBaselineNavRoutes: [ObjectIdentifier: [RouteController]] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
@@ -488,7 +490,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         }
         let nav = makeNavigation(first: first.first?.node)
         primaryNavigation = nav
-        prepareRoutes(first, in: nav)
+        prepareRoutes(first, in: nav, replacesRoutes: true)
         nav.setViewControllers(first, animated: false)
         watchPops(nav)
         parent.addChild(nav)
@@ -685,7 +687,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                 return
             }
             split.setSearchOwner(first, children: searchChildIDs(of: first.node))
-            prepareRoutes([first], in: split.list)
+            prepareRoutes([first], in: split.list, replacesRoutes: true)
         }
         #endif
         let inspecting = inspectorRoute(parts, wanted)
@@ -800,7 +802,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
                 refreshScrollEdgesInTransition(in: nav.stackRoutes.compactMap { $0 as? RouteController })
                 continue
             }
-            prepareRoutes(stack, in: nav)
+            prepareRoutes(stack, in: nav, replacesRoutes: true)
             // Compare and write only the routes: under More, UIKit's list stays before them (`stackFront`)
             let routes = nav.stackRoutes
             if !routes.elementsEqual(stack, by: ===) {
@@ -858,7 +860,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
             let nav = makeNavigation(first: route)
             nav.view.frame = root.bounds
             presentedNavigations.append(nav)
-            prepareRoutes(Array(wanted[part]), in: nav)
+            prepareRoutes(Array(wanted[part]), in: nav, replacesRoutes: true)
             nav.setViewControllers(Array(wanted[part]), animated: false)
             presenter.pressShows(wanted[part].last?.node) // a route pushed in the sheet as it opens
             watchPops(nav)

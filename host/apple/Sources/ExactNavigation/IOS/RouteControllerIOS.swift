@@ -317,12 +317,16 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     }
 
     func clearBarItemObservations() {
+        for weakItem in observedBarItems {
+            (weakItem.item?.customView as? HostedItemView)?.reconcileEdge = nil
+        }
         barItemHiddenObservations = []
         observedBarItems = []
     }
 
     /// Align each hosted bar item's edge from the currently visible items and effective Back presence.
     func reconcileHostedBarEdges() {
+        guard !ended else { return }
         let item = navigationItem
         let left = item.leftBarButtonItems ?? []
         let right = item.rightBarButtonItems ?? []

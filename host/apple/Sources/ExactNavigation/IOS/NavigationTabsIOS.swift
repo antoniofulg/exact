@@ -487,7 +487,7 @@ extension NavigationHost {
         let selected = routesStack(p.at) ?? navs[p.at]
         if split == nil {
             if selected.stackRoutes.isEmpty { if writable(selected, p.wanted[p.at]) { setRoutes(base(p.wanted[p.at]), in: selected) } }
-            else if routerTab != p.at { prepareRoutes(base(p.wanted[p.at]), in: selected) }
+            else if routerTab != p.at { prepareRoutes(base(p.wanted[p.at]), in: selected, replacesRoutes: true) }
         }
         // @ref LLP 1038 D6 — a tab change swaps immediately. UIKit's selection
         // is the state (LLP 1075.003 §3.7): it is written only when the

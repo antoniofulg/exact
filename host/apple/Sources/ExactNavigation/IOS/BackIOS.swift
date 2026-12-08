@@ -353,25 +353,56 @@ extension NavigationHost {
                 prepareRoutes(columns.detailRoutes, in: columns.detail, splitListRoot: listRoot)
                 return
             }
-            let changed = projectBackAction(c, canGoBack: liveCanGoBack,
-                                            ownsBack: routerOwnsBack(at: index, in: columns, detailRoutes: detailRoutes, listRoot: listRoot))
+            let ownsBack = routerOwnsBack(at: index, in: columns, detailRoutes: detailRoutes, listRoot: listRoot)
+            let changed = projectBackAction(c, canGoBack: liveCanGoBack, ownsBack: ownsBack)
             guard isLiveRoute(c) else { continue }
-            reconcileHostedBarEdges(c)
             if changed {
+                let postDetailRoutes = columns.detailRoutes
+                let postListRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
+                let postDetailHasFront = !columns.detail.stackFront.isEmpty
+                guard let postIndex = postDetailRoutes.firstIndex(where: { $0 === c }) else {
+                    prepareRoutes(postDetailRoutes, in: columns.detail, splitListRoot: postListRoot)
+                    return
+                }
+                let postExpanded = postIndex == 0 && !postDetailHasFront && !columns.nested && !columns.settledCollapsed
+                let postOwnsBack = routerOwnsBack(at: postIndex, in: columns, detailRoutes: postDetailRoutes, listRoot: postListRoot)
                 let (liveShape, liveBar) = barShape(of: c, in: columns.detail)
                 let postAuthoredBack = authoredBack(of: c, shape: liveShape)
                 let postCanGoBack = canInvokeBack(from: c.node) && !postAuthoredBack
-                if postCanGoBack != liveCanGoBack || postAuthoredBack != liveAuthoredBack {
-                    prepareRoutes(columns.detailRoutes, in: columns.detail, splitListRoot: listRoot)
+                if !postDetailRoutes.elementsEqual(detailRoutes, by: ===)
+                    || postExpanded != c.expandedSplitRoot
+                    || postOwnsBack != ownsBack
+                    || postCanGoBack != liveCanGoBack
+                    || postAuthoredBack != liveAuthoredBack {
+                    prepareRoutes(postDetailRoutes, in: columns.detail, splitListRoot: postListRoot)
                     return
                 }
+                reconcileHostedBarEdges(c)
                 if c.hatched, let source = c.projectedSource {
                     hatchRouteReapplyingHeaderFamily(c, in: columns.detail, source: source, shape: liveShape, shows: liveBar != .hidden)
                 }
+            } else {
+                reconcileHostedBarEdges(c)
             }
         }
     }
+    /// Run `hatchRoute` and reapply any active header `font_family` afterward.
+    func hatchRouteReapplyingHeaderFamily(_ c: RouteController, in stack: UIViewController, source: BarSource,
+                                          shape: HeaderShape? = nil, shows: Bool? = nil) {
+        let nav = stack as? UINavigationController
+        hatchRoute(c, in: stack, source: source, scroll: contentScrollView(of: c)) {
+            self.reapplyLiveHeaderFamily(c, in: nav, resolved: shows.map { (shape, $0) })
+        }
+    }
     #endif
+
+    func isLiveRoute(_ c: RouteController) -> Bool {
+        !c.ended && controllers[c.node.id] === c && presenter.views[c.node.id] === c.node && routeIDs.contains(c.node.id)
+    }
+
+    func isProjectableRoute(_ c: RouteController, wasManaged: Bool) -> Bool {
+        !c.ended && presenter.views[c.node.id] === c.node && (wasManaged ? isLiveRoute(c) : container == nil || isLiveRoute(c))
+    }
 
     func authoredBack(of c: RouteController, shape: HeaderShape?) -> Bool {
         shape?.authoredBack ?? HeaderShape.hasAuthoredBack(of: c.node, back: backName, backIsUIKits: c.pushed)

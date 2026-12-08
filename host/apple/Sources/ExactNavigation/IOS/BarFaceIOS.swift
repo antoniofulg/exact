@@ -370,6 +370,19 @@ final class BadgeBarItem: UIBarButtonItem {
     var paintBadge: ((UIView, UIColor?, CGRect, CGRect) -> (image: UIImage, frame: CGRect)?)? { didSet { painted = nil } }
     private var painted: (frame: CGRect, clip: CGRect, overlay: UInt64, generation: UInt64)?
     lazy var badgeView = UIImageView()
+    var enabledKVODepth = 0
+    private var enabledKVOObs: NSKeyValueObservation?
+
+    func trackEnabledKVODepth() {
+        guard enabledKVOObs == nil else { return }
+        enabledKVOObs = observe(\.isEnabled, options: [.prior]) { [weak self] _, change in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                if change.isPrior { self.enabledKVODepth += 1 }
+                else { self.enabledKVODepth = max(0, self.enabledKVODepth - 1) }
+            }
+        }
+    }
 
     func placeBadge(in overlay: BarBadgeOverlay, frame: CGRect, clip: CGRect, traitsFrom view: UIView) {
         let key = (frame: frame, clip: clip, overlay: overlay.overlayID, generation: overlay.repaintGeneration)

@@ -81,14 +81,42 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var hidesBackDeferCount = 0
     #endif
     struct WeakRouteBox { weak var route: RouteController? }
+    enum WeakSplitDetail {
+        case installed
+        case incoming(WeakRouteBox?)
+
+        init(_ projection: NavigationHost.SplitDetailProjection) {
+            switch projection {
+            case .installed: self = .installed
+            case .incoming(let route): self = .incoming(route.map(WeakRouteBox.init))
+            }
+        }
+
+        var projection: NavigationHost.SplitDetailProjection {
+            switch self {
+            case .installed: .installed
+            case .incoming(let box): .incoming(box?.route)
+            }
+        }
+    }
     struct DeferredPrepareAfterBackKVO {
         weak var stack: UIViewController?
         var registered: Bool
+        var stackRevision: UInt64
         var routes: [WeakRouteBox]
-        var splitDetail: NavigationHost.SplitDetailProjection
+        var splitDetail: WeakSplitDetail
         weak var splitListRoot: RouteController?
         var replacesRoutes: Bool
     }
+    /// Source and projection epoch currently mid-flight in `enable`/`project`, suppressing
+    /// premature same-source `routeHatch` calls from KVO observers before writes commit.
+    var inFlightProject: (source: BarSource, epoch: UInt64)?
+    /// Base `.prior` KVO nesting depths tracked from `init` (before any app observer registers)
+    /// so `writePriorSafe` cleanly separates `.prior` reentry from post-set observer writes.
+    var titleKVODepth = 0
+    var largeTitleKVODepth = 0
+    var leftItemsKVODepth = 0
+    var rightItemsKVODepth = 0
     /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from title/bar observers abort stale outer writes.
     var projectEpoch: UInt64 = 0
     /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
@@ -291,12 +319,44 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         }
         navItemObservations = [
             backObs,
+            item.observe(\.title, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.titleKVODepth += 1 }
+                    else { self.titleKVODepth = max(0, self.titleKVODepth - 1) }
+                }
+            },
+            item.observe(\.largeTitleDisplayMode, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.largeTitleKVODepth += 1 }
+                    else { self.largeTitleKVODepth = max(0, self.largeTitleKVODepth - 1) }
+                }
+            },
             item.observe(\.hidesBackButton, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.leftItemsSupplementBackButton, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.leftBarButtonItem, options: []) { item, change in edgeReconcile(item, change) },
             item.observe(\.rightBarButtonItem, options: []) { item, change in edgeReconcile(item, change) },
-            item.observe(\.leftBarButtonItems, options: []) { item, change in edgeReconcile(item, change) },
-            item.observe(\.rightBarButtonItems, options: []) { item, change in edgeReconcile(item, change) },
+            item.observe(\.leftBarButtonItems, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.leftItemsKVODepth += 1 }
+                    else {
+                        self.leftItemsKVODepth = max(0, self.leftItemsKVODepth - 1)
+                        self.reconcileHostedBarEdges()
+                    }
+                }
+            },
+            item.observe(\.rightBarButtonItems, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.rightItemsKVODepth += 1 }
+                    else {
+                        self.rightItemsKVODepth = max(0, self.rightItemsKVODepth - 1)
+                        self.reconcileHostedBarEdges()
+                    }
+                }
+            },
         ]
     }
 

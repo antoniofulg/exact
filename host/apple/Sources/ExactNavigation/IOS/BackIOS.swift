@@ -305,16 +305,21 @@ extension NavigationHost {
         route.reconcileHostedBarEdges()
         if let deferredPrepare, let targetStack = deferredPrepare.stack {
             guard !stackIsRetired(targetStack, expectedOrigin: targetStack, expectedRegistered: deferredPrepare.registered) else { return }
-            let targetRoutes = deferredPrepare.routes.compactMap(\.route)
-            if deferredPrepare.replacesRoutes || targetRoutes.contains(where: { $0 === route }) {
-                prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail,
-                              splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: deferredPrepare.replacesRoutes)
+            guard (stackPrepareRevision[ObjectIdentifier(targetStack)] ?? 0) == deferredPrepare.stackRevision else { return }
+            if deferredPrepare.replacesRoutes {
+                let targetRoutes = deferredPrepare.routes.compactMap(\.route)
+                if targetRoutes.contains(where: { $0 === route }) {
+                    prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
+                                  splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: true)
+                }
                 return
             }
-            if let source = route.projectedSource {
-                hatchRouteReapplyingHeaderFamily(route, in: targetStack, source: source)
-                return
+            let liveRoutes = targetStack.stackRoutes.compactMap { $0 as? RouteController }
+            if liveRoutes.contains(where: { $0 === route }) {
+                prepareRoutes(liveRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
+                              splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
             }
+            return
         }
         let liveStack = route.stack ?? route.arriving ?? originStack
         guard mutated, let stack = liveStack,
@@ -667,15 +672,15 @@ extension NavigationHost {
     func hatchRouteReapplyingHeaderFamily(_ c: RouteController, in stack: UIViewController, source: BarSource,
                                           shape: HeaderShape? = nil, shows: Bool? = nil) {
         let nav = stack as? UINavigationController
-        hatchRoute(c, in: stack, source: source, scroll: contentScrollView(of: c)) {
+        hatchRoute(c, in: stack, source: source, scroll: contentScrollView(of: c), afterHatch: {
             self.reapplyLiveHeaderFamily(c, in: nav, resolved: shows.map { (shape, $0) })
-        }
+        })
     }
     #endif
 
     @discardableResult
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?,
-                    deferredPrepare: RouteController.DeferredPrepareAfterBackKVO? = nil,
+                    deferredPrepare: (() -> RouteController.DeferredPrepareAfterBackKVO)? = nil,
                     afterHatch: () -> Void = {}) -> Bool {
         #if os(iOS)
         // Re-entry while UIKit notifies `backAction` or `hidesBackButton` observers returns early;
@@ -683,9 +688,10 @@ extension NavigationHost {
         if c.writingBackAction || c.writingHidesBack { return false }
         if c.inBackActionKVO {
             let registered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
-            c.deferredPrepareAfterBackKVO = deferredPrepare ?? RouteController.DeferredPrepareAfterBackKVO(
+            c.deferredPrepareAfterBackKVO = deferredPrepare?() ?? RouteController.DeferredPrepareAfterBackKVO(
                 stack: stack,
                 registered: registered,
+                stackRevision: stackPrepareRevision[ObjectIdentifier(stack)] ?? 0,
                 routes: stack.stackRoutes.compactMap { ($0 as? RouteController).map(RouteController.WeakRouteBox.init) },
                 splitDetail: .installed,
                 splitListRoot: nil,
@@ -760,6 +766,7 @@ extension NavigationHost {
     struct PreparePass {
         var depth = 0
         var epoch: UInt64 = 0
+        var revision: UInt64 = 0
         var routes: [RouteController] = []
         var splitListRoot: RouteController?
         var baselineListRoot: RouteController?
@@ -956,6 +963,8 @@ extension NavigationHost {
     @MainActor
     private final class PriorWriteState<Value> {
         var sawPriorReentry = false
+        var inPostSet = false
+        var sawPostSetWrite = false
         var priorCommitted: Value?
         var obs: NSKeyValueObservation?
     }
@@ -963,36 +972,43 @@ extension NavigationHost {
     /// Assign `target[keyPath: keyPath] = value` while guarding against a `.prior` KVO observer
     /// running a nested projection before UIKit commits the outer setter. Returns `true` when
     /// `isLive()` holds and `epoch()` stayed unchanged; when a `.prior` observer bumped `epoch()`
-    /// and the outer setter overwrote the nested value, restores the nested committed value
-    /// without disturbing post-set KVO observers or `routeHatch` overrides.
+    /// and the outer setter overwrote the nested value (without a subsequent post-set write),
+    /// restores the nested committed value without disturbing post-set observers or `routeHatch` overrides.
     func writePriorSafe<Target: NSObject, Value: Equatable>(
         _ target: Target,
         _ keyPath: ReferenceWritableKeyPath<Target, Value>,
         to value: Value,
         epoch: @escaping @MainActor () -> UInt64,
-        isLive: @MainActor () -> Bool
+        isLive: @MainActor () -> Bool,
+        kvoDepth: (@MainActor () -> Int)? = nil
     ) -> Bool {
         let entryEpoch = epoch()
+        let outerDepth = kvoDepth.map { $0() + 1 }
         let state = PriorWriteState<Value>()
         state.obs = target.observe(keyPath, options: [.prior]) { observed, change in
             MainActor.assumeIsolated {
                 if change.isPrior {
+                    guard !state.inPostSet else { return }
+                    if let outerDepth, kvoDepth?() != outerDepth { return }
                     if epoch() != entryEpoch {
                         state.sawPriorReentry = true
                         state.priorCommitted = observed[keyPath: keyPath]
                     }
-                } else if epoch() == entryEpoch {
-                    // No `.prior` observer re-entered; unregister before post-set observers run
-                    // (Foundation delivers post-set notifications LIFO, so ours fires first).
-                    state.obs?.invalidate()
-                    state.obs = nil
+                } else if state.inPostSet {
+                    state.sawPostSetWrite = true
+                } else if let outerDepth {
+                    if kvoDepth?() == outerDepth {
+                        state.inPostSet = true
+                    }
+                } else if observed[keyPath: keyPath] == value {
+                    state.inPostSet = true
                 }
             }
         }
         target[keyPath: keyPath] = value
         state.obs?.invalidate()
         state.obs = nil
-        if state.sawPriorReentry, isLive(), let committed = state.priorCommitted,
+        if state.sawPriorReentry, !state.sawPostSetWrite, isLive(), let committed = state.priorCommitted,
            target[keyPath: keyPath] == value, committed != value {
             target[keyPath: keyPath] = committed
         }
@@ -1018,7 +1034,12 @@ extension NavigationHost {
             }
             guard let item = c.barItemsMade[i.id]?.bar else { continue }
             if let epoch, let isLive {
-                guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive),
+                #if os(iOS)
+                let depth: (@MainActor () -> Int)? = (item as? BadgeBarItem).map { bar in { bar.enabledKVODepth } }
+                #else
+                let depth: (@MainActor () -> Int)? = nil
+                #endif
+                guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive, kvoDepth: depth),
                       stillCurrent?() != false else { return .aborted }
             } else {
                 item.isEnabled = !i.disabled
@@ -1034,6 +1055,202 @@ extension NavigationHost {
             c.barItemsMade[i.id]?.item = i
         }
         return stillCurrent?() == false ? .aborted : .applied
+    }
+
+    /// UIKit's zero-width fixed space splits shared glass without authored metrics.
+    func barItems(_ items: [HeaderShape.Item], _ route: any BarItemStore,
+                  epoch: (@MainActor () -> UInt64)? = nil,
+                  stillCurrent: (@MainActor () -> Bool)? = nil,
+                  isLive: (@MainActor () -> Bool)? = nil) -> [UIBarButtonItem] {
+        var result: [UIBarButtonItem] = []
+        var previous: UInt32?
+        for (index, item) in items.enumerated() {
+            if stillCurrent?() == false { return [] }
+            #if !os(tvOS)
+            if #available(iOS 26.0, *), index > 0, previous != item.toolbarGroup {
+                // The space before a group stays the same space.
+                let space = route.barSpaces[item.id] ?? UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
+                route.barSpaces[item.id] = space
+                result.append(space)
+            }
+            #endif
+            let made = barItem(item, route, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive)
+            if stillCurrent?() == false { return [] }
+            result.append(made)
+            previous = item.toolbarGroup
+        }
+        return result
+    }
+
+    func barItem(_ i: HeaderShape.Item, _ c: any BarItemStore,
+                 epoch: (@MainActor () -> UInt64)? = nil,
+                 stillCurrent: (@MainActor () -> Bool)? = nil,
+                 isLive: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
+        let item = barItemMade(i, c, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive)
+        #if EXACT_INSPECT
+        if stillCurrent?() != false {
+            c.itemNodes[ObjectIdentifier(item)] = i.id // (inspect mode's bar walk, InspectIOS.swift)
+        }
+        #endif
+        return item
+    }
+
+    private func barItemMade(_ i: HeaderShape.Item, _ c: any BarItemStore,
+                             epoch: (@MainActor () -> UInt64)? = nil,
+                             stillCurrent: (@MainActor () -> Bool)? = nil,
+                             isLive: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
+        // A hosted item draws its element as written, its `:active` look too.
+        #if os(iOS)
+        if i.hosted, let c = c as? RouteController { c.barItemsMade[i.id] = nil; return barHosted.item(i, in: c) }
+        #endif
+        presenter.views[i.id]?.rejectNativeActiveProperties(on: "UIBarButtonItem", supporting: i.supportsActiveColor ? ["press_color"] : [])
+        // A menu reads its rows through the button's view: a new view, a new menu.
+        let button = i.menu ? presenter.views[i.id] : nil
+        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom {
+            c.barPresses.append(made.press)
+            #if os(iOS)
+            if (made.bar as? BadgeBarItem)?.paintBadge != nil { ensureBadgeOverlay(for: c, prepare: true) }
+            #endif
+            return made.bar
+        }
+        let dimmed = c.navigationController?.navigationBar.tintAdjustmentMode == .dimmed
+        let image = i.image(dimmed: dimmed)
+        let accent = presenter.views[i.id]?.ownAccent
+        // The same control as last time, still a menu or not and still a
+        // picture or words: its item is kept and changed, as a hand-built
+        // bar's is, so the glass animates what changed (a heart filling).
+        if let made = c.barItemsMade[i.id], made.item.menu == i.menu, (made.bar.image != nil) == (image != nil) {
+            if let image, !made.item.hasSameImage(as: i) {
+                if #available(iOS 17.0, tvOS 17.0, *), image.isSymbolImage {
+                    made.bar.setSymbolImage(image, contentTransition: .replace)
+                } else { made.bar.image = image }
+            }
+            if image == nil { made.bar.title = i.title }
+            if let button {
+                // The menu reads its rows through this incarnation of the
+                // button's view, so it is made again; an item made before the
+                // view existed had a press, and a tap now opens the menu.
+                made.bar.menu = presenter.menus.pullDown(of: button, titled: i.menuTitle, bar: { [weak self, weak c] in c?.navigationController.flatMap { self?.shownBar(of: $0) } })
+                made.bar.target = nil
+                made.bar.action = nil
+            }
+            let configured = configure(made.bar, i, image: image, press: made.press,
+                                       epoch: epoch, stillCurrent: stillCurrent, isLive: isLive)
+            if stillCurrent?() == false { return configured }
+            c.barPresses.append(made.press)
+            c.barItemsMade[i.id] = (i, made.bar, made.press, button?.incarnation)
+            #if os(iOS)
+            updateBadgeOverlay(made.bar, for: i, in: c, accent: accent)
+            #endif
+            return configured
+        }
+        #if os(iOS)
+        let hadOverlayBadge = (c.barItemsMade[i.id]?.bar as? BadgeBarItem)?.paintBadge != nil
+        #endif
+        let press = BarPress(i.id, self)
+        c.barPresses.append(press)
+        let action = #selector(BarPress.press)
+        let item: UIBarButtonItem
+        if let button {
+            // A pull-down: UIKit opens it on tap (`MenuHost.pullDown`).
+            let menu = presenter.menus.pullDown(of: button, titled: i.menuTitle, bar: { [weak self, weak c] in c?.navigationController.flatMap { self?.shownBar(of: $0) } })
+            item = image.map { BadgeBarItem(image: $0, menu: menu) } ?? BadgeBarItem(title: i.title, menu: menu)
+        } else {
+            item = image.map { BadgeBarItem(image: $0, style: .plain, target: press, action: action) }
+                ?? BadgeBarItem(title: i.title, style: .plain, target: press, action: action)
+        }
+        #if os(iOS)
+        (item as? BadgeBarItem)?.trackEnabledKVODepth()
+        #endif
+        c.barItemsMade[i.id] = (i, item, press, button?.incarnation)
+        #if os(iOS)
+        updateBadgeOverlay(item, for: i, in: c, accent: accent)
+        if hadOverlayBadge, !i.paintsAuthoredBadge { ensureBadgeOverlay(for: c, prepare: false) }
+        #endif
+        return configure(item, i, image: image, press: press, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive)
+    }
+
+    /// What a bar item says of its control besides its face.
+    private func configure(_ item: UIBarButtonItem, _ i: HeaderShape.Item, image: UIImage?, press: BarPress,
+                           epoch: (@MainActor () -> UInt64)? = nil,
+                           stillCurrent: (@MainActor () -> Bool)? = nil,
+                           isLive: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
+        // `aria-hidden` on a button is not followed (LLP 1141.004 D3): UIKit takes an item's control from VoiceOver
+        // only by `accessibilityElementsHidden` on the control's view, which the item does not give, and an item
+        // that is no accessibility element leaves its symbol or title a stop under UIKit's name for it.
+        item.accessibilityIdentifier = i.testId
+        if let epoch, let isLive {
+            #if os(iOS)
+            let depth: (@MainActor () -> Int)? = (item as? BadgeBarItem).map { bar in { bar.enabledKVODepth } }
+            #else
+            let depth: (@MainActor () -> Int)? = nil
+            #endif
+            guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive, kvoDepth: depth),
+                  stillCurrent?() != false else { return item }
+        } else {
+            item.isEnabled = !i.disabled
+            if stillCurrent?() == false { return item }
+        }
+        #if os(iOS)
+        let spring = i.springload && !i.disabled
+        if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
+        #endif
+        if i.menu { item.preferredMenuElementOrder = MenuHost.order(i.menuOrder) }
+        if i.disabled || i.accessibilityDisabled { item.accessibilityTraits.insert(.notEnabled) }
+        else { item.accessibilityTraits.remove(.notEnabled) }
+        // `aria-pressed` on a bar item maps to accessibility state only, never `isSelected` (which forces capsule chrome; #2489).
+        // A painted authored-geometry badge without `UIBarButtonItem.Badge` supplies its spoken count via `accessibilityValue`
+        // (or appends to `accessibilityLabel` when `aria-pressed` owns the value) unless the item's content name already includes it.
+        let paintedBadgeText = i.paintsAuthoredBadge && !i.nameIncludesBadge ? i.itemBadge?.accessibilityText : nil
+        let baseLabel = i.label ?? (i.title.isEmpty ? nil : i.title)
+        if let pressed = i.pressed {
+            item.accessibilityTraits.insert(.toggleButton)
+            item.accessibilityValue = pressed == "mixed" ? "2" : pressed == "true" ? "1" : "0"
+            item.accessibilityLabel = paintedBadgeText.map { text in baseLabel.map { "\($0), \(text)" } ?? text } ?? baseLabel
+        } else {
+            item.accessibilityTraits.remove(.toggleButton)
+            item.accessibilityValue = paintedBadgeText
+            item.accessibilityLabel = baseLabel
+        }
+        // A plain item's face in its authored `color`, else in its own accent; a prominent item's
+        // tint is its fill, which `color` is not and its accent is. A painted face keeps the bar's.
+        var prominent = false
+        if #available(iOS 26.0, tvOS 26.0, *) { prominent = i.prominent }
+        let color = prominent || i.hasPaintedFace ? nil : i.followsTint ? i.accent ?? presenter.views[i.id]?.ownAccent ?? SystemColor.tint(1)
+            : i.tint.map { tint in UIColor { TextEngine.color(tint[$0.userInterfaceStyle == .dark ? 1 : 0]) } }
+        item.tintColor = i.hasPaintedFace ? nil : color ?? i.accent
+        // UIKit's font where none is written, also once a kept item's author removes theirs.
+        let font = image == nil ? i.font : nil
+        if item.titleTextAttributes(for: .normal)?[.font] as? UIFont != font {
+            for state: UIControl.State in [.normal, .highlighted, .disabled, .selected, .focused] {
+                var attributes = item.titleTextAttributes(for: state) ?? [:]
+                attributes[.font] = font
+                item.setTitleTextAttributes(attributes.isEmpty ? nil : attributes, for: state)
+            }
+        }
+        var highlighted = item.titleTextAttributes(for: .highlighted) ?? [:]
+        if let value = i.activeTitleColor, let button = presenter.views[i.id] {
+            if press.activeForeground == nil { press.activeForeground = .init(value: highlighted[.foregroundColor]) }
+            highlighted[.foregroundColor] = SystemColor.native(value) ?? UIColor { [weak button] traits in
+                ButtonConfigurationIOS.color(value, traits: traits, accent: button?.carriedTint) ?? .clear
+            }
+            item.setTitleTextAttributes(highlighted, for: .highlighted)
+        } else if let saved = press.activeForeground {
+            highlighted[.foregroundColor] = saved.value
+            item.setTitleTextAttributes(highlighted.isEmpty ? nil : highlighted, for: .highlighted)
+            press.activeForeground = nil
+        }
+        if #available(iOS 26.0, tvOS 26.0, *) {
+            item.style = prominent ? .prominent : .plain
+            // A drawn face is its own shape: no glass capsule around it, unless its button asks for glass.
+            #if !os(tvOS)
+            item.hidesSharedBackground = i.badge != nil && !i.ownGlass
+            item.sharesBackground = !i.ownGlass
+            let badgeAccent = i.accent ?? presenter.views[i.id]?.ownAccent
+            item.badge = i.usesSystemBadge ? i.itemBadge?.nativeBadge(accent: badgeAccent) : nil
+            #endif
+        }
+        return item
     }
 
     #if !os(iOS)

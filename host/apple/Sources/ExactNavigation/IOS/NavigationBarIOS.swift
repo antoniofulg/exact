@@ -515,6 +515,9 @@ extension NavigationHost {
         let updatesAuthoritative = routesAuthoritative || splitDetailOverride || listRootOverrideChanged || liveListRootChanged
         if updatesAuthoritative {
             pass.epoch &+= 1
+            let rev = (stackPrepareRevision[stackID] ?? 0) &+ 1
+            stackPrepareRevision[stackID] = rev
+            pass.revision = rev
             if routesAuthoritative {
                 pass.routes = routes
                 pass.baselineNavRoutes = initialNavRoutes
@@ -721,8 +724,17 @@ extension NavigationHost {
                 // The hatch runs again after anything Exact wrote to the item (the
                 // Back control the route above gives it, too) and when the route
                 // moves to another stack (a root whose tabs changed).
+                if let inFlight = c.inFlightProject, inFlight.source == source, inFlight.epoch == c.projectEpoch {
+                    // An enclosing `project`/`enable` is actively writing this exact source; let it
+                    // finish before running `titleInk` or `routeHatch` (our `prepareEpoch` bump
+                    // triggers sweep 2 if any non-BarSource property like `transparent` changed).
+                    projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                    continue
+                }
                 if c.projectedSource != source {
-                    c.projectedSource = source
+                    c.projectedSource = nil
+                    let prevInFlight = c.inFlightProject
+                    defer { c.inFlightProject = prevInFlight }
                     // A button that only turned enabled or disabled (Refresh while it refreshes) changes on its kept
                     // item, as UIKit's own `isEnabled` does, and the header is not projected again.
                     let faces = makeBarSource(\.face, bar: bar, shape: shape, canGoBack: canGoBack, authoredBack: authoredBack)
@@ -730,10 +742,12 @@ extension NavigationHost {
                     if shows && c.projectedFaces == faces, let shape {
                         c.projectEpoch &+= 1
                         let enableEpoch = c.projectEpoch
+                        c.inFlightProject = (source, enableEpoch)
                         let isLive = { !stackRetired() && !c.ended && self.presenter.views[c.node.id] === c.node }
                         switch enable(shape, in: c, epoch: { c.projectEpoch },
                                       stillCurrent: { isLive() && c.projectEpoch == enableEpoch }, isLive: isLive) {
                         case .applied:
+                            c.projectedSource = source
                             handledByEnable = true
                         case .aborted:
                             snap.dirty = true
@@ -745,11 +759,17 @@ extension NavigationHost {
                         }
                     }
                     if !handledByEnable {
-                        // Publish cached faces only after the full projection completes so a nested
-                        // enabled-only refresh cannot treat an unfinished outer projection as done.
+                        // Publish cached source/faces only after the full projection completes so
+                        // nested KVO refreshes cannot run `routeHatch` or `enable` on a partial bar.
                         c.projectedFaces = nil
-                        if project(shape, into: c, shows: shows, stackRetired: stackRetired) {
+                        if project(shape, into: c, shows: shows, inFlightSource: source, stackRetired: stackRetired) {
+                            c.projectedSource = source
                             c.projectedFaces = faces
+                        } else {
+                            snap.dirty = true
+                            guard !stackRetired() else { return }
+                            projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                            continue
                         }
                     }
                     snap.dirty = true
@@ -778,18 +798,34 @@ extension NavigationHost {
                 #endif
                 reselectBottom(c)
                 c.paintBackdrop()
+                func routeUnchanged() -> Bool {
+                    guard !stackRetired(), isProjectableRoute(c, wasManaged: wasManaged) else { return false }
+                    #if os(iOS)
+                    if c.prepareEpoch != prepareEpoch { return false }
+                    #endif
+                    return true
+                }
                 #if os(iOS)
                 searchField(field, in: c, covered: activeIndex < snap.activeRoutes.count - 1, resultsOwner: resultsOwner)
-                #endif
-                segmentedTitle(shows ? shape?.segments : nil, in: c)
-                richTitle(shows ? shape : nil, in: c)
-                guard !stackRetired() else { return }
-                guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
-                #if os(iOS)
-                if c.prepareEpoch != prepareEpoch {
+                if !routeUnchanged() {
+                    guard !stackRetired() else { return }
                     projectedPositions.removeValue(forKey: ObjectIdentifier(c))
                     continue
                 }
+                #endif
+                segmentedTitle(shows ? shape?.segments : nil, in: c)
+                if !routeUnchanged() {
+                    guard !stackRetired() else { return }
+                    projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                    continue
+                }
+                richTitle(shows ? shape : nil, in: c)
+                if !routeUnchanged() {
+                    guard !stackRetired() else { return }
+                    projectedPositions.removeValue(forKey: ObjectIdentifier(c))
+                    continue
+                }
+                #if os(iOS)
                 let fonts = shows ? barFonts(of: shape, in: c) : nil
                 #else
                 let fonts: NavigationTitleInk.Fonts? = nil // tvOS's bar title font is not measured: its own stays.
@@ -806,14 +842,11 @@ extension NavigationHost {
                 #else
                 c.titleInk.update(color, fonts: fonts, item: c.navigationItem, bar: nav?.navigationBar, transparent: transparent)
                 #endif
-                guard !stackRetired() else { return }
-                guard isProjectableRoute(c, wasManaged: wasManaged) else { continue }
-                #if os(iOS)
-                if c.prepareEpoch != prepareEpoch {
+                if !routeUnchanged() {
+                    guard !stackRetired() else { return }
                     projectedPositions.removeValue(forKey: ObjectIdentifier(c))
                     continue
                 }
-                #endif
                 if wroteItem {
                     refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, columns: columns, force: true)
                     guard let liveIdx = snap.activeIndices[ObjectIdentifier(c)],
@@ -830,15 +863,18 @@ extension NavigationHost {
                         continue
                     }
                 }
-                let deferredPrepare = RouteController.DeferredPrepareAfterBackKVO(
-                    stack: stack,
-                    registered: wasRegistered,
-                    routes: snap.activeRoutes.map(RouteController.WeakRouteBox.init),
-                    splitDetail: snap.activeSplitDetail,
-                    splitListRoot: snap.activeListRoot,
-                    replacesRoutes: updatesAuthoritative
-                )
-                if hatchRoute(c, in: stack, source: source, scroll: scroll, deferredPrepare: deferredPrepare, afterHatch: {
+                let passRevision = preparePasses[stackID]?.revision ?? stackPrepareRevision[stackID] ?? 0
+                if hatchRoute(c, in: stack, source: source, scroll: scroll, deferredPrepare: {
+                    RouteController.DeferredPrepareAfterBackKVO(
+                        stack: stack,
+                        registered: wasRegistered,
+                        stackRevision: passRevision,
+                        routes: snap.activeRoutes.map(RouteController.WeakRouteBox.init),
+                        splitDetail: .init(snap.activeSplitDetail),
+                        splitListRoot: snap.activeListRoot,
+                        replacesRoutes: replacesRoutes
+                    )
+                }, afterHatch: {
                     #if os(iOS)
                     if let family {
                         c.titleInk.updateFamily(family, shape: shape, route: c, bar: nav?.navigationBar,
@@ -986,12 +1022,25 @@ extension NavigationHost {
     /// is left UIKit's Back button alone: no title and no items, the
     /// button's title read from the route beneath, as UIKit reads it.
     @discardableResult
-    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool, stackRetired: () -> Bool) -> Bool {
+    private func project(_ shape: HeaderShape?, into c: RouteController, shows: Bool,
+                         inFlightSource: BarSource, stackRetired: @escaping () -> Bool) -> Bool {
         c.projectEpoch &+= 1
         let epoch = c.projectEpoch
+        c.inFlightProject = (inFlightSource, epoch)
         func isLive() -> Bool { !stackRetired() && !c.ended && presenter.views[c.node.id] === c.node }
         func stillCurrent() -> Bool { isLive() && c.projectEpoch == epoch }
         let item = c.navigationItem
+        #if os(iOS)
+        let leftDepth: (@MainActor () -> Int)? = { c.leftItemsKVODepth }
+        let rightDepth: (@MainActor () -> Int)? = { c.rightItemsKVODepth }
+        let titleDepth: (@MainActor () -> Int)? = { c.titleKVODepth }
+        let largeDepth: (@MainActor () -> Int)? = { c.largeTitleKVODepth }
+        #else
+        let leftDepth: (@MainActor () -> Int)? = nil
+        let rightDepth: (@MainActor () -> Int)? = nil
+        let titleDepth: (@MainActor () -> Int)? = nil
+        let largeDepth: (@MainActor () -> Int)? = nil
+        #endif
         // A header the bar stops standing for shows its native buttons.
         defer { presenter.controls.syncShown() }
         // The host's hiding goes; CSS's `display` decides (`NodeView.isHidden`
@@ -1008,17 +1057,17 @@ extension NavigationHost {
             // No stale items: the agent aims at a bar item by its press.
             c.barPresses = []
             c.barItemsMade = [:]; c.barSpaces = [:]
-            guard writePriorSafe(item, \.leftBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
-            guard writePriorSafe(item, \.rightBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
+            guard writePriorSafe(item, \.leftBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: leftDepth) else { return false }
+            guard writePriorSafe(item, \.rightBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: rightDepth) else { return false }
             #if !os(tvOS)
             // A hidden bar's large title still sets where UIKit rests a pull of the route's scroller: a title's height past the top.
             if item.largeTitleDisplayMode != .never {
-                guard writePriorSafe(item, \.largeTitleDisplayMode, to: .never, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
+                guard writePriorSafe(item, \.largeTitleDisplayMode, to: .never, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: largeDepth) else { return false }
             }
             #endif
             return stillCurrent()
         }
-        guard writePriorSafe(item, \.title, to: shape?.title, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
+        guard writePriorSafe(item, \.title, to: shape?.title, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: titleDepth) else { return false }
         #if EXACT_INSPECT
         c.shownHeader = shape?.header
         c.itemNodes = [:]
@@ -1032,7 +1081,7 @@ extension NavigationHost {
         let large: UINavigationItem.LargeTitleDisplayMode = shape?.level == 1 ? .always : .never
         let opens = item.largeTitleDisplayMode == .never && large == .always
         let closes = item.largeTitleDisplayMode != .never && large == .never
-        guard writePriorSafe(item, \.largeTitleDisplayMode, to: large, epoch: { c.projectEpoch }, isLive: isLive) else { return false }
+        guard writePriorSafe(item, \.largeTitleDisplayMode, to: large, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: largeDepth) else { return false }
         // UIKit lays the bar out for the new mode only at its next layout,
         // which nothing asks for at rest: the expanded title, its inset and
         // its covers stayed until the reader scrolled.
@@ -1057,7 +1106,10 @@ extension NavigationHost {
         #else
         let filters: [UIBarButtonItem] = []
         #endif
-        let leading = shape.map { shown(barItems($0.leading, c), in: c) }, trailing = shape.map { shown(barItems(Array($0.trailing.reversed()), c), in: c) + filters }
+        let leading = shape.map { shown(barItems($0.leading, c, epoch: { c.projectEpoch }, stillCurrent: stillCurrent, isLive: isLive), in: c) }
+        guard stillCurrent() else { return false }
+        let trailing = shape.map { shown(barItems(Array($0.trailing.reversed()), c, epoch: { c.projectEpoch }, stillCurrent: stillCurrent, isLive: isLive), in: c) + filters }
+        guard stillCurrent() else { return false }
         let ids = Set(((shape?.leading ?? []) + (shape?.trailing ?? [])).map(\.id))
         c.barItemsMade = c.barItemsMade.filter { ids.contains($0.key) }
         c.barSpaces = c.barSpaces.filter { ids.contains($0.key) }
@@ -1292,168 +1344,6 @@ extension NavigationHost {
 
     /// The physical backend owned by a content node.
     func shownScroll(_ node: NodeView?) -> UIScrollView? { node?.scrollView }
-
-    /// UIKit's zero-width fixed space splits shared glass without authored metrics.
-    func barItems(_ items: [HeaderShape.Item], _ route: any BarItemStore) -> [UIBarButtonItem] {
-        var result: [UIBarButtonItem] = []
-        var previous: UInt32?
-        for (index, item) in items.enumerated() {
-            #if !os(tvOS)
-            if #available(iOS 26.0, *), index > 0, previous != item.toolbarGroup {
-                // The space before a group stays the same space.
-                let space = route.barSpaces[item.id] ?? UIBarButtonItem(barButtonSystemItem: .fixedSpace, target: nil, action: nil)
-                route.barSpaces[item.id] = space
-                result.append(space)
-            }
-            #endif
-            result.append(barItem(item, route))
-            previous = item.toolbarGroup
-        }
-        return result
-    }
-
-    func barItem(_ i: HeaderShape.Item, _ c: any BarItemStore) -> UIBarButtonItem {
-        let item = barItemMade(i, c)
-        #if EXACT_INSPECT
-        c.itemNodes[ObjectIdentifier(item)] = i.id // (inspect mode's bar walk, InspectIOS.swift)
-        #endif
-        return item
-    }
-
-    private func barItemMade(_ i: HeaderShape.Item, _ c: any BarItemStore) -> UIBarButtonItem {
-        // A hosted item draws its element as written, its `:active` look too.
-        #if os(iOS)
-        if i.hosted, let c = c as? RouteController { c.barItemsMade[i.id] = nil; return barHosted.item(i, in: c) }
-        #endif
-        presenter.views[i.id]?.rejectNativeActiveProperties(on: "UIBarButtonItem", supporting: i.supportsActiveColor ? ["press_color"] : [])
-        // A menu reads its rows through the button's view: a new view, a new menu.
-        let button = i.menu ? presenter.views[i.id] : nil
-        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom {
-            c.barPresses.append(made.press)
-            #if os(iOS)
-            if (made.bar as? BadgeBarItem)?.paintBadge != nil { ensureBadgeOverlay(for: c, prepare: true) }
-            #endif
-            return made.bar
-        }
-        let dimmed = c.navigationController?.navigationBar.tintAdjustmentMode == .dimmed
-        let image = i.image(dimmed: dimmed)
-        let accent = presenter.views[i.id]?.ownAccent
-        // The same control as last time, still a menu or not and still a
-        // picture or words: its item is kept and changed, as a hand-built
-        // bar's is, so the glass animates what changed (a heart filling).
-        if let made = c.barItemsMade[i.id], made.item.menu == i.menu, (made.bar.image != nil) == (image != nil) {
-            c.barPresses.append(made.press)
-            if let image, !made.item.hasSameImage(as: i) {
-                if #available(iOS 17.0, tvOS 17.0, *), image.isSymbolImage {
-                    made.bar.setSymbolImage(image, contentTransition: .replace)
-                } else { made.bar.image = image }
-            }
-            if image == nil { made.bar.title = i.title }
-            if let button {
-                // The menu reads its rows through this incarnation of the
-                // button's view, so it is made again; an item made before the
-                // view existed had a press, and a tap now opens the menu.
-                made.bar.menu = presenter.menus.pullDown(of: button, titled: i.menuTitle, bar: { [weak self, weak c] in c?.navigationController.flatMap { self?.shownBar(of: $0) } })
-                made.bar.target = nil
-                made.bar.action = nil
-            }
-            c.barItemsMade[i.id] = (i, made.bar, made.press, button?.incarnation)
-            #if os(iOS)
-            updateBadgeOverlay(made.bar, for: i, in: c, accent: accent)
-            #endif
-            return configure(made.bar, i, image: image, press: made.press)
-        }
-        #if os(iOS)
-        let hadOverlayBadge = (c.barItemsMade[i.id]?.bar as? BadgeBarItem)?.paintBadge != nil
-        #endif
-        let press = BarPress(i.id, self)
-        c.barPresses.append(press)
-        let action = #selector(BarPress.press)
-        let item: UIBarButtonItem
-        if let button {
-            // A pull-down: UIKit opens it on tap (`MenuHost.pullDown`).
-            let menu = presenter.menus.pullDown(of: button, titled: i.menuTitle, bar: { [weak self, weak c] in c?.navigationController.flatMap { self?.shownBar(of: $0) } })
-            item = image.map { BadgeBarItem(image: $0, menu: menu) } ?? BadgeBarItem(title: i.title, menu: menu)
-        } else {
-            item = image.map { BadgeBarItem(image: $0, style: .plain, target: press, action: action) }
-                ?? BadgeBarItem(title: i.title, style: .plain, target: press, action: action)
-        }
-        c.barItemsMade[i.id] = (i, item, press, button?.incarnation)
-        #if os(iOS)
-        updateBadgeOverlay(item, for: i, in: c, accent: accent)
-        if hadOverlayBadge, !i.paintsAuthoredBadge { ensureBadgeOverlay(for: c, prepare: false) }
-        #endif
-        return configure(item, i, image: image, press: press)
-    }
-
-    /// What a bar item says of its control besides its face.
-    private func configure(_ item: UIBarButtonItem, _ i: HeaderShape.Item, image: UIImage?, press: BarPress) -> UIBarButtonItem {
-        // `aria-hidden` on a button is not followed (LLP 1141.004 D3): UIKit takes an item's control from VoiceOver
-        // only by `accessibilityElementsHidden` on the control's view, which the item does not give, and an item
-        // that is no accessibility element leaves its symbol or title a stop under UIKit's name for it.
-        item.accessibilityIdentifier = i.testId
-        item.isEnabled = !i.disabled
-        #if os(iOS)
-        let spring = i.springload && !i.disabled
-        if item.isSpringLoaded != spring { item.isSpringLoaded = spring }
-        #endif
-        if i.menu { item.preferredMenuElementOrder = MenuHost.order(i.menuOrder) }
-        if i.disabled || i.accessibilityDisabled { item.accessibilityTraits.insert(.notEnabled) }
-        else { item.accessibilityTraits.remove(.notEnabled) }
-        // `aria-pressed` on a bar item maps to accessibility state only, never `isSelected` (which forces capsule chrome; #2489).
-        // A painted authored-geometry badge without `UIBarButtonItem.Badge` supplies its spoken count via `accessibilityValue`
-        // (or appends to `accessibilityLabel` when `aria-pressed` owns the value) unless the item's content name already includes it.
-        let paintedBadgeText = i.paintsAuthoredBadge && !i.nameIncludesBadge ? i.itemBadge?.accessibilityText : nil
-        let baseLabel = i.label ?? (i.title.isEmpty ? nil : i.title)
-        if let pressed = i.pressed {
-            item.accessibilityTraits.insert(.toggleButton)
-            item.accessibilityValue = pressed == "mixed" ? "2" : pressed == "true" ? "1" : "0"
-            item.accessibilityLabel = paintedBadgeText.map { text in baseLabel.map { "\($0), \(text)" } ?? text } ?? baseLabel
-        } else {
-            item.accessibilityTraits.remove(.toggleButton)
-            item.accessibilityValue = paintedBadgeText
-            item.accessibilityLabel = baseLabel
-        }
-        // A plain item's face in its authored `color`, else in its own accent; a prominent item's
-        // tint is its fill, which `color` is not and its accent is. A painted face keeps the bar's.
-        var prominent = false
-        if #available(iOS 26.0, tvOS 26.0, *) { prominent = i.prominent }
-        let color = prominent || i.hasPaintedFace ? nil : i.followsTint ? i.accent ?? presenter.views[i.id]?.ownAccent ?? SystemColor.tint(1)
-            : i.tint.map { tint in UIColor { TextEngine.color(tint[$0.userInterfaceStyle == .dark ? 1 : 0]) } }
-        item.tintColor = i.hasPaintedFace ? nil : color ?? i.accent
-        // UIKit's font where none is written, also once a kept item's author removes theirs.
-        let font = image == nil ? i.font : nil
-        if item.titleTextAttributes(for: .normal)?[.font] as? UIFont != font {
-            for state: UIControl.State in [.normal, .highlighted, .disabled, .selected, .focused] {
-                var attributes = item.titleTextAttributes(for: state) ?? [:]
-                attributes[.font] = font
-                item.setTitleTextAttributes(attributes.isEmpty ? nil : attributes, for: state)
-            }
-        }
-        var highlighted = item.titleTextAttributes(for: .highlighted) ?? [:]
-        if let value = i.activeTitleColor, let button = presenter.views[i.id] {
-            if press.activeForeground == nil { press.activeForeground = .init(value: highlighted[.foregroundColor]) }
-            highlighted[.foregroundColor] = SystemColor.native(value) ?? UIColor { [weak button] traits in
-                ButtonConfigurationIOS.color(value, traits: traits, accent: button?.carriedTint) ?? .clear
-            }
-            item.setTitleTextAttributes(highlighted, for: .highlighted)
-        } else if let saved = press.activeForeground {
-            highlighted[.foregroundColor] = saved.value
-            item.setTitleTextAttributes(highlighted.isEmpty ? nil : highlighted, for: .highlighted)
-            press.activeForeground = nil
-        }
-        if #available(iOS 26.0, tvOS 26.0, *) {
-            item.style = prominent ? .prominent : .plain
-            // A drawn face is its own shape: no glass capsule around it, unless its button asks for glass.
-            #if !os(tvOS)
-            item.hidesSharedBackground = i.badge != nil && !i.ownGlass
-            item.sharesBackground = !i.ownGlass
-            let badgeAccent = i.accent ?? presenter.views[i.id]?.ownAccent
-            item.badge = i.usesSystemBadge ? i.itemBadge?.nativeBadge(accent: badgeAccent) : nil
-            #endif
-        }
-        return item
-    }
 
     func element(named name: String, in route: NodeView) -> NodeView? {
         presenter.carrying("id").first { $0.props["id"] == name && ($0 === route || $0.isDescendant(of: route)) }

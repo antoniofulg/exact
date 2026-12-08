@@ -202,6 +202,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var stackCount = 0
     var preparePasses: [ObjectIdentifier: PreparePass] = [:]
     var prepareSweeps: [ObjectIdentifier: PrepareSweepState] = [:]
+    var stackPrepareRevision: [ObjectIdentifier: UInt64] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
@@ -907,8 +908,10 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     /// route hatch hears `routeEnded` (LLP 1075.003 §3.2).
     private func end(_ c: RouteController) {
         c.ended = true
+        c.inFlightProject = nil
         c.releasePage()
         #if os(iOS)
+        c.deferredPrepareAfterBackKVO = nil
         c.clearBarItemObservations()
         projectBottomToolbar(c, in: nil)
         barHosted.show([], in: c)
@@ -1406,6 +1409,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         exhaustedStackWrites.removeValue(forKey: id)
         prepareSweeps.removeValue(forKey: id)
         preparePasses.removeValue(forKey: id)
+        stackPrepareRevision.removeValue(forKey: id)
         unwatchPops(nav)
         guard let stack = stacks.removeValue(forKey: id) else { return }
         stack.retire()
@@ -1470,6 +1474,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         exhaustedStackWrites.removeAll()
         prepareSweeps.removeAll()
         preparePasses.removeAll()
+        stackPrepareRevision.removeAll()
         if clearFocus { presenter.cancelPendingFocus() }
         #if os(iOS)
         scrollsToTopSelection?.scrollsToTop = false

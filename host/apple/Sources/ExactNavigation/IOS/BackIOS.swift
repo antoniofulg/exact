@@ -225,11 +225,12 @@ extension NavigationHost {
         }
         if let overflow = route.pendingBackProjection {
             route.pendingBackProjection = nil
+            let wasManaged = isLiveRoute(route)
             let prepareEpoch = route.prepareEpoch
             let requestEpoch = route.backActionRequestEpoch
             DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak route] in
                 guard let self, presenter != nil, let route,
-                      self.isLiveRoute(route),
+                      self.isProjectableRoute(route, wasManaged: wasManaged),
                       route.prepareEpoch == prepareEpoch,
                       route.backActionRequestEpoch == requestEpoch else { return }
                 if self.projectBackAction(route, canGoBack: overflow.canGoBack, ownsBack: overflow.ownsBack),
@@ -257,7 +258,8 @@ extension NavigationHost {
         }
 
         let overridden = state?.overriddenByHatch ?? false
-        route.projectedBackAction = ProjectedBackAction(allowed: canGoBack, active: active, overriddenByHatch: overridden, exactAction: state?.exactAction)
+        route.projectedBackAction = ProjectedBackAction(allowed: canGoBack, active: active, overriddenByHatch: overridden,
+                                                        exactAction: active ? state?.exactAction : nil)
 
         if active {
             guard !overridden, existing == nil else { return false }
@@ -275,7 +277,6 @@ extension NavigationHost {
         } else if existing != nil, state?.owns(existing) == true {
             route.projected = nil
             let replacedByObserver = clearExactBackAction(on: route)
-            route.projectedBackAction?.exactAction = nil
             if replacedByObserver {
                 route.projectedBackAction?.overriddenByHatch = true
             }
@@ -318,6 +319,8 @@ extension NavigationHost {
     @discardableResult
     func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) -> Bool {
         let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        // Re-entry while UIKit notifies `hidesBackButton` observers returns false; the enclosing
+        // `prepareRoutes` settle loop re-resolves and re-applies once the outer setter returns.
         guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return false }
         c.projectedHidesBack = hidesBack
         c.projected = nil
@@ -334,9 +337,10 @@ extension NavigationHost {
     /// A route that has left the router only loses Exact's action.
     func syncSplitBack(_ columns: SplitIOS) {
         let detailRoutes = columns.detailRoutes
+        let detailHasFront = !columns.detail.stackFront.isEmpty
         let listRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
         for (index, c) in detailRoutes.enumerated() {
-            c.expandedSplitRoot = index == 0 && !columns.nested && !columns.settledCollapsed
+            c.expandedSplitRoot = index == 0 && !detailHasFront && !columns.nested && !columns.settledCollapsed
             guard isLiveRoute(c) else {
                 projectBackAction(c, canGoBack: false, ownsBack: false)
                 continue

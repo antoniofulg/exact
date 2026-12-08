@@ -38,16 +38,17 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// True once `NavigationHost.end(_:)` has retired this route controller.
     var ended = false
     #if os(iOS)
+    private struct WeakBarItem { weak var item: UIBarButtonItem? }
     private var navItemObservations: [NSKeyValueObservation] = []
     private var barItemHiddenObservations: [NSKeyValueObservation] = []
-    private var observedBarItemIDs: [ObjectIdentifier] = []
+    private var observedBarItems: [WeakBarItem] = []
     private var backActionKVODepth = 0
     private var backActionPriorCounterStack: [UInt64] = []
     private var backActionPriorValueStack: [UIAction?] = []
     private var backActionExactWriteCounter: UInt64 = 0
     private var exactBackBaseKVODepth = 0
     private var exactBackOuterDidChangeCount = 0
-    private weak var exactBackExpectedPriorOld: UIAction?
+    private var exactBackExpectedPriorOld: UIAction?
     private var exactBackInPostSetPhase = false
     private var exactBackSawPostSetWrite = false
     var backHistory: BackHistory?
@@ -234,7 +235,9 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                         }
                     } else {
                         self.exactBackOuterDidChangeCount += 1
-                        if self.exactBackOuterDidChangeCount > 1 { self.exactBackSawPostSetWrite = true }
+                        if self.exactBackOuterDidChangeCount > 1, priorValue !== current {
+                            self.exactBackSawPostSetWrite = true
+                        }
                     }
                     return
                 }
@@ -276,7 +279,17 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         exactBackInPostSetPhase = false
         exactBackSawPostSetWrite = false
         backActionExactWriteCounter &+= 1
+        // Registered last so Foundation's LIFO didChange delivery invokes this sentinel
+        // right after UIKit commits the outer setter and before pre-existing app post-KVO observers.
+        let postSetSentinel = navigationItem.observe(\.backAction, options: []) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self, self.writingBackAction,
+                      self.backActionKVODepth == self.exactBackBaseKVODepth + 1 else { return }
+                self.exactBackInPostSetPhase = true
+            }
+        }
         defer {
+            postSetSentinel.invalidate()
             writingBackAction = prevWriting
             exactBackBaseKVODepth = prevBase
             exactBackOuterDidChangeCount = prevCount
@@ -305,7 +318,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
 
     func clearBarItemObservations() {
         barItemHiddenObservations = []
-        observedBarItemIDs = []
+        observedBarItems = []
     }
 
     /// Align each hosted bar item's edge from the currently visible items and effective Back presence.
@@ -315,9 +328,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
         let right = item.rightBarButtonItems ?? []
         let allItems = left + right
         if allItems.contains(where: { $0.customView is HostedItemView }) {
-            let itemIDs = allItems.map(ObjectIdentifier.init)
-            if itemIDs != observedBarItemIDs {
-                observedBarItemIDs = itemIDs
+            if !observedBarItems.elementsEqual(allItems, by: { $0.item === $1 }) {
+                observedBarItems = allItems.map { WeakBarItem(item: $0) }
                 barItemHiddenObservations = allItems.map { barItem in
                     barItem.observe(\.isHidden, options: []) { [weak self] _, _ in
                         MainActor.assumeIsolated { self?.reconcileHostedBarEdges() }

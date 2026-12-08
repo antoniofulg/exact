@@ -58,12 +58,16 @@ package struct HeaderRule {
         package static let back: UInt32 = 32
         package static let header: UInt32 = 64
         package static let hidden: UInt32 = 128
+        package static let noBar: UInt32 = 256
         package static let authored: UInt32 = 512
         package static let status: UInt32 = 1024
         package static let overlay: UInt32 = 2048
         package static let disabledButton: UInt32 = 4096
+        package static let link: UInt32 = 1 << 14
+        package static let box: UInt32 = 32768
         package static let button: UInt32 = 1 << 19
         package static let href: UInt32 = 1 << 20
+        package static let unseen: UInt32 = 1 << 21
     }
 
     /// What the rule asks of a node (`exact_kernel::bars::fact`).
@@ -73,7 +77,7 @@ package struct HeaderRule {
         if node.kind == "input", node.props["type"] == "search" { facts |= Fact.search }
         if node.props["accessibilityRole"] == "tablist" { facts |= Fact.tablist }
         // An `href` or `role="link"` (`fact::LINK`): a link the bar's item follows.
-        if node.props["href"] != nil || node.props["accessibilityRole"] == "link" { facts |= 1 << 14 }
+        if node.props["href"] != nil || node.props["accessibilityRole"] == "link" { facts |= Fact.link }
         // An `href` that is not empty (`fact::HREF`): what the item follows.
         if node.props["href"]?.isEmpty == false { facts |= Fact.href }
         if node.props["accessibilityRole"] == "status" { facts |= Fact.status }
@@ -89,10 +93,10 @@ package struct HeaderRule {
         if let back = NavigationBack.name(back), node.props["id"] == back { facts |= Fact.back }
         if node.props["semanticTag"] == "header" { facts |= Fact.header }
         // A plain box, which shows nothing of its own (`fact::BOX`).
-        if node.kind == "view" { facts |= 32768 }
+        if node.kind == "view" { facts |= Fact.box }
         if node.style["display"]?.string == "none" { facts |= Fact.hidden }
         // A button `visibility` hides with all it holds (`fact::UNSEEN`): no item in the bar.
-        if (button || facts & (Fact.press | Fact.commands) != 0), facts & Fact.hidden == 0, node.hiddenWhole { facts |= 1 << 21 }
+        if (button || facts & (Fact.press | Fact.commands) != 0), facts & Fact.hidden == 0, node.hiddenWhole { facts |= Fact.unseen }
         // Written, never implied (LLP 1075.003 §9.10): a header that says it keeps its authored bar, a search field or a
         // tablist kept in the page (`fact::AUTHORED`).
         if node.wrote("appearance"), node.style["appearance"]?.string == "none" { facts |= Fact.authored }
@@ -113,7 +117,7 @@ package struct HeaderRule {
               first.props["semanticTag"] == "header" else { return nil }
         // The route, then its first child's subtree, in preorder: two words
         // a node, its facts and the count of its children.
-        var nodes: [NodeView] = [route], words: [UInt32] = [route.props["navigationBar"] == "none" ? 256 : 0, 1]
+        var nodes: [NodeView] = [route], words: [UInt32] = [route.props["navigationBar"] == "none" ? Fact.noBar : 0, 1]
         func add(_ node: NodeView) {
             let children = node.authoredChildNodes
             nodes.append(node)

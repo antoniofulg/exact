@@ -65,7 +65,10 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
     var backActionPending = false
     private var mounting = false
     private(set) weak var container: NodeView?
-    private(set) var routeIDs: [UInt32] = []
+    private(set) var routeIDs: [UInt32] = [] {
+        didSet { routeIDSet = Set(routeIDs) }
+    }
+    private(set) var routeIDSet = Set<UInt32>()
     private(set) var controllers: [UInt32: RouteController] = [:]
     /// The removed routes UIKit still shows, whose views stay until it takes them away (`prepare`).
     let retiringRoutes = NSHashTable<RouteController>.weakObjects()
@@ -205,6 +208,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         var baselineNavRoutes: [RouteController] = []
     }
     var preparePasses: [ObjectIdentifier: PreparePass] = [:]
+    var prepareSweepDeferCount: [ObjectIdentifier: Int] = [:]
     var covers: [UInt32: HostCover] = [:]
     #if os(iOS)
     /// The bars of the dialogs' sheets, by dialog (DialogBarIOS.swift).
@@ -883,8 +887,8 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         // which no presentation resizes (LLP 1123 D1)
         let left = leaveToTabsChange { $0.layout = true }
         if !left { layOutOwner() }
-        for (id, c) in controllers where !routeIDs.contains(id) { end(c) }
-        controllers = controllers.filter { routeIDs.contains($0.key) }
+        for (id, c) in controllers where !routeIDSet.contains(id) { end(c) }
+        controllers = controllers.filter { routeIDSet.contains($0.key) }
         presenter.modalHost.updatePermissions()
         if p.tabs != nil { replayTabs() }
         // Before the covers, run the edge passes owed (a route hatch's selection may owe some), unless a transition holds them
@@ -1469,6 +1473,7 @@ final class NavigationHost: NSObject, UINavigationControllerDelegate, UIGestureR
         lastTransition = "idle"; reselected = nil; tabsHeld = false
         stackWriteRefusals.removeAll()
         exhaustedStackWrites.removeAll()
+        prepareSweepDeferCount.removeAll()
         if clearFocus { presenter.cancelPendingFocus() }
         #if os(iOS)
         scrollsToTopSelection?.scrollsToTop = false

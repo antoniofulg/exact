@@ -560,7 +560,40 @@ extension NavigationHost {
         let detail = columns != nil
 
         struct ProjectedPosition: Equatable {
-            let index: Int, count: Int, front: Int, listRootID: ObjectIdentifier?
+            let index: Int
+            let count: Int
+            let front: Int
+            let listRootID: ObjectIdentifier?
+            let ownsBack: Bool
+            let expandedSplitRoot: Bool
+            let successorID: ObjectIdentifier?
+        }
+        func positionKey(at idx: Int) -> ProjectedPosition {
+            let next: RouteController? = if let nav {
+                snap.activeRoutes.indices.contains(idx + 1) ? snap.activeRoutes[idx + 1]
+                    : idx == 0 ? splitFirstDetail(of: nav, splitDetail) : nil
+            } else {
+                nil
+            }
+            #if os(iOS)
+            let ownsBack = routerOwnsBack(at: idx, in: columns,
+                                          detailRoutes: detail ? snap.activeRoutes : nil,
+                                          listRoot: snap.activeListRoot)
+            let expandedSplitRoot = idx == 0 && snap.activeFront == 0
+                && columns.map { !$0.nested && !$0.settledCollapsed } == true
+            #else
+            let ownsBack = idx > 0
+            let expandedSplitRoot = false
+            #endif
+            return ProjectedPosition(
+                index: idx,
+                count: snap.activeRoutes.count,
+                front: snap.activeFront,
+                listRootID: snap.activeListRoot.map(ObjectIdentifier.init),
+                ownsBack: ownsBack,
+                expandedSplitRoot: expandedSplitRoot,
+                successorID: next.map(ObjectIdentifier.init)
+            )
         }
         var projectedPositions: [ObjectIdentifier: ProjectedPosition] = [:]
         var deferredIDs = Set<ObjectIdentifier>()
@@ -653,11 +686,12 @@ extension NavigationHost {
                     BarSource(bar: bar, family: shape?.family, authored: shape?.authored.map(\.id) ?? [], placed: shape?.placed.map(\.id) ?? [], header: shape?.header.id, heading: shape?.heading?.id, title: shape?.title ?? "", level: shape?.level ?? 0, leading: shape?.leading.map(key) ?? [],
                               trailing: shape?.trailing.map(key) ?? [], group: shape?.group?.source ?? "", canGoBack: canGoBack, pushed: c.pushed, authoredBack: authoredBack)
                 }
+                let usedPos = positionKey(at: activeIndex)
                 let source = barSource(\.source)
                 #if os(iOS)
                 if let nav {
                     let next = snap.activeRoutes.indices.contains(activeIndex + 1) ? snap.activeRoutes[activeIndex + 1] : activeIndex == 0 ? splitFirstDetail(of: nav, splitDetail) : nil
-                    projectBack(c, before: next, heading: shows ? shape?.title : nil, in: nav)
+                    if projectBack(c, before: next, heading: shows ? shape?.title : nil, in: nav) { snap.dirty = true }
                 }
                 #endif
                 // The hatch runs again after anything Exact wrote to the item (the
@@ -723,21 +757,35 @@ extension NavigationHost {
                 }) {
                     snap.dirty = true
                 }
-                projectedPositions[ObjectIdentifier(c)] = ProjectedPosition(
-                    index: activeIndex, count: snap.activeRoutes.count, front: snap.activeFront,
-                    listRootID: snap.activeListRoot.map(ObjectIdentifier.init)
-                )
+                projectedPositions[ObjectIdentifier(c)] = usedPos
             }
             guard updatesAuthoritative else { break }
-            refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav)
-            let currentListRootID = snap.activeListRoot.map(ObjectIdentifier.init)
+            refreshPrepareSnapshot(&snap, stackID: stackID, nav: nav, force: true)
             pending = snap.activeRoutes.enumerated().compactMap { idx, r in
                 let id = ObjectIdentifier(r)
-                let pos = ProjectedPosition(index: idx, count: snap.activeRoutes.count, front: snap.activeFront, listRootID: currentListRootID)
+                let pos = positionKey(at: idx)
                 guard !deferredIDs.contains(id), projectedPositions[id] != pos else { return nil }
                 let wasManaged = isLiveRoute(r)
                 return isProjectableRoute(r, wasManaged: wasManaged) ? r : nil
             }
+        }
+        if !pending.isEmpty, updatesAuthoritative {
+            let deferredCount = prepareSweepDeferCount[stackID] ?? 0
+            if deferredCount < 4 {
+                prepareSweepDeferCount[stackID] = deferredCount + 1
+                DispatchQueue.main.async { [weak self, weak presenter = livePresenter, weak stack] in
+                    guard let self, presenter != nil, let stack,
+                          self.prepareSweepDeferCount[stackID] != nil else { return }
+                    let liveRoutes = stack.stackRoutes.compactMap { $0 as? RouteController }
+                    guard !liveRoutes.isEmpty else {
+                        self.prepareSweepDeferCount.removeValue(forKey: stackID)
+                        return
+                    }
+                    self.prepareRoutes(liveRoutes, in: stack)
+                }
+            }
+        } else if pending.isEmpty {
+            prepareSweepDeferCount.removeValue(forKey: stackID)
         }
         let finalRoutes = preparePasses[stackID]?.routes ?? routes
         coverLifted(finalRoutes)

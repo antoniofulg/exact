@@ -193,7 +193,7 @@ extension NavigationHost {
         let ids = logicalChildren[root.id] ?? []
         let panels = tabPanels.compactMap { presenter.views[$0] }
         let region = ids.firstIndex { id in
-            routeIDs.contains(id) || presenter.views[id].map { child in panels.contains { $0 === child || $0.isDescendant(of: child) } } == true
+            routeIDSet.contains(id) || presenter.views[id].map { child in panels.contains { $0 === child || $0.isDescendant(of: child) } } == true
         }
         let after = Set(region.map { ids[($0 + 1)...] } ?? [])
         guard let next = mount.subviews.first(where: { ($0 as? NodeView).map { after.contains($0.id) } == true }) else {

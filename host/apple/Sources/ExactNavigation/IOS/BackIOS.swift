@@ -9,7 +9,7 @@ import ExactKit
 extension NavigationHost {
     func invokeBack(from source: NodeView) {
         guard presenter.session?.view?.window != nil,
-              presenter.views[source.id] === source, routeIDs.contains(source.id),
+              presenter.views[source.id] === source, routeIDSet.contains(source.id),
               source.props["navigationKey"] == selectedKey else { return }
         goBack()
     }
@@ -318,7 +318,7 @@ extension NavigationHost {
 
     @discardableResult
     func applyHidesBackButton(_ c: RouteController, canGoBack: Bool, authoredBack: Bool) -> Bool {
-        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on split roots
+        let hidesBack = authoredBack || (c.pushed && !canGoBack) // Keep UIKit's Back on stack/list roots
         // Re-entry while UIKit notifies `hidesBackButton` observers returns false; the enclosing
         // `prepareRoutes` settle loop re-resolves and re-applies once the outer setter returns.
         guard !c.writingHidesBack, c.projectedHidesBack != hidesBack else { return false }
@@ -409,7 +409,8 @@ extension NavigationHost {
         guard isProjectableRoute(c, wasManaged: wasManaged) else { return .dropped }
         if !settled {
             // Defer projection and hatch to the next turn while under budget; once the
-            // retry budget is exhausted, fall through and project the latest resolved bar.
+            // retry budget is exhausted, run one final reconcile pass so finite observers
+            // that stopped on the last iteration converge cleanly, then project the latest bar.
             if c.hidesBackDeferCount < 4 {
                 c.hidesBackDeferCount += 1
                 let prepareEpoch = c.prepareEpoch
@@ -417,10 +418,47 @@ extension NavigationHost {
                     guard let self, presenter != nil, let c,
                           self.isProjectableRoute(c, wasManaged: wasManaged),
                           c.prepareEpoch == prepareEpoch,
-                          let stack = c.stack else { return }
+                          let stack = c.stack ?? c.arriving else { return }
                     self.prepareRoutes(stack.stackRoutes.compactMap { $0 as? RouteController }, in: stack)
                 }
                 return .deferNextTurn
+            }
+            let beforePrepareEpoch = c.prepareEpoch
+            let before = position()
+            let beforePushed = c.pushed, beforeExpanded = c.expandedSplitRoot
+            let wroteHides = applyHidesBackButton(c, canGoBack: resolved.canGoBack, authoredBack: resolved.authoredBack)
+            let hidesDirty = wroteHides || c.prepareEpoch != beforePrepareEpoch
+            if hidesDirty, (!isProjectableRoute(c, wasManaged: wasManaged) || !syncPosition(true)) { return .dropped }
+            let mid = position()
+            let afterHides = hidesDirty ? resolve() : resolved
+            let ownsBack = routerOwnsBack(at: mid.index, in: columns,
+                                          detailRoutes: detail ? mid.routes : nil,
+                                          listRoot: mid.listRoot)
+            let wroteBack = projectBackAction(c, canGoBack: afterHides.canGoBack, ownsBack: ownsBack)
+            let backDirty = wroteBack || c.prepareEpoch != beforePrepareEpoch
+            if backDirty, (!isProjectableRoute(c, wasManaged: wasManaged) || !syncPosition(true)) { return .dropped }
+            let after = position()
+            let ownsAfterBack = backDirty
+                ? routerOwnsBack(at: after.index, in: columns,
+                                 detailRoutes: detail ? after.routes : nil,
+                                 listRoot: after.listRoot)
+                : ownsBack
+            let posChanged = after.index != before.index || after.front != before.front
+                || c.pushed != beforePushed || c.expandedSplitRoot != beforeExpanded
+                || ownsAfterBack != ownsBack
+            let finalResolved = (hidesDirty || backDirty || posChanged) ? resolve() : afterHides
+            let converged = c.prepareEpoch == beforePrepareEpoch && !posChanged
+                && finalResolved.canGoBack == resolved.canGoBack
+                && finalResolved.authoredBack == resolved.authoredBack
+            resolved = finalResolved
+            if converged {
+                c.hidesBackDeferCount = 0
+            } else {
+                let finalOwns = routerOwnsBack(at: after.index, in: columns,
+                                               detailRoutes: detail ? after.routes : nil,
+                                               listRoot: after.listRoot)
+                _ = projectBackAction(c, canGoBack: resolved.canGoBack, ownsBack: finalOwns)
+                guard isProjectableRoute(c, wasManaged: wasManaged), syncPosition(true) else { return .dropped }
             }
         } else {
             c.hidesBackDeferCount = 0
@@ -485,23 +523,14 @@ extension NavigationHost {
                     prepareRoutes(diverged.routes, in: columns.detail, splitListRoot: diverged.listRoot)
                     return
                 }
-                let postDetailRoutes = columns.detailRoutes
-                let postListRoot = (columns.list.stackRoutes.first as? RouteController) ?? columns.held.first
-                let postDetailHasFront = !columns.detail.stackFront.isEmpty
-                guard let postIndex = postDetailRoutes.firstIndex(where: { $0 === c }) else {
-                    prepareRoutes(postDetailRoutes, in: columns.detail, splitListRoot: postListRoot)
-                    return
-                }
-                let postExpanded = postIndex == 0 && !postDetailHasFront && !columns.nested && !columns.settledCollapsed
-                let postOwnsBack = routerOwnsBack(at: postIndex, in: columns, detailRoutes: postDetailRoutes, listRoot: postListRoot)
+                let postExpanded = index == 0 && !detailHasFront && !initialCollapsed
                 let (liveShape, liveBar) = barShape(of: c, in: columns.detail)
                 let postAuthoredBack = authoredBack(of: c, shape: liveShape)
                 let postCanGoBack = canInvokeBack(from: c.node) && !postAuthoredBack
                 if postExpanded != c.expandedSplitRoot
-                    || postOwnsBack != ownsBack
                     || postCanGoBack != liveCanGoBack
                     || postAuthoredBack != liveAuthoredBack {
-                    prepareRoutes(postDetailRoutes, in: columns.detail, splitListRoot: postListRoot)
+                    prepareRoutes(detailRoutes, in: columns.detail, splitListRoot: listRoot)
                     return
                 }
                 reconcileHostedBarEdges(c)
@@ -605,7 +634,7 @@ extension NavigationHost {
     }
 
     func isLiveRoute(_ c: RouteController) -> Bool {
-        !c.ended && controllers[c.node.id] === c && presenter.views[c.node.id] === c.node && routeIDs.contains(c.node.id)
+        !c.ended && controllers[c.node.id] === c && presenter.views[c.node.id] === c.node && routeIDSet.contains(c.node.id)
     }
 
     func isProjectableRoute(_ c: RouteController, wasManaged: Bool) -> Bool {

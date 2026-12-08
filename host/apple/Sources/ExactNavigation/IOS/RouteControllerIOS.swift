@@ -207,8 +207,10 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     private weak var backgroundedScene: UIScene?
     deinit { for observer in sceneObservers { NotificationCenter.default.removeObserver(observer) } }
 
-    /// Observe stock `UINavigationItem` mutations without replacing `navigationItem` (keeping UIKit's
-    /// internal view-controller link intact for nested collapsed-split Back pops).
+    /// Observe stock `UINavigationItem` mutations to track app overrides of `backAction` and
+    /// reconcile hosted bar item edges. `backAction` ownership relies on Foundation's measured
+    /// KVO delivery order on UIKit (FIFO `.prior`, LIFO post-set); animated setters emit no KVO
+    /// and are reconciled by `RouteNavigationBar.layoutSubviews` and `HostedItemView.layoutSubviews`.
     private func observeNavigationItem() {
         let item = navigationItem
         let backObs = item.observe(\.backAction, options: [.prior, .new]) { [weak self] _, change in
@@ -316,6 +318,7 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     func clearBarItemObservations() {
         for weakItem in observedBarItems {
             if let hosted = weakItem.item?.customView as? HostedItemView, hosted.reconcileEdgeOwner === self {
+                hosted.edge = nil
                 hosted.reconcileEdge = nil
                 hosted.reconcileEdgeOwner = nil
             }
@@ -338,6 +341,15 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                 && zip(observedBarItems.dropFirst(left.count), right).allSatisfy { $0.item === $1 }
             if !matches {
                 let allItems = left + right
+                let nextIDs = Set(allItems.map(ObjectIdentifier.init))
+                for weakItem in observedBarItems {
+                    guard let oldItem = weakItem.item, !nextIDs.contains(ObjectIdentifier(oldItem)),
+                          let hosted = oldItem.customView as? HostedItemView,
+                          hosted.reconcileEdgeOwner === self else { continue }
+                    hosted.edge = nil
+                    hosted.reconcileEdge = nil
+                    hosted.reconcileEdgeOwner = nil
+                }
                 observedBarItems = allItems.map { WeakBarItem(item: $0) }
                 barItemHiddenObservations = allItems.map { barItem in
                     barItem.observe(\.isHidden, options: []) { [weak self] _, _ in

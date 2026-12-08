@@ -1,10 +1,10 @@
 use Line from "./shapes.contract"
 
 style Frame
-  border="0.5px solid var(--color-border-default)" border-radius=10 overflow="hidden" background-color="var(--color-background-code)"
+  border="0.5px solid var(--color-border-default)" border-radius=12 overflow="hidden" background-color="var(--color-background-code)"
 
 style Bar
-  align-items="center" justify-content="space-between" min-height=38 padding="6px 10px 6px 16px" border-bottom="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
+  align-items="center" justify-content="space-between" min-height=40 padding="6px 6px 6px 16px" border-bottom="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
 
 style Label
   font-family="var(--font-mono)" font-size="var(--text-xs)" font-weight=500 color="var(--color-text-secondary)"
@@ -88,7 +88,7 @@ component Terminal
     copyBlock: action
   view
     column color-scheme="dark" class=Frame testId="terminal"
-      row class=Bar padding="6px 10px 6px 14px"
+      row class=Bar padding="6px 6px 6px 14px"
         row align-items="center" gap=8
           image "symbol:icon.terminal" aria-hidden=true width=14 height=14 color="var(--color-icon-default)"
           text (title != "" ? title : "Terminal") class=Label
@@ -108,10 +108,10 @@ component AgentPrompt
   action toggle
     shown = not shown
   view
-    column border="0.5px solid var(--color-border-default)" border-radius=12 background-color="var(--color-background-subtle)" overflow="hidden" testId="agent-prompt"
-      row flex-wrap="wrap" align-items="center" gap=12 padding="16px 18px"
+    column border="0.5px solid var(--color-border-default)" border-radius="var(--radius-xl)" background-color="var(--color-background-subtle)" overflow="hidden" testId="agent-prompt"
+      row flex-wrap="wrap" align-items="center" gap=12 padding="14px 16px"
         row flex="1 1 16rem" min-width=0 align-items="flex-start" gap=12
-          view display="flex" align-items="center" justify-content="center" width=36 height=36 flex-shrink=0 border="0.5px solid var(--color-border-default)" border-radius="var(--radius-lg)" background-color="var(--color-background-default)" box-shadow="0 1px 2px rgba(0, 0, 0, 0.04)"
+          view display="flex" align-items="center" justify-content="center" width=36 height=36 flex-shrink=0 border="0.5px solid var(--color-border-default)" border-radius="var(--radius-md)" background-color="var(--color-background-default)" box-shadow="0 1px 2px rgba(0, 0, 0, 0.04)"
             image "symbol:icon.magicwand" aria-hidden=true width="1.05rem" height="1.05rem" color="var(--color-icon-default)"
           column gap=2 min-width=0 data-markdown-ignore="true"
             text title font-size="var(--text-base)" font-weight=600 line-height=1.35 color="var(--color-text-default)"
@@ -124,9 +124,9 @@ component AgentPrompt
           button press=copyBlock(id, source) appearance="none" class=PromptCopyBtn testId="agent-prompt-copy"
             image "symbol:icon.copy" aria-hidden=true width="0.95rem" height="0.95rem" color="var(--color-icon-default)"
             text "Copy prompt" font-size="var(--text-sm)" font-weight=500 color="var(--color-text-default)"
-      column padding="10px 18px" gap=12 border-top="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-default)"
-        button press=toggle appearance="none" aria-expanded=shown class=PromptToggleBtn testId="agent-prompt-toggle"
+      column padding=10 gap=10 border-top="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-default)"
+        button press=toggle appearance="none" aria-expanded=shown class=PromptToggleBtn margin="-4px 0" testId="agent-prompt-toggle"
           image "symbol:icon.chevronleft" aria-hidden=true width="0.9rem" height="0.9rem" color="var(--color-icon-tertiary)" transition="rotate 200ms ease" rotate=(shown ? "90deg" : "270deg")
           text (shown ? "Hide prompt" : "Show prompt") font-size="var(--text-xs)" font-weight=500
         if shown
-          text source font-family="var(--font-mono)" font-size="var(--text-sm)" line-height=1.65 white-space="pre-wrap" color="var(--color-text-default)" padding="14px 16px" border="0.5px solid var(--color-border-secondary)" border-radius="var(--radius-lg)" background-color="var(--color-background-code)" testId="agent-prompt-text"
+          text source font-family="var(--font-mono)" font-size="var(--text-sm)" line-height=1.65 white-space="pre-wrap" color="var(--color-text-default)" padding="14px 16px" border="0.5px solid var(--color-border-secondary)" border-radius="var(--radius-md)" background-color="var(--color-background-code)" testId="agent-prompt-text"

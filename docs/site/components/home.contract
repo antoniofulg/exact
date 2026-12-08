@@ -239,8 +239,8 @@ component Setup
       focus("setup-tab-platforms")
   view
     column align-items="center" testId="setup"
-      column align-self="stretch" border="0.5px solid var(--color-border-default)" border-radius="var(--radius-lg)" background-color="var(--color-background-code)" overflow="hidden"
-        row align-items="center" justify-content="space-between" gap=12 padding="0 10px 0 16px" border-bottom="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
+      column align-self="stretch" border="0.5px solid var(--color-border-default)" border-radius=12 background-color="var(--color-background-code)" overflow="hidden"
+        row align-items="center" justify-content="space-between" gap=12 padding="0 6px 0 16px" border-bottom="0.5px solid var(--color-border-secondary)" background-color="var(--color-background-subtle)"
           row role="tablist" aria-label="Set up Exact" gap=18 overflow-x="auto"
             button id="setup-tab-prompt" press=pickPrompt key=tabKey appearance="none" role="tab" aria-selected=(tab == "prompt") aria-controls="setup-panel-prompt" class=(tab == "prompt" ? SetupTabActive : SetupTab) testId="setup-tab-prompt"
               text "Agent prompt" font-size="var(--text-sm)" font-weight=500 white-space="nowrap"

@@ -203,7 +203,7 @@ shape SearchSection
 // A small link or button the platform washes on hover: the wash gets room around its contents and the
 // sidebar's radius, and the negative margin keeps the contents where they were.
 style Key
-  display="flex" align-items="center" justify-content="center" font-family="var(--font-sans)" font-size="var(--text-xs)" line-height=1 font-weight=500 color="var(--color-text-secondary)" padding="0 6px" min-width=22 height=22 box-sizing="border-box" border="1px solid var(--color-border-default)" border-bottom="2.5px solid var(--color-border-hover)" border-radius=5 background-color="var(--color-background-default)"
+  display="flex" align-items="center" justify-content="center" font-family="var(--font-sans)" font-size="var(--text-xs)" line-height=1 font-weight=500 color="var(--color-text-secondary)" padding="0 5px" min-width=22 height=20 margin-bottom=1 box-sizing="border-box" border="1px solid var(--color-border-default)" box-shadow="0 1.6px 0 1px var(--color-border-default)" border-radius=4 background-color="var(--color-background-default)"
 
 style Hit
   padding="4px 8px" margin="-4px -8px" border-radius="var(--radius-lg)" transition="background-color 120ms ease"

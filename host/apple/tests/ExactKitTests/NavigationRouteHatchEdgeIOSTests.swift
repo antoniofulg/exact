@@ -750,5 +750,229 @@ final class NavigationRouteHatchEdgeIOSTests: XCTestCase {
         XCTAssertTrue(detail.navigationItem.hidesBackButton,
                       "hatch must regain its hidesBackButton = true after Exact's round-trip write")
     }
+
+    func testPriorNilOrEphemeralPlusPostCustomThenClearDuringExactClearMarksOverride() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "split navigation bar requires a hosted window scene") }
+        let compactFrame = CGRect(x: 0, y: 0, width: 402, height: 874)
+        let regularFrame = CGRect(x: 0, y: 0, width: 1100, height: 800)
+        for priorWritesNil in [true, false] {
+            let session = try boot("SPLIT_BACK_GUARD", in: scene, frame: compactFrame, horizontal: .compact, natives: RouteHatchBackStub())
+            let host = session.presenter.navigationHost
+            until("compact split root") { host.split?.controller.isCollapsed == true && !host.transitioning }
+            let columns = try XCTUnwrap(host.split)
+            session.presenter.press(try XCTUnwrap(node("open-split-detail")).id)
+            until("compact detail with Exact backAction") {
+                columns.detailRoutes.count == 1 && columns.nested && !columns.adapting && !host.transitioning
+                    && columns.detailRoutes.first?.navigationItem.backAction?.identifier == NavigationHost.exactBackActionID
+            }
+            let detail = try XCTUnwrap(columns.detailRoutes.first)
+            var inObserver = false
+            var ranPrior = false
+            var ranPost = false
+            let obs = detail.navigationItem.observe(\.backAction, options: [.prior, .new]) { item, change in
+                // Re-entry from this test observer's own nested `backAction` writes is intentionally ignored.
+                guard !inObserver else { return }
+                inObserver = true
+                defer { inObserver = false }
+                if change.isPrior, !ranPrior {
+                    ranPrior = true
+                    if priorWritesNil {
+                        item.backAction = nil
+                    } else {
+                        autoreleasepool { item.backAction = UIAction(title: "EphemeralPrior") { _ in } }
+                    }
+                } else if !change.isPrior, ranPrior, !ranPost {
+                    ranPost = true
+                    item.backAction = UIAction(title: "PostCustom") { _ in }
+                    item.backAction = nil
+                }
+            }
+            let testWindow = try XCTUnwrap(window)
+            resizeSplitWindow(testWindow, frame: regularFrame, horizontal: .regular)
+            until("expanded clear with prior+post completed (priorNil=\(priorWritesNil))") {
+                !columns.controller.isCollapsed && !columns.nested && !columns.adapting
+                    && !host.splitRecordsPending && ranPrior && ranPost
+            }
+            obs.invalidate()
+            XCTAssertNil(detail.navigationItem.backAction)
+            XCTAssertEqual(detail.projectedBackAction?.overriddenByHatch, true,
+                           "post-KVO custom->nil after .prior write (priorNil=\(priorWritesNil)) must mark overriddenByHatch")
+
+            resizeSplitWindow(testWindow, frame: compactFrame, horizontal: .compact)
+            until("re-collapsed split settled (priorNil=\(priorWritesNil))") {
+                columns.controller.isCollapsed && columns.nested && !columns.adapting && !host.splitRecordsPending
+            }
+            XCTAssertNil(detail.navigationItem.backAction,
+                         "re-collapse must preserve explicit post-KVO clear (priorNil=\(priorWritesNil))")
+            endCurrentSession()
+        }
+    }
+
+    func testHidesBackObserverRemovingNativePredecessorAndABARevertUpdatesStackPosition() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "navigation bar requires a hosted window scene") }
+        // 1. Removing a non-RouteController native predecessor ([nativeVC, route] -> [route]) inside hidesBackButton KVO.
+        do {
+            let session = try boot("NAV_BACK_GUARD", in: scene, frame: CGRect(x: 0, y: 0, width: 393, height: 852), natives: RouteHatchBackStub())
+            let host = session.presenter.navigationHost
+            let tabs = try XCTUnwrap(host.tabController)
+            session.presenter.press(try XCTUnwrap(node("tab-sessions")).id)
+            until("sessions tab selected") { tabs.selectedIndex == 1 && host.primaryNavigation != nil }
+            let nav = try XCTUnwrap(tabs.selectedViewController as? UINavigationController)
+            let rootRoute = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let nativePredecessor = UIViewController()
+            nav.setViewControllers([nativePredecessor, rootRoute], animated: false)
+            host.prepareRoutes([rootRoute], in: nav)
+            XCTAssertTrue(rootRoute.pushed)
+            XCTAssertEqual(rootRoute.projectedSource?.canGoBack, true)
+
+            // Disable back (via authored back node on root? No: inject a disabled hidesBack change via nav.stackFront removal).
+            var removedNative = false
+            let token = rootRoute.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+                guard !removedNative else { return }
+                removedNative = true
+                nav.setViewControllers([rootRoute], animated: false)
+            }
+            // Reset projectedHidesBack so applyHidesBackButton writes hidesBackButton=false and notifies the observer.
+            rootRoute.projectedHidesBack = true
+            host.prepareRoutes([rootRoute], in: nav)
+            token.invalidate()
+            XCTAssertTrue(removedNative)
+            XCTAssertEqual(nav.viewControllers.count, 1)
+            XCTAssertTrue(nav.viewControllers.first === rootRoute)
+            XCTAssertFalse(rootRoute.pushed, "removing native predecessor in KVO must clear pushed")
+            XCTAssertEqual(rootRoute.projectedSource?.canGoBack, false, "sole root after removing native predecessor must have canGoBack=false")
+            XCTAssertNil(rootRoute.navigationItem.backAction)
+            XCTAssertFalse(rootRoute.navigationItem.hidesBackButton)
+            endCurrentSession()
+        }
+
+        // 2. Direct nav A -> B -> A revert inside settle loop must track the final reverted position.
+        do {
+            let (session, host, nav, detail) = try pushNavBackDetail(in: scene, natives: RouteHatchBackStub())
+            let root = try XCTUnwrap(nav.stackRoutes.first as? RouteController)
+            let backNode = try XCTUnwrap(node("back-detail"))
+            var step = 0
+            let token = detail.navigationItem.observe(\.hidesBackButton, options: []) { _, _ in
+                step += 1
+                if step == 1 {
+                    nav.setViewControllers([detail], animated: false)
+                } else if step == 2 {
+                    nav.setViewControllers([root, detail], animated: false)
+                }
+            }
+            session.presenter.apply(wireBatch([
+                ["op": "props", "id": Int(backNode.id), "set": ["disabled": "true"], "clear": []],
+            ]))
+            until("A->B->A stack revert settled") { step >= 2 && !host.transitioning }
+            token.invalidate()
+            XCTAssertEqual(nav.viewControllers.count, 2)
+            XCTAssertTrue(detail.pushed, "A -> B -> A revert must restore pushed == true")
+            XCTAssertTrue(detail.navigationItem.hidesBackButton, "disabled Back on restored pushed route must hide Back")
+            XCTAssertNil(detail.navigationItem.backAction)
+            endCurrentSession()
+        }
+    }
+
+    func testHasAuthoredBackMatchesHeaderRuleAcrossAuthoredAndOptedOutControls() throws {
+        guard let scene = hostedWindowScene() else { throw missing("scene", "header parity check requires a hosted window scene") }
+        let (session, _, _, _) = try pushNavBackDetail(in: scene, natives: RouteHatchBackStub())
+        let presenter = session.presenter
+        func buildRoute(id: Int, headerStyle: [String: Any] = [:], headerChildren: [[String: Any]], childIDs: [Int]) throws -> NodeView {
+            var ops: [[String: Any]] = [
+                ["op": "create", "id": id, "kind": "view", "props": ["navigationKey": "parity-\(id)"]],
+                ["op": "create", "id": id + 1, "kind": "view", "props": ["semanticTag": "header"], "style": headerStyle],
+                ["op": "create", "id": id + 2, "kind": "text", "props": ["text": "Title", "accessibilityRole": "heading"]],
+            ]
+            ops += headerChildren
+            ops += [
+                ["op": "children", "id": id + 1, "ids": [id + 2] + childIDs],
+                ["op": "children", "id": id, "ids": [id + 1]],
+            ]
+            presenter.apply(wireBatch(ops))
+            return try XCTUnwrap(presenter.views[UInt32(id)])
+        }
+
+        // Ordinary button with id="back" inside header -> authoredBack == false when bar projects it as UIKit Back,
+        // authoredBack == true when header or button is opted out (appearance: none) and enabled.
+        let projectedRoute = try buildRoute(
+            id: 9600,
+            headerChildren: [
+                ["op": "create", "id": 9603, "kind": "button", "props": ["id": "back"], "handlers": ["press"]],
+                ["op": "create", "id": 9604, "kind": "text", "props": ["text": "Back"]],
+                ["op": "children", "id": 9603, "ids": [9604]],
+            ],
+            childIDs: [9603]
+        )
+        let projectedShape = try XCTUnwrap(HeaderShape.bar(of: projectedRoute, back: "back", backIsUIKits: true))
+        XCTAssertEqual(projectedShape.authoredBack, false)
+        XCTAssertEqual(HeaderShape.hasAuthoredBack(of: projectedRoute, back: "back", backIsUIKits: true), projectedShape.authoredBack)
+
+        let optedOutBtnRoute = try buildRoute(
+            id: 9610,
+            headerChildren: [
+                ["op": "create", "id": 9613, "kind": "button", "props": ["id": "back"], "handlers": ["press"],
+                 "style": ["appearance": "none", "written": ["appearance"]]],
+                ["op": "create", "id": 9614, "kind": "text", "props": ["text": "Back"]],
+                ["op": "children", "id": 9613, "ids": [9614]],
+            ],
+            childIDs: [9613]
+        )
+        let optedOutBtnShape = try XCTUnwrap(HeaderShape.bar(of: optedOutBtnRoute, back: "back", backIsUIKits: true))
+        XCTAssertEqual(optedOutBtnShape.authoredBack, true)
+        XCTAssertEqual(HeaderShape.hasAuthoredBack(of: optedOutBtnRoute, back: "back", backIsUIKits: true), optedOutBtnShape.authoredBack)
+
+        let disabledOptedOutRoute = try buildRoute(
+            id: 9620,
+            headerChildren: [
+                ["op": "create", "id": 9623, "kind": "button", "props": ["id": "back", "disabled": "true"], "handlers": ["press"],
+                 "style": ["appearance": "none", "written": ["appearance"]]],
+                ["op": "create", "id": 9624, "kind": "text", "props": ["text": "Back"]],
+                ["op": "children", "id": 9623, "ids": [9624]],
+            ],
+            childIDs: [9623]
+        )
+        let disabledShape = try XCTUnwrap(HeaderShape.bar(of: disabledOptedOutRoute, back: "back", backIsUIKits: true))
+        XCTAssertEqual(disabledShape.authoredBack, true)
+        XCTAssertEqual(HeaderShape.hasAuthoredBack(of: disabledOptedOutRoute, back: "back", backIsUIKits: true), disabledShape.authoredBack)
+
+        let inertOptedOutRoute = try buildRoute(
+            id: 9625,
+            headerChildren: [
+                ["op": "create", "id": 9628, "kind": "button", "props": ["id": "back"],
+                 "style": ["appearance": "none", "written": ["appearance"]]],
+                ["op": "create", "id": 9629, "kind": "text", "props": ["text": "Back"]],
+                ["op": "children", "id": 9628, "ids": [9629]],
+            ],
+            childIDs: [9628]
+        )
+        let inertShape = try XCTUnwrap(HeaderShape.bar(of: inertOptedOutRoute, back: "back", backIsUIKits: true))
+        XCTAssertEqual(inertShape.authoredBack, false)
+        XCTAssertEqual(HeaderShape.hasAuthoredBack(of: inertOptedOutRoute, back: "back", backIsUIKits: true), inertShape.authoredBack)
+
+        let popoverBackRoute = try buildRoute(
+            id: 9630,
+            headerStyle: ["appearance": "none", "written": ["appearance"]],
+            headerChildren: [
+                ["op": "create", "id": 9633, "kind": "view", "props": ["popover": "auto"]],
+                ["op": "create", "id": 9634, "kind": "button", "props": ["id": "back"], "handlers": ["press"]],
+                ["op": "children", "id": 9633, "ids": [9634]],
+            ],
+            childIDs: [9633]
+        )
+        XCTAssertFalse(HeaderShape.hasAuthoredBack(of: popoverBackRoute, back: "back", backIsUIKits: true),
+                       "popover subtree inside opted-out header must not count as authored Back")
+
+        let hiddenBackRoute = try buildRoute(
+            id: 9640,
+            headerStyle: ["appearance": "none", "written": ["appearance"]],
+            headerChildren: [
+                ["op": "create", "id": 9643, "kind": "button", "props": ["id": "back"], "handlers": ["press"],
+                 "style": ["display": "none"]],
+            ],
+            childIDs: [9643]
+        )
+        XCTAssertFalse(HeaderShape.hasAuthoredBack(of: hiddenBackRoute, back: "back", backIsUIKits: true),
+                       "display:none button inside opted-out header must not count as authored Back")
+    }
 }
 #endif

@@ -903,7 +903,8 @@ extension NavigationHost {
                 guard !stackRetired() else { return }
                 let needsRetry = preparePasses[stackID]?.retryRouteIDs.contains(ObjectIdentifier(c)) == true
                 #if os(iOS)
-                let stillCurrentEpoch = c.prepareEpoch == prepareEpoch && !needsRetry
+                let searchDeferred = c.writingSearchControllerDepth > 0 || c.searchControllerKVODepth > 0 || c.searchControllerAttachPending
+                let stillCurrentEpoch = c.prepareEpoch == prepareEpoch && !needsRetry && !searchDeferred
                 #else
                 let stillCurrentEpoch = !needsRetry
                 #endif
@@ -1089,7 +1090,7 @@ extension NavigationHost {
         guard shows else {
             // No stale items: the agent aims at a bar item by its press.
             c.barPresses = []
-            c.barItemsMade = [:]; c.barSpaces = [:]
+            c.barItemsMade = [:]; c.barSpaces = [:]; c.dirtyBarItemIDs.removeAll()
             guard writePriorSafe(item, \.leftBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: leftDepth, onOverflow: invalidateOnOverflow) else { return false }
             guard writePriorSafe(item, \.rightBarButtonItems, to: nil, epoch: { c.projectEpoch }, isLive: isLive, kvoDepth: rightDepth, onOverflow: invalidateOnOverflow) else { return false }
             #if !os(tvOS)
@@ -1146,6 +1147,7 @@ extension NavigationHost {
         let ids = Set(((shape?.leading ?? []) + (shape?.trailing ?? [])).map(\.id))
         c.barItemsMade = c.barItemsMade.filter { ids.contains($0.key) }
         c.barSpaces = c.barSpaces.filter { ids.contains($0.key) }
+        c.dirtyBarItemIDs.formIntersection(ids)
         // Items that come or go on a route that shows animate, as UIKit's own
         // do; a route's first items appear with it.
         let animated = c.barProjected && c.viewIfLoaded?.window != nil && !ExactEnv.agentFreezes
@@ -1280,14 +1282,21 @@ extension NavigationHost {
         if field == nil, c.search == nil, let stale = c.pendingDetachedSearchController {
             c.pendingDetachedSearchController = nil
             if c.navigationItem.searchController === stale {
-                _ = writePriorSafe(c.navigationItem, \.searchController, to: nil,
+                _ = c.withSearchControllerWrite {
+                    writePriorSafe(c.navigationItem, \.searchController, to: nil,
                                    epoch: { c.searchEpoch }, isLive: isLive,
-                                   kvoDepth: { c.searchControllerKVODepth })
+                                   kvoDepth: { c.searchControllerKVODepth },
+                                   onOverflow: { [weak c, weak stale] in
+                                       guard let c, c.search == nil else { return }
+                                       c.pendingDetachedSearchController = stale
+                                   })
+                }
                 guard stillCurrent() else { return }
             }
         }
         guard let field else { return }
         c.pendingDetachedSearchController = nil
+        if c.search == nil, c.searchPlacementDepth > 0 { return }
         let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
                                              detailPlacement: field.props["searchResultsPlacement"] == "detail")
         let onAttachOverflow: @MainActor () -> Void = { [weak c, weak controller = search.controller] in
@@ -1296,10 +1305,15 @@ extension NavigationHost {
             else { c.searchControllerAttachPending = true }
         }
         if c.search !== search {
+            c.searchPlacementDepth += 1
+            defer { c.searchPlacementDepth = max(0, c.searchPlacementDepth - 1) }
             if #available(iOS 26.0, *) {
-                c.navigationItem.searchBarPlacementAllowsExternalIntegration = !search.paired
-                guard stillCurrent() else { return }
-                if search.paired {
+                let external = !search.paired
+                if c.navigationItem.searchBarPlacementAllowsExternalIntegration != external {
+                    c.navigationItem.searchBarPlacementAllowsExternalIntegration = external
+                    guard stillCurrent() else { return }
+                }
+                if search.paired, !c.navigationItem.searchBarPlacementAllowsToolbarIntegration {
                     c.navigationItem.searchBarPlacementAllowsToolbarIntegration = true
                     guard stillCurrent() else { return }
                 }
@@ -1308,25 +1322,33 @@ extension NavigationHost {
             c.searchEpoch &+= 1
             c.search = search
             c.searchControllerAttachPending = true
-            c.attachingSearchController = true
-            let attached = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
-                                          epoch: { c.searchEpoch }, isLive: isLive,
-                                          kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
-            c.attachingSearchController = false
-            if attached, c.search === search {
-                c.searchControllerAttachPending = false
+            c.attachingSearchControllerDepth += 1
+            defer { c.attachingSearchControllerDepth = max(0, c.attachingSearchControllerDepth - 1) }
+            let attached = c.withSearchControllerWrite {
+                let ok = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
+                                        epoch: { c.searchEpoch }, isLive: isLive,
+                                        kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
+                if ok, c.search === search {
+                    c.searchControllerAttachPending = false
+                    c.definesPresentationContext = true
+                }
+                return ok
             }
             guard attached, stillCurrent() else { return }
-        } else if c.searchControllerAttachPending, !c.attachingSearchController {
+        } else if c.searchControllerAttachPending, c.attachingSearchControllerDepth == 0 {
             search.field = field
             if c.navigationItem.searchController !== search.controller {
-                c.attachingSearchController = true
-                let attached = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
-                                              epoch: { c.searchEpoch }, isLive: isLive,
-                                              kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
-                c.attachingSearchController = false
-                if attached, c.search === search {
-                    c.searchControllerAttachPending = false
+                c.attachingSearchControllerDepth += 1
+                defer { c.attachingSearchControllerDepth = max(0, c.attachingSearchControllerDepth - 1) }
+                let attached = c.withSearchControllerWrite {
+                    let ok = writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
+                                            epoch: { c.searchEpoch }, isLive: isLive,
+                                            kvoDepth: { c.searchControllerKVODepth }, onOverflow: onAttachOverflow)
+                    if ok, c.search === search {
+                        c.searchControllerAttachPending = false
+                        c.definesPresentationContext = true
+                    }
+                    return ok
                 }
                 guard attached, stillCurrent() else { return }
             } else {

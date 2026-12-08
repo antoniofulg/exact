@@ -336,11 +336,11 @@ final class BarHosted: LiftedNodes {
         barItem.trackBarItemKVODepths(trackTitle: false)
         let entry = Hosted(item: barItem, view: view, parentID: parent.id, route: c, room: room(in: c))
         hosted[i.id] = entry
-        guard style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow),
-              MainActor.assumeIsolated({ stillCurrent?() != false }) else { return entry.item }
         presenter.dragIn?.sync()
         _ = view.refit()
         presenter.owners.publish()
+        guard style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow),
+              MainActor.assumeIsolated({ stillCurrent?() != false }) else { return entry.item }
         return entry.item
     }
 

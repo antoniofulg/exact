@@ -127,8 +127,16 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var searchEpoch: UInt64 = 0
     /// True while Exact's initial `navigationItem.searchController` attach was interrupted or overflowed.
     var searchControllerAttachPending = false
-    /// True while `searchField` is synchronously inside its `searchController` write to coalesce refreshes.
-    var attachingSearchController = false
+    /// Nesting counter while `searchField` is inside iOS 26 placement setters before `c.search` is assigned.
+    var searchPlacementDepth = 0
+    /// Nesting counter while `searchField` is attaching the same `c.search` to coalesce unchanged refreshes.
+    var attachingSearchControllerDepth = 0
+    /// Nesting counter while Exact is writing `navigationItem.searchController` (attach or detach) so
+    /// re-entrant `prepareRoutes` defers `routeHatch` until after the outer setter commits.
+    var writingSearchControllerDepth = 0
+    /// Deferred `routeHatch` target recorded when `hatchRoute` ran mid-`searchController` KVO.
+    weak var deferredSearchHatchStack: UIViewController?
+    weak var deferredSearchHatchHost: NavigationHost?
     /// Detached `UISearchController` left behind after a `.prior` overflow bounce, cleared on the next pass.
     weak var pendingDetachedSearchController: UISearchController?
     #endif
@@ -376,8 +384,17 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
             item.observe(\.searchController, options: [.prior]) { [weak self] _, change in
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if change.isPrior { self.searchControllerKVODepth += 1 }
-                    else { self.searchControllerKVODepth = max(0, self.searchControllerKVODepth - 1) }
+                    if change.isPrior {
+                        self.searchControllerKVODepth += 1
+                    } else {
+                        self.searchControllerKVODepth = max(0, self.searchControllerKVODepth - 1)
+                        if self.searchControllerKVODepth == 0, self.writingSearchControllerDepth == 0,
+                           let stack = self.deferredSearchHatchStack, let host = self.deferredSearchHatchHost {
+                            self.deferredSearchHatchStack = nil
+                            self.deferredSearchHatchHost = nil
+                            host.flushDeferredSearchHatch(for: self, in: stack)
+                        }
+                    }
                 }
             },
             item.observe(\.hidesBackButton, options: []) { item, change in edgeReconcile(item, change) },

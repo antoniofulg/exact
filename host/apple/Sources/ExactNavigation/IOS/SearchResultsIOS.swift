@@ -314,6 +314,20 @@ extension NavigationHost {
 }
 
 extension RouteController {
+    func withSearchControllerWrite<T>(_ body: () -> T) -> T {
+        writingSearchControllerDepth += 1
+        defer {
+            writingSearchControllerDepth = max(0, writingSearchControllerDepth - 1)
+            if writingSearchControllerDepth == 0, searchControllerKVODepth == 0,
+               let stack = deferredSearchHatchStack, let flushHost = deferredSearchHatchHost {
+                deferredSearchHatchStack = nil
+                deferredSearchHatchHost = nil
+                flushHost.flushDeferredSearchHatch(for: self, in: stack)
+            }
+        }
+        return body()
+    }
+
     func detachSearch() {
         guard let search else { return }
         searchEpoch &+= 1
@@ -324,22 +338,25 @@ extension RouteController {
         search.results?.bind(nil)
         search.close()
         if self.search == nil, navigationItem.searchController === search.controller {
-            if let host {
-                _ = host.writePriorSafe(
-                    navigationItem, \.searchController, to: nil,
-                    epoch: { self.searchEpoch },
-                    isLive: { [weak host, weak self] in
-                        guard let host, let self else { return false }
-                        return host.isLiveRoute(self)
-                    },
-                    kvoDepth: { self.searchControllerKVODepth },
-                    onOverflow: { [weak self, weak controller = search.controller] in
-                        guard let self, self.search == nil else { return }
-                        self.pendingDetachedSearchController = controller
-                    }
-                )
-            } else {
-                navigationItem.searchController = nil
+            withSearchControllerWrite {
+                if let host {
+                    let wasManaged = host.isLiveRoute(self)
+                    _ = host.writePriorSafe(
+                        navigationItem, \.searchController, to: nil,
+                        epoch: { self.searchEpoch },
+                        isLive: { [weak host, weak self] in
+                            guard let host, let self else { return false }
+                            return host.isProjectableRoute(self, wasManaged: wasManaged)
+                        },
+                        kvoDepth: { self.searchControllerKVODepth },
+                        onOverflow: { [weak self, weak controller = search.controller] in
+                            guard let self, self.search == nil else { return }
+                            self.pendingDetachedSearchController = controller
+                        }
+                    )
+                } else {
+                    navigationItem.searchController = nil
+                }
             }
         }
     }

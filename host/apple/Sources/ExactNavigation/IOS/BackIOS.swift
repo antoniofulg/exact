@@ -305,27 +305,40 @@ extension NavigationHost {
                !stackIsRetired(targetStack, expectedOrigin: targetStack, expectedRegistered: deferredPrepare.registered),
                stackPrepareRevision(of: targetStack) == deferredPrepare.stackRevision {
                 let currentInstalled = targetStack.stackRoutes.compactMap { $0 as? RouteController }
+                var handledRoute = false
                 if deferredPrepare.replacesRoutes {
-                    let targetRoutes = deferredPrepare.routes.compactMap(\.route)
-                    let baseline = deferredPrepare.baselineRoutes.compactMap(\.route)
-                    let unchangedFromDeferral = currentInstalled.elementsEqual(baseline, by: ===)
-                        || currentInstalled.elementsEqual(targetRoutes, by: ===)
-                    if unchangedFromDeferral {
-                        if targetRoutes.contains(where: { $0 === route }) {
-                            prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
-                                          splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: true)
+                    let baselineValid = deferredPrepare.baselineRoutes.allSatisfy { $0.route != nil }
+                    let targetValid = deferredPrepare.routes.allSatisfy { $0.route != nil }
+                    let baselineMatches = baselineValid
+                        && currentInstalled.count == deferredPrepare.baselineRoutes.count
+                        && zip(currentInstalled, deferredPrepare.baselineRoutes).allSatisfy { $0 === $1.route }
+                    let targetMatches = targetValid
+                        && currentInstalled.count == deferredPrepare.routes.count
+                        && zip(currentInstalled, deferredPrepare.routes).allSatisfy { $0 === $1.route }
+                    if baselineMatches || targetMatches {
+                        if targetValid {
+                            let targetRoutes = deferredPrepare.routes.compactMap(\.route)
+                            if targetRoutes.contains(where: { $0 === route }) {
+                                prepareRoutes(targetRoutes, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
+                                              splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: true)
+                                handledRoute = true
+                            }
                         }
-                    } else if currentInstalled.contains(where: { $0 === route }) {
+                    } else if !currentInstalled.isEmpty {
+                        // Direct UIKit mutation superseded `targetStack` after deferral: reproject the
+                        // surviving live stack even if `route` itself left `targetStack`.
                         prepareRoutes(currentInstalled, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
                                       splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
+                        if currentInstalled.contains(where: { $0 === route }) {
+                            handledRoute = true
+                        }
                     }
-                    return
-                }
-                if currentInstalled.contains(where: { $0 === route }) {
+                } else if currentInstalled.contains(where: { $0 === route }) {
                     prepareRoutes(currentInstalled, in: targetStack, splitDetail: deferredPrepare.splitDetail.projection,
                                   splitListRoot: deferredPrepare.splitListRoot, replacesRoutes: false)
+                    handledRoute = true
                 }
-                return
+                if handledRoute { return }
             }
         }
         var mutated = false
@@ -693,6 +706,16 @@ extension NavigationHost {
     }
     #endif
 
+    #if os(iOS)
+    func flushDeferredSearchHatch(for c: RouteController, in stack: UIViewController) {
+        guard livePresenter != nil, isProjectableRoute(c, wasManaged: isLiveRoute(c)) else { return }
+        if let nav = stack as? UINavigationController, stacks[ObjectIdentifier(nav)] == nil { return }
+        let liveRoutes = stack.stackRoutes.compactMap { $0 as? RouteController }
+        guard liveRoutes.contains(where: { $0 === c }) else { return }
+        prepareRoutes(liveRoutes, in: stack)
+    }
+    #endif
+
     @discardableResult
     func hatchRoute(_ c: RouteController, in stack: UIViewController, source: BarSource, scroll: UIScrollView?,
                     deferredPrepare: (() -> RouteController.DeferredPrepareAfterBackKVO)? = nil,
@@ -701,6 +724,11 @@ extension NavigationHost {
         // Re-entry while UIKit notifies `backAction` or `hidesBackButton` observers returns early;
         // external `backAction` KVO schedules a synchronous replay at `depthAfter == 0`.
         if c.writingBackAction || c.writingHidesBack { return false }
+        if c.writingSearchControllerDepth > 0 || c.searchControllerKVODepth > 0 || c.searchControllerAttachPending {
+            c.deferredSearchHatchStack = stack
+            c.deferredSearchHatchHost = self
+            return false
+        }
         if c.inBackActionKVO {
             let registered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
             c.pendingBackProjection = nil
@@ -1306,6 +1334,7 @@ extension NavigationHost {
             item.accessibilityValue = paintedBadgeText
             targetLabel = baseLabel
         }
+        guard stillCurrent?() != false else { return item }
         if let epoch, let isLive {
             let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.accessibilityLabelKVODepth } }
             guard writePriorSafe(item, \.accessibilityLabel, to: targetLabel, epoch: epoch, isLive: isLive, kvoDepth: depth,

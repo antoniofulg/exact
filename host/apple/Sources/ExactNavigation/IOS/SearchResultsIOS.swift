@@ -316,12 +316,15 @@ extension NavigationHost {
 extension RouteController {
     func detachSearch() {
         guard let search else { return }
+        self.search = nil
         search.field = nil
         search.editorBoundsObservation = nil
         search.results?.bind(nil)
         search.close()
         navigationItem.searchController = nil
-        self.search = nil
+        if let replacement = self.search, navigationItem.searchController !== replacement.controller {
+            navigationItem.searchController = replacement.controller
+        }
     }
 }
 #endif

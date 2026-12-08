@@ -313,11 +313,15 @@ final class BarHosted: LiftedNodes {
 
     /// The item for `i` on `c`'s bar, made once and kept, its element lifted
     /// into it.
-    func item(_ i: HeaderShape.Item, in c: RouteController) -> UIBarButtonItem {
+    func item(_ i: HeaderShape.Item, in c: RouteController,
+              epoch: (@MainActor () -> UInt64)? = nil,
+              stillCurrent: (@MainActor () -> Bool)? = nil,
+              isLive: (@MainActor () -> Bool)? = nil,
+              onOverflow: (@MainActor () -> Void)? = nil) -> UIBarButtonItem {
         let node = presenter.views[i.id]
         if let entry = hosted[i.id], entry.view.node === node {
             hosted[i.id]?.route = c
-            style(i)
+            _ = style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow)
             return entry.item
         }
         release(i.id)
@@ -328,9 +332,12 @@ final class BarHosted: LiftedNodes {
         view.stand.addSubview(node)
         NodeView.containerMoves -= 1
         presenter.flats.containerChanged(parent.id)
-        let entry = Hosted(item: UIBarButtonItem(customView: view), view: view, parentID: parent.id, route: c, room: room(in: c))
+        let barItem = UIBarButtonItem(customView: view)
+        barItem.trackBarItemKVODepths(trackTitle: false)
+        let entry = Hosted(item: barItem, view: view, parentID: parent.id, route: c, room: room(in: c))
         hosted[i.id] = entry
-        style(i)
+        guard style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow),
+              MainActor.assumeIsolated({ stillCurrent?() != false }) else { return entry.item }
         presenter.dragIn?.sync()
         _ = view.refit()
         presenter.owners.publish()
@@ -340,9 +347,19 @@ final class BarHosted: LiftedNodes {
     @discardableResult
     func style(_ i: HeaderShape.Item,
                epoch: (@MainActor () -> UInt64)? = nil,
-               isLive: (@MainActor () -> Bool)? = nil) -> Bool {
+               isLive: (@MainActor () -> Bool)? = nil,
+               onOverflow: (@MainActor () -> Void)? = nil) -> Bool {
         guard let entry = hosted[i.id] else { return true }
-        entry.item.accessibilityIdentifier = i.testId
+        let depths = entry.item.kvoDepths
+        if let epoch, let isLive {
+            let idDepth: (@MainActor () -> Int)? = depths.map { d in { d.accessibilityIdentifierKVODepth } }
+            guard navigation.writePriorSafe(entry.item, \.accessibilityIdentifier, to: i.testId,
+                                            epoch: epoch, isLive: isLive, kvoDepth: idDepth, onOverflow: onOverflow) else {
+                return false
+            }
+        } else {
+            entry.item.accessibilityIdentifier = i.testId
+        }
         // Leave spring loading to the hosted view's own interaction, which a `springload="true"` button carries (LLP 1094.002 D5)
         entry.item.isSpringLoaded = false
         hosted[i.id]?.actionable = i.actionable
@@ -353,7 +370,9 @@ final class BarHosted: LiftedNodes {
             let label = i.label ?? (i.title.isEmpty ? nil : i.title)
             entry.item.accessibilityLabel = label
             if let epoch, let isLive {
-                guard navigation.writePriorSafe(entry.item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive) else {
+                let enabledDepth: (@MainActor () -> Int)? = depths.map { d in { d.enabledKVODepth } }
+                guard navigation.writePriorSafe(entry.item, \.isEnabled, to: !i.disabled,
+                                                epoch: epoch, isLive: isLive, kvoDepth: enabledDepth, onOverflow: onOverflow) else {
                     return false
                 }
             } else {

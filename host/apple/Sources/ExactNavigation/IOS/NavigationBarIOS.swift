@@ -808,8 +808,11 @@ extension NavigationHost {
                 #endif
                 reselectBottom(c)
                 c.paintBackdrop()
+                func routeLive() -> Bool {
+                    !stackRetired() && isProjectableRoute(c, wasManaged: wasManaged)
+                }
                 func routeUnchanged() -> Bool {
-                    guard !stackRetired(), isProjectableRoute(c, wasManaged: wasManaged) else { return false }
+                    guard routeLive() else { return false }
                     #if os(iOS)
                     if c.prepareEpoch != prepareEpoch { return false }
                     #endif
@@ -817,7 +820,7 @@ extension NavigationHost {
                 }
                 #if os(iOS)
                 searchField(field, in: c, covered: activeIndex < snap.activeRoutes.count - 1,
-                            resultsOwner: resultsOwner, isLive: routeUnchanged)
+                            resultsOwner: resultsOwner, isLive: routeLive, stillCurrent: routeUnchanged)
                 if !routeUnchanged() {
                     guard !stackRetired() else { return }
                     markRetry(ObjectIdentifier(c))
@@ -1251,12 +1254,14 @@ extension NavigationHost {
     /// Exact once pinned it under the title (`.stacked`, never hiding).
     #if os(iOS)
     private func searchField(_ field: NodeView?, in c: RouteController, covered: Bool,
-                             resultsOwner: RouteController?, isLive: () -> Bool) {
+                             resultsOwner: RouteController?,
+                             isLive: @escaping @MainActor () -> Bool,
+                             stillCurrent: @escaping @MainActor () -> Bool) {
         // A covered ordinary route keeps its search until its bar returns.
         if let search = c.search,
            search.results?.owner !== resultsOwner || (search.field !== field && (field != nil || !covered || search.paired)) {
             c.detachSearch()
-            guard isLive() else { return }
+            guard stillCurrent() else { return }
             let transition = search.controller.transitionCoordinator ?? c.navigationController?.transitionCoordinator
             transition?.animate(alongsideTransition: nil) { [weak self, weak presenter = livePresenter, weak c] _ in
                 guard let self, presenter != nil, let c, let nav = c.navigationController else { return }
@@ -1268,27 +1273,38 @@ extension NavigationHost {
         let search = c.search ?? HeaderSearch(host: self, resultsOwner: resultsOwner,
                                              detailPlacement: field.props["searchResultsPlacement"] == "detail")
         if c.search !== search {
-            c.search = search
             if #available(iOS 26.0, *) {
                 c.navigationItem.searchBarPlacementAllowsExternalIntegration = !search.paired
+                guard stillCurrent() else { return }
                 if search.paired {
                     c.navigationItem.searchBarPlacementAllowsToolbarIntegration = true
+                    guard stillCurrent() else { return }
                 }
             }
-            c.navigationItem.searchController = search.controller
-            guard isLive() else { return }
+            search.field = field
+            c.search = search
+            guard writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
+                                 epoch: { c.prepareEpoch }, isLive: isLive,
+                                 kvoDepth: { c.searchControllerKVODepth }),
+                  stillCurrent() else { return }
             c.definesPresentationContext = true
             #if EXACT_AGENT
             if #available(iOS 26.0, *), search.paired {
                 c.navigationItem.searchBarPlacementBarButtonItem.accessibilityIdentifier = "exact-search-button-\(field.id)"
             }
             #endif
+        } else if c.navigationItem.searchController !== search.controller {
+            search.field = field
+            guard writePriorSafe(c.navigationItem, \.searchController, to: search.controller,
+                                 epoch: { c.prepareEpoch }, isLive: isLive,
+                                 kvoDepth: { c.searchControllerKVODepth }),
+                  stillCurrent() else { return }
         }
         search.field = field
         if #available(iOS 26.0, *) {
             let placement: UINavigationItem.SearchBarPlacement = field.props["searchStyle"] == "minimized" ? .integratedButton : .automatic
             if c.navigationItem.preferredSearchBarPlacement != placement { c.navigationItem.preferredSearchBarPlacement = placement }
-            guard isLive() else { return }
+            guard stillCurrent() else { return }
         }
         search.bindResults(in: c, field: field)
         // The search tab's root field says how the tab presents (TabsIOS.swift)

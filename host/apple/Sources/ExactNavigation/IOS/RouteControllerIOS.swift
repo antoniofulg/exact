@@ -119,6 +119,9 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     var largeTitleKVODepth = 0
     var leftItemsKVODepth = 0
     var rightItemsKVODepth = 0
+    #if os(iOS)
+    var searchControllerKVODepth = 0
+    #endif
     /// Incremented at each `project(_:into:shows:)` entry so re-entrant writes from title/bar observers abort stale outer writes.
     var projectEpoch: UInt64 = 0
     /// Incremented on every `hatchRoute` dispatch so only a newer nested hatch suppresses `afterHatch()`.
@@ -189,6 +192,8 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
     /// The bar items last made, by node: one whose kind is unchanged is
     /// updated in place, so UIKit's glass animates the change (`barItemMade`).
     var barItemsMade: [UInt32: (item: HeaderShape.Item, bar: UIBarButtonItem, press: BarPress, menuFrom: UInt64?)] = [:]
+    /// Kept bar item IDs whose `writePriorSafe` overflowed and must bypass `barItemMade`'s fast-path cache to repair in place.
+    var dirtyBarItemIDs: Set<UInt32> = []
     /// Whether the bar has been projected: the items of a later projection animate where it shows.
     var barProjected = false
     /// The space before each group, by the item that follows it.
@@ -356,6 +361,13 @@ final class RouteController: UIViewController, UIScrollViewDelegate {
                     guard let self else { return }
                     if change.isPrior { self.largeTitleKVODepth += 1 }
                     else { self.largeTitleKVODepth = max(0, self.largeTitleKVODepth - 1) }
+                }
+            },
+            item.observe(\.searchController, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.searchControllerKVODepth += 1 }
+                    else { self.searchControllerKVODepth = max(0, self.searchControllerKVODepth - 1) }
                 }
             },
             item.observe(\.hidesBackButton, options: []) { item, change in edgeReconcile(item, change) },

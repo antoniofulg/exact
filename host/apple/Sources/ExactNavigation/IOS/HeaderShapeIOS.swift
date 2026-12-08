@@ -247,9 +247,9 @@ struct HeaderShape: Equatable {
         var source: String {
             if hosted {
                 if actionable {
-                    return "hosted-action:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? ""):\(disabled):\(accessibilityDisabled):\(springload):\(menu):\(menuTitle):\(menuOrder):\(label ?? ""):\(title)"
+                    return "\(face):\(disabled):\(accessibilityDisabled):\(springload)"
                 }
-                return "hosted:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? "")"
+                return face
             }
             return "\(face):\(disabled):\(accessibilityDisabled):\(springload)"
         }
@@ -261,7 +261,12 @@ struct HeaderShape: Equatable {
         }
         /// `source` but for whether the item is enabled.
         var face: String {
-            if hosted { return source }
+            if hosted {
+                if actionable {
+                    return "hosted-action:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? ""):\(menu):\(menuTitle):\(menuOrder):\(label ?? ""):\(title)"
+                }
+                return "hosted:\(toolbarGroup.map(String.init) ?? ""):\(id):\(testId ?? "")"
+            }
             #if os(tvOS)
             let paintedFace = badge?.source ?? dot?.source ?? ""
             #else

@@ -365,36 +365,62 @@ struct BarItemBadge: Equatable {
     }
 }
 
-#if os(iOS)
-final class BadgeBarItem: UIBarButtonItem {
-    var paintBadge: ((UIView, UIColor?, CGRect, CGRect) -> (image: UIImage, frame: CGRect)?)? { didSet { painted = nil } }
-    private var painted: (frame: CGRect, clip: CGRect, overlay: UInt64, generation: UInt64)?
-    lazy var badgeView = UIImageView()
+private nonisolated(unsafe) var barItemKVODepthsKey: UInt8 = 0
+
+/// Tracks base `.prior` KVO nesting depths on a stock `UIBarButtonItem` without subclassing
+/// `customView` bar button items (which changes UIKit's iOS 26+ custom-view bar layout).
+final class BarItemKVODepths {
     var enabledKVODepth = 0
     var titleKVODepth = 0
-    private var enabledKVOObs: NSKeyValueObservation?
-    private var titleKVOObs: NSKeyValueObservation?
+    var accessibilityIdentifierKVODepth = 0
+    private var observations: [NSKeyValueObservation] = []
 
-    func trackKVODepths() {
-        if enabledKVOObs == nil {
-            enabledKVOObs = observe(\.isEnabled, options: [.prior]) { [weak self] _, change in
+    init(item: UIBarButtonItem, trackTitle: Bool) {
+        observations = [
+            item.observe(\.isEnabled, options: [.prior]) { [weak self] _, change in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if change.isPrior { self.enabledKVODepth += 1 }
                     else { self.enabledKVODepth = max(0, self.enabledKVODepth - 1) }
                 }
-            }
-        }
-        if titleKVOObs == nil {
-            titleKVOObs = observe(\.title, options: [.prior]) { [weak self] _, change in
+            },
+            item.observe(\.accessibilityIdentifier, options: [.prior]) { [weak self] _, change in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    if change.isPrior { self.accessibilityIdentifierKVODepth += 1 }
+                    else { self.accessibilityIdentifierKVODepth = max(0, self.accessibilityIdentifierKVODepth - 1) }
+                }
+            },
+        ]
+        if trackTitle {
+            observations.append(item.observe(\.title, options: [.prior]) { [weak self] _, change in
                 MainActor.assumeIsolated {
                     guard let self else { return }
                     if change.isPrior { self.titleKVODepth += 1 }
                     else { self.titleKVODepth = max(0, self.titleKVODepth - 1) }
                 }
-            }
+            })
         }
     }
+}
+
+extension UIBarButtonItem {
+    var kvoDepths: BarItemKVODepths? {
+        objc_getAssociatedObject(self, &barItemKVODepthsKey) as? BarItemKVODepths
+    }
+
+    func trackBarItemKVODepths(trackTitle: Bool = true) {
+        guard kvoDepths == nil else { return }
+        let depths = BarItemKVODepths(item: self, trackTitle: trackTitle)
+        objc_setAssociatedObject(self, &barItemKVODepthsKey, depths, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+    }
+}
+
+#if os(iOS)
+final class BadgeBarItem: UIBarButtonItem {
+    var paintBadge: ((UIView, UIColor?, CGRect, CGRect) -> (image: UIImage, frame: CGRect)?)? { didSet { painted = nil } }
+    private var painted: (frame: CGRect, clip: CGRect, overlay: UInt64, generation: UInt64)?
+    lazy var badgeView = UIImageView()
 
     func placeBadge(in overlay: BarBadgeOverlay, frame: CGRect, clip: CGRect, traitsFrom view: UIView) {
         let key = (frame: frame, clip: clip, overlay: overlay.overlayID, generation: overlay.repaintGeneration)

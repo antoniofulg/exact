@@ -1,5 +1,6 @@
-// @ref LLP 1115 D5; LLP 1035.001 D1 — the platform's Back on iOS and tvOS:
-// how it goes from the selected route (the authored control, the root's
+// @ref LLP 1115 D5; LLP 1035.001 D1 — the platform's Back, route hatching,
+// prepare-pass snapshot coordination, and navigation bar-item projection on iOS and tvOS:
+// how Back goes from the selected route (the authored control, the root's
 // `navigate`, or the router's own pop), and the agent's `back`, which takes
 // it as a person does, More's Back to its list included (LLP 1075.003 §3.7).
 #if os(iOS) || os(tvOS)
@@ -211,11 +212,10 @@ extension NavigationHost {
         // is kept and replayed once the outer setter finishes so ownership tracking never sees partial writes.
         if route.writingBackAction || route.inBackActionKVO {
             route.pendingBackProjection = (canGoBack, ownsBack, isLiveRoute(route))
-            if route.pendingBackOriginStack == nil {
-                let origin = route.stack ?? route.arriving
-                route.pendingBackOriginStack = origin
-                route.pendingBackOriginRegistered = (origin as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
-            }
+            route.deferredPrepareAfterBackKVO = nil
+            let origin = route.stack ?? route.arriving
+            route.pendingBackOriginStack = origin
+            route.pendingBackOriginRegistered = (origin as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
             route.pendingBackProjectionHost = self
             return false
         }
@@ -695,6 +695,7 @@ extension NavigationHost {
         if c.writingBackAction || c.writingHidesBack { return false }
         if c.inBackActionKVO {
             let registered = (stack as? UINavigationController).map { stacks[ObjectIdentifier($0)] != nil } == true
+            c.pendingBackProjection = nil
             c.deferredPrepareAfterBackKVO = deferredPrepare?() ?? RouteController.DeferredPrepareAfterBackKVO(
                 stack: stack,
                 registered: registered,
@@ -849,6 +850,7 @@ extension NavigationHost {
                     updated.routes = currentNav
                     updated.baselineNavRoutes = currentNav
                     updated.replacesRoutes = false
+                    if let nav { updated.revision = bumpStackPrepareRevision(of: nav) }
                 }
                 if listRootMutated {
                     updated.baselineListRoot = currentListRoot
@@ -884,19 +886,28 @@ extension NavigationHost {
         snap.activeFront = currentFront
         if routesChanged || listRootMutated {
             if var updated = preparePasses[stackID] {
-                updated.epoch &+= 1
-                if routesChanged {
-                    updated.routes = currentNav
+                let superseded = routesChanged && !currentNav.elementsEqual(updated.routes, by: ===)
+                if superseded || listRootMutated {
+                    updated.epoch &+= 1
+                    if superseded {
+                        updated.routes = currentNav
+                        updated.baselineNavRoutes = currentNav
+                        updated.replacesRoutes = false
+                        updated.revision = bumpStackPrepareRevision(of: nav)
+                    }
+                    if listRootMutated {
+                        updated.baselineListRoot = currentListRoot
+                        updated.splitListRoot = nil
+                    }
+                    preparePasses[stackID] = updated
+                    snap.seenEpoch = updated.epoch
+                    snap.activeListRoot = updated.splitListRoot
+                } else if routesChanged {
                     updated.baselineNavRoutes = currentNav
-                    updated.replacesRoutes = false
+                    preparePasses[stackID] = updated
                 }
-                if listRootMutated {
-                    updated.baselineListRoot = currentListRoot
-                    updated.splitListRoot = nil
-                }
-                preparePasses[stackID] = updated
-                snap.seenEpoch = updated.epoch
-                snap.activeListRoot = updated.splitListRoot
+            } else if routesChanged {
+                _ = bumpStackPrepareRevision(of: nav)
             }
             if routesChanged {
                 snap.activeRoutes = currentNav
@@ -1059,13 +1070,16 @@ extension NavigationHost {
                 stillCurrent: (@MainActor () -> Bool)? = nil,
                 isLive: (@MainActor () -> Bool)? = nil) -> EnableOutcome {
         let items = shape.leading + shape.trailing
-        guard items.allSatisfy({ $0.hosted || c.barItemsMade[$0.id] != nil }) else { return .skipped }
+        guard items.allSatisfy({ ($0.hosted || c.barItemsMade[$0.id] != nil) && !c.dirtyBarItemIDs.contains($0.id) }) else { return .skipped }
         for i in items {
             if stillCurrent?() == false { return .aborted }
             if i.hosted {
                 #if os(iOS)
                 if i.actionable {
-                    guard barHosted.style(i, epoch: epoch, isLive: isLive) else { return .aborted }
+                    let onOverflow: (@MainActor () -> Void)? = (c as? RouteController).map { route in
+                        { route.projectedSource = nil; route.projectedFaces = nil }
+                    }
+                    guard barHosted.style(i, epoch: epoch, isLive: isLive, onOverflow: onOverflow) else { return .aborted }
                 }
                 #endif
                 if stillCurrent?() == false { return .aborted }
@@ -1073,13 +1087,13 @@ extension NavigationHost {
             }
             guard let item = c.barItemsMade[i.id]?.bar else { continue }
             if let epoch, let isLive {
-                #if os(iOS)
-                let depth: (@MainActor () -> Int)? = (item as? BadgeBarItem).map { bar in { bar.enabledKVODepth } }
-                #else
-                let depth: (@MainActor () -> Int)? = nil
-                #endif
+                let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.enabledKVODepth } }
+                let onOverflow: @MainActor () -> Void = {
+                    c.dirtyBarItemIDs.insert(i.id)
+                    (c as? RouteController).map { $0.projectedSource = nil; $0.projectedFaces = nil }
+                }
                 guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive, kvoDepth: depth,
-                                     onOverflow: { (c as? RouteController).map { $0.projectedSource = nil; $0.projectedFaces = nil } }),
+                                     onOverflow: onOverflow),
                       stillCurrent?() != false else { return .aborted }
             } else {
                 item.isEnabled = !i.disabled
@@ -1141,12 +1155,17 @@ extension NavigationHost {
                              isLive: (@MainActor () -> Bool)? = nil) -> UIBarButtonItem {
         // A hosted item draws its element as written, its `:active` look too.
         #if os(iOS)
-        if i.hosted, let c = c as? RouteController { c.barItemsMade[i.id] = nil; return barHosted.item(i, in: c) }
+        if i.hosted, let c = c as? RouteController {
+            c.barItemsMade[i.id] = nil
+            return barHosted.item(i, in: c, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive,
+                                  onOverflow: { c.projectedSource = nil; c.projectedFaces = nil })
+        }
         #endif
         presenter.views[i.id]?.rejectNativeActiveProperties(on: "UIBarButtonItem", supporting: i.supportsActiveColor ? ["press_color"] : [])
         // A menu reads its rows through the button's view: a new view, a new menu.
         let button = i.menu ? presenter.views[i.id] : nil
-        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom {
+        if let made = c.barItemsMade[i.id], made.item == i, button?.incarnation == made.menuFrom,
+           !c.dirtyBarItemIDs.contains(i.id) {
             c.barPresses.append(made.press)
             #if os(iOS)
             if (made.bar as? BadgeBarItem)?.paintBadge != nil { ensureBadgeOverlay(for: c, prepare: true) }
@@ -1156,6 +1175,10 @@ extension NavigationHost {
         let dimmed = c.navigationController?.navigationBar.tintAdjustmentMode == .dimmed
         let image = i.image(dimmed: dimmed)
         let accent = presenter.views[i.id]?.ownAccent
+        let onOverflow: @MainActor () -> Void = {
+            c.dirtyBarItemIDs.insert(i.id)
+            (c as? RouteController).map { $0.projectedSource = nil; $0.projectedFaces = nil }
+        }
         // The same control as last time, still a menu or not and still a
         // picture or words: its item is kept and changed, as a hand-built
         // bar's is, so the glass animates what changed (a heart filling).
@@ -1168,13 +1191,9 @@ extension NavigationHost {
             }
             if image == nil {
                 if let epoch, let isLive {
-                    #if os(iOS)
-                    let depth: (@MainActor () -> Int)? = (made.bar as? BadgeBarItem).map { bar in { bar.titleKVODepth } }
-                    #else
-                    let depth: (@MainActor () -> Int)? = nil
-                    #endif
+                    let depth: (@MainActor () -> Int)? = made.bar.kvoDepths.map { d in { d.titleKVODepth } }
                     guard writePriorSafe(made.bar, \.title, to: i.title, epoch: epoch, isLive: isLive, kvoDepth: depth,
-                                         onOverflow: { (c as? RouteController).map { $0.projectedSource = nil; $0.projectedFaces = nil } }),
+                                         onOverflow: onOverflow),
                           stillCurrent?() != false else { return made.bar }
                 } else {
                     made.bar.title = i.title
@@ -1190,12 +1209,10 @@ extension NavigationHost {
                 made.bar.target = nil
                 made.bar.action = nil
             }
-            let onOverflow: (@MainActor () -> Void)? = (c as? RouteController).map { route in
-                { route.projectedSource = nil; route.projectedFaces = nil }
-            }
             let configured = configure(made.bar, i, image: image, press: made.press,
                                        epoch: epoch, stillCurrent: stillCurrent, isLive: isLive, onOverflow: onOverflow)
             if stillCurrent?() == false { return configured }
+            c.dirtyBarItemIDs.remove(i.id)
             c.barPresses.append(made.press)
             c.barItemsMade[i.id] = (i, made.bar, made.press, button?.incarnation)
             #if os(iOS)
@@ -1218,18 +1235,15 @@ extension NavigationHost {
             item = image.map { BadgeBarItem(image: $0, style: .plain, target: press, action: action) }
                 ?? BadgeBarItem(title: i.title, style: .plain, target: press, action: action)
         }
-        #if os(iOS)
-        (item as? BadgeBarItem)?.trackKVODepths()
-        #endif
+        item.trackBarItemKVODepths(trackTitle: true)
         c.barItemsMade[i.id] = (i, item, press, button?.incarnation)
         #if os(iOS)
         updateBadgeOverlay(item, for: i, in: c, accent: accent)
         if hadOverlayBadge, !i.paintsAuthoredBadge { ensureBadgeOverlay(for: c, prepare: false) }
         #endif
-        let onOverflow: (@MainActor () -> Void)? = (c as? RouteController).map { route in
-            { route.projectedSource = nil; route.projectedFaces = nil }
-        }
-        return configure(item, i, image: image, press: press, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive, onOverflow: onOverflow)
+        let configured = configure(item, i, image: image, press: press, epoch: epoch, stillCurrent: stillCurrent, isLive: isLive, onOverflow: onOverflow)
+        if stillCurrent?() != false { c.dirtyBarItemIDs.remove(i.id) }
+        return configured
     }
 
     /// What a bar item says of its control besides its face.
@@ -1242,14 +1256,17 @@ extension NavigationHost {
         // `aria-hidden` on a button is not followed (LLP 1141.004 D3): UIKit takes an item's control from VoiceOver
         // only by `accessibilityElementsHidden` on the control's view, which the item does not give, and an item
         // that is no accessibility element leaves its symbol or title a stop under UIKit's name for it.
-        item.accessibilityIdentifier = i.testId
-        guard stillCurrent?() != false else { return item }
         if let epoch, let isLive {
-            #if os(iOS)
-            let depth: (@MainActor () -> Int)? = (item as? BadgeBarItem).map { bar in { bar.enabledKVODepth } }
-            #else
-            let depth: (@MainActor () -> Int)? = nil
-            #endif
+            let idDepth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.accessibilityIdentifierKVODepth } }
+            guard writePriorSafe(item, \.accessibilityIdentifier, to: i.testId, epoch: epoch, isLive: isLive,
+                                 kvoDepth: idDepth, onOverflow: onOverflow),
+                  stillCurrent?() != false else { return item }
+        } else {
+            item.accessibilityIdentifier = i.testId
+            guard stillCurrent?() != false else { return item }
+        }
+        if let epoch, let isLive {
+            let depth: (@MainActor () -> Int)? = item.kvoDepths.map { d in { d.enabledKVODepth } }
             guard writePriorSafe(item, \.isEnabled, to: !i.disabled, epoch: epoch, isLive: isLive, kvoDepth: depth,
                                  onOverflow: onOverflow),
                   stillCurrent?() != false else { return item }

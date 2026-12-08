@@ -31,6 +31,7 @@ import ExactKit
 protocol BarItemStore: AnyObject {
     var barPresses: [BarPress] { get set }
     var barItemsMade: [UInt32: (item: HeaderShape.Item, bar: UIBarButtonItem, press: BarPress, menuFrom: UInt64?)] { get set }
+    var dirtyBarItemIDs: Set<UInt32> { get set }
     var barSpaces: [UInt32: UIBarButtonItem] { get set }
     var navigationController: UINavigationController? { get }
     #if EXACT_INSPECT
@@ -50,6 +51,7 @@ class ProjectedBarItems: BarItemStore {
     weak var controller: UIViewController?
     var barPresses: [BarPress] = []
     var barItemsMade: [UInt32: (item: HeaderShape.Item, bar: UIBarButtonItem, press: BarPress, menuFrom: UInt64?)] = [:]
+    var dirtyBarItemIDs: Set<UInt32> = []
     var barSpaces: [UInt32: UIBarButtonItem] = [:]
     #if EXACT_INSPECT
     var itemNodes: [ObjectIdentifier: UInt32] = [:]

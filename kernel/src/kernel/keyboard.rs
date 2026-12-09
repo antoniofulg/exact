@@ -219,10 +219,10 @@ pub(crate) fn occupancy(arena: &NodeArena, slot: u32) -> f32 {
 
 /// The depth a docked `keyboard` occupies of bounds `(width, height)` in its
 /// space: its overlap with them, from their bottom up to its top; nothing
-/// for an undocked keyboard or one clear of them.
+/// for an undocked keyboard, an empty frame, or one clear of them.
 fn overlap(keyboard: &Keyboard, (width, height): (f32, f32)) -> f32 {
     let [x, y, w, h] = keyboard.frame;
-    let overlaps = x < width && x + w > 0.0 && y < height && y + h > 0.0;
+    let overlaps = w > 0.0 && h > 0.0 && x < width && x + w > 0.0 && y < height && y + h > 0.0;
     match keyboard.docked && overlaps {
         true => height - y.max(0.0),
         false => 0.0,

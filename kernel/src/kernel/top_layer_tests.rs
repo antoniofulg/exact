@@ -971,3 +971,83 @@ fn modal_dialog_implied_block_shrinks_above_docked_session_keyboard_under_resize
     assert!(!k.set_session_keyboard(Some(docked)).unwrap());
     assert_eq!(k.host_block(2), Some(sheet));
 }
+
+#[test]
+fn modal_dialog_ignores_empty_docked_session_keyboard_frames() {
+    use crate::{Keyboard, KeyboardPolicy};
+
+    let mut k = Kernel::with_monospace();
+    let ops = vec![
+        Op::CreateView {
+            id: 1,
+            node_type: NodeType::View,
+        },
+        Op::CreateView {
+            id: 2,
+            node_type: NodeType::View,
+        },
+        Op::SetProp {
+            id: 2,
+            prop: PropId::SemanticTag,
+            value: "dialog".into(),
+        },
+        style(
+            1,
+            &[(StyleId::Width, n(390.0)), (StyleId::Height, n(844.0))],
+        ),
+        style(
+            2,
+            &[
+                (StyleId::Width, StyleValue::Percent(100.0)),
+                (StyleId::Height, StyleValue::Percent(100.0)),
+                (StyleId::MaxWidth, StyleValue::Percent(100.0)),
+                (StyleId::MaxHeight, StyleValue::Percent(100.0)),
+            ],
+        ),
+        Op::SetChildren {
+            id: 1,
+            children: vec![2],
+        },
+        Op::AttachRoot { id: 1 },
+    ];
+    k.apply(0, 1, &ops).unwrap();
+    k.set_viewport_basis(390.0, 844.0).unwrap();
+    k.measure_dialog(2, true);
+    k.set_keyboard_policy(Some(KeyboardPolicy::ResizesContent));
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+
+    // Zero-height and zero-width docked keyboard frames inside the viewport have zero area
+    // and must not shrink modal dialogs.
+    let zero_height = Keyboard {
+        frame: [0.0, 544.0, 390.0, 0.0],
+        docked: true,
+    };
+    assert!(!k.set_session_keyboard(Some(zero_height)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+
+    let zero_width = Keyboard {
+        frame: [100.0, 544.0, 0.0, 300.0],
+        docked: true,
+    };
+    assert!(!k.set_session_keyboard(Some(zero_width)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+    assert_eq!(k.top_layer_origin(2, (390.0, 844.0)), Some((0.0, 0.0)));
+
+    // Collapsing from a real docked keyboard to a zero-height frame restores full height.
+    let docked = Keyboard {
+        frame: [0.0, 544.0, 390.0, 300.0],
+        docked: true,
+    };
+    assert!(k.set_session_keyboard(Some(docked)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 544.0);
+
+    assert!(k.set_session_keyboard(Some(zero_height)).unwrap());
+    k.compute_layout(1, Offer::definite(390.0, 844.0)).unwrap();
+    assert_eq!(frame(&k, 2).height, 844.0);
+}

@@ -506,7 +506,11 @@ extension DialogSheetController {
 extension DialogSheets {
     func refreshFittedSheets() {
         for entry in entries where !entry.closing {
-            entry.controller.refreshFittedSheet()
+            if entry.controller.topLayer {
+                entry.controller.place()
+            } else {
+                entry.controller.refreshFittedSheet()
+            }
         }
     }
 

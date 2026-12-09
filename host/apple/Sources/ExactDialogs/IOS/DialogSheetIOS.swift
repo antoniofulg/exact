@@ -507,6 +507,56 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         }
         #endif
     }
+    /// The document's layout viewport mapped into `scroller` coordinates, matching the space
+    /// `SessionUpdate` and `Kernel::top_layer_origin` use (`viewport.pageBounds`).
+    private func topLayerPageRect() -> CGRect {
+        guard let viewport = host?.presenter?.viewport,
+              viewport.window != nil, scroller.window != nil,
+              viewport.transform == .identity else { return scroller.bounds }
+        let page = viewport.convert(viewport.pageBounds, to: scroller)
+        return page.width > 0 && page.height > 0 ? page : scroller.bounds
+    }
+
+    #if os(iOS)
+    /// Whether `dialog` ignores the keyboard's bottom edge (`-exact-safe-area-ignore`,
+    /// matching `kernel::ignore::edges(..., SafeAreaIgnore::Keyboard)[2]`).
+    private static func ignoresKeyboardBottom(_ dialog: NodeView) -> Bool {
+        let bits = Int(dialog.style["safe_area_ignore"]?.number ?? 0)
+        guard bits != 0 else { return false }
+        let regionMask = 0b0000_0011 // container (bit 0) | keyboard (bit 1)
+        let keyboardBit = 0b0000_0010
+        if (bits & regionMask) != 0 && (bits & keyboardBit) == 0 { return false }
+        let edgeMask = 0b1111_1100 // top..end (bits 2..7)
+        let bottomBit = 0b0001_0000 // bottom (bit 4)
+        return (bits & edgeMask) != 0 ? (bits & bottomBit) != 0 : true
+    }
+
+    /// How deep a docked keyboard overlaps `page` (for `port` placement, matching
+    /// `kernel::keyboard::modal_dialog_occupancy`) and how much of `scroller`'s bottom it covers
+    /// (for D14 scroll insets), honoring the session's `keyboardPolicy` and `-exact-safe-area-ignore`.
+    private func topLayerKeyboard(in page: CGRect, for dialog: NodeView) -> (occupancy: CGFloat, covered: CGFloat) {
+        let policy = host?.presenter?.keyboardPolicy ?? "resizes-content"
+        guard page.width > 0, page.height > 0,
+              policy != "overlays-content",
+              !Self.ignoresKeyboardBottom(dialog) else { return (0, 0) }
+        let keyboardFrame: CGRect
+        if let window = view.window, let sampler = KeyboardSampleIOS.existing(in: window) {
+            guard let sample = sampler.sample, sample.docked else { return (0, 0) }
+            keyboardFrame = scroller.convert(sample.frame, from: window)
+        } else {
+            let guide = view.keyboardLayoutGuide.layoutFrame
+            guard guide.width > 0, guide.height > 0 else { return (0, 0) }
+            keyboardFrame = scroller.convert(guide, from: view)
+        }
+        guard keyboardFrame.width > 0, keyboardFrame.height > 0,
+              keyboardFrame.minX < page.maxX, keyboardFrame.maxX > page.minX,
+              keyboardFrame.minY < page.maxY, keyboardFrame.maxY > page.minY else { return (0, 0) }
+        let occupancy = policy == "resizes-content" ? max(0, page.maxY - max(page.minY, keyboardFrame.minY)) : 0
+        let covered = max(0, scroller.bounds.maxY - max(0, keyboardFrame.minY))
+        return (occupancy, covered)
+    }
+    #endif
+
     /// The dialog at the sheet's top, centred across what the sheet shows
     /// between its side insets as HTML centres a modal dialog; a dialog wider
     /// than that, or taller than the sheet, scrolls. The content is that
@@ -516,26 +566,28 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     func place() {
         guard isViewLoaded, let dialog = scroller.subviews.lazy.compactMap({ $0 as? NodeView }).first else { return }
         if topLayer {
-            // Centred in the window both ways, as HTML's modal dialog is
-            // (`margin: auto` in the viewport), above the keyboard; larger,
-            // it scrolls from its start.
+            // Centred in the document's layout viewport mapped into the top-layer
+            // scroller, matching `Kernel::top_layer_origin` and `modal_dialog_occupancy`:
+            // under `resizes-content`, clear a docked keyboard unless the dialog ignores
+            // the keyboard bottom edge; larger dialogs scroll from the viewport's start.
+            let page = topLayerPageRect()
             #if os(iOS)
-            let above = min(scroller.bounds.height, max(0, keys.frame.maxY))
+            let keyboard = topLayerKeyboard(in: page, for: dialog)
             #else
-            let above = scroller.bounds.height
+            let keyboard: (occupancy: CGFloat, covered: CGFloat) = (0, 0)
             #endif
-            let covered = scroller.bounds.height - above
-            let s = max(1, view.traitCollection.displayScale), size = dialog.bounds.size, port = CGSize(width: scroller.bounds.width, height: above)
-            let origin = CGPoint(x: PixelGrid.round(max(0, (port.width - size.width) / 2), scale: s),
-                                 y: PixelGrid.round(max(0, (port.height - size.height) / 2), scale: s))
+            let s = max(1, view.traitCollection.displayScale), size = dialog.bounds.size
+            let port = CGRect(x: page.minX, y: page.minY, width: page.width, height: max(0, page.height - keyboard.occupancy))
+            let origin = CGPoint(x: PixelGrid.round(port.minX + max(0, (port.width - size.width) / 2), scale: s),
+                                 y: PixelGrid.round(port.minY + max(0, (port.height - size.height) / 2), scale: s))
             let center = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
             if dialog.center != center { dialog.center = center }
             // Children past its box (a dialog its `max-height` caps) are reached by scrolling, as on the sheet.
-            let content = CGSize(width: max(port.width, origin.x + size.width),
-                                 height: max(port.height, origin.y + max(size.height, Self.overflow(of: dialog))))
+            let content = CGSize(width: max(scroller.bounds.width, origin.x + size.width),
+                                 height: max(scroller.bounds.height - keyboard.covered, origin.y + max(size.height, Self.overflow(of: dialog))))
             let writeTopLayer = {
                 let terms = ScrollInsetsIOS.Terms(reach: [0, 0, 0, 0], reserved: [nil, nil, nil, nil],
-                                                  keyboard: [0, 0, covered, 0], bandReaches: [false, false, false, false],
+                                                  keyboard: [0, 0, keyboard.covered, 0], bandReaches: [false, false, false, false],
                                                   container: [false, false, false, false])
                 var rows = ScrollInsetsIOS.Rows()
                 rows.adjustment = .never

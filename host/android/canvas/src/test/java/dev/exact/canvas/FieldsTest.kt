@@ -1144,9 +1144,22 @@ class FieldsTest {
         assertFalse("detached focus does not drop keyboard before attach", shadowImm.isSoftInputVisible)
 
         activity.setContentView(detached)
-        detached.onWindowFocusChanged(true)
+        // Attaching to an already-focused window must open the keyboard once child FieldText attaches,
+        // without requiring a separate onWindowFocusChanged(true) callback.
+        ShadowLooper.idleMainLooper()
         assertTrue("field keeps focus on attach", detached.text(1)!!.isFocused)
-        assertTrue("pending keyboard opens through InputMethodManager once window-focused", shadowImm.isSoftInputVisible)
+        assertTrue("pending keyboard opens after child attaches", shadowImm.isSoftInputVisible)
+
+        // leaving() clears pending focus and prevents onWindowFocusChanged(true) from replaying it while away.
+        detached.blur()
+        val leaving = Fields(activity)
+        leaving.told(statement(listOf(Told(1, 0f, 0f, 200f, 48f, 1, value = ""))))
+        leaving.focus(1, keyboard = true)
+        leaving.leaving()
+        activity.setContentView(leaving)
+        leaving.onWindowFocusChanged(true)
+        ShadowLooper.idleMainLooper()
+        assertFalse("leaving() prevented window focus from replaying wanted keyboard", shadowImm.isSoftInputVisible)
     }
 
     @Config(shadows = [ScrollTouchTest.Host::class, DeferredImm::class])
@@ -1175,6 +1188,16 @@ class FieldsTest {
         fields.blur()
         ShadowLooper.idleMainLooper()
         assertFalse("blur cancelled the pending showSoftInput retry", shadowImm.isSoftInputVisible)
+        assertEquals(1, DeferredImm.shows)
+
+        // Requesting focus for a not-yet-told field cancels a pending showSoftInput retry for the previous field.
+        fields.blur()
+        DeferredImm.shows = 0
+        DeferredImm.refuseNext = 1
+        fields.focus(1, keyboard = true)
+        fields.focus(99, keyboard = true)
+        ShadowLooper.idleMainLooper()
+        assertFalse("focus(missing) cancelled prior field's pending retry", shadowImm.isSoftInputVisible)
         assertEquals(1, DeferredImm.shows)
 
         // If both immediate and posted attempts were refused before window focus arrived, window focus retries.

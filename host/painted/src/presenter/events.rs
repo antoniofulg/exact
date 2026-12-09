@@ -457,10 +457,16 @@ impl<D: DataSource> Presenter<D> {
             .and_then(exact_plan::Value::as_str)
             .is_none_or(|name| holder.is_some_and(|n| n.props.str(PropId::Id) == Some(name)));
         if applies {
+            let waiting = self.host.navigation.arriving.is_some()
+                || self.route_focus.pending.is_some()
+                || self.host.has_flights();
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
             self.route_focus.pending = None;
             self.route_focus.arrived = None;
+            if waiting {
+                self.route_focus.blurred = true;
+            }
             self.blur();
         }
     }
@@ -589,6 +595,7 @@ impl<D: DataSource> Presenter<D> {
                     {
                         self.host.flights.focus = self.host.kernel().node(id).map(|n| n.key);
                         self.host.flights.focus_prevent_scroll = prevent_scroll;
+                        self.route_focus.blurred = false;
                         return None;
                     }
                     self.host.log(format!("focus \"{name}\" refused: {reason}"));
@@ -715,12 +722,25 @@ impl<D: DataSource> Presenter<D> {
             let refused = format!("focus refused: {}", crate::host::flights::IN_FLIGHT);
             return (false, Some(refused));
         }
-        // A focus put on a node supersedes a `focus()` waiting for its node
-        // to land, as the later of two `focus()` calls wins on the web.
+        // An explicit focus move or blur supersedes a `focus()` or route arrival
+        // waiting to land; a blur during an arrival or flight suppresses landing
+        // autofocus until that transition settles.
         if next.is_some() {
             self.host.flights.focus = None;
             self.host.flights.focus_prevent_scroll = false;
             self.route_focus.pending = None;
+            self.route_focus.blurred = false;
+        } else if service == FocusService::After {
+            let waiting = self.host.navigation.arriving.is_some()
+                || self.route_focus.pending.is_some()
+                || self.host.has_flights();
+            self.host.flights.focus = None;
+            self.host.flights.focus_prevent_scroll = false;
+            self.route_focus.pending = None;
+            self.route_focus.arrived = None;
+            if waiting {
+                self.route_focus.blurred = true;
+            }
         }
         let previous = self.focus;
         if previous != next {

@@ -607,4 +607,26 @@ component App
         Some(other),
         "explicit focus during flight is preserved on landing"
     );
+
+    // Explicit blur() or pointer blur during a flight suppresses landing autofocus.
+    for explicit_blur in [true, false] {
+        assert!(p.system_back(p.host().now()));
+        p.run_commands(|| ());
+        after(&mut p, 1000.0);
+        let _ = parts::keyboard_request(&mut p);
+        tap(&mut p, "open");
+        after(&mut p, 50.0);
+        if explicit_blur {
+            p.blur_command(&[]);
+        } else {
+            assert!(p.set_focus(None, p.host().now()).is_none());
+        }
+        after(&mut p, 1000.0);
+        assert_eq!(
+            p.focus(),
+            None,
+            "blur during flight suppresses landing autofocus (explicit={explicit_blur})"
+        );
+        assert_eq!(parts::keyboard_request(&mut p), None);
+    }
 }

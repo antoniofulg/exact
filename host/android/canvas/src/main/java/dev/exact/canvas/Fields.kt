@@ -210,17 +210,18 @@ internal class Fields(context: Context) : FrameLayout(context) {
     /** The fields leave the window: their reader is being made again (the activity starts after a stop), or their
      * activity goes. A field that loses the focus that way has not lost it in the app: exact2 is told nothing, and
      * asks the reader that comes for the focus and the keyboard again ([focus]). */
-    fun leaving() { away = true; pendingIme = 0; showSeq++ }
+    fun leaving() { away = true; wanted = 0; pendingIme = 0; showSeq++ }
     private var away = false
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (wanted != 0) focus(wanted, wantedKeyboard, wantedPreventScroll)
+        // Child FieldText views attach after this ViewGroup's own callback in ViewGroup.dispatchAttachedToWindow.
+        if (!away && wanted != 0) post { if (!away && wanted != 0) focus(wanted, wantedKeyboard, wantedPreventScroll) }
     }
 
     override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
         super.onWindowFocusChanged(hasWindowFocus)
-        if (!hasWindowFocus) return
+        if (!hasWindowFocus || away) return
         if (wanted != 0) focus(wanted, wantedKeyboard, wantedPreventScroll)
         else if (pendingIme != 0) {
             val f = fields[pendingIme]
@@ -799,6 +800,8 @@ internal class Fields(context: Context) : FrameLayout(context) {
         wanted = id
         wantedKeyboard = keyboard
         wantedPreventScroll = preventScroll
+        pendingIme = 0
+        showSeq++
         val f = fields[id] ?: return
         if (!f.text.isFocused) {
             quiet = true

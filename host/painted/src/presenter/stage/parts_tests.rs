@@ -654,3 +654,118 @@ component App
         "header heading takes focus on landing"
     );
 }
+
+#[test]
+fn explicit_and_pointer_blur_during_authored_entrance_suppress_landing_focus_and_autofocus() {
+    let source = r##"routes nav
+  home "/"
+    search "/search"
+    explicit "/explicit"
+    headed "/headed"
+keyframes enter
+  from translate="50% 0"
+style Slides
+  ::view-transition-new
+    animation="enter 400ms linear both"
+component App
+  state q = ""
+  state tickCount = 0
+  action open(url: string)
+    nav = push(nav, url)
+  action openExplicit
+    nav = push(nav, "/explicit")
+    focus("target")
+  action nudge
+    tickCount = tickCount + 1
+  action back
+    nav = back(nav)
+  action edit(v: string)
+    q = v
+  view
+    main navigationKey=`${top(nav).id}` navigationBack="back" viewport-fit="cover" width="100%" height="100%"
+      for e in stack(nav) key=e.id
+        if e.name == "home"
+          column navigationKey=`${e.id}` position="absolute" inset=0 background-color="#ffffff"
+            button press=open("/search") testId="open-search" height=40
+              text "Search"
+            button press=openExplicit testId="open-explicit" height=40
+              text "Explicit"
+            button press=open("/headed") testId="open-headed" height=40
+              text "Headed"
+        if e.name == "search"
+          column navigationKey=`${e.id}` navigationBar="none" class=Slides position="absolute" inset=0 background-color="#ffffff"
+            input id="search-input" testId="search-input" value=q input=edit autofocus=true height=44
+            button press=nudge testId="nudge" height=40
+              text `${tickCount}`
+        if e.name == "explicit"
+          column navigationKey=`${e.id}` navigationBar="none" class=Slides position="absolute" inset=0 background-color="#ffffff"
+            input id="target" testId="target" value=q input=edit height=44
+        if e.name == "headed"
+          column navigationKey=`${e.id}` navigationBar="none" class=Slides position="absolute" inset=0 background-color="#ffffff"
+            header
+              text "Headed" role="heading" aria-level=1 testId="headed-title"
+"##;
+    let mut p = phone_source(source);
+    p.serve_requests();
+    let _ = keyboard_request(&mut p);
+
+    // Explicit blur() during arrival suppresses landing autofocus and does not reopen it on later commits.
+    tap(&mut p, "open-search");
+    after(&mut p, 100.0);
+    p.blur_command(&[]);
+    p.tick(p.host().now() + 350.0);
+    assert_eq!(
+        p.focus(),
+        None,
+        "explicit blur suppresses landing autofocus"
+    );
+    assert_eq!(keyboard_request(&mut p), None);
+    let _ = p.advance(p.host().now() + 10.0);
+    assert_eq!(
+        p.focus(),
+        None,
+        "consumed autofocus stays suppressed after landing"
+    );
+
+    // A subsequent push without blur still autofocuses normally.
+    back(&mut p);
+    after(&mut p, 500.0);
+    tap(&mut p, "open-search");
+    after(&mut p, 100.0);
+    let field = id(&p, "search-input");
+    p.tick(p.host().now() + 350.0);
+    assert_eq!(p.focus(), Some(field), "next route push still autofocuses");
+
+    // Pointer blank-space blur (set_focus(None)) during arrival suppresses autofocus...
+    back(&mut p);
+    after(&mut p, 500.0);
+    let _ = keyboard_request(&mut p);
+    tap(&mut p, "open-search");
+    after(&mut p, 100.0);
+    assert!(p.set_focus(None, p.host().now()).is_none());
+    p.tick(p.host().now() + 350.0);
+    assert_eq!(p.focus(), None, "pointer blur suppresses landing autofocus");
+    assert_eq!(keyboard_request(&mut p), None);
+
+    // ...clears deferred focus()...
+    back(&mut p);
+    after(&mut p, 500.0);
+    tap(&mut p, "open-explicit");
+    after(&mut p, 100.0);
+    assert!(p.set_focus(None, p.host().now()).is_none());
+    p.tick(p.host().now() + 350.0);
+    assert_eq!(p.focus(), None, "pointer blur cancels deferred focus()");
+
+    // ...and clears deferred route-heading arrival.
+    back(&mut p);
+    after(&mut p, 500.0);
+    tap(&mut p, "open-headed");
+    after(&mut p, 100.0);
+    assert!(p.set_focus(None, p.host().now()).is_none());
+    p.tick(p.host().now() + 350.0);
+    assert_eq!(
+        p.focus(),
+        None,
+        "pointer blur cancels deferred heading focus"
+    );
+}

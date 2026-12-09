@@ -75,6 +75,8 @@ pub(super) struct State {
     pub(super) pending: Option<Pending>,
     /// Automatic route-arrival focus placed while a descendant `autofocus` may still be in flight.
     pub(super) arrived: Option<ViewId>,
+    /// Explicit or pointer blur during an arrival or flight: suppresses landing autofocus until settled.
+    pub(super) blurred: bool,
 }
 
 impl<D: DataSource> Presenter<D> {
@@ -97,6 +99,10 @@ impl<D: DataSource> Presenter<D> {
     /// takes it, when nothing has it or a surface's focus handed it on
     /// (LLP 1035.000 D9), with its `focus` and bubbling `focusin` (#283).
     pub(super) fn autofocus(&mut self) -> Option<String> {
+        self.offer_autofocus(true)
+    }
+
+    fn offer_autofocus(&mut self, focus: bool) -> Option<String> {
         // Only autofocus nodes matter: a walk that keeps those, in
         // preorder, not an export row per node of every mounted row.
         let kernel = self.host.kernel();
@@ -136,6 +142,9 @@ impl<D: DataSource> Presenter<D> {
                 continue;
             }
             self.autofocus_processed.insert(id);
+            if !focus {
+                continue;
+            }
             // A `focus()` waiting for its node to land holds the focus it will
             // take: on the web that node has it, and an `autofocus` yields.
             let waiting = self.host.flights.focus.is_some();
@@ -171,7 +180,15 @@ impl<D: DataSource> Presenter<D> {
         {
             self.route_focus.pending = None;
             self.route_focus.arrived = None;
+            self.route_focus.blurred = false;
             return self.focus_node(id, !prevent_scroll);
+        }
+        if self.route_focus.blurred {
+            if self.host.navigation.arriving.is_none() && !self.host.has_flights() {
+                self.route_focus.blurred = false;
+            }
+            let _ = self.offer_autofocus(false);
+            return None;
         }
         if let Some(pending) = self.route_focus.pending.take() {
             if self.host.navigation.arriving == Some(pending.route) {
@@ -297,6 +314,7 @@ impl<D: DataSource> Presenter<D> {
         state.pressed = None;
         state.pending = None;
         state.arrived = None;
+        state.blurred = false;
         let origin = left.and_then(|at| state.origins.get(was.get(at + 1)?).copied().flatten());
         state
             .origins

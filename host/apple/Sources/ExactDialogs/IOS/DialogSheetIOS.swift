@@ -507,14 +507,15 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         }
         #endif
     }
-    /// The document's layout viewport mapped into `scroller` coordinates, matching the space
-    /// `SessionUpdate` and `Kernel::top_layer_origin` use (`viewport.pageBounds`).
+    /// The document's layout viewport mapped into the non-scrolling `view` coordinates
+    /// (matching `scroller`'s content space regardless of `scroller.contentOffset`), matching
+    /// the space `SessionUpdate` and `Kernel::top_layer_origin` use (`viewport.pageBounds`).
     private func topLayerPageRect() -> CGRect {
         guard let viewport = host?.presenter?.viewport,
-              viewport.window != nil, scroller.window != nil,
-              viewport.transform == .identity else { return scroller.bounds }
-        let page = viewport.convert(viewport.pageBounds, to: scroller)
-        return page.width > 0 && page.height > 0 ? page : scroller.bounds
+              viewport.window != nil, view.window != nil,
+              viewport.transform == .identity else { return view.bounds }
+        let page = viewport.convert(viewport.pageBounds, to: view)
+        return page.width > 0 && page.height > 0 ? page : view.bounds
     }
 
     #if os(iOS)
@@ -532,27 +533,34 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// How deep a docked keyboard overlaps `page` (for `port` placement, matching
-    /// `kernel::keyboard::modal_dialog_occupancy`) and how much of `scroller`'s bottom it covers
-    /// (for D14 scroll insets), honoring the session's `keyboardPolicy` and `-exact-safe-area-ignore`.
+    /// `kernel::keyboard::modal_dialog_occupancy`) and how much of `view.bounds` (the
+    /// full-screen scroller's frame) it covers from the bottom (for D14 scroll insets),
+    /// honoring the session's `keyboardPolicy` and `-exact-safe-area-ignore`.
     private func topLayerKeyboard(in page: CGRect, for dialog: NodeView) -> (occupancy: CGFloat, covered: CGFloat) {
         let policy = host?.presenter?.keyboardPolicy ?? "resizes-content"
-        guard page.width > 0, page.height > 0,
-              policy != "overlays-content",
+        guard policy != "overlays-content",
               !Self.ignoresKeyboardBottom(dialog) else { return (0, 0) }
         let keyboardFrame: CGRect
         if let window = view.window, let sampler = KeyboardSampleIOS.existing(in: window) {
             guard let sample = sampler.sample, sample.docked else { return (0, 0) }
-            keyboardFrame = scroller.convert(sample.frame, from: window)
+            keyboardFrame = view.convert(sample.frame, from: window)
         } else {
             let guide = view.keyboardLayoutGuide.layoutFrame
             guard guide.width > 0, guide.height > 0 else { return (0, 0) }
-            keyboardFrame = scroller.convert(guide, from: view)
+            keyboardFrame = guide
         }
-        guard keyboardFrame.width > 0, keyboardFrame.height > 0,
-              keyboardFrame.minX < page.maxX, keyboardFrame.maxX > page.minX,
-              keyboardFrame.minY < page.maxY, keyboardFrame.maxY > page.minY else { return (0, 0) }
-        let occupancy = policy == "resizes-content" ? max(0, page.maxY - max(page.minY, keyboardFrame.minY)) : 0
-        let covered = max(0, scroller.bounds.maxY - max(0, keyboardFrame.minY))
+        guard keyboardFrame.width > 0, keyboardFrame.height > 0 else { return (0, 0) }
+        let hitsPage = page.width > 0 && page.height > 0
+            && keyboardFrame.minX < page.maxX && keyboardFrame.maxX > page.minX
+            && keyboardFrame.minY < page.maxY && keyboardFrame.maxY > page.minY
+        let occupancy = policy == "resizes-content" && hitsPage
+            ? max(0, page.maxY - max(page.minY, keyboardFrame.minY))
+            : 0
+        let container = view.bounds
+        let hitsContainer = container.width > 0 && container.height > 0
+            && keyboardFrame.minX < container.maxX && keyboardFrame.maxX > container.minX
+            && keyboardFrame.minY < container.maxY && keyboardFrame.maxY > container.minY
+        let covered = hitsContainer ? max(0, container.maxY - max(container.minY, keyboardFrame.minY)) : 0
         return (occupancy, covered)
     }
     #endif
@@ -567,7 +575,7 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
         guard isViewLoaded, let dialog = scroller.subviews.lazy.compactMap({ $0 as? NodeView }).first else { return }
         if topLayer {
             // Centred in the document's layout viewport mapped into the top-layer
-            // scroller, matching `Kernel::top_layer_origin` and `modal_dialog_occupancy`:
+            // container, matching `Kernel::top_layer_origin` and `modal_dialog_occupancy`:
             // under `resizes-content`, clear a docked keyboard unless the dialog ignores
             // the keyboard bottom edge; larger dialogs scroll from the viewport's start.
             let page = topLayerPageRect()
@@ -583,8 +591,8 @@ final class DialogSheetController: UIViewController, UIGestureRecognizerDelegate
             let center = CGPoint(x: origin.x + size.width / 2, y: origin.y + size.height / 2)
             if dialog.center != center { dialog.center = center }
             // Children past its box (a dialog its `max-height` caps) are reached by scrolling, as on the sheet.
-            let content = CGSize(width: max(scroller.bounds.width, origin.x + size.width),
-                                 height: max(scroller.bounds.height - keyboard.covered, origin.y + max(size.height, Self.overflow(of: dialog))))
+            let content = CGSize(width: max(view.bounds.width, origin.x + size.width),
+                                 height: max(view.bounds.height - keyboard.covered, origin.y + max(size.height, Self.overflow(of: dialog))))
             let writeTopLayer = {
                 let terms = ScrollInsetsIOS.Terms(reach: [0, 0, 0, 0], reserved: [nil, nil, nil, nil],
                                                   keyboard: [0, 0, keyboard.covered, 0], bandReaches: [false, false, false, false],
